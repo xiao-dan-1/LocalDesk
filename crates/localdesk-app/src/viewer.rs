@@ -6,13 +6,22 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{LatencyStats, RawFrame};
 use localdesk_media::FfmpegH264Decoder;
-use localdesk_proto::{unix_now_us, ControlMsg, FrameTimestamps, PixelFormat};
+use localdesk_proto::keymap::{hid_to_evdev, HID_KEY_RIGHT_CTRL};
+use localdesk_proto::{
+    unix_now_us, ControlMsg, FrameTimestamps, InputEvent, InputStateTracker, MouseButton,
+    PixelFormat,
+};
 use localdesk_transport::QuicClient;
-use sdl2::event::Event;
-use sdl2::keyboard::Keycode;
+use sdl2::event::{Event, WindowEvent};
+use sdl2::keyboard::{Keycode, Mod};
+use sdl2::mouse::{MouseButton as SdlMouseButton, MouseWheelDirection};
 use sdl2::pixels::PixelFormatEnum;
+use sdl2::rect::Rect;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(8);
+const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone)]
 pub struct ViewerOptions {
@@ -21,6 +30,7 @@ pub struct ViewerOptions {
     pub token: String,
     pub headless_frames: Option<usize>,
     pub encoder_label: String,
+    pub enable_input: bool,
 }
 
 pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
@@ -128,12 +138,14 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         )
         .await
     } else {
+        let enable_input = opts.enable_input;
         tokio::task::spawn_blocking(move || {
             run_sdl_loop(
                 &host_name,
                 stream_w,
                 stream_h,
                 &opts.encoder_label,
+                enable_input,
                 latest,
                 closed,
                 ctrl_out_tx,
@@ -219,6 +231,7 @@ fn run_sdl_loop(
     initial_w: u32,
     initial_h: u32,
     encoder_label: &str,
+    enable_input: bool,
     latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
     closed: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
@@ -253,6 +266,10 @@ fn run_sdl_loop(
     let mut stats = LatencyStats::new(120);
     let mut last_hud = Instant::now();
     let mut one_to_one = false;
+    let mut grabbed = false;
+    let mut last_rctrl_tap: Option<Instant> = None;
+    let mut tracker = InputStateTracker::new();
+    let mut coalescer = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
 
     'main: loop {
         if closed.load(Ordering::Acquire) {
@@ -260,35 +277,187 @@ fn run_sdl_loop(
         }
 
         for event in event_pump.poll_iter() {
+            let now = Instant::now();
+            let (cur_win_w, cur_win_h) = canvas.window().size();
+            let vp_win = compute_viewport_rect(cur_win_w, cur_win_h, tex_w, tex_h);
+
             match event {
-                Event::Quit { .. }
-                | Event::KeyDown {
-                    keycode: Some(Keycode::Escape),
-                    ..
-                } => break 'main,
+                Event::Quit { .. } => break 'main,
+                Event::Window { win_event, .. } => match win_event {
+                    WindowEvent::FocusLost | WindowEvent::Minimized | WindowEvent::Hidden => {
+                        last_rctrl_tap = None;
+                        if grabbed {
+                            grabbed = false;
+                            canvas.window_mut().set_keyboard_grab(false);
+                        }
+                        if enable_input {
+                            emit_release_all(&ctrl_tx, &mut tracker);
+                        }
+                    }
+                    _ => {}
+                },
                 Event::KeyDown {
-                    keycode: Some(Keycode::K),
-                    repeat: false,
+                    keycode,
+                    scancode,
+                    keymod,
+                    repeat,
                     ..
                 } => {
-                    let _ = ctrl_tx.send(ControlMsg::RequestKeyframe {
-                        reason: "user key K".to_string(),
-                    });
+                    if !enable_input {
+                        match keycode {
+                            Some(Keycode::Escape) => break 'main,
+                            Some(Keycode::K) if !repeat => {
+                                let _ = ctrl_tx.send(ControlMsg::RequestKeyframe {
+                                    reason: "user key K".to_string(),
+                                });
+                            }
+                            Some(Keycode::Num1) if !repeat => {
+                                toggle_one_to_one(&mut canvas, &mut one_to_one, tex_w, tex_h);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    if !grabbed
+                        && !repeat
+                        && keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
+                        && keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD)
+                    {
+                        match keycode {
+                            Some(Keycode::K) => {
+                                emit_release_all(&ctrl_tx, &mut tracker);
+                                let _ = ctrl_tx.send(ControlMsg::RequestKeyframe {
+                                    reason: "user Ctrl+Shift+K".to_string(),
+                                });
+                                continue;
+                            }
+                            Some(Keycode::Num1) => {
+                                emit_release_all(&ctrl_tx, &mut tracker);
+                                toggle_one_to_one(&mut canvas, &mut one_to_one, tex_w, tex_h);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let Some(sc) = scancode else { continue };
+                    let hid = sc as i32 as u32;
+                    if !repeat {
+                        if hid == HID_KEY_RIGHT_CTRL {
+                            if last_rctrl_tap.is_some_and(|t| t.elapsed() <= DOUBLE_TAP_WINDOW) {
+                                last_rctrl_tap = None;
+                                grabbed = !grabbed;
+                                canvas.window_mut().set_keyboard_grab(grabbed);
+                                emit_release_all(&ctrl_tx, &mut tracker);
+                                continue;
+                            }
+                            last_rctrl_tap = Some(now);
+                        } else {
+                            last_rctrl_tap = None;
+                        }
+
+                        if hid_to_evdev(hid).is_some() {
+                            emit_input(
+                                &ctrl_tx,
+                                &mut tracker,
+                                InputEvent::Key {
+                                    scancode: hid,
+                                    pressed: true,
+                                },
+                            );
+                        }
+                    }
                 }
-                Event::KeyDown {
-                    keycode: Some(Keycode::Num1),
-                    repeat: false,
-                    ..
-                } => {
-                    one_to_one = !one_to_one;
-                    let (target_w, target_h) = if one_to_one {
-                        (tex_w, tex_h)
-                    } else {
-                        fit_window_size(tex_w, tex_h, 1280, 720)
+                Event::KeyUp { scancode, .. } => {
+                    if !enable_input {
+                        continue;
+                    }
+                    let Some(sc) = scancode else { continue };
+                    let hid = sc as i32 as u32;
+                    if hid_to_evdev(hid).is_some() {
+                        emit_input(
+                            &ctrl_tx,
+                            &mut tracker,
+                            InputEvent::Key {
+                                scancode: hid,
+                                pressed: false,
+                            },
+                        );
+                    }
+                }
+                Event::MouseMotion { x, y, .. } if enable_input => {
+                    if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
+                        if let Some(ev) = coalescer.push_move(nx, ny, now) {
+                            emit_input(&ctrl_tx, &mut tracker, ev);
+                        }
+                    }
+                }
+                Event::MouseButtonDown {
+                    mouse_btn, x, y, ..
+                } if enable_input => {
+                    if let Some(btn) = sdl_mouse_button(mouse_btn) {
+                        if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
+                            let _ = coalescer.flush_pending(now);
+                            emit_input(
+                                &ctrl_tx,
+                                &mut tracker,
+                                InputEvent::MouseMoveAbs { x: nx, y: ny },
+                            );
+                            emit_input(
+                                &ctrl_tx,
+                                &mut tracker,
+                                InputEvent::MouseButton {
+                                    button: btn,
+                                    pressed: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                Event::MouseButtonUp {
+                    mouse_btn, x, y, ..
+                } if enable_input => {
+                    if let Some(btn) = sdl_mouse_button(mouse_btn) {
+                        if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
+                            let _ = coalescer.flush_pending(now);
+                            emit_input(
+                                &ctrl_tx,
+                                &mut tracker,
+                                InputEvent::MouseMoveAbs { x: nx, y: ny },
+                            );
+                        }
+                        emit_input(
+                            &ctrl_tx,
+                            &mut tracker,
+                            InputEvent::MouseButton {
+                                button: btn,
+                                pressed: false,
+                            },
+                        );
+                    }
+                }
+                Event::MouseWheel {
+                    x, y, direction, ..
+                } if enable_input => {
+                    if let Some(ev) = coalescer.flush_pending(now) {
+                        emit_input(&ctrl_tx, &mut tracker, ev);
+                    }
+                    let (dx, dy) = match direction {
+                        MouseWheelDirection::Flipped => (-x, -y),
+                        _ => (x, y),
                     };
-                    let _ = canvas.window_mut().set_size(target_w, target_h);
+                    if dx != 0 || dy != 0 {
+                        emit_input(&ctrl_tx, &mut tracker, InputEvent::MouseWheel { dx, dy });
+                    }
                 }
                 _ => {}
+            }
+        }
+
+        if enable_input {
+            if let Some(ev) = coalescer.poll_due(Instant::now()) {
+                emit_input(&ctrl_tx, &mut tracker, ev);
             }
         }
 
@@ -360,9 +529,13 @@ fn run_sdl_loop(
             };
 
             if uploaded {
+                let (out_w, out_h) = canvas
+                    .output_size()
+                    .unwrap_or_else(|_| canvas.window().size());
+                let (vx, vy, vw, vh) = compute_viewport_rect(out_w, out_h, tex_w, tex_h);
                 canvas.clear();
                 canvas
-                    .copy(&texture, None, None)
+                    .copy(&texture, None, Some(Rect::new(vx, vy, vw, vh)))
                     .map_err(|e| anyhow!("SDL2 canvas copy failed: {e}"))?;
                 canvas.present();
 
@@ -374,8 +547,13 @@ fn run_sdl_loop(
         if last_hud.elapsed() >= Duration::from_millis(500) {
             if let Some(r) = stats.report() {
                 let scale_mode = if one_to_one { "1:1" } else { "Fit" };
+                let input_hint = match (enable_input, grabbed) {
+                    (false, _) => "1=1:1 K=Keyframe",
+                    (true, false) => "2xRCtrl=Grab C+S+1=1:1",
+                    (true, true) => "GRABBED (2xRCtrl=Release)",
+                };
                 let title = format!(
-                    "LocalDesk | {host_name} ({tex_w}x{tex_h}) [{encoder_label} {scale_mode}] | {:.1} fps | enc {:.1}/{:.1}ms net {:.1}/{:.1}ms dec {:.1}/{:.1}ms tot {:.1}/{:.1}ms [1=1:1 K=Keyframe]",
+                    "LocalDesk | {host_name} ({tex_w}x{tex_h}) [{encoder_label} {scale_mode}] | {:.1} fps | enc {:.1}/{:.1}ms net {:.1}/{:.1}ms dec {:.1}/{:.1}ms tot {:.1}/{:.1}ms [{input_hint}]",
                     r.fps,
                     r.encode.p50_ms,
                     r.encode.p95_ms,
@@ -392,7 +570,146 @@ fn run_sdl_loop(
         }
     }
 
+    if enable_input {
+        if grabbed {
+            canvas.window_mut().set_keyboard_grab(false);
+        }
+        emit_release_all(&ctrl_tx, &mut tracker);
+    }
+
     Ok(())
+}
+
+fn toggle_one_to_one(
+    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+    one_to_one: &mut bool,
+    tex_w: u32,
+    tex_h: u32,
+) {
+    *one_to_one = !*one_to_one;
+    let (target_w, target_h) = if *one_to_one {
+        (tex_w, tex_h)
+    } else {
+        fit_window_size(tex_w, tex_h, 1280, 720)
+    };
+    let _ = canvas.window_mut().set_size(target_w, target_h);
+}
+
+fn emit_input(
+    ctrl_tx: &mpsc::UnboundedSender<ControlMsg>,
+    tracker: &mut InputStateTracker,
+    event: InputEvent,
+) {
+    tracker.apply(&event);
+    let _ = ctrl_tx.send(ControlMsg::Input(event));
+}
+
+fn emit_release_all(
+    ctrl_tx: &mpsc::UnboundedSender<ControlMsg>,
+    tracker: &mut InputStateTracker,
+) {
+    let _ = tracker.release_all();
+    let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::ReleaseAll));
+}
+
+fn sdl_mouse_button(btn: SdlMouseButton) -> Option<MouseButton> {
+    match btn {
+        SdlMouseButton::Left => Some(MouseButton::Left),
+        SdlMouseButton::Right => Some(MouseButton::Right),
+        SdlMouseButton::Middle => Some(MouseButton::Middle),
+        SdlMouseButton::X1 => Some(MouseButton::X1),
+        SdlMouseButton::X2 => Some(MouseButton::X2),
+        SdlMouseButton::Unknown => None,
+    }
+}
+
+/// Computes the aspect-ratio-preserving centered viewport `(x, y, w, h)` inside a window.
+pub(crate) fn compute_viewport_rect(
+    win_w: u32,
+    win_h: u32,
+    stream_w: u32,
+    stream_h: u32,
+) -> (i32, i32, u32, u32) {
+    if win_w == 0 || win_h == 0 || stream_w == 0 || stream_h == 0 {
+        return (0, 0, win_w.max(1), win_h.max(1));
+    }
+    let scale = (win_w as f64 / stream_w as f64).min(win_h as f64 / stream_h as f64);
+    let vp_w = ((stream_w as f64 * scale).round() as u32).clamp(1, win_w);
+    let vp_h = ((stream_h as f64 * scale).round() as u32).clamp(1, win_h);
+    let vp_x = ((win_w - vp_w) / 2) as i32;
+    let vp_y = ((win_h - vp_h) / 2) as i32;
+    (vp_x, vp_y, vp_w, vp_h)
+}
+
+/// Maps window mouse coordinates `(mx, my)` into normalized `[0.0, 1.0]` stream
+/// coordinates relative to the letterboxed viewport, returning `None` inside bars.
+pub(crate) fn window_pos_to_normalized(
+    mx: i32,
+    my: i32,
+    vp: (i32, i32, u32, u32),
+) -> Option<(f32, f32)> {
+    let (vx, vy, vw, vh) = vp;
+    if vw == 0 || vh == 0 {
+        return None;
+    }
+    if mx < vx || my < vy || mx >= vx + vw as i32 || my >= vy + vh as i32 {
+        return None;
+    }
+    let nx = ((mx - vx) as f32 / vw as f32).clamp(0.0, 1.0);
+    let ny = ((my - vy) as f32 / vh as f32).clamp(0.0, 1.0);
+    Some((nx, ny))
+}
+
+/// Rate-limits absolute mouse motion events while preserving latest coordinates
+/// so rapid movement bursts do not saturate the QUIC control stream.
+#[derive(Debug)]
+pub(crate) struct MouseCoalescer {
+    min_interval: Duration,
+    last_sent: Option<Instant>,
+    pending: Option<(f32, f32)>,
+}
+
+impl MouseCoalescer {
+    pub(crate) fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_sent: None,
+            pending: None,
+        }
+    }
+
+    pub(crate) fn push_move(&mut self, x: f32, y: f32, now: Instant) -> Option<InputEvent> {
+        let ready = self
+            .last_sent
+            .is_none_or(|t| now.duration_since(t) >= self.min_interval);
+        if ready {
+            self.pending = None;
+            self.last_sent = Some(now);
+            Some(InputEvent::MouseMoveAbs { x, y })
+        } else {
+            self.pending = Some((x, y));
+            None
+        }
+    }
+
+    pub(crate) fn flush_pending(&mut self, now: Instant) -> Option<InputEvent> {
+        self.pending.take().map(|(x, y)| {
+            self.last_sent = Some(now);
+            InputEvent::MouseMoveAbs { x, y }
+        })
+    }
+
+    pub(crate) fn poll_due(&mut self, now: Instant) -> Option<InputEvent> {
+        if self.pending.is_some()
+            && self
+                .last_sent
+                .is_none_or(|t| now.duration_since(t) >= self.min_interval)
+        {
+            self.flush_pending(now)
+        } else {
+            None
+        }
+    }
 }
 
 fn fit_window_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -406,4 +723,66 @@ fn fit_window_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32)
         ((src_w as f64 * scale).round() as u32).max(320),
         ((src_h as f64 * scale).round() as u32).max(240),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letterbox_viewport_centers_and_rejects_black_bars() {
+        // 1920x1080 (16:9) inside a 1000x1000 square window -> 1000x563 centered at y=218.
+        let vp = compute_viewport_rect(1000, 1000, 1920, 1080);
+        assert_eq!(vp, (0, 218, 1000, 563));
+
+        // Top and bottom black bars return None.
+        assert_eq!(window_pos_to_normalized(500, 100, vp), None);
+        assert_eq!(window_pos_to_normalized(500, 900, vp), None);
+
+        // Top-left and center inside viewport normalize accurately.
+        let tl = window_pos_to_normalized(0, 218, vp).unwrap();
+        assert!((tl.0 - 0.0).abs() < 1e-4);
+        assert!((tl.1 - 0.0).abs() < 1e-4);
+
+        let mid = window_pos_to_normalized(500, 218 + 281, vp).unwrap();
+        assert!((mid.0 - 0.5).abs() < 0.01);
+        assert!((mid.1 - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn mouse_coalescer_caps_rate_and_flushes_latest_on_click() {
+        let mut coalescer = MouseCoalescer::new(Duration::from_millis(8));
+        let t0 = Instant::now();
+
+        assert_eq!(
+            coalescer.push_move(0.1, 0.1, t0),
+            Some(InputEvent::MouseMoveAbs { x: 0.1, y: 0.1 })
+        );
+        // Rapid burst within 8ms coalesces to latest coordinate only.
+        assert_eq!(coalescer.push_move(0.2, 0.2, t0 + Duration::from_millis(2)), None);
+        assert_eq!(coalescer.push_move(0.3, 0.4, t0 + Duration::from_millis(5)), None);
+        assert_eq!(coalescer.poll_due(t0 + Duration::from_millis(6)), None);
+
+        // Immediate flush before MouseButtonDown emits the final (0.3, 0.4).
+        assert_eq!(
+            coalescer.flush_pending(t0 + Duration::from_millis(6)),
+            Some(InputEvent::MouseMoveAbs { x: 0.3, y: 0.4 })
+        );
+        assert_eq!(coalescer.flush_pending(t0 + Duration::from_millis(6)), None);
+
+        // Next due poll after interval sends pending trailing move.
+        assert_eq!(coalescer.push_move(0.8, 0.9, t0 + Duration::from_millis(9)), None);
+        assert_eq!(
+            coalescer.poll_due(t0 + Duration::from_millis(15)),
+            Some(InputEvent::MouseMoveAbs { x: 0.8, y: 0.9 })
+        );
+    }
+
+    #[test]
+    fn scancode_discriminants_match_usb_hid() {
+        use sdl2::keyboard::Scancode;
+        assert_eq!(Scancode::A as i32 as u32, 0x04);
+        assert_eq!(Scancode::LCtrl as i32 as u32, 0xE0);
+        assert_eq!(Scancode::RCtrl as i32 as u32, HID_KEY_RIGHT_CTRL);
+    }
 }

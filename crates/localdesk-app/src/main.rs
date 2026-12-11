@@ -118,6 +118,9 @@ struct ViewerArgs {
     token: String,
     #[arg(long)]
     headless_frames: Option<usize>,
+    /// Disable local mouse/keyboard capture and forwarding.
+    #[arg(long, default_value_t = false)]
+    no_input: bool,
 }
 
 #[derive(Args)]
@@ -138,6 +141,9 @@ struct LoopbackArgs {
     fps: u32,
     #[arg(long)]
     headless_frames: Option<usize>,
+    /// Opt-in to input forwarding in single-machine loopback mode.
+    #[arg(long, default_value_t = false)]
+    enable_input: bool,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -168,6 +174,7 @@ async fn main() -> Result<()> {
                 token: args.token,
                 headless_frames: args.headless_frames,
                 encoder_label: "h264".to_string(),
+                enable_input: !args.no_input,
             })
             .await
         }
@@ -208,6 +215,7 @@ async fn main() -> Result<()> {
                 token,
                 headless_frames: args.headless_frames,
                 encoder_label,
+                enable_input: args.enable_input,
             })
             .await
             .context("loopback viewer failed");
