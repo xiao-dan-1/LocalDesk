@@ -235,10 +235,16 @@ fn run_pipewire_loop(
                 }
             })
             .process(|stream, user_data| {
+                // Always drain all queued PipeWire buffers so stale frames are
+                // returned immediately and only the newest frame is copied.
+                let mut latest_buf = None;
+                while let Some(buf) = stream.dequeue_buffer() {
+                    latest_buf = Some(buf);
+                }
                 if !user_data.negotiated {
                     return;
                 }
-                let Some(mut buffer) = stream.dequeue_buffer() else {
+                let Some(mut buffer) = latest_buf else {
                     return;
                 };
                 let datas = buffer.datas_mut();

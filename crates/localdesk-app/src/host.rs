@@ -35,6 +35,7 @@ pub struct PreparedHost {
     pub capturer: Box<dyn ScreenCapturer>,
     pub encoder: FfmpegH264Encoder,
     pub fps: u32,
+    pub pace_to_fps: bool,
 }
 
 impl PreparedHost {
@@ -88,6 +89,7 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         capturer,
         encoder,
         fps: opts.fps.max(1),
+        pace_to_fps: opts.source == CaptureSource::Synthetic,
     })
 }
 
@@ -115,6 +117,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         mut capturer,
         mut encoder,
         fps,
+        pace_to_fps,
     } = prepared;
 
     info!(addr = %quic_host.local_addr()?, "waiting for viewer connection");
@@ -159,7 +162,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         }
     });
 
-    let (pkt_tx, mut pkt_rx) = mpsc::channel(4);
+    let (pkt_tx, mut pkt_rx) = mpsc::channel(1);
     let stop_cap = Arc::clone(&session_stop);
     let stop_ext = Arc::clone(&stop);
     let fk_cap = Arc::clone(&force_keyframe);
@@ -193,9 +196,11 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
                     }
                 }
 
-                let elapsed = tick_start.elapsed();
-                if elapsed < frame_interval {
-                    thread::sleep(frame_interval - elapsed);
+                if pace_to_fps {
+                    let elapsed = tick_start.elapsed();
+                    if elapsed < frame_interval {
+                        thread::sleep(frame_interval - elapsed);
+                    }
                 }
             }
         })
