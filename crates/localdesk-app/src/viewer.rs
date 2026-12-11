@@ -224,6 +224,7 @@ fn run_sdl_loop(
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
 ) -> Result<()> {
     let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
+    let _ = sdl2::hint::set("SDL_HINT_RENDER_SCALE_QUALITY", "best");
     let video = sdl.video().map_err(|e| anyhow!("sdl2 video: {e}"))?;
 
     let (win_w, win_h) = fit_window_size(initial_w, initial_h, 1280, 720);
@@ -251,6 +252,7 @@ fn run_sdl_loop(
     let mut event_pump = sdl.event_pump().map_err(|e| anyhow!("sdl2 event_pump: {e}"))?;
     let mut stats = LatencyStats::new(120);
     let mut last_hud = Instant::now();
+    let mut one_to_one = false;
 
     'main: loop {
         if closed.load(Ordering::Acquire) {
@@ -272,6 +274,19 @@ fn run_sdl_loop(
                     let _ = ctrl_tx.send(ControlMsg::RequestKeyframe {
                         reason: "user key K".to_string(),
                     });
+                }
+                Event::KeyDown {
+                    keycode: Some(Keycode::Num1),
+                    repeat: false,
+                    ..
+                } => {
+                    one_to_one = !one_to_one;
+                    let (target_w, target_h) = if one_to_one {
+                        (tex_w, tex_h)
+                    } else {
+                        fit_window_size(tex_w, tex_h, 1280, 720)
+                    };
+                    let _ = canvas.window_mut().set_size(target_w, target_h);
                 }
                 _ => {}
             }
@@ -358,8 +373,9 @@ fn run_sdl_loop(
 
         if last_hud.elapsed() >= Duration::from_millis(500) {
             if let Some(r) = stats.report() {
+                let scale_mode = if one_to_one { "1:1" } else { "Fit" };
                 let title = format!(
-                    "LocalDesk | {host_name} ({tex_w}x{tex_h}) [{encoder_label}] | {:.1} fps | enc {:.1}/{:.1}ms net {:.1}/{:.1}ms dec {:.1}/{:.1}ms tot {:.1}/{:.1}ms [K=Keyframe]",
+                    "LocalDesk | {host_name} ({tex_w}x{tex_h}) [{encoder_label} {scale_mode}] | {:.1} fps | enc {:.1}/{:.1}ms net {:.1}/{:.1}ms dec {:.1}/{:.1}ms tot {:.1}/{:.1}ms [1=1:1 K=Keyframe]",
                     r.fps,
                     r.encode.p50_ms,
                     r.encode.p95_ms,
