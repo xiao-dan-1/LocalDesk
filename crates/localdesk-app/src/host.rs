@@ -430,12 +430,12 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
         .spawn(move || {
             let mut last_raw: Option<RawFrame> = None;
             while !stop_cap.load(Ordering::Acquire) {
-                let tx_opt = tx_slot_cap
+                let has_active = tx_slot_cap
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|(_, tx)| tx.clone()));
+                    .is_some_and(|g| g.is_some());
 
-                let Some(tx) = tx_opt else {
+                if !has_active {
                     if pace_to_fps {
                         thread::sleep(Duration::from_millis(20));
                     } else {
@@ -450,32 +450,56 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                         }
                     }
                     continue;
-                };
+                }
 
                 let tick_start = Instant::now();
-                match capturer.next_frame() {
+                let cap_res = capturer.next_frame();
+                // Re-read the active session AFTER `next_frame()` (which may block up
+                // to 50ms in DXGI) so an IDR keyframe is never consumed by an evicted
+                // session and dropped right across a Takeover boundary.
+                let tx_opt = tx_slot_cap
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|(_, tx)| tx.clone()));
+
+                match cap_res {
                     Ok(Some(raw)) => {
                         last_raw = Some(raw.clone());
-                        let key = fk_cap.swap(false, Ordering::AcqRel);
-                        match encoder.encode(&raw, key) {
-                            Ok(pkt) => {
-                                let _ = tx.blocking_send(pkt);
+                        if let Some(tx) = tx_opt {
+                            let key = fk_cap.swap(false, Ordering::AcqRel);
+                            match encoder.encode(&raw, key) {
+                                Ok(pkt) => {
+                                    if tx.blocking_send(pkt).is_err() && key {
+                                        fk_cap.store(true, Ordering::Release);
+                                    }
+                                }
+                                Err(err) => {
+                                    if key {
+                                        fk_cap.store(true, Ordering::Release);
+                                    }
+                                    warn!(error = %err, "frame encode failed");
+                                }
                             }
-                            Err(err) => warn!(error = %err, "frame encode failed"),
                         }
                     }
                     Ok(None) => {
-                        if fk_cap.load(Ordering::Acquire) {
-                            if let Some(mut cached) = last_raw.clone() {
-                                fk_cap.store(false, Ordering::Release);
-                                cached.capture_us = unix_now_us();
-                                match encoder.encode(&cached, true) {
-                                    Ok(pkt) => {
-                                        let _ = tx.blocking_send(pkt);
+                        if let Some(tx) = tx_opt {
+                            if fk_cap.swap(false, Ordering::AcqRel) {
+                                if let Some(mut cached) = last_raw.clone() {
+                                    cached.capture_us = unix_now_us();
+                                    match encoder.encode(&cached, true) {
+                                        Ok(pkt) => {
+                                            if tx.blocking_send(pkt).is_err() {
+                                                fk_cap.store(true, Ordering::Release);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            fk_cap.store(true, Ordering::Release);
+                                            warn!(error = %err, "cached keyframe encode failed");
+                                        }
                                     }
-                                    Err(err) => {
-                                        warn!(error = %err, "cached keyframe encode failed")
-                                    }
+                                } else {
+                                    fk_cap.store(true, Ordering::Release);
                                 }
                             }
                         }
@@ -606,10 +630,10 @@ fn spawn_session_task(
     let video_tx = session.video;
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<EncodedPacket>(1);
+    force_keyframe.store(true, Ordering::Release);
     if let Ok(mut slot) = active_pkt_tx.lock() {
         *slot = Some((sid, pkt_tx));
     }
-    force_keyframe.store(true, Ordering::Release);
     info!(sid, "viewer authenticated and connected");
 
     let stop_ctrl = Arc::clone(&session_stop);
