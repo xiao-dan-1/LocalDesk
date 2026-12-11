@@ -245,3 +245,63 @@ async fn rejects_wrong_cert_fingerprint() {
 
     let _ = host_task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tofu_connect_pins_fingerprint_and_rejects_changed_cert() {
+    let identity1 = HostIdentity::generate().expect("generate identity 1");
+    let expected_fp = identity1.fingerprint_sha256.clone();
+    let token = identity1.pairing_token.clone();
+
+    let host1 = QuicHost::bind(
+        localhost_any(),
+        identity1,
+        HostInfo {
+            host_name: "tofu-host".to_string(),
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::H264,
+            encoder_name: "libx264".to_string(),
+            chroma: ChromaFormat::Yuv444,
+        },
+    )
+    .expect("bind host 1");
+    let addr1 = host1.local_addr().expect("addr 1");
+    let host1_task = tokio::spawn(async move { host1.accept().await });
+
+    let (client1, _welcome, pinned_fp) =
+        QuicClient::connect_tofu(addr1, &token, "tofu-viewer")
+            .await
+            .expect("TOFU connect should succeed");
+    assert_eq!(pinned_fp, expected_fp);
+    client1.close("done");
+    let sess1 = host1_task.await.expect("join host1").expect("host1 ok");
+    sess1.close("done");
+
+    // Reconnecting with a different host certificate against the pinned fingerprint fails.
+    let identity2 = HostIdentity::generate().expect("generate identity 2").with_token(token.clone());
+    assert_ne!(identity2.fingerprint_sha256, pinned_fp);
+    let host2 = QuicHost::bind(
+        localhost_any(),
+        identity2,
+        HostInfo {
+            host_name: "impostor-host".to_string(),
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::H264,
+            encoder_name: "libx264".to_string(),
+            chroma: ChromaFormat::Yuv444,
+        },
+    )
+    .expect("bind host 2");
+    let addr2 = host2.local_addr().expect("addr 2");
+    let host2_task = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), host2.accept()).await;
+    });
+
+    let err = QuicClient::connect(addr2, &pinned_fp, &token, "tofu-viewer").await;
+    assert!(
+        err.is_err(),
+        "pinned reconnect must reject changed host certificate"
+    );
+    let _ = host2_task.await;
+}

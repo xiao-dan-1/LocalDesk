@@ -113,6 +113,12 @@ struct HostArgs {
     /// Disable remote input injection (screen-only host).
     #[arg(long, default_value_t = false)]
     no_input: bool,
+    /// Override the pairing token instead of using/generating the saved token.
+    #[arg(long)]
+    token: Option<String>,
+    /// Use an ephemeral one-time TLS identity and token instead of persisting to config.
+    #[arg(long, default_value_t = false)]
+    ephemeral: bool,
 }
 
 #[derive(Args)]
@@ -120,9 +126,12 @@ struct ViewerArgs {
     #[arg(long)]
     addr: SocketAddr,
     #[arg(long)]
-    fingerprint: String,
+    fingerprint: Option<String>,
     #[arg(long)]
-    token: String,
+    token: Option<String>,
+    /// Trust On First Use: pin and save the host certificate on first connection.
+    #[arg(long, default_value_t = false)]
+    tofu: bool,
     #[arg(long)]
     headless_frames: Option<usize>,
     /// Disable local mouse/keyboard capture and forwarding.
@@ -175,6 +184,8 @@ async fn main() -> Result<()> {
                 bitrate_kbps: args.bitrate,
                 fps: args.fps,
                 enable_input: !args.no_input,
+                token_override: args.token,
+                ephemeral: args.ephemeral,
             })
             .await
         }
@@ -183,6 +194,8 @@ async fn main() -> Result<()> {
                 addr: args.addr,
                 fingerprint: args.fingerprint,
                 token: args.token,
+                tofu: args.tofu,
+                persist_known_host: true,
                 headless_frames: args.headless_frames,
                 encoder_label: "h264".to_string(),
                 enable_input: !args.no_input,
@@ -205,6 +218,8 @@ async fn main() -> Result<()> {
                 bitrate_kbps: args.bitrate,
                 fps: args.fps,
                 enable_input: args.enable_input,
+                token_override: None,
+                ephemeral: true,
             })
             .await?;
 
@@ -223,8 +238,10 @@ async fn main() -> Result<()> {
 
             let viewer_res = run_viewer(ViewerOptions {
                 addr,
-                fingerprint,
-                token,
+                fingerprint: Some(fingerprint),
+                token: Some(token),
+                tofu: false,
+                persist_known_host: false,
                 headless_frames: args.headless_frames,
                 encoder_label,
                 enable_input: args.enable_input,

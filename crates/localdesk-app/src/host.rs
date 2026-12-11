@@ -39,6 +39,8 @@ pub struct HostOptions {
     pub bitrate_kbps: u32,
     pub fps: u32,
     pub enable_input: bool,
+    pub token_override: Option<String>,
+    pub ephemeral: bool,
 }
 
 pub struct PreparedHost {
@@ -133,7 +135,26 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
             CaptureSource::Auto => unreachable!(),
         };
 
-    Ok(prepare_host_with_capturer(
+    let identity = if opts.ephemeral {
+        let base = HostIdentity::generate().context("generate ephemeral host TLS identity")?;
+        match opts.token_override {
+            Some(tok) => {
+                let trimmed = tok.trim().to_string();
+                if trimmed.is_empty() {
+                    bail!("--token must not be empty");
+                }
+                base.with_token(trimmed)
+            }
+            None => base,
+        }
+    } else if let Some(cfg_dir) = localdesk_transport::default_config_dir() {
+        HostIdentity::load_or_generate(&cfg_dir, opts.token_override.as_deref())
+            .context("load or generate persistent host TLS identity")?
+    } else {
+        HostIdentity::generate().context("generate host TLS identity")?
+    };
+
+    Ok(prepare_host_with_capturer_identity(
         opts.bind,
         capturer,
         opts.encoder,
@@ -141,6 +162,7 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         opts.bitrate_kbps,
         opts.fps,
         resolved == CaptureSource::Synthetic,
+        identity,
     )?
     .with_injector(injector))
 }
@@ -154,6 +176,30 @@ pub fn prepare_host_with_capturer(
     fps: u32,
     pace_to_fps: bool,
 ) -> Result<PreparedHost> {
+    let identity = HostIdentity::generate().context("generate host TLS identity")?;
+    prepare_host_with_capturer_identity(
+        bind,
+        capturer,
+        encoder_pref,
+        chroma,
+        bitrate_kbps,
+        fps,
+        pace_to_fps,
+        identity,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_host_with_capturer_identity(
+    bind: SocketAddr,
+    capturer: Box<dyn ScreenCapturer>,
+    encoder_pref: EncoderPreference,
+    chroma: ChromaFormat,
+    bitrate_kbps: u32,
+    fps: u32,
+    pace_to_fps: bool,
+    identity: HostIdentity,
+) -> Result<PreparedHost> {
     let (cap_w, cap_h) = capturer.resolution();
     let encoder = FfmpegH264Encoder::new(EncoderConfig {
         width: cap_w,
@@ -166,7 +212,6 @@ pub fn prepare_host_with_capturer(
     .context("initialize video encoder")?;
 
     let (enc_w, enc_h) = encoder.output_resolution();
-    let identity = HostIdentity::generate().context("generate host TLS identity")?;
     let host_info = HostInfo {
         host_name: hostname_string(),
         width: enc_w,
@@ -188,14 +233,20 @@ pub fn prepare_host_with_capturer(
 }
 
 pub async fn run_host(opts: HostOptions) -> Result<()> {
+    let persistent = !opts.ephemeral && localdesk_transport::default_config_dir().is_some();
     let prepared = prepare_host(opts).await?;
     let addr = prepared.local_addr()?;
-    println!("LocalDesk Host listening on {addr}");
+    println!("LocalDesk Host listening on {addr} (persistent_identity={persistent})");
     println!("Encoder: {}", prepared.encoder_name());
     println!("Fingerprint: {}", prepared.fingerprint());
     println!("Pairing Token: {}", prepared.pairing_token());
     println!(
-        "Viewer command:\n  localdesk viewer --addr 127.0.0.1:{} --fingerprint {} --token {}",
+        "Viewer command (first TOFU): localdesk viewer --addr <HOST_IP>:{} --tofu --token {}",
+        addr.port(),
+        prepared.pairing_token()
+    );
+    println!(
+        "Viewer command (pinned):     localdesk viewer --addr <HOST_IP>:{} --fingerprint {} --token {}",
         addr.port(),
         prepared.fingerprint(),
         prepared.pairing_token()

@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -53,8 +56,7 @@ impl HostIdentity {
         let key_der = certified.key_pair.serialize_der();
         let digest = Sha256::digest(cert_der.as_ref());
         let fingerprint_sha256 = hex_encode(&digest);
-        let token_num: u32 = rand::thread_rng().gen_range(0..1_000_000);
-        let pairing_token = format!("{token_num:06}");
+        let pairing_token = random_pairing_token();
 
         Ok(Self {
             cert_der,
@@ -63,6 +65,204 @@ impl HostIdentity {
             pairing_token,
         })
     }
+
+    /// Returns a copy of this identity with an explicit pairing token override.
+    pub fn with_token(mut self, token: String) -> Self {
+        self.pairing_token = token;
+        self
+    }
+
+    /// Loads persisted TLS identity and pairing token from `dir`, or generates and saves
+    /// them (`0700` dir, `0600` key/token files on Unix) when absent.
+    pub fn load_or_generate(dir: &Path, token_override: Option<&str>) -> Result<Self> {
+        ensure_private_dir(dir)?;
+        let cert_path = dir.join("host_cert.der");
+        let key_path = dir.join("host_key.der");
+        let token_path = dir.join("host_token");
+
+        let (cert_der, key_der) = if cert_path.is_file() && key_path.is_file() {
+            let cert_bytes = fs::read(&cert_path)
+                .with_context(|| format!("read host cert {}", cert_path.display()))?;
+            let key_bytes = fs::read(&key_path)
+                .with_context(|| format!("read host key {}", key_path.display()))?;
+            if cert_bytes.is_empty() || key_bytes.is_empty() {
+                bail!(
+                    "empty persisted host cert/key in {}; remove them to regenerate",
+                    dir.display()
+                );
+            }
+            (CertificateDer::from(cert_bytes), key_bytes)
+        } else {
+            let fresh = Self::generate()?;
+            write_private_file(&cert_path, fresh.cert_der.as_ref(), false)?;
+            write_private_file(&key_path, &fresh.key_der, true)?;
+            (fresh.cert_der, fresh.key_der)
+        };
+
+        let fingerprint_sha256 = hex_encode(&Sha256::digest(cert_der.as_ref()));
+
+        let pairing_token = if let Some(override_tok) = token_override {
+            let trimmed = override_tok.trim();
+            if trimmed.is_empty() {
+                bail!("--token must not be empty");
+            }
+            trimmed.to_string()
+        } else if token_path.is_file() {
+            let saved = fs::read_to_string(&token_path)
+                .with_context(|| format!("read host token {}", token_path.display()))?;
+            let trimmed = saved.trim();
+            if trimmed.is_empty() {
+                let fresh_tok = random_pairing_token();
+                write_private_file(&token_path, fresh_tok.as_bytes(), true)?;
+                fresh_tok
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            let fresh_tok = random_pairing_token();
+            write_private_file(&token_path, fresh_tok.as_bytes(), true)?;
+            fresh_tok
+        };
+
+        Ok(Self {
+            cert_der,
+            key_der,
+            fingerprint_sha256,
+            pairing_token,
+        })
+    }
+}
+
+/// Returns the per-user LocalDesk config directory (`~/.config/localdesk` on Unix,
+/// `%APPDATA%\localdesk` on Windows).
+pub fn default_config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            if !appdata.is_empty() {
+                return Some(PathBuf::from(appdata).join("localdesk"));
+            }
+        }
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".config").join("localdesk"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg).join("localdesk"));
+            }
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".config").join("localdesk"))
+    }
+}
+
+/// Saved Viewer trust-on-first-use record for a remote Host endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownHostEntry {
+    pub fingerprint: String,
+    pub token: String,
+}
+
+/// Persistent `known_hosts` store (`<addr> <sha256_hex> <token>` per line).
+#[derive(Debug, Clone)]
+pub struct KnownHosts {
+    path: PathBuf,
+    entries: BTreeMap<String, KnownHostEntry>,
+}
+
+impl KnownHosts {
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let mut entries = BTreeMap::new();
+        if path.is_file() {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("read known_hosts {}", path.display()))?;
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                if let (Some(addr), Some(fp), Some(tok)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    if hex_decode_32(fp).is_ok() {
+                        entries.insert(
+                            addr.to_string(),
+                            KnownHostEntry {
+                                fingerprint: fp.to_ascii_lowercase(),
+                                token: tok.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(Self { path, entries })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn get(&self, addr: &SocketAddr) -> Option<&KnownHostEntry> {
+        self.entries.get(&addr.to_string())
+    }
+
+    pub fn upsert(&mut self, addr: SocketAddr, entry: KnownHostEntry) {
+        self.entries.insert(
+            addr.to_string(),
+            KnownHostEntry {
+                fingerprint: entry.fingerprint.to_ascii_lowercase(),
+                token: entry.token,
+            },
+        );
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let mut buf = String::from("# LocalDesk TOFU known_hosts: <addr> <sha256> <token>\n");
+        for (addr, entry) in &self.entries {
+            buf.push_str(&format!("{addr} {} {}\n", entry.fingerprint, entry.token));
+        }
+        write_private_file(&self.path, buf.as_bytes(), true)
+    }
+}
+
+fn random_pairing_token() -> String {
+    let token_num: u32 = rand::thread_rng().gen_range(0..1_000_000);
+    format!("{token_num:06}")
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("create config directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
+    fs::write(path, bytes).with_context(|| format!("write file {}", path.display()))?;
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    Ok(())
 }
 
 /// Host metadata advertised in `ControlMsg::Welcome`.
@@ -114,6 +314,68 @@ impl ServerCertVerifier for PinnedCertVerifier {
                 "host certificate SHA-256 fingerprint mismatch".to_string(),
             ))
         }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported_algs.supported_schemes()
+    }
+}
+
+/// Trust-On-First-Use verifier that verifies TLS handshake signatures normally
+/// and records the presented peer certificate's SHA-256 fingerprint for pinning.
+#[derive(Debug)]
+struct TofuCertVerifier {
+    observed_sha256: Arc<Mutex<Option<String>>>,
+    supported_algs: WebPkiSupportedAlgorithms,
+}
+
+impl TofuCertVerifier {
+    #[allow(deprecated)]
+    fn new() -> Self {
+        Self {
+            observed_sha256: Arc::new(Mutex::new(None)),
+            supported_algs: rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms,
+        }
+    }
+
+    fn observed_fingerprint(&self) -> Option<String> {
+        self.observed_sha256.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+impl ServerCertVerifier for TofuCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        let fp = hex_encode(&Sha256::digest(end_entity.as_ref()));
+        if let Ok(mut guard) = self.observed_sha256.lock() {
+            *guard = Some(fp);
+        }
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -457,8 +719,39 @@ impl QuicClient {
         client_name: &str,
     ) -> Result<(ClientSession, ControlMsg)> {
         ensure_crypto_provider();
-
         let verifier = Arc::new(PinnedCertVerifier::from_hex(expected_fingerprint)?);
+        Self::connect_with_verifier(addr, verifier, pairing_token, client_name).await
+    }
+
+    /// Connects to `addr` without a pre-shared fingerprint (Trust-On-First-Use),
+    /// completes pairing-token authentication, and returns the observed SHA-256
+    /// certificate fingerprint so the caller can pin it for future connections.
+    pub async fn connect_tofu(
+        addr: SocketAddr,
+        pairing_token: &str,
+        client_name: &str,
+    ) -> Result<(ClientSession, ControlMsg, String)> {
+        ensure_crypto_provider();
+        let verifier = Arc::new(TofuCertVerifier::new());
+        let (session, welcome) = Self::connect_with_verifier(
+            addr,
+            Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>,
+            pairing_token,
+            client_name,
+        )
+        .await?;
+        let fp = verifier
+            .observed_fingerprint()
+            .ok_or_else(|| anyhow!("TOFU verifier did not observe a host certificate"))?;
+        Ok((session, welcome, fp))
+    }
+
+    async fn connect_with_verifier(
+        addr: SocketAddr,
+        verifier: Arc<dyn ServerCertVerifier>,
+        pairing_token: &str,
+        client_name: &str,
+    ) -> Result<(ClientSession, ControlMsg)> {
         let mut client_crypto = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -556,4 +849,76 @@ fn hex_decode_32(hex: &str) -> Result<[u8; 32]> {
         out[i] = u8::from_str_radix(s, 16).context("invalid hex in SHA-256 fingerprint")?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "localdesk_transport_{label}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn host_identity_persists_fingerprint_and_token_across_reloads() {
+        let dir = unique_temp_dir("identity");
+        let first = HostIdentity::load_or_generate(&dir, None).expect("generate identity");
+        let second = HostIdentity::load_or_generate(&dir, None).expect("reload identity");
+        assert_eq!(first.fingerprint_sha256, second.fingerprint_sha256);
+        assert_eq!(first.pairing_token, second.pairing_token);
+        assert_eq!(first.cert_der, second.cert_der);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = fs::metadata(dir.join("host_key.der"))
+                .expect("key metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600);
+        }
+
+        let overridden = HostIdentity::load_or_generate(&dir, Some("654321"))
+            .expect("reload with token override");
+        assert_eq!(overridden.fingerprint_sha256, first.fingerprint_sha256);
+        assert_eq!(overridden.pairing_token, "654321");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_hosts_roundtrip_and_update() {
+        let dir = unique_temp_dir("known_hosts");
+        let path = dir.join("known_hosts");
+        let addr: SocketAddr = "192.168.10.101:9443".parse().unwrap();
+
+        let mut kh = KnownHosts::load(&path).expect("load empty known_hosts");
+        assert!(kh.get(&addr).is_none());
+
+        let fp = "ab".repeat(32);
+        kh.upsert(
+            addr,
+            KnownHostEntry {
+                fingerprint: fp.to_uppercase(),
+                token: "123456".to_string(),
+            },
+        );
+        kh.save().expect("save known_hosts");
+
+        let reloaded = KnownHosts::load(&path).expect("reload known_hosts");
+        let entry = reloaded.get(&addr).expect("saved host entry");
+        assert_eq!(entry.fingerprint, fp);
+        assert_eq!(entry.token, "123456");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

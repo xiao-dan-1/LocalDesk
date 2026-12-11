@@ -11,7 +11,7 @@ use localdesk_proto::{
     unix_now_us, ChromaFormat, ControlMsg, FrameTimestamps, InputEvent, InputStateTracker,
     MouseButton, PixelFormat,
 };
-use localdesk_transport::QuicClient;
+use localdesk_transport::{default_config_dir, KnownHostEntry, KnownHosts, QuicClient};
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
 use sdl2::mouse::{MouseButton as SdlMouseButton, MouseWheelDirection};
@@ -26,22 +26,113 @@ const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(400);
 #[derive(Debug, Clone)]
 pub struct ViewerOptions {
     pub addr: SocketAddr,
-    pub fingerprint: String,
-    pub token: String,
+    pub fingerprint: Option<String>,
+    pub token: Option<String>,
+    pub tofu: bool,
+    pub persist_known_host: bool,
     pub headless_frames: Option<usize>,
     pub encoder_label: String,
     pub enable_input: bool,
 }
 
 pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
-    let (session, welcome) = QuicClient::connect(
-        opts.addr,
-        &opts.fingerprint,
-        &opts.token,
-        "localdesk-viewer",
-    )
-    .await
-    .context("connect to LocalDesk host")?;
+    let mut known_hosts = if opts.persist_known_host {
+        default_config_dir()
+            .map(|dir| KnownHosts::load(dir.join("known_hosts")))
+            .transpose()?
+    } else {
+        None
+    };
+
+    let saved_entry = known_hosts
+        .as_ref()
+        .and_then(|kh| kh.get(&opts.addr))
+        .cloned();
+
+    let (session, welcome) = if let Some(ref explicit_fp) = opts.fingerprint {
+        let normalized_fp = explicit_fp.replace(':', "").to_ascii_lowercase();
+        if let Some(ref saved) = saved_entry {
+            if saved.fingerprint != normalized_fp {
+                let kh_path = known_hosts
+                    .as_ref()
+                    .map(|kh| kh.path().display().to_string())
+                    .unwrap_or_else(|| "known_hosts".to_string());
+                bail!(
+                    "fingerprint mismatch for {} (saved {}, provided {}); remove stale entry from {} if the host identity intentionally changed",
+                    opts.addr,
+                    saved.fingerprint,
+                    normalized_fp,
+                    kh_path
+                );
+            }
+        }
+        let token = opts
+            .token
+            .clone()
+            .or_else(|| saved_entry.as_ref().map(|e| e.token.clone()))
+            .ok_or_else(|| anyhow!("missing --token for {}", opts.addr))?;
+        let res = QuicClient::connect(opts.addr, &normalized_fp, &token, "localdesk-viewer")
+            .await
+            .context("connect to LocalDesk host")?;
+        if let Some(ref mut kh) = known_hosts {
+            kh.upsert(
+                opts.addr,
+                KnownHostEntry {
+                    fingerprint: normalized_fp,
+                    token,
+                },
+            );
+            kh.save()?;
+        }
+        res
+    } else if let Some(saved) = saved_entry {
+        let token = opts.token.clone().unwrap_or_else(|| saved.token.clone());
+        info!(addr = %opts.addr, fingerprint = %saved.fingerprint, "reusing pinned known_hosts identity");
+        let res =
+            QuicClient::connect(opts.addr, &saved.fingerprint, &token, "localdesk-viewer")
+                .await
+                .context("connect to known LocalDesk host")?;
+        if opts.token.is_some() && token != saved.token {
+            if let Some(ref mut kh) = known_hosts {
+                kh.upsert(
+                    opts.addr,
+                    KnownHostEntry {
+                        fingerprint: saved.fingerprint,
+                        token,
+                    },
+                );
+                kh.save()?;
+            }
+        }
+        res
+    } else if opts.tofu {
+        let token = opts
+            .token
+            .clone()
+            .ok_or_else(|| anyhow!("--tofu requires --token <PAIRING_TOKEN> on first connect"))?;
+        let (sess, welcome, pinned_fp) =
+            QuicClient::connect_tofu(opts.addr, &token, "localdesk-viewer")
+                .await
+                .context("TOFU connect to LocalDesk host")?;
+        info!(addr = %opts.addr, fingerprint = %pinned_fp, "TOFU pinned new host certificate");
+        if let Some(ref mut kh) = known_hosts {
+            kh.upsert(
+                opts.addr,
+                KnownHostEntry {
+                    fingerprint: pinned_fp,
+                    token,
+                },
+            );
+            kh.save()?;
+            info!(path = %kh.path().display(), "saved host to known_hosts");
+        }
+        (sess, welcome)
+    } else {
+        bail!(
+            "unknown host {}: pass --tofu --token <TOKEN> for first connect, or --fingerprint <SHA256> --token <TOKEN>",
+            opts.addr
+        );
+    };
 
     let (host_name, stream_w, stream_h, encoder_label) = match welcome {
         ControlMsg::Welcome {
