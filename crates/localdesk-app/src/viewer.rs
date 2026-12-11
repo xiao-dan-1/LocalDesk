@@ -237,8 +237,10 @@ fn run_sdl_loop(
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
 ) -> Result<()> {
     let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
-    let _ = sdl2::hint::set("SDL_HINT_RENDER_SCALE_QUALITY", "best");
+    let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "2");
     let _ = sdl2::hint::set("SDL_IME_SHOW_UI", "0");
+    #[cfg(target_os = "windows")]
+    let _ = sdl2::hint::set("SDL_RENDER_DRIVER", "direct3d11");
     let video = sdl.video().map_err(|e| anyhow!("sdl2 video: {e}"))?;
     if enable_input {
         video.text_input().stop();
@@ -249,6 +251,7 @@ fn run_sdl_loop(
         .window(&format!("LocalDesk | {host_name} ({initial_w}x{initial_h})"), win_w, win_h)
         .position_centered()
         .resizable()
+        .allow_highdpi()
         .build()
         .context("create SDL2 window")?;
 
@@ -259,12 +262,16 @@ fn run_sdl_loop(
         .context("create SDL2 accelerated canvas")?;
     let texture_creator = canvas.texture_creator();
 
-    let mut tex_w = initial_w.max(16);
-    let mut tex_h = initial_h.max(16);
+    let mut stream_w = initial_w.max(16);
+    let mut stream_h = initial_h.max(16);
+    let mut tex_w = stream_w;
+    let mut tex_h = stream_h;
     let mut tex_format = PixelFormat::I420;
     let mut texture = texture_creator
         .create_texture_streaming(PixelFormatEnum::IYUV, tex_w, tex_h)
         .context("create SDL2 IYUV streaming texture")?;
+    let mut last_frame: Option<RawFrame> = None;
+    let mut needs_redraw = false;
 
     let mut event_pump = sdl.event_pump().map_err(|e| anyhow!("sdl2 event_pump: {e}"))?;
     let mut stats = LatencyStats::new(120);
@@ -283,7 +290,7 @@ fn run_sdl_loop(
         for event in event_pump.poll_iter() {
             let now = Instant::now();
             let (cur_win_w, cur_win_h) = canvas.window().size();
-            let vp_win = compute_viewport_rect(cur_win_w, cur_win_h, tex_w, tex_h);
+            let vp_win = compute_viewport_rect(cur_win_w, cur_win_h, stream_w, stream_h);
 
             match event {
                 Event::Quit { .. } => break 'main,
@@ -292,6 +299,11 @@ fn run_sdl_loop(
                         if enable_input {
                             video.text_input().stop();
                         }
+                    }
+                    WindowEvent::Resized(..)
+                    | WindowEvent::SizeChanged(..)
+                    | WindowEvent::Exposed => {
+                        needs_redraw = true;
                     }
                     WindowEvent::FocusLost | WindowEvent::Minimized | WindowEvent::Hidden => {
                         last_rctrl_tap = None;
@@ -321,7 +333,8 @@ fn run_sdl_loop(
                                 });
                             }
                             Some(Keycode::Num1) if !repeat => {
-                                toggle_one_to_one(&mut canvas, &mut one_to_one, tex_w, tex_h);
+                                toggle_one_to_one(&mut canvas, &mut one_to_one, stream_w, stream_h);
+                                needs_redraw = true;
                             }
                             _ => {}
                         }
@@ -343,7 +356,8 @@ fn run_sdl_loop(
                             }
                             Some(Keycode::Num1) => {
                                 emit_release_all(&ctrl_tx, &mut tracker);
-                                toggle_one_to_one(&mut canvas, &mut one_to_one, tex_w, tex_h);
+                                toggle_one_to_one(&mut canvas, &mut one_to_one, stream_w, stream_h);
+                                needs_redraw = true;
                                 continue;
                             }
                             _ => {}
@@ -485,71 +499,35 @@ fn run_sdl_loop(
         };
 
         if let Some((frame, mut ts)) = maybe_frame {
-            if frame.width != tex_w || frame.height != tex_h || frame.format != tex_format {
-                tex_w = frame.width;
-                tex_h = frame.height;
-                tex_format = frame.format;
-                let sdl_fmt = match tex_format {
-                    PixelFormat::Bgra => PixelFormatEnum::BGRA32,
-                    _ => PixelFormatEnum::IYUV,
-                };
-                texture = texture_creator
-                    .create_texture_streaming(sdl_fmt, tex_w, tex_h)
-                    .context("recreate SDL2 streaming texture")?;
-            }
-
-            let uploaded = match frame.format {
-                PixelFormat::Bgra => {
-                    let needed = (frame.stride as usize).saturating_mul(frame.height as usize);
-                    if frame.data.len() >= needed {
-                        texture
-                            .update(None, &frame.data[..needed], frame.stride as usize)
-                            .map_err(|e| anyhow!("SDL2 update BGRA failed: {e}"))?;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => {
-                    let y_len = (frame.width * frame.height) as usize;
-                    let uv_w = (frame.width / 2) as usize;
-                    let uv_h = (frame.height / 2) as usize;
-                    let uv_len = uv_w * uv_h;
-                    if frame.data.len() >= y_len + 2 * uv_len {
-                        let y_plane = &frame.data[..y_len];
-                        let u_plane = &frame.data[y_len..y_len + uv_len];
-                        let v_plane = &frame.data[y_len + uv_len..y_len + 2 * uv_len];
-                        texture
-                            .update_yuv(
-                                None,
-                                y_plane,
-                                frame.width as usize,
-                                u_plane,
-                                uv_w,
-                                v_plane,
-                                uv_w,
-                            )
-                            .map_err(|e| anyhow!("SDL2 update_yuv failed: {e}"))?;
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-
+            stream_w = frame.width;
+            stream_h = frame.height;
+            let uploaded = present_frame(
+                &mut canvas,
+                &texture_creator,
+                &mut texture,
+                &mut tex_w,
+                &mut tex_h,
+                &mut tex_format,
+                &frame,
+            )?;
+            last_frame = Some(frame);
+            needs_redraw = false;
             if uploaded {
-                let (out_w, out_h) = canvas
-                    .output_size()
-                    .unwrap_or_else(|_| canvas.window().size());
-                let (vx, vy, vw, vh) = compute_viewport_rect(out_w, out_h, tex_w, tex_h);
-                canvas.clear();
-                canvas
-                    .copy(&texture, None, Some(Rect::new(vx, vy, vw, vh)))
-                    .map_err(|e| anyhow!("SDL2 canvas copy failed: {e}"))?;
-                canvas.present();
-
                 ts.present_us = unix_now_us();
                 stats.push_timestamps(ts);
+            }
+        } else if needs_redraw {
+            needs_redraw = false;
+            if let Some(ref frame) = last_frame {
+                let _ = present_frame(
+                    &mut canvas,
+                    &texture_creator,
+                    &mut texture,
+                    &mut tex_w,
+                    &mut tex_h,
+                    &mut tex_format,
+                    frame,
+                )?;
             }
         }
 
@@ -562,7 +540,7 @@ fn run_sdl_loop(
                     (true, true) => "GRABBED (2xRCtrl=Release)",
                 };
                 let title = format!(
-                    "LocalDesk | {host_name} ({tex_w}x{tex_h}) [{encoder_label} {scale_mode}] | {:.1} fps | enc {:.1}/{:.1}ms net {:.1}/{:.1}ms dec {:.1}/{:.1}ms tot {:.1}/{:.1}ms [{input_hint}]",
+                    "LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}] | {:.1} fps | enc {:.1}/{:.1}ms net {:.1}/{:.1}ms dec {:.1}/{:.1}ms tot {:.1}/{:.1}ms [{input_hint}]",
                     r.fps,
                     r.encode.p50_ms,
                     r.encode.p95_ms,
@@ -587,6 +565,81 @@ fn run_sdl_loop(
     }
 
     Ok(())
+}
+
+fn present_frame<'a>(
+    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+    texture_creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+    texture: &mut sdl2::render::Texture<'a>,
+    tex_w: &mut u32,
+    tex_h: &mut u32,
+    tex_format: &mut PixelFormat,
+    frame: &RawFrame,
+) -> Result<bool> {
+    if frame.width != *tex_w || frame.height != *tex_h || frame.format != *tex_format {
+        *tex_w = frame.width.max(1);
+        *tex_h = frame.height.max(1);
+        *tex_format = frame.format;
+        let sdl_fmt = match *tex_format {
+            PixelFormat::Bgra => PixelFormatEnum::BGRA32,
+            _ => PixelFormatEnum::IYUV,
+        };
+        *texture = texture_creator
+            .create_texture_streaming(sdl_fmt, *tex_w, *tex_h)
+            .context("recreate SDL2 streaming texture")?;
+    }
+
+    let uploaded = match frame.format {
+        PixelFormat::Bgra => {
+            let needed = (frame.stride as usize).saturating_mul(frame.height as usize);
+            if frame.data.len() >= needed {
+                texture
+                    .update(None, &frame.data[..needed], frame.stride as usize)
+                    .map_err(|e| anyhow!("SDL2 update BGRA failed: {e}"))?;
+                true
+            } else {
+                false
+            }
+        }
+        _ => {
+            let y_len = (frame.width * frame.height) as usize;
+            let uv_w = (frame.width / 2) as usize;
+            let uv_h = (frame.height / 2) as usize;
+            let uv_len = uv_w * uv_h;
+            if frame.data.len() >= y_len + 2 * uv_len {
+                let y_plane = &frame.data[..y_len];
+                let u_plane = &frame.data[y_len..y_len + uv_len];
+                let v_plane = &frame.data[y_len + uv_len..y_len + 2 * uv_len];
+                texture
+                    .update_yuv(
+                        None,
+                        y_plane,
+                        frame.width as usize,
+                        u_plane,
+                        uv_w,
+                        v_plane,
+                        uv_w,
+                    )
+                    .map_err(|e| anyhow!("SDL2 update_yuv failed: {e}"))?;
+                true
+            } else {
+                false
+            }
+        }
+    };
+
+    if uploaded {
+        let (out_w, out_h) = canvas
+            .output_size()
+            .unwrap_or_else(|_| canvas.window().size());
+        let (vx, vy, vw, vh) = compute_viewport_rect(out_w, out_h, frame.width, frame.height);
+        canvas.clear();
+        canvas
+            .copy(texture, None, Some(Rect::new(vx, vy, vw, vh)))
+            .map_err(|e| anyhow!("SDL2 canvas copy failed: {e}"))?;
+        canvas.present();
+    }
+    Ok(uploaded)
 }
 
 fn toggle_one_to_one(
