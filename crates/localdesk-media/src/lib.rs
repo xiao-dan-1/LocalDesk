@@ -38,8 +38,9 @@ pub struct FfmpegH264Encoder {
     backend_name: &'static str,
     width: u32,
     height: u32,
+    input_pix_fmt: ffi::AVPixelFormat,
     codec_ctx: AVCodecContext,
-    yuv_frame: AVFrame,
+    input_frame: AVFrame,
     sws: Option<SwsContext>,
     sws_src_w: u32,
     sws_src_h: u32,
@@ -88,20 +89,27 @@ impl FfmpegH264Encoder {
             }
         };
 
-        let mut yuv_frame = AVFrame::new();
-        yuv_frame.set_width(width as i32);
-        yuv_frame.set_height(height as i32);
-        yuv_frame.set_format(ffi::AV_PIX_FMT_YUV420P);
-        yuv_frame
+        let input_pix_fmt = if backend_name == "h264_nvenc" {
+            ffi::AV_PIX_FMT_BGRA
+        } else {
+            ffi::AV_PIX_FMT_YUV420P
+        };
+
+        let mut input_frame = AVFrame::new();
+        input_frame.set_width(width as i32);
+        input_frame.set_height(height as i32);
+        input_frame.set_format(input_pix_fmt);
+        input_frame
             .get_buffer(32)
-            .context("allocate encoder YUV420P AVFrame buffer")?;
+            .context("allocate encoder input AVFrame buffer")?;
 
         Ok(Self {
             backend_name,
             width,
             height,
+            input_pix_fmt,
             codec_ctx,
-            yuv_frame,
+            input_frame,
             sws: None,
             sws_src_w: 0,
             sws_src_h: 0,
@@ -113,18 +121,26 @@ impl FfmpegH264Encoder {
         (self.width, self.height)
     }
 
-    fn prepare_yuv_frame(&mut self, frame: &RawFrame) -> Result<()> {
-        self.yuv_frame
+    fn prepare_input_frame(&mut self, frame: &RawFrame) -> Result<()> {
+        self.input_frame
             .make_writable()
-            .context("make encoder YUV420P AVFrame writable")?;
+            .context("make encoder input AVFrame writable")?;
 
         match frame.format {
-            PixelFormat::Bgra if frame.width == self.width && frame.height == self.height => {
-                self.convert_via_sws(frame, ffi::AV_PIX_FMT_BGRA)
+            PixelFormat::Bgra
+                if self.input_pix_fmt == ffi::AV_PIX_FMT_BGRA
+                    && frame.width == self.width
+                    && frame.height == self.height =>
+            {
+                copy_bgra_into_avframe(frame, &mut self.input_frame)
             }
             PixelFormat::Bgra => self.convert_via_sws(frame, ffi::AV_PIX_FMT_BGRA),
-            PixelFormat::I420 if frame.width == self.width && frame.height == self.height => {
-                copy_i420_into_avframe(frame, &mut self.yuv_frame)
+            PixelFormat::I420
+                if self.input_pix_fmt == ffi::AV_PIX_FMT_YUV420P
+                    && frame.width == self.width
+                    && frame.height == self.height =>
+            {
+                copy_i420_into_avframe(frame, &mut self.input_frame)
             }
             PixelFormat::I420 => self.convert_via_sws(frame, ffi::AV_PIX_FMT_YUV420P),
             PixelFormat::Nv12 => self.convert_via_sws(frame, ffi::AV_PIX_FMT_NV12),
@@ -144,7 +160,7 @@ impl FfmpegH264Encoder {
                 src_fmt,
                 self.width as i32,
                 self.height as i32,
-                ffi::AV_PIX_FMT_YUV420P,
+                self.input_pix_fmt,
                 ffi::SWS_FAST_BILINEAR as _,
                 None,
                 None,
@@ -173,15 +189,15 @@ impl FfmpegH264Encoder {
                 let src_slices = [frame.data.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null()];
                 let src_strides = [frame.stride as i32, 0, 0, 0];
                 // SAFETY: `src_slices` points to a valid BGRA buffer of `frame.height` rows
-                // with `frame.stride` bytes per row, and `self.yuv_frame` is allocated and writable.
+                // with `frame.stride` bytes per row, and `self.input_frame` is allocated and writable.
                 unsafe {
                     sws.scale(
                         src_slices.as_ptr(),
                         src_strides.as_ptr(),
                         0,
                         frame.height as i32,
-                        self.yuv_frame.data.as_ptr(),
-                        self.yuv_frame.linesize.as_ptr(),
+                        self.input_frame.data.as_ptr(),
+                        self.input_frame.linesize.as_ptr(),
                     )?;
                 }
                 Ok(())
@@ -205,8 +221,8 @@ impl FfmpegH264Encoder {
                         src_strides.as_ptr(),
                         0,
                         frame.height as i32,
-                        self.yuv_frame.data.as_ptr(),
-                        self.yuv_frame.linesize.as_ptr(),
+                        self.input_frame.data.as_ptr(),
+                        self.input_frame.linesize.as_ptr(),
                     )?;
                 }
                 Ok(())
@@ -222,18 +238,18 @@ impl VideoEncoder for FfmpegH264Encoder {
     }
 
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket> {
-        self.prepare_yuv_frame(frame)?;
-        self.yuv_frame.set_pts(frame.seq as i64);
+        self.prepare_input_frame(frame)?;
+        self.input_frame.set_pts(frame.seq as i64);
         if force_keyframe || frame.seq == 0 {
-            self.yuv_frame
+            self.input_frame
                 .set_pict_type(ffi::AV_PICTURE_TYPE_I);
         } else {
-            self.yuv_frame
+            self.input_frame
                 .set_pict_type(ffi::AV_PICTURE_TYPE_NONE);
         }
 
         self.codec_ctx
-            .send_frame(Some(&self.yuv_frame))
+            .send_frame(Some(&self.input_frame))
             .context("send frame to H.264 encoder")?;
 
         let mut out = BytesMut::new();
@@ -294,7 +310,11 @@ fn try_open_encoder(
     let mut ctx = AVCodecContext::new(&codec);
     ctx.set_width(width as i32);
     ctx.set_height(height as i32);
-    ctx.set_pix_fmt(ffi::AV_PIX_FMT_YUV420P);
+    ctx.set_pix_fmt(if name == "h264_nvenc" {
+        ffi::AV_PIX_FMT_BGRA
+    } else {
+        ffi::AV_PIX_FMT_YUV420P
+    });
     ctx.set_time_base(AVRational {
         num: 1,
         den: fps as i32,
@@ -315,6 +335,7 @@ fn try_open_encoder(
             .set(c"rc-lookahead", c"0", 0)
             .set(c"forced-idr", c"1", 0)
             .set(c"rc", c"cbr", 0)
+            .set(c"rgb_mode", c"yuv420", 0)
     } else {
         AVDictionary::new(c"preset", c"ultrafast", 0)
             .set(c"tune", c"zerolatency", 0)
@@ -324,6 +345,41 @@ fn try_open_encoder(
     ctx.open(Some(opts))
         .with_context(|| format!("avcodec_open2 failed for '{name}'"))?;
     Ok(ctx)
+}
+
+fn copy_bgra_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
+    let row_bytes = (frame.width as usize) * 4;
+    let src_stride = frame.stride as usize;
+    let rows = frame.height as usize;
+    let needed = src_stride
+        .checked_mul(rows)
+        .ok_or_else(|| anyhow!("BGRA stride overflow"))?;
+    if frame.data.len() < needed {
+        bail!(
+            "BGRA frame too small: got {} bytes, expected at least {}",
+            frame.data.len(),
+            needed
+        );
+    }
+
+    let dst_ptr = dst.data[0];
+    let dst_stride = dst.linesize[0] as usize;
+    if src_stride == row_bytes && dst_stride == row_bytes {
+        // SAFETY: `dst_ptr` is valid for `rows * row_bytes` bytes.
+        unsafe {
+            slice::from_raw_parts_mut(dst_ptr, rows * row_bytes)
+                .copy_from_slice(&frame.data[..rows * row_bytes]);
+        }
+    } else {
+        for y in 0..rows {
+            let src_row = &frame.data[y * src_stride..y * src_stride + row_bytes];
+            // SAFETY: `dst_ptr` has `dst_stride` bytes per row for `rows` rows.
+            let dst_row =
+                unsafe { slice::from_raw_parts_mut(dst_ptr.add(y * dst_stride), row_bytes) };
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+    Ok(())
 }
 
 fn copy_i420_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
