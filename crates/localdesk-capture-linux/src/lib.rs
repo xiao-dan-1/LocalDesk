@@ -1,3 +1,5 @@
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -38,24 +40,51 @@ impl WaylandPipeWireCapturer {
             .await
             .context("create ScreenCast portal session")?;
 
+        let token_path = default_token_path();
+        let saved_token = token_path.as_deref().and_then(load_restore_token);
+
+        let mut select_opts = SelectSourcesOptions::default()
+            .set_cursor_mode(CursorMode::Embedded)
+            .set_sources(SourceType::Monitor | SourceType::Window)
+            .set_multiple(false)
+            .set_persist_mode(PersistMode::ExplicitlyRevoked);
+        if let Some(ref tok) = saved_token {
+            info!("reusing saved Wayland ScreenCast restore_token");
+            select_opts = select_opts.set_restore_token(tok.as_str());
+        }
+
         screencast
-            .select_sources(
-                &session,
-                SelectSourcesOptions::default()
-                    .set_cursor_mode(CursorMode::Embedded)
-                    .set_sources(SourceType::Monitor | SourceType::Window)
-                    .set_multiple(false)
-                    .set_persist_mode(PersistMode::DoNot),
-            )
+            .select_sources(&session, select_opts)
             .await
             .context("select ScreenCast sources")?;
 
-        let response = screencast
+        let response = match screencast
             .start(&session, None, Default::default())
             .await
-            .context("start ScreenCast portal prompt")?
-            .response()
-            .context("read ScreenCast start response")?;
+            .context("start ScreenCast portal prompt")
+            .and_then(|req| req.response().context("read ScreenCast start response"))
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if saved_token.is_some() {
+                    if let Some(ref path) = token_path {
+                        warn!(path = %path.display(), "clearing stale Wayland restore_token after failed start");
+                        clear_restore_token(path);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(new_token) = response.restore_token() {
+            if let Some(ref path) = token_path {
+                if let Err(err) = save_restore_token(path, new_token) {
+                    warn!(error = %err, path = %path.display(), "failed to save Wayland restore_token");
+                } else {
+                    info!(path = %path.display(), "saved Wayland ScreenCast restore_token for silent reconnect");
+                }
+            }
+        }
 
         let stream_info = response
             .streams()
@@ -403,4 +432,81 @@ fn build_enum_format_pod() -> Result<Vec<u8>> {
     .0
     .into_inner();
     Ok(serialized)
+}
+
+fn default_token_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("localdesk/wayland_restore_token"));
+        }
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/localdesk/wayland_restore_token"))
+}
+
+fn load_restore_token(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn save_restore_token(path: &Path, token: &str) -> Result<()> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    fs::write(path, trimmed).with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn clear_restore_token(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_token_save_load_clear_roundtrip() {
+        let unique = format!(
+            "localdesk-test-token-{}-{}.txt",
+            std::process::id(),
+            unix_now_us()
+        );
+        let dir = std::env::temp_dir().join(format!("localdesk-test-{}", std::process::id()));
+        let path = dir.join(unique);
+
+        assert_eq!(load_restore_token(&path), None);
+        save_restore_token(&path, "  tok_abc_123 \n").expect("save token");
+        assert_eq!(load_restore_token(&path).as_deref(), Some("tok_abc_123"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("stat token").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        clear_restore_token(&path);
+        assert_eq!(load_restore_token(&path), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
