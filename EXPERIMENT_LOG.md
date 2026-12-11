@@ -40,3 +40,6 @@ Rule: One isolated change per commit → immediate offline release 1080p60 measu
 
 | 21 | `6654ec4` | Harden `DxgiCapturer`: `SetThreadExecutionState` sleep inhibit, GDI `BitBlt` initial static-desktop fallback, and Host-side DXGI hardware cursor compositing (`Monochrome`/`Color`/`MaskedColor`) | Eliminate static-desktop blank screen on connect, prevent auto display-sleep, and render exact remote cursor shape without viewer cursor mismatch | Linux `cargo test`: **26/26 ok** (0 warnings); Win11 `verify`: **19/19 PASS** (`Static TTFF=16.81ms`); Live Win11 Session 1 DXGI `2560x1440 4:4:4` (no nudge): `FIRST_FRAME_OK 106.82ms` (`3,477,180` non-black px), `0.50→0.60` `diff=280/118px`, `0.60→0.40` `erase/draw=118/79px` |
 
+| 22 | `80c3d10` | Add NTP min-RTT `ClockOffsetEstimator` via `Ping/Pong`, advertise `encoder_name` + `chroma` in `ControlMsg::Welcome`, and set default `--chroma 444` | Eliminate ~`0.77–0.97s` cross-machine clock skew distortion in HUD/telemetry and preserve text sharpness by default | Linux `cargo test`: **27/27 ok**; Linux/Win11 `verify`: **19/19 PASS**; Live Win11 `2560x1440` DXGI: default `h264_nvenc 4:4:4` (`63.7 fps`, `enc 8.33ms`); `4:2:0` (`86.9 fps`) `offset=-772966us (RTT 5.32ms)` → **`net_p50=3.83ms`, `total_p50=17.60ms`** |
+
+
