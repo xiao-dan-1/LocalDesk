@@ -1,4 +1,5 @@
 mod host;
+mod verify;
 mod viewer;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -74,6 +75,17 @@ enum Commands {
     Host(HostArgs),
     Viewer(ViewerArgs),
     Loopback(LoopbackArgs),
+    Verify(VerifyArgs),
+}
+
+#[derive(Args)]
+struct VerifyArgs {
+    #[arg(long, value_enum, default_value = "auto")]
+    encoder: EncoderArg,
+    #[arg(long, default_value_t = 1920)]
+    width: u32,
+    #[arg(long, default_value_t = 1080)]
+    height: u32,
 }
 
 #[derive(Args)]
@@ -203,6 +215,9 @@ async fn main() -> Result<()> {
             stop.store(true, Ordering::Release);
             let _ = host_task.await;
             viewer_res
+        }
+        Commands::Verify(args) => {
+            verify::run_verify(args.encoder.into(), args.width, args.height).await
         }
     }
 }

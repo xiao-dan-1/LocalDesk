@@ -65,14 +65,34 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         CaptureSource::Synthetic => Box::new(SyntheticCapturer::new(opts.width, opts.height)),
     };
 
+    prepare_host_with_capturer(
+        opts.bind,
+        capturer,
+        opts.encoder,
+        opts.chroma,
+        opts.bitrate_kbps,
+        opts.fps,
+        opts.source == CaptureSource::Synthetic,
+    )
+}
+
+pub fn prepare_host_with_capturer(
+    bind: SocketAddr,
+    capturer: Box<dyn ScreenCapturer>,
+    encoder_pref: EncoderPreference,
+    chroma: ChromaFormat,
+    bitrate_kbps: u32,
+    fps: u32,
+    pace_to_fps: bool,
+) -> Result<PreparedHost> {
     let (cap_w, cap_h) = capturer.resolution();
     let encoder = FfmpegH264Encoder::new(EncoderConfig {
         width: cap_w,
         height: cap_h,
-        fps: opts.fps,
-        bitrate_kbps: opts.bitrate_kbps,
-        preference: opts.encoder,
-        chroma: opts.chroma,
+        fps,
+        bitrate_kbps,
+        preference: encoder_pref,
+        chroma,
     })
     .context("initialize video encoder")?;
 
@@ -85,13 +105,13 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         codec: VideoCodec::H264,
     };
 
-    let quic_host = QuicHost::bind(opts.bind, identity, host_info)?;
+    let quic_host = QuicHost::bind(bind, identity, host_info)?;
     Ok(PreparedHost {
         quic_host,
         capturer,
         encoder,
-        fps: opts.fps.max(1),
-        pace_to_fps: opts.source == CaptureSource::Synthetic,
+        fps: fps.max(1),
+        pace_to_fps,
     })
 }
 

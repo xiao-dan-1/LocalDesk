@@ -199,15 +199,30 @@ pub struct SyntheticCapturer {
     height: u32,
     seq: u64,
     bar_width: u32,
+    base_bgra: Vec<u8>,
 }
 
 impl SyntheticCapturer {
     pub fn new(width: u32, height: u32) -> Self {
+        let stride = width * 4;
+        let mut base_bgra = vec![0u8; (stride * height) as usize];
+        for y in 0..height {
+            let row_offset = (y * stride) as usize;
+            let bg_blue = ((y * 255) / height.max(1)) as u8;
+            for x in 0..width {
+                let px = row_offset + (x * 4) as usize;
+                base_bgra[px] = bg_blue;
+                base_bgra[px + 1] = 24;
+                base_bgra[px + 2] = 32;
+                base_bgra[px + 3] = 255;
+            }
+        }
         Self {
             width,
             height,
             seq: 0,
             bar_width: (width / 16).max(8),
+            base_bgra,
         }
     }
 }
@@ -219,27 +234,19 @@ impl ScreenCapturer for SyntheticCapturer {
 
     fn next_frame(&mut self) -> Result<Option<RawFrame>> {
         let stride = self.width * 4;
-        let mut data = vec![0u8; (stride * self.height) as usize];
+        let mut data = self.base_bgra.clone();
         let bar_x = ((self.seq * 8) as u32) % self.width.max(1);
         let bar_end = (bar_x + self.bar_width).min(self.width);
 
         for y in 0..self.height {
             let row_offset = (y * stride) as usize;
-            let bg_blue = ((y * 255) / self.height.max(1)) as u8;
-            for x in 0..self.width {
+            for x in bar_x..bar_end {
                 let px = row_offset + (x * 4) as usize;
-                if x >= bar_x && x < bar_end {
-                    // Bright green moving bar in BGRA layout
-                    data[px] = 40;
-                    data[px + 1] = 240;
-                    data[px + 2] = 40;
-                    data[px + 3] = 255;
-                } else {
-                    data[px] = bg_blue;
-                    data[px + 1] = 24;
-                    data[px + 2] = 32;
-                    data[px + 3] = 255;
-                }
+                // Bright green moving bar in BGRA layout
+                data[px] = 40;
+                data[px + 1] = 240;
+                data[px + 2] = 40;
+                data[px + 3] = 255;
             }
         }
 

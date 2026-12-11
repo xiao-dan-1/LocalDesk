@@ -13,6 +13,7 @@ pub struct QualityMetrics {
     pub psnr_rgb_db: f64,
     pub psnr_luma_db: f64,
     pub psnr_chroma_db: f64,
+    pub psnr_colored_chroma_db: f64,
     pub ssim_luma: f64,
     pub stroke_retention: f64,
 }
@@ -39,6 +40,8 @@ pub fn evaluate_bgra_quality(
     let mut rgb_sq_err = 0.0_f64;
     let mut luma_sq_err = 0.0_f64;
     let mut chroma_sq_err = 0.0_f64;
+    let mut colored_chroma_sq_err = 0.0_f64;
+    let mut colored_count = 0usize;
 
     for i in 0..px_count {
         let base = i * 4;
@@ -69,12 +72,22 @@ pub fn evaluate_bgra_quality(
         let dcb = rcb - ccb;
         let dcr = rcr - ccr;
         chroma_sq_err += dcb * dcb + dcr * dcr;
+
+        if (rcb - 128.0).abs() + (rcr - 128.0).abs() >= 24.0 {
+            colored_chroma_sq_err += dcb * dcb + dcr * dcr;
+            colored_count += 1;
+        }
     }
 
     let n = px_count.max(1) as f64;
     let psnr_rgb_db = mse_to_psnr(rgb_sq_err / (3.0 * n));
     let psnr_luma_db = mse_to_psnr(luma_sq_err / n);
     let psnr_chroma_db = mse_to_psnr(chroma_sq_err / (2.0 * n));
+    let psnr_colored_chroma_db = if colored_count == 0 {
+        99.0
+    } else {
+        mse_to_psnr(colored_chroma_sq_err / (2.0 * (colored_count as f64)))
+    };
     let ssim_luma = compute_ssim_8x8(&ref_luma, &cand_luma, w, h);
     let stroke_retention = compute_stroke_retention(&ref_luma, &cand_luma, w, h);
 
@@ -82,6 +95,7 @@ pub fn evaluate_bgra_quality(
         psnr_rgb_db,
         psnr_luma_db,
         psnr_chroma_db,
+        psnr_colored_chroma_db,
         ssim_luma,
         stroke_retention,
     }
@@ -511,6 +525,7 @@ mod tests {
         assert_eq!(q.psnr_rgb_db, 99.0);
         assert_eq!(q.psnr_luma_db, 99.0);
         assert_eq!(q.psnr_chroma_db, 99.0);
+        assert_eq!(q.psnr_colored_chroma_db, 99.0);
         assert!(q.ssim_luma > 0.9999);
         assert_eq!(q.stroke_retention, 1.0);
     }
