@@ -16,7 +16,7 @@ use localdesk_proto::{
 };
 use localdesk_transport::QuicClient;
 
-use crate::host::{prepare_host_with_capturer, serve_single_session};
+use crate::host::{prepare_host_with_capturer, serve_sessions, serve_single_session};
 
 struct RecordingInputState {
     events: Vec<InputEvent>,
@@ -235,6 +235,12 @@ pub async fn run_verify(encoder: EncoderPreference, width: u32, height: u32) -> 
         .await
         .context("Suite 5 (input & safety)")?;
     rows.append(&mut input_rows);
+
+    // Suite 6: Persistent multi-session lifecycle, bad-token resilience, Takeover, & static TTFF
+    let mut lifecycle_rows = measure_session_lifecycle(encoder, width, height)
+        .await
+        .context("Suite 6 (session lifecycle)")?;
+    rows.append(&mut lifecycle_rows);
 
     print_summary_table(width, height, &rows);
 
@@ -744,6 +750,195 @@ async fn measure_input_and_safety(
             measured: format!("{residual_held} (from {held_before} held)"),
             threshold: "== 0",
             passed: held_before == 3 && residual_held == 0 && release_calls >= 1,
+        },
+    ])
+}
+
+async fn measure_session_lifecycle(
+    encoder: EncoderPreference,
+    width: u32,
+    height: u32,
+) -> Result<Vec<CheckRow>> {
+    let capturer = FineTextCapturer::new(width, height);
+    let static_flag = capturer.static_flag();
+    let (recorder, rec_state) = RecordingInjector::new();
+
+    let prepared = prepare_host_with_capturer(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Box::new(capturer),
+        encoder,
+        ChromaFormat::Yuv420,
+        12000,
+        60,
+        true,
+    )?
+    .with_injector(Some(Box::new(recorder)));
+
+    let addr = prepared.local_addr()?;
+    let fp = prepared.fingerprint().to_string();
+    let token = prepared.pairing_token().to_string();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_host = Arc::clone(&stop);
+    let host_task = tokio::spawn(async move { serve_sessions(prepared, stop_host).await });
+
+    let mut bad_rejected = 0usize;
+    if QuicClient::connect(addr, &fp, "000000", "verify-bad-idle")
+        .await
+        .is_err()
+    {
+        bad_rejected += 1;
+    }
+
+    let mut reconnect_ok = 0usize;
+    for cycle in 0..5usize {
+        let (client, _) =
+            QuicClient::connect(addr, &fp, &token, &format!("verify-reconn-{cycle}")).await?;
+        let mut decoder = FfmpegH264Decoder::new()?;
+        let mut decoded = 0usize;
+        for f in 0..2usize {
+            let pkt =
+                tokio::time::timeout(Duration::from_secs(5), client.video.recv_video_frame())
+                    .await
+                    .with_context(|| format!("Suite 6 cycle {cycle} frame {f} timeout"))??;
+            let _ = decoder.decode(&pkt)?;
+            decoded += 1;
+            if cycle == 2 && f == 0 {
+                if QuicClient::connect(addr, &fp, "999999", "verify-bad-active")
+                    .await
+                    .is_err()
+                {
+                    bad_rejected += 1;
+                }
+            }
+        }
+        if decoded == 2 {
+            reconnect_ok += 1;
+        }
+        client.close("verify lifecycle cycle done");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    // Takeover while LCtrl + A + MouseLeft are held on Viewer A.
+    let (mut client_a, _) = QuicClient::connect(addr, &fp, &token, "verify-takeover-a").await?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), client_a.video.recv_video_frame())
+        .await
+        .context("Suite 6 Viewer A first frame timeout")??;
+    for held in [
+        InputEvent::Key {
+            scancode: HID_KEY_LEFT_CTRL,
+            pressed: true,
+        },
+        InputEvent::Key {
+            scancode: 0x04,
+            pressed: true,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+    ] {
+        client_a
+            .control_tx
+            .send_control(&ControlMsg::Input(held))
+            .await?;
+    }
+    client_a
+        .control_tx
+        .send_control(&ControlMsg::Ping {
+            client_us: unix_now_us(),
+        })
+        .await?;
+    loop {
+        let msg =
+            tokio::time::timeout(Duration::from_secs(2), client_a.control_rx.recv_control())
+                .await
+                .context("Suite 6 Viewer A Pong barrier timeout")??;
+        if matches!(msg, ControlMsg::Pong { .. }) {
+            break;
+        }
+    }
+    let held_before = rec_state
+        .lock()
+        .map_err(|_| anyhow!("Suite 6 rec_state mutex poisoned"))?
+        .tracker
+        .active_count();
+
+    let (client_b, _) = QuicClient::connect(addr, &fp, &token, "verify-takeover-b").await?;
+    let mut dec_b = FfmpegH264Decoder::new()?;
+    let mut takeover_idr = false;
+    for _ in 0..2usize {
+        let pkt_b =
+            tokio::time::timeout(Duration::from_secs(5), client_b.video.recv_video_frame())
+                .await
+                .context("Suite 6 Viewer B takeover frame timeout")??;
+        if pkt_b.header.is_keyframe {
+            takeover_idr = true;
+        }
+        let _ = dec_b.decode(&pkt_b)?;
+    }
+
+    let viewer_a_closed =
+        tokio::time::timeout(Duration::from_secs(2), client_a.video.recv_video_frame())
+            .await
+            .is_ok_and(|res| res.is_err());
+
+    let (residual_held, release_calls) = {
+        let guard = rec_state
+            .lock()
+            .map_err(|_| anyhow!("Suite 6 rec_state mutex poisoned"))?;
+        (guard.tracker.active_count(), guard.release_all_calls)
+    };
+
+    // Static-desktop reconnect TTFF: switch capturer to idle/static mode, close B, then connect C.
+    static_flag.store(true, Ordering::Release);
+    client_b.close("verify static desktop test");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let t0 = Instant::now();
+    let (client_c, _) = QuicClient::connect(addr, &fp, &token, "verify-static-c").await?;
+    let mut dec_c = FfmpegH264Decoder::new()?;
+    let pkt_c = tokio::time::timeout(Duration::from_secs(5), client_c.video.recv_video_frame())
+        .await
+        .context("Suite 6 Viewer C static-desktop first frame timeout")??;
+    let _ = dec_c.decode(&pkt_c)?;
+    let static_ttff_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let static_idr = pkt_c.header.is_keyframe;
+    client_c.close("verify suite 6 done");
+
+    stop.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), host_task)
+        .await
+        .context("Suite 6 persistent host did not shut down cleanly")?
+        .context("Suite 6 host task join error")??;
+
+    Ok(vec![
+        CheckRow {
+            suite: "6. Session Lifecycle",
+            metric: "Reconnect & Bad Token",
+            measured: format!("{reconnect_ok}/5 reconnects, {bad_rejected}/2 bad rejected"),
+            threshold: "== 5/5 & 2/2",
+            passed: reconnect_ok == 5 && bad_rejected == 2,
+        },
+        CheckRow {
+            suite: "6. Session Lifecycle",
+            metric: "Takeover Anti-Stuck-Key",
+            measured: format!(
+                "held={residual_held}/{held_before}, idr={takeover_idr}, evicted={viewer_a_closed}"
+            ),
+            threshold: "== 0 & IDR",
+            passed: held_before == 3
+                && residual_held == 0
+                && release_calls >= 1
+                && takeover_idr
+                && viewer_a_closed,
+        },
+        CheckRow {
+            suite: "6. Session Lifecycle",
+            metric: "Static Reconnect TTFF",
+            measured: format!("{static_ttff_ms:.2} ms (idr={static_idr})"),
+            threshold: "<= 300.00 ms",
+            passed: static_idr && static_ttff_ms <= 300.0,
         },
     ])
 }
