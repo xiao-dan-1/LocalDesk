@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{LatencyStats, RawFrame};
 use localdesk_media::FfmpegH264Decoder;
-use localdesk_proto::{unix_now_us, ControlMsg, FrameTimestamps};
+use localdesk_proto::{unix_now_us, ControlMsg, FrameTimestamps, PixelFormat};
 use localdesk_transport::QuicClient;
 use sdl2::event::Event;
 use sdl2::keyboard::Keycode;
@@ -243,6 +243,7 @@ fn run_sdl_loop(
 
     let mut tex_w = initial_w.max(16);
     let mut tex_h = initial_h.max(16);
+    let mut tex_format = PixelFormat::I420;
     let mut texture = texture_creator
         .create_texture_streaming(PixelFormatEnum::IYUV, tex_w, tex_h)
         .context("create SDL2 IYUV streaming texture")?;
@@ -291,33 +292,59 @@ fn run_sdl_loop(
         };
 
         if let Some((frame, mut ts)) = maybe_frame {
-            if frame.width != tex_w || frame.height != tex_h {
+            if frame.width != tex_w || frame.height != tex_h || frame.format != tex_format {
                 tex_w = frame.width;
                 tex_h = frame.height;
+                tex_format = frame.format;
+                let sdl_fmt = match tex_format {
+                    PixelFormat::Bgra => PixelFormatEnum::BGRA32,
+                    _ => PixelFormatEnum::IYUV,
+                };
                 texture = texture_creator
-                    .create_texture_streaming(PixelFormatEnum::IYUV, tex_w, tex_h)
-                    .context("recreate SDL2 IYUV texture")?;
+                    .create_texture_streaming(sdl_fmt, tex_w, tex_h)
+                    .context("recreate SDL2 streaming texture")?;
             }
 
-            let y_len = (frame.width * frame.height) as usize;
-            let uv_w = (frame.width / 2) as usize;
-            let uv_h = (frame.height / 2) as usize;
-            let uv_len = uv_w * uv_h;
-            if frame.data.len() >= y_len + 2 * uv_len {
-                let y_plane = &frame.data[..y_len];
-                let u_plane = &frame.data[y_len..y_len + uv_len];
-                let v_plane = &frame.data[y_len + uv_len..y_len + 2 * uv_len];
-                texture
-                    .update_yuv(
-                        None,
-                        y_plane,
-                        frame.width as usize,
-                        u_plane,
-                        uv_w,
-                        v_plane,
-                        uv_w,
-                    )
-                    .map_err(|e| anyhow!("SDL2 update_yuv failed: {e}"))?;
+            let uploaded = match frame.format {
+                PixelFormat::Bgra => {
+                    let needed = (frame.stride as usize).saturating_mul(frame.height as usize);
+                    if frame.data.len() >= needed {
+                        texture
+                            .update(None, &frame.data[..needed], frame.stride as usize)
+                            .map_err(|e| anyhow!("SDL2 update BGRA failed: {e}"))?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => {
+                    let y_len = (frame.width * frame.height) as usize;
+                    let uv_w = (frame.width / 2) as usize;
+                    let uv_h = (frame.height / 2) as usize;
+                    let uv_len = uv_w * uv_h;
+                    if frame.data.len() >= y_len + 2 * uv_len {
+                        let y_plane = &frame.data[..y_len];
+                        let u_plane = &frame.data[y_len..y_len + uv_len];
+                        let v_plane = &frame.data[y_len + uv_len..y_len + 2 * uv_len];
+                        texture
+                            .update_yuv(
+                                None,
+                                y_plane,
+                                frame.width as usize,
+                                u_plane,
+                                uv_w,
+                                v_plane,
+                                uv_w,
+                            )
+                            .map_err(|e| anyhow!("SDL2 update_yuv failed: {e}"))?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+
+            if uploaded {
                 canvas.clear();
                 canvas
                     .copy(&texture, None, None)

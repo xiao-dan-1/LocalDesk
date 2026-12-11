@@ -31,6 +31,7 @@ pub struct EncoderConfig {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub preference: EncoderPreference,
+    pub chroma: ChromaFormat,
 }
 
 /// Low-latency FFmpeg H.264 encoder (`h264_nvenc` / `libx264`).
@@ -38,6 +39,7 @@ pub struct FfmpegH264Encoder {
     backend_name: &'static str,
     width: u32,
     height: u32,
+    chroma: ChromaFormat,
     input_pix_fmt: ffi::AVPixelFormat,
     codec_ctx: AVCodecContext,
     input_frame: AVFrame,
@@ -58,11 +60,13 @@ impl FfmpegH264Encoder {
         let fps = config.fps.max(1);
         let bitrate_kbps = config.bitrate_kbps.max(200);
 
+        let chroma = config.chroma;
+
         let (backend_name, codec_ctx) = match config.preference {
             EncoderPreference::Auto => {
-                match try_open_encoder("h264_nvenc", width, height, fps, bitrate_kbps) {
+                match try_open_encoder("h264_nvenc", width, height, fps, bitrate_kbps, chroma) {
                     Ok(ctx) => {
-                        info!(width, height, fps, bitrate_kbps, "initialized h264_nvenc encoder");
+                        info!(width, height, fps, bitrate_kbps, ?chroma, "initialized h264_nvenc encoder");
                         ("h264_nvenc", ctx)
                     }
                     Err(err) => {
@@ -70,20 +74,20 @@ impl FfmpegH264Encoder {
                             error = %err,
                             "h264_nvenc unavailable, falling back to libx264 zerolatency"
                         );
-                        let ctx = try_open_encoder("libx264", width, height, fps, bitrate_kbps)
+                        let ctx = try_open_encoder("libx264", width, height, fps, bitrate_kbps, chroma)
                             .context("open fallback libx264 encoder")?;
-                        info!(width, height, fps, bitrate_kbps, "initialized libx264 encoder");
+                        info!(width, height, fps, bitrate_kbps, ?chroma, "initialized libx264 encoder");
                         ("libx264", ctx)
                     }
                 }
             }
             EncoderPreference::Nvenc => {
-                let ctx = try_open_encoder("h264_nvenc", width, height, fps, bitrate_kbps)
+                let ctx = try_open_encoder("h264_nvenc", width, height, fps, bitrate_kbps, chroma)
                     .context("open h264_nvenc encoder")?;
                 ("h264_nvenc", ctx)
             }
             EncoderPreference::X264 => {
-                let ctx = try_open_encoder("libx264", width, height, fps, bitrate_kbps)
+                let ctx = try_open_encoder("libx264", width, height, fps, bitrate_kbps, chroma)
                     .context("open libx264 encoder")?;
                 ("libx264", ctx)
             }
@@ -92,7 +96,10 @@ impl FfmpegH264Encoder {
         let input_pix_fmt = if backend_name == "h264_nvenc" {
             ffi::AV_PIX_FMT_BGRA
         } else {
-            ffi::AV_PIX_FMT_YUV420P
+            match chroma {
+                ChromaFormat::Yuv420 => ffi::AV_PIX_FMT_YUV420P,
+                ChromaFormat::Yuv444 => ffi::AV_PIX_FMT_YUV444P,
+            }
         };
 
         let mut input_frame = AVFrame::new();
@@ -107,6 +114,7 @@ impl FfmpegH264Encoder {
             backend_name,
             width,
             height,
+            chroma,
             input_pix_fmt,
             codec_ctx,
             input_frame,
@@ -283,7 +291,7 @@ impl VideoEncoder for FfmpegH264Encoder {
             width: self.width,
             height: self.height,
             codec: VideoCodec::H264,
-            chroma: ChromaFormat::Yuv420,
+            chroma: self.chroma,
             is_keyframe,
             timestamps: FrameTimestamps {
                 capture_us: frame.capture_us,
@@ -303,6 +311,7 @@ fn try_open_encoder(
     height: u32,
     fps: u32,
     bitrate_kbps: u32,
+    chroma: ChromaFormat,
 ) -> Result<AVCodecContext> {
     let cname = CString::new(name)?;
     let codec = AVCodec::find_encoder_by_name(&cname)
@@ -313,7 +322,10 @@ fn try_open_encoder(
     ctx.set_pix_fmt(if name == "h264_nvenc" {
         ffi::AV_PIX_FMT_BGRA
     } else {
-        ffi::AV_PIX_FMT_YUV420P
+        match chroma {
+            ChromaFormat::Yuv420 => ffi::AV_PIX_FMT_YUV420P,
+            ChromaFormat::Yuv444 => ffi::AV_PIX_FMT_YUV444P,
+        }
     });
     ctx.set_time_base(AVRational {
         num: 1,
@@ -328,18 +340,27 @@ fn try_open_encoder(
     ctx.set_bit_rate(i64::from(bitrate_kbps) * 1000);
 
     let opts = if name == "h264_nvenc" {
-        AVDictionary::new(c"preset", c"p1", 0)
+        let base = AVDictionary::new(c"preset", c"p4", 0)
             .set(c"tune", c"ull", 0)
             .set(c"zerolatency", c"1", 0)
             .set(c"delay", c"0", 0)
             .set(c"rc-lookahead", c"0", 0)
             .set(c"forced-idr", c"1", 0)
-            .set(c"rc", c"cbr", 0)
-            .set(c"rgb_mode", c"yuv420", 0)
+            .set(c"rc", c"cbr", 0);
+        match chroma {
+            ChromaFormat::Yuv420 => base.set(c"rgb_mode", c"yuv420", 0),
+            ChromaFormat::Yuv444 => base
+                .set(c"profile", c"high444p", 0)
+                .set(c"rgb_mode", c"yuv444", 0),
+        }
     } else {
-        AVDictionary::new(c"preset", c"ultrafast", 0)
+        let base = AVDictionary::new(c"preset", c"ultrafast", 0)
             .set(c"tune", c"zerolatency", 0)
-            .set(c"repeat-headers", c"1", 0)
+            .set(c"repeat-headers", c"1", 0);
+        match chroma {
+            ChromaFormat::Yuv420 => base,
+            ChromaFormat::Yuv444 => base.set(c"profile", c"high444", 0),
+        }
     };
 
     ctx.open(Some(opts))
@@ -492,7 +513,15 @@ impl FfmpegH264Decoder {
 
         let width = u32::try_from(av_frame.width).context("invalid decoded width")?;
         let height = u32::try_from(av_frame.height).context("invalid decoded height")?;
-        let data = self.extract_tight_i420(&av_frame, width, height)?;
+        let (format, stride, data) = if av_frame.format == ffi::AV_PIX_FMT_YUV444P
+            || av_frame.format == ffi::AV_PIX_FMT_YUVJ444P
+        {
+            let bgra = self.extract_tight_bgra(&av_frame, width, height)?;
+            (PixelFormat::Bgra, width * 4, bgra)
+        } else {
+            let i420 = self.extract_tight_i420(&av_frame, width, height)?;
+            (PixelFormat::I420, width, i420)
+        };
 
         let mut timestamps = packet.header.timestamps;
         timestamps.decode_done_us = unix_now_us();
@@ -501,14 +530,58 @@ impl FfmpegH264Decoder {
             seq: packet.header.seq,
             width,
             height,
-            stride: width,
-            format: PixelFormat::I420,
+            stride,
+            format,
             data,
             dirty_rects: Vec::new(),
             capture_us: timestamps.capture_us,
         };
 
         Ok((raw, timestamps))
+    }
+
+    fn extract_tight_bgra(&mut self, src: &AVFrame, width: u32, height: u32) -> Result<Vec<u8>> {
+        if self.sws.is_none()
+            || self.sws_w != src.width
+            || self.sws_h != src.height
+            || self.sws_fmt != src.format
+        {
+            self.sws = Some(
+                SwsContext::get_context(
+                    src.width,
+                    src.height,
+                    src.format,
+                    src.width,
+                    src.height,
+                    ffi::AV_PIX_FMT_BGRA,
+                    ffi::SWS_FAST_BILINEAR as _,
+                    None,
+                    None,
+                    None,
+                )
+                .ok_or_else(|| anyhow!("failed to create decoder YUV444P->BGRA SwsContext"))?,
+            );
+            self.sws_w = src.width;
+            self.sws_h = src.height;
+            self.sws_fmt = src.format;
+        }
+
+        let stride = (width as usize) * 4;
+        let mut out = vec![0u8; stride * (height as usize)];
+        let dst_slices = [out.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()];
+        let dst_strides = [stride as i32, 0, 0, 0];
+        // SAFETY: `src` is a valid decoded AVFrame and `out` is sized `stride * height` bytes.
+        unsafe {
+            self.sws.as_mut().unwrap().scale(
+                src.data.as_ptr() as *const *const u8,
+                src.linesize.as_ptr(),
+                0,
+                src.height,
+                dst_slices.as_ptr(),
+                dst_strides.as_ptr(),
+            )?;
+        }
+        Ok(out)
     }
 
     fn extract_tight_i420(&mut self, src: &AVFrame, width: u32, height: u32) -> Result<Vec<u8>> {
@@ -648,6 +721,7 @@ mod tests {
             fps: 60,
             bitrate_kbps: 4000,
             preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
         })
         .expect("init libx264 encoder");
         let mut dec = FfmpegH264Decoder::new().expect("init H.264 decoder");
@@ -693,6 +767,7 @@ mod tests {
             fps: 60,
             bitrate_kbps: 4000,
             preference: EncoderPreference::Auto,
+            chroma: ChromaFormat::Yuv420,
         })
         .expect("init auto encoder");
         let mut dec = FfmpegH264Decoder::new().expect("init H.264 decoder");
@@ -704,6 +779,35 @@ mod tests {
             let decoded = dec.decode(&pkt).expect("decode auto frame");
             assert_eq!(decoded.width, 640);
             assert_eq!(decoded.height, 360);
+        }
+    }
+
+    #[test]
+    fn nvenc_and_x264_yuv444_roundtrip() {
+        for pref in [EncoderPreference::Auto, EncoderPreference::X264] {
+            let mut cap = SyntheticCapturer::new(640, 360);
+            let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+                width: 640,
+                height: 360,
+                fps: 60,
+                bitrate_kbps: 8000,
+                preference: pref,
+                chroma: ChromaFormat::Yuv444,
+            })
+            .expect("init yuv444 encoder");
+            let mut dec = FfmpegH264Decoder::new().expect("init decoder");
+
+            for _ in 0..10 {
+                let raw = cap.next_frame().unwrap().unwrap();
+                let pkt = enc.encode(&raw, false).expect("encode yuv444");
+                assert_eq!(pkt.header.chroma, ChromaFormat::Yuv444);
+                let decoded = dec.decode(&pkt).expect("decode yuv444");
+                assert_eq!(decoded.width, 640);
+                assert_eq!(decoded.height, 360);
+                assert_eq!(decoded.format, PixelFormat::Bgra);
+                assert_eq!(decoded.stride, 640 * 4);
+                assert_eq!(decoded.data.len(), 640 * 360 * 4);
+            }
         }
     }
 }

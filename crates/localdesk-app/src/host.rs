@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use localdesk_capture_linux::WaylandPipeWireCapturer;
 use localdesk_core::{ScreenCapturer, SyntheticCapturer, VideoEncoder};
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
-use localdesk_proto::{unix_now_us, ControlMsg, VideoCodec};
+use localdesk_proto::{unix_now_us, ChromaFormat, ControlMsg, VideoCodec};
 use localdesk_transport::{HostIdentity, HostInfo, QuicHost};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -26,6 +26,7 @@ pub struct HostOptions {
     pub width: u32,
     pub height: u32,
     pub encoder: EncoderPreference,
+    pub chroma: ChromaFormat,
     pub bitrate_kbps: u32,
     pub fps: u32,
 }
@@ -71,6 +72,7 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         fps: opts.fps,
         bitrate_kbps: opts.bitrate_kbps,
         preference: opts.encoder,
+        chroma: opts.chroma,
     })
     .context("initialize video encoder")?;
 

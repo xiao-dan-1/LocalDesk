@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::{prepare_host, run_host, serve_single_session, CaptureSource, HostOptions};
 use localdesk_media::EncoderPreference;
+use localdesk_proto::ChromaFormat;
 use tracing_subscriber::EnvFilter;
 use viewer::{run_viewer, ViewerOptions};
 
@@ -51,6 +52,23 @@ impl From<EncoderArg> for EncoderPreference {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ChromaArg {
+    #[value(name = "420")]
+    Yuv420,
+    #[value(name = "444")]
+    Yuv444,
+}
+
+impl From<ChromaArg> for ChromaFormat {
+    fn from(value: ChromaArg) -> Self {
+        match value {
+            ChromaArg::Yuv420 => ChromaFormat::Yuv420,
+            ChromaArg::Yuv444 => ChromaFormat::Yuv444,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     Host(HostArgs),
@@ -70,7 +88,9 @@ struct HostArgs {
     height: u32,
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
-    #[arg(long, default_value_t = 8000)]
+    #[arg(long, value_enum, default_value = "420")]
+    chroma: ChromaArg,
+    #[arg(long, default_value_t = 12000)]
     bitrate: u32,
     #[arg(long, default_value_t = 60)]
     fps: u32,
@@ -98,7 +118,9 @@ struct LoopbackArgs {
     height: u32,
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
-    #[arg(long, default_value_t = 8000)]
+    #[arg(long, value_enum, default_value = "420")]
+    chroma: ChromaArg,
+    #[arg(long, default_value_t = 12000)]
     bitrate: u32,
     #[arg(long, default_value_t = 60)]
     fps: u32,
@@ -121,6 +143,7 @@ async fn main() -> Result<()> {
                 width: args.width,
                 height: args.height,
                 encoder: args.encoder.into(),
+                chroma: args.chroma.into(),
                 bitrate_kbps: args.bitrate,
                 fps: args.fps,
             })
@@ -137,12 +160,18 @@ async fn main() -> Result<()> {
             .await
         }
         Commands::Loopback(args) => {
+            let chroma: ChromaFormat = args.chroma.into();
+            let chroma_tag = match chroma {
+                ChromaFormat::Yuv420 => "4:2:0",
+                ChromaFormat::Yuv444 => "4:4:4",
+            };
             let prepared = prepare_host(HostOptions {
                 bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 source: args.source.into(),
                 width: args.width,
                 height: args.height,
                 encoder: args.encoder.into(),
+                chroma,
                 bitrate_kbps: args.bitrate,
                 fps: args.fps,
             })
@@ -151,7 +180,7 @@ async fn main() -> Result<()> {
             let addr = prepared.local_addr()?;
             let fingerprint = prepared.fingerprint().to_string();
             let token = prepared.pairing_token().to_string();
-            let encoder_label = prepared.encoder_name().to_string();
+            let encoder_label = format!("{} {}", prepared.encoder_name(), chroma_tag);
             let stop = Arc::new(AtomicBool::new(false));
             let stop_host = Arc::clone(&stop);
 
