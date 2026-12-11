@@ -657,13 +657,23 @@ fn spawn_session_task(
     let guard_cleanup = Arc::clone(input_guard);
 
     let handle = tokio::spawn(async move {
-        while let Some(pkt) = pkt_rx.recv().await {
-            if stop_video.load(Ordering::Relaxed) {
-                break;
-            }
-            if let Err(err) = video_tx.send_video_frame(&pkt).await {
-                debug!(error = %err, "video send ended");
-                break;
+        let mut ctrl_done = false;
+        loop {
+            tokio::select! {
+                maybe_pkt = pkt_rx.recv() => {
+                    let Some(pkt) = maybe_pkt else { break; };
+                    if stop_video.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(err) = video_tx.send_video_frame(&pkt).await {
+                        debug!(error = %err, "video send ended");
+                        break;
+                    }
+                }
+                _ = &mut ctrl_task => {
+                    ctrl_done = true;
+                    break;
+                }
             }
         }
         drop(pkt_rx);
@@ -674,9 +684,10 @@ fn spawn_session_task(
                 *slot = None;
             }
         }
-        if tokio::time::timeout(Duration::from_millis(200), &mut ctrl_task)
-            .await
-            .is_err()
+        if !ctrl_done
+            && tokio::time::timeout(Duration::from_millis(200), &mut ctrl_task)
+                .await
+                .is_err()
         {
             ctrl_task.abort();
             let _ = ctrl_task.await;
