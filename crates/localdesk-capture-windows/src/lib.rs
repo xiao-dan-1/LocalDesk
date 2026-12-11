@@ -40,6 +40,190 @@ pub fn monitor_norm_to_virtual_abs(
     )
 }
 
+/// DXGI hardware cursor bitmap encoding format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerShapeKind {
+    Monochrome,
+    Color,
+    MaskedColor,
+}
+
+/// Captured cursor bitmap metadata and raw pixel/mask bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointerShape {
+    pub kind: PointerShapeKind,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub hotspot_x: i32,
+    pub hotspot_y: i32,
+    pub data: Vec<u8>,
+}
+
+/// Current remote pointer overlay state (top-left coordinates on the captured monitor).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PointerState {
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    pub shape: Option<PointerShape>,
+}
+
+/// Composites `pointer` onto an in-place tightly packed `BGRA` frame (`stride = frame_w * 4`).
+///
+/// DXGI `PointerPosition.Position` is already the top-left of the pointer bitmap in
+/// desktop coordinates, so `hotspot` is not subtracted here.
+pub fn composite_pointer_bgra(
+    frame_bgra: &mut [u8],
+    frame_w: u32,
+    frame_h: u32,
+    pointer: &PointerState,
+) {
+    if !pointer.visible || frame_w == 0 || frame_h == 0 {
+        return;
+    }
+    let Some(ref shape) = pointer.shape else {
+        return;
+    };
+    let stride = (frame_w as usize).saturating_mul(4);
+    if frame_bgra.len() < stride.saturating_mul(frame_h as usize) {
+        return;
+    }
+
+    let cursor_w = shape.width as usize;
+    let cursor_h = match shape.kind {
+        PointerShapeKind::Monochrome => (shape.height / 2) as usize,
+        PointerShapeKind::Color | PointerShapeKind::MaskedColor => shape.height as usize,
+    };
+    let pitch = shape.pitch as usize;
+    if cursor_w == 0 || cursor_h == 0 || pitch == 0 {
+        return;
+    }
+
+    match shape.kind {
+        PointerShapeKind::Color => {
+            if shape.data.len() < cursor_h.saturating_mul(pitch) || pitch < cursor_w * 4 {
+                return;
+            }
+            for cy in 0..cursor_h {
+                let fy = pointer.y + cy as i32;
+                if fy < 0 || fy >= frame_h as i32 {
+                    continue;
+                }
+                let src_row = cy * pitch;
+                let dst_row = (fy as usize) * stride;
+                for cx in 0..cursor_w {
+                    let fx = pointer.x + cx as i32;
+                    if fx < 0 || fx >= frame_w as i32 {
+                        continue;
+                    }
+                    let sp = src_row + cx * 4;
+                    let dp = dst_row + (fx as usize) * 4;
+                    let a = shape.data[sp + 3] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 {
+                        frame_bgra[dp] = shape.data[sp];
+                        frame_bgra[dp + 1] = shape.data[sp + 1];
+                        frame_bgra[dp + 2] = shape.data[sp + 2];
+                    } else {
+                        let inv = 255 - a;
+                        frame_bgra[dp] =
+                            ((shape.data[sp] as u32 * a + frame_bgra[dp] as u32 * inv + 127) / 255)
+                                as u8;
+                        frame_bgra[dp + 1] = ((shape.data[sp + 1] as u32 * a
+                            + frame_bgra[dp + 1] as u32 * inv
+                            + 127)
+                            / 255) as u8;
+                        frame_bgra[dp + 2] = ((shape.data[sp + 2] as u32 * a
+                            + frame_bgra[dp + 2] as u32 * inv
+                            + 127)
+                            / 255) as u8;
+                    }
+                }
+            }
+        }
+        PointerShapeKind::MaskedColor => {
+            if shape.data.len() < cursor_h.saturating_mul(pitch) || pitch < cursor_w * 4 {
+                return;
+            }
+            for cy in 0..cursor_h {
+                let fy = pointer.y + cy as i32;
+                if fy < 0 || fy >= frame_h as i32 {
+                    continue;
+                }
+                let src_row = cy * pitch;
+                let dst_row = (fy as usize) * stride;
+                for cx in 0..cursor_w {
+                    let fx = pointer.x + cx as i32;
+                    if fx < 0 || fx >= frame_w as i32 {
+                        continue;
+                    }
+                    let sp = src_row + cx * 4;
+                    let dp = dst_row + (fx as usize) * 4;
+                    let mask_flag = shape.data[sp + 3];
+                    if mask_flag == 0 {
+                        frame_bgra[dp] = shape.data[sp];
+                        frame_bgra[dp + 1] = shape.data[sp + 1];
+                        frame_bgra[dp + 2] = shape.data[sp + 2];
+                    } else {
+                        frame_bgra[dp] ^= shape.data[sp];
+                        frame_bgra[dp + 1] ^= shape.data[sp + 1];
+                        frame_bgra[dp + 2] ^= shape.data[sp + 2];
+                    }
+                }
+            }
+        }
+        PointerShapeKind::Monochrome => {
+            let xor_offset = cursor_h.saturating_mul(pitch);
+            if shape.data.len() < xor_offset.saturating_mul(2)
+                || pitch < cursor_w.div_ceil(8)
+            {
+                return;
+            }
+            for cy in 0..cursor_h {
+                let fy = pointer.y + cy as i32;
+                if fy < 0 || fy >= frame_h as i32 {
+                    continue;
+                }
+                let and_row = cy * pitch;
+                let xor_row = xor_offset + cy * pitch;
+                let dst_row = (fy as usize) * stride;
+                for cx in 0..cursor_w {
+                    let fx = pointer.x + cx as i32;
+                    if fx < 0 || fx >= frame_w as i32 {
+                        continue;
+                    }
+                    let byte_idx = cx >> 3;
+                    let bit_mask = 0x80u8 >> (cx & 7);
+                    let and_bit = (shape.data[and_row + byte_idx] & bit_mask) != 0;
+                    let xor_bit = (shape.data[xor_row + byte_idx] & bit_mask) != 0;
+                    let dp = dst_row + (fx as usize) * 4;
+                    match (and_bit, xor_bit) {
+                        (false, false) => {
+                            frame_bgra[dp] = 0;
+                            frame_bgra[dp + 1] = 0;
+                            frame_bgra[dp + 2] = 0;
+                        }
+                        (false, true) => {
+                            frame_bgra[dp] = 255;
+                            frame_bgra[dp + 1] = 255;
+                            frame_bgra[dp + 2] = 255;
+                        }
+                        (true, false) => {}
+                        (true, true) => {
+                            frame_bgra[dp] ^= 0xFF;
+                            frame_bgra[dp + 1] ^= 0xFF;
+                            frame_bgra[dp + 2] ^= 0xFF;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
     use std::mem::size_of;
@@ -61,7 +245,18 @@ mod win_impl {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
         IDXGIOutputDuplication, IDXGIResource, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
-        DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+        DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+        DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        SRCCOPY,
+    };
+    use windows::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
     };
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -78,7 +273,10 @@ mod win_impl {
         SM_YVIRTUALSCREEN,
     };
 
-    use super::{monitor_norm_to_virtual_abs, MonitorBounds};
+    use super::{
+        composite_pointer_bgra, monitor_norm_to_virtual_abs, MonitorBounds, PointerShape,
+        PointerShapeKind, PointerState,
+    };
 
     /// Marks the Windows process as Per-Monitor DPI Aware v2 so DXGI and `SendInput`
     /// operate in unscaled physical pixels.
@@ -96,12 +294,24 @@ mod win_impl {
         duplication: IDXGIOutputDuplication,
         staging: ID3D11Texture2D,
         bounds: MonitorBounds,
+        clean_bgra: Option<Vec<u8>>,
+        pointer: PointerState,
+        pointer_buf: Vec<u8>,
+        pending_initial_frame: bool,
         seq: u64,
     }
 
     // D3D11 immediate context and IDXGIOutputDuplication are driven exclusively by the
     // single owning ScreenCapturer thread via `&mut self`.
     unsafe impl Send for DxgiCapturer {}
+
+    impl Drop for DxgiCapturer {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
 
     impl DxgiCapturer {
         /// Enumerates hardware DXGI adapters and attached desktop outputs, skipping empty
@@ -238,6 +448,27 @@ mod win_impl {
                 .context("CreateTexture2D(staging) failed")?;
             let staging = staging.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?;
 
+            unsafe {
+                let _ = SetThreadExecutionState(
+                    ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
+                );
+            }
+
+            let clean_bgra = match capture_gdi_desktop_bgra(chosen.bounds) {
+                Ok(buf) => {
+                    debug!(
+                        width = chosen.bounds.width,
+                        height = chosen.bounds.height,
+                        "captured initial GDI fallback desktop frame"
+                    );
+                    Some(buf)
+                }
+                Err(err) => {
+                    warn!(error = %err, "initial GDI fallback frame unavailable");
+                    None
+                }
+            };
+
             Ok(Self {
                 device,
                 context,
@@ -245,6 +476,10 @@ mod win_impl {
                 duplication,
                 staging,
                 bounds: chosen.bounds,
+                clean_bgra,
+                pointer: PointerState::default(),
+                pointer_buf: Vec::new(),
+                pending_initial_frame: true,
                 seq: 0,
             })
         }
@@ -256,7 +491,97 @@ mod win_impl {
         fn recreate_duplication(&mut self) -> Result<()> {
             self.duplication = unsafe { self.output1.DuplicateOutput(&self.device) }
                 .context("recreate DXGI DuplicateOutput after access lost")?;
+            self.pending_initial_frame = true;
             Ok(())
+        }
+
+        fn update_pointer_from_info(&mut self, frame_info: &DXGI_OUTDUPL_FRAME_INFO) {
+            if frame_info.LastMouseUpdateTime == 0 {
+                return;
+            }
+            self.pointer.visible = frame_info.PointerPosition.Visible.as_bool();
+            self.pointer.x = frame_info.PointerPosition.Position.x;
+            self.pointer.y = frame_info.PointerPosition.Position.y;
+
+            let buf_size = frame_info.PointerShapeBufferSize;
+            if buf_size == 0 {
+                return;
+            }
+            if self.pointer_buf.len() < buf_size as usize {
+                self.pointer_buf.resize(buf_size as usize, 0);
+            }
+            let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+            let mut required: u32 = 0;
+            let mut res = unsafe {
+                self.duplication.GetFramePointerShape(
+                    self.pointer_buf.len() as u32,
+                    self.pointer_buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    &mut required,
+                    &mut shape_info,
+                )
+            };
+            if let Err(ref e) = res {
+                if e.code() == DXGI_ERROR_MORE_DATA && required > 0 {
+                    self.pointer_buf.resize(required as usize, 0);
+                    res = unsafe {
+                        self.duplication.GetFramePointerShape(
+                            required,
+                            self.pointer_buf.as_mut_ptr() as *mut core::ffi::c_void,
+                            &mut required,
+                            &mut shape_info,
+                        )
+                    };
+                }
+            }
+            if let Err(err) = res {
+                debug!(error = %err, "GetFramePointerShape failed");
+                return;
+            }
+
+            let kind = match shape_info.Type as i32 {
+                t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 => {
+                    PointerShapeKind::Monochrome
+                }
+                t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 => PointerShapeKind::Color,
+                t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 => {
+                    PointerShapeKind::MaskedColor
+                }
+                other => {
+                    debug!(kind = other, "unsupported DXGI pointer shape type");
+                    return;
+                }
+            };
+            let copy_len = (required as usize).min(self.pointer_buf.len());
+            self.pointer.shape = Some(PointerShape {
+                kind,
+                width: shape_info.Width,
+                height: shape_info.Height,
+                pitch: shape_info.Pitch,
+                hotspot_x: shape_info.HotSpot.x,
+                hotspot_y: shape_info.HotSpot.y,
+                data: self.pointer_buf[..copy_len].to_vec(),
+            });
+        }
+
+        fn emit_composited_frame(&mut self) -> Option<RawFrame> {
+            let clean = self.clean_bgra.as_ref()?;
+            let w = self.bounds.width;
+            let h = self.bounds.height;
+            let dst_stride = w * 4;
+            let mut data = clean.clone();
+            composite_pointer_bgra(&mut data, w, h, &self.pointer);
+            let seq = self.seq;
+            self.seq += 1;
+            Some(RawFrame {
+                seq,
+                width: w,
+                height: h,
+                stride: dst_stride,
+                format: PixelFormat::Bgra,
+                data,
+                dirty_rects: Vec::new(),
+                capture_us: unix_now_us(),
+            })
         }
     }
 
@@ -274,7 +599,15 @@ mod win_impl {
                     .AcquireNextFrame(50, &mut frame_info, &mut resource)
             } {
                 Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if self.pending_initial_frame {
+                        if let Some(frame) = self.emit_composited_frame() {
+                            self.pending_initial_frame = false;
+                            return Ok(Some(frame));
+                        }
+                    }
+                    return Ok(None);
+                }
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                     debug!("DXGI_ERROR_ACCESS_LOST; recreating output duplication");
                     if let Err(err) = self.recreate_duplication() {
@@ -285,67 +618,140 @@ mod win_impl {
                 Err(e) => return Err(e).context("AcquireNextFrame failed"),
             }
 
-            if frame_info.LastPresentTime == 0 {
-                let _ = unsafe { self.duplication.ReleaseFrame() };
-                return Ok(None);
-            }
+            let mut dirty = false;
 
-            let src_tex: ID3D11Texture2D = match resource {
-                Some(res) => match res.cast() {
-                    Ok(tex) => tex,
-                    Err(err) => {
-                        let _ = unsafe { self.duplication.ReleaseFrame() };
-                        return Err(err).context("cast IDXGIResource to ID3D11Texture2D");
+            if frame_info.LastPresentTime != 0 {
+                if let Some(res) = resource {
+                    let src_tex: ID3D11Texture2D = match res.cast() {
+                        Ok(tex) => tex,
+                        Err(err) => {
+                            let _ = unsafe { self.duplication.ReleaseFrame() };
+                            return Err(err).context("cast IDXGIResource to ID3D11Texture2D");
+                        }
+                    };
+
+                    unsafe {
+                        self.context.CopyResource(&self.staging, &src_tex);
                     }
-                },
-                None => {
-                    let _ = unsafe { self.duplication.ReleaseFrame() };
-                    return Ok(None);
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    let map_res = unsafe {
+                        self.context
+                            .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    };
+                    if let Err(err) = map_res {
+                        let _ = unsafe { self.duplication.ReleaseFrame() };
+                        return Err(err).context("ID3D11DeviceContext::Map(staging) failed");
+                    }
+
+                    let w = self.bounds.width as usize;
+                    let h = self.bounds.height as usize;
+                    let dst_stride = w * 4;
+                    let src_pitch = mapped.RowPitch as usize;
+                    let expected = dst_stride * h;
+                    let buf = self.clean_bgra.get_or_insert_with(|| vec![0u8; expected]);
+                    if buf.len() != expected {
+                        buf.resize(expected, 0);
+                    }
+                    unsafe {
+                        let src_base = mapped.pData as *const u8;
+                        for y in 0..h {
+                            ptr::copy_nonoverlapping(
+                                src_base.add(y * src_pitch),
+                                buf.as_mut_ptr().add(y * dst_stride),
+                                dst_stride,
+                            );
+                        }
+                        self.context.Unmap(&self.staging, 0);
+                    }
+                    dirty = true;
                 }
+            }
+
+            if frame_info.LastMouseUpdateTime != 0 {
+                self.update_pointer_from_info(&frame_info);
+                dirty = true;
+            }
+
+            let _ = unsafe { self.duplication.ReleaseFrame() };
+
+            if dirty || self.pending_initial_frame {
+                if let Some(frame) = self.emit_composited_frame() {
+                    self.pending_initial_frame = false;
+                    return Ok(Some(frame));
+                }
+            }
+
+            Ok(None)
+        }
+    }
+
+    fn capture_gdi_desktop_bgra(bounds: MonitorBounds) -> Result<Vec<u8>> {
+        let w = bounds.width as i32;
+        let h = bounds.height as i32;
+        if w <= 0 || h <= 0 {
+            return Err(anyhow!("invalid monitor bounds {}x{}", bounds.width, bounds.height));
+        }
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Err(anyhow!("GetDC(None) failed"));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() {
+                ReleaseDC(None, screen_dc);
+                return Err(anyhow!("CreateCompatibleDC failed"));
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+                return Err(anyhow!("CreateCompatibleBitmap failed"));
+            }
+            let old = SelectObject(mem_dc, bmp);
+            let blt_res = BitBlt(
+                mem_dc,
+                0,
+                0,
+                w,
+                h,
+                screen_dc,
+                bounds.left,
+                bounds.top,
+                SRCCOPY,
+            );
+            let mut out = vec![0u8; (bounds.width as usize) * (bounds.height as usize) * 4];
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
             };
-
-            unsafe {
-                self.context.CopyResource(&self.staging, &src_tex);
-                let _ = self.duplication.ReleaseFrame();
+            let dib_rows = if blt_res.is_ok() {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    bounds.height,
+                    Some(out.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            blt_res.context("GDI BitBlt desktop capture failed")?;
+            if dib_rows == 0 {
+                return Err(anyhow!("GetDIBits returned 0 rows"));
             }
-
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe {
-                self.context
-                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            }
-            .context("ID3D11DeviceContext::Map(staging) failed")?;
-
-            let w = self.bounds.width as usize;
-            let h = self.bounds.height as usize;
-            let dst_stride = w * 4;
-            let src_pitch = mapped.RowPitch as usize;
-            let mut data = vec![0u8; dst_stride * h];
-            unsafe {
-                let src_base = mapped.pData as *const u8;
-                for y in 0..h {
-                    ptr::copy_nonoverlapping(
-                        src_base.add(y * src_pitch),
-                        data.as_mut_ptr().add(y * dst_stride),
-                        dst_stride,
-                    );
-                }
-                self.context.Unmap(&self.staging, 0);
-            }
-
-            let seq = self.seq;
-            self.seq += 1;
-
-            Ok(Some(RawFrame {
-                seq,
-                width: self.bounds.width,
-                height: self.bounds.height,
-                stride: dst_stride as u32,
-                format: PixelFormat::Bgra,
-                data,
-                dirty_rects: Vec::new(),
-                capture_us: unix_now_us(),
-            }))
+            Ok(out)
         }
     }
 
@@ -569,5 +975,89 @@ mod tests {
         let bottom_right = monitor_norm_to_virtual_abs(1.0, 1.0, mon, vscreen);
         let expected_bottom = ((1079.0_f64 / 1439.0) * 65535.0).round() as i32;
         assert_eq!(bottom_right, (65535, expected_bottom));
+    }
+
+    #[test]
+    fn composite_color_and_masked_pointer_and_clipping() {
+        let mut frame = vec![100u8; 4 * 4 * 4];
+        // Semi-transparent blue cursor 2x2 placed at (3, 3) -> clipped to (3,3) only.
+        let color_ptr = PointerState {
+            x: 3,
+            y: 3,
+            visible: true,
+            shape: Some(PointerShape {
+                kind: PointerShapeKind::Color,
+                width: 2,
+                height: 2,
+                pitch: 8,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                data: vec![
+                    255, 0, 0, 255, 0, 255, 0, 255, // row 0: opaque B, opaque G
+                    0, 0, 255, 255, 0, 0, 0, 0,
+                ],
+            }),
+        };
+        composite_pointer_bgra(&mut frame, 4, 4, &color_ptr);
+        let idx = (3 * 4 + 3) * 4;
+        assert_eq!(&frame[idx..idx + 4], &[255, 0, 0, 100]);
+        // Adjacent pixel untouched.
+        assert_eq!(&frame[0..4], &[100, 100, 100, 100]);
+
+        // Invisible cursor makes no change.
+        let hidden = PointerState {
+            visible: false,
+            ..color_ptr
+        };
+        let before = frame.clone();
+        composite_pointer_bgra(&mut frame, 4, 4, &hidden);
+        assert_eq!(frame, before);
+
+        // MaskedColor: alpha==0 replaces, alpha!=0 XORs RGB.
+        let mut frame2 = vec![0x10u8; 4 * 2 * 2];
+        let masked = PointerState {
+            x: 0,
+            y: 0,
+            visible: true,
+            shape: Some(PointerShape {
+                kind: PointerShapeKind::MaskedColor,
+                width: 2,
+                height: 1,
+                pitch: 8,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                data: vec![0xAA, 0xBB, 0xCC, 0x00, 0xFF, 0x00, 0xFF, 0xFF],
+            }),
+        };
+        composite_pointer_bgra(&mut frame2, 2, 2, &masked);
+        assert_eq!(&frame2[0..3], &[0xAA, 0xBB, 0xCC]);
+        assert_eq!(&frame2[4..7], &[0xEF, 0x10, 0xEF]);
+    }
+
+    #[test]
+    fn composite_monochrome_pointer_masks() {
+        // 4x2 monochrome bitmap: height=4 (2 AND rows + 2 XOR rows), pitch=1.
+        // Row 0 bits: px0=(0,0) black, px1=(0,1) white, px2=(1,0) transparent, px3=(1,1) invert
+        // AND row 0 = 0b0011_0000 = 0x30; XOR row 0 = 0b0101_0000 = 0x50.
+        let mut frame = vec![40u8; 4 * 4 * 1];
+        let mono = PointerState {
+            x: 0,
+            y: 0,
+            visible: true,
+            shape: Some(PointerShape {
+                kind: PointerShapeKind::Monochrome,
+                width: 4,
+                height: 2,
+                pitch: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                data: vec![0x30, 0x50],
+            }),
+        };
+        composite_pointer_bgra(&mut frame, 4, 1, &mono);
+        assert_eq!(&frame[0..3], &[0, 0, 0]);
+        assert_eq!(&frame[4..7], &[255, 255, 255]);
+        assert_eq!(&frame[8..11], &[40, 40, 40]);
+        assert_eq!(&frame[12..15], &[40 ^ 0xFF, 40 ^ 0xFF, 40 ^ 0xFF]);
     }
 }
