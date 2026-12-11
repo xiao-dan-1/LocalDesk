@@ -15,7 +15,11 @@ use tracing_subscriber::EnvFilter;
 use viewer::{run_viewer, ViewerOptions};
 
 #[derive(Parser)]
-#[command(name = "localdesk", about = "Low-latency LAN remote desktop PoC")]
+#[command(
+    name = "localdesk",
+    version,
+    about = "Low-latency LAN remote desktop for Linux and Windows"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

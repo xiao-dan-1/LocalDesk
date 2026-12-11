@@ -20,6 +20,7 @@ export BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="--target=x86_64-pc-window
 export RUSTFLAGS="-L $SDL2_DIR/lib ${RUSTFLAGS:-}"
 
 cargo build \
+  --locked \
   --offline \
   --release \
   --manifest-path "$ROOT/Cargo.toml" \
