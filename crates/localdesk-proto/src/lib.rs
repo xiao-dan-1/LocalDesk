@@ -6,6 +6,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod keymap;
+
 /// Maximum serialized byte size of a single control message or frame header.
 pub const MAX_CONTROL_MSG_LEN: usize = 1024 * 1024;
 
