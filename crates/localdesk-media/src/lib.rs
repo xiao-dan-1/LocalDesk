@@ -43,6 +43,7 @@ pub struct FfmpegH264Encoder {
     input_pix_fmt: ffi::AVPixelFormat,
     codec_ctx: AVCodecContext,
     input_frame: AVFrame,
+    next_pts: i64,
     sws: Option<SwsContext>,
     sws_src_w: u32,
     sws_src_h: u32,
@@ -118,6 +119,7 @@ impl FfmpegH264Encoder {
             input_pix_fmt,
             codec_ctx,
             input_frame,
+            next_pts: 0,
             sws: None,
             sws_src_w: 0,
             sws_src_h: 0,
@@ -252,7 +254,10 @@ impl VideoEncoder for FfmpegH264Encoder {
 
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket> {
         self.prepare_input_frame(frame)?;
-        self.input_frame.set_pts(frame.seq as i64);
+        // Monotonic encoder PTS independent of `frame.seq` so re-encoding a cached
+        // frame on static-desktop reconnects never produces duplicate FFmpeg PTS.
+        self.input_frame.set_pts(self.next_pts);
+        self.next_pts += 1;
         if force_keyframe || frame.seq == 0 {
             self.input_frame
                 .set_pict_type(ffi::AV_PICTURE_TYPE_I);

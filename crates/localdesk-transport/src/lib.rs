@@ -18,6 +18,7 @@ use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
 
 const ALPN_LOCALDESK: &[u8] = b"localdesk-v1";
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[allow(deprecated)]
 fn ensure_crypto_provider() {
@@ -277,6 +278,18 @@ impl ControlReceiver {
     }
 }
 
+/// Lightweight handle for terminating a QUIC session from outside its I/O task.
+#[derive(Clone)]
+pub struct SessionHandle {
+    conn: quinn::Connection,
+}
+
+impl SessionHandle {
+    pub fn close(&self, code: u32, reason: &[u8]) {
+        self.conn.close(code.into(), reason);
+    }
+}
+
 /// Authenticated QUIC session on the Host (screen-sharing) side.
 pub struct HostSession {
     pub video: VideoSender,
@@ -286,6 +299,12 @@ pub struct HostSession {
 }
 
 impl HostSession {
+    pub fn handle(&self) -> SessionHandle {
+        SessionHandle {
+            conn: self.conn.clone(),
+        }
+    }
+
     pub fn close(&self, reason: &str) {
         self.conn.close(0u32.into(), reason.as_bytes());
     }
@@ -346,61 +365,78 @@ impl QuicHost {
         &self.identity
     }
 
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"host closed");
+    }
+
+    /// Accepts the next incoming QUIC connection handle without blocking on its handshake.
+    pub async fn accept_incoming(&self) -> Option<quinn::Incoming> {
+        self.endpoint.accept().await
+    }
+
+    /// Completes QUIC + `Hello`/`Welcome` pairing handshake with a bounded timeout.
+    pub async fn complete_handshake(&self, incoming: quinn::Incoming) -> Result<HostSession> {
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+            let conn = incoming.await.context("complete QUIC handshake")?;
+
+            let (send, recv) = conn
+                .accept_bi()
+                .await
+                .context("accept control bidirectional stream")?;
+            let mut control_tx = ControlSender { send };
+            let mut control_rx = ControlReceiver { recv };
+
+            match control_rx.recv_control().await? {
+                ControlMsg::Hello {
+                    pairing_token,
+                    client_name,
+                } => {
+                    if pairing_token != self.identity.pairing_token {
+                        let _ = control_tx
+                            .send_control(&ControlMsg::Reject {
+                                reason: "invalid pairing token".to_string(),
+                            })
+                            .await;
+                        let _ = control_tx.send.finish();
+                        conn.close(1u32.into(), b"invalid pairing token");
+                        bail!("rejected client '{client_name}': invalid pairing token");
+                    }
+
+                    control_tx
+                        .send_control(&ControlMsg::Welcome {
+                            host_name: self.host_info.host_name.clone(),
+                            width: self.host_info.width,
+                            height: self.host_info.height,
+                            codec: self.host_info.codec,
+                        })
+                        .await
+                        .context("send Welcome control message")?;
+
+                    Ok(HostSession {
+                        video: VideoSender { conn: conn.clone() },
+                        control_tx,
+                        control_rx,
+                        conn,
+                    })
+                }
+                other => {
+                    conn.close(2u32.into(), b"expected Hello");
+                    bail!("expected ControlMsg::Hello, got {other:?}");
+                }
+            }
+        })
+        .await
+        .context("pairing handshake timed out")?
+    }
+
     /// Accepts the next incoming QUIC connection and enforces the pairing-token
     /// handshake (`Hello` -> `Welcome` or `Reject`).
     pub async fn accept(&self) -> Result<HostSession> {
         let incoming = self
-            .endpoint
-            .accept()
+            .accept_incoming()
             .await
             .ok_or_else(|| anyhow!("QUIC host endpoint closed"))?;
-        let conn = incoming.await.context("complete QUIC handshake")?;
-
-        let (send, recv) = conn
-            .accept_bi()
-            .await
-            .context("accept control bidirectional stream")?;
-        let mut control_tx = ControlSender { send };
-        let mut control_rx = ControlReceiver { recv };
-
-        match control_rx.recv_control().await? {
-            ControlMsg::Hello {
-                pairing_token,
-                client_name,
-            } => {
-                if pairing_token != self.identity.pairing_token {
-                    let _ = control_tx
-                        .send_control(&ControlMsg::Reject {
-                            reason: "invalid pairing token".to_string(),
-                        })
-                        .await;
-                    let _ = control_tx.send.finish();
-                    conn.close(1u32.into(), b"invalid pairing token");
-                    bail!("rejected client '{client_name}': invalid pairing token");
-                }
-
-                control_tx
-                    .send_control(&ControlMsg::Welcome {
-                        host_name: self.host_info.host_name.clone(),
-                        width: self.host_info.width,
-                        height: self.host_info.height,
-                        codec: self.host_info.codec,
-                    })
-                    .await
-                    .context("send Welcome control message")?;
-
-                Ok(HostSession {
-                    video: VideoSender { conn: conn.clone() },
-                    control_tx,
-                    control_rx,
-                    conn,
-                })
-            }
-            other => {
-                conn.close(2u32.into(), b"expected Hello");
-                bail!("expected ControlMsg::Hello, got {other:?}");
-            }
-        }
+        self.complete_handshake(incoming).await
     }
 }
 

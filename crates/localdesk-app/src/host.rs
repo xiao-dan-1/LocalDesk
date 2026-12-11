@@ -9,12 +9,14 @@ use anyhow::{bail, Context, Result};
 use localdesk_capture_linux::WaylandPipeWireCapturer;
 #[cfg(target_os = "windows")]
 use localdesk_capture_windows::{DxgiCapturer, WindowsInputInjector};
-use localdesk_core::{InputInjector, ScreenCapturer, SyntheticCapturer, VideoEncoder};
+use localdesk_core::{
+    EncodedPacket, InputInjector, RawFrame, ScreenCapturer, SyntheticCapturer, VideoEncoder,
+};
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker, VideoCodec,
 };
-use localdesk_transport::{HostIdentity, HostInfo, QuicHost};
+use localdesk_transport::{HostIdentity, HostInfo, HostSession, QuicHost, SessionHandle};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -198,7 +200,14 @@ pub async fn run_host(opts: HostOptions) -> Result<()> {
     );
 
     let stop = Arc::new(AtomicBool::new(false));
-    serve_single_session(prepared, stop).await
+    let stop_sig = Arc::clone(&stop);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            info!("received Ctrl+C; shutting down LocalDesk Host");
+            stop_sig.store(true, Ordering::Release);
+        }
+    });
+    serve_sessions(prepared, stop).await
 }
 
 struct InputGuard {
@@ -380,6 +389,334 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
     .await;
 
     Ok(())
+}
+
+struct ActiveSession {
+    id: u64,
+    session_stop: Arc<AtomicBool>,
+    conn: SessionHandle,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// Runs a persistent multi-session Host lifecycle: capture, encoder, and input
+/// injector outlive individual Viewer connections, invalid pairing tokens are
+/// rejected without stopping the Host, and a newly authenticated Viewer cleanly
+/// takes over any active session while guaranteeing anti-stuck-key release.
+pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Result<()> {
+    let PreparedHost {
+        quic_host,
+        mut capturer,
+        mut encoder,
+        injector,
+        fps,
+        pace_to_fps,
+    } = prepared;
+
+    let quic_host = Arc::new(quic_host);
+    let input_guard = Arc::new(std::sync::Mutex::new(InputGuard::new(injector)));
+    let active_pkt_tx: Arc<std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>)>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let force_keyframe = Arc::new(AtomicBool::new(true));
+    let capture_dead = Arc::new(AtomicBool::new(false));
+
+    let stop_cap = Arc::clone(&stop);
+    let fk_cap = Arc::clone(&force_keyframe);
+    let dead_cap = Arc::clone(&capture_dead);
+    let tx_slot_cap = Arc::clone(&active_pkt_tx);
+    let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+
+    let capture_thread = thread::Builder::new()
+        .name("localdesk-host-encode".to_string())
+        .spawn(move || {
+            let mut last_raw: Option<RawFrame> = None;
+            while !stop_cap.load(Ordering::Acquire) {
+                let tx_opt = tx_slot_cap
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|(_, tx)| tx.clone()));
+
+                let Some(tx) = tx_opt else {
+                    if pace_to_fps {
+                        thread::sleep(Duration::from_millis(20));
+                    } else {
+                        match capturer.next_frame() {
+                            Ok(Some(raw)) => last_raw = Some(raw),
+                            Ok(None) => {}
+                            Err(err) => {
+                                warn!(error = %err, "screen capture failed while idle");
+                                dead_cap.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                };
+
+                let tick_start = Instant::now();
+                match capturer.next_frame() {
+                    Ok(Some(raw)) => {
+                        last_raw = Some(raw.clone());
+                        let key = fk_cap.swap(false, Ordering::AcqRel);
+                        match encoder.encode(&raw, key) {
+                            Ok(pkt) => {
+                                let _ = tx.blocking_send(pkt);
+                            }
+                            Err(err) => warn!(error = %err, "frame encode failed"),
+                        }
+                    }
+                    Ok(None) => {
+                        if fk_cap.load(Ordering::Acquire) {
+                            if let Some(mut cached) = last_raw.clone() {
+                                fk_cap.store(false, Ordering::Release);
+                                cached.capture_us = unix_now_us();
+                                match encoder.encode(&cached, true) {
+                                    Ok(pkt) => {
+                                        let _ = tx.blocking_send(pkt);
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "cached keyframe encode failed")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "screen capture failed");
+                        dead_cap.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+
+                if pace_to_fps {
+                    let elapsed = tick_start.elapsed();
+                    if elapsed < frame_interval {
+                        thread::sleep(frame_interval - elapsed);
+                    }
+                }
+            }
+        })
+        .context("spawn persistent host capture/encode thread")?;
+
+    let (session_tx, mut session_rx) = mpsc::channel::<HostSession>(4);
+    let quic_accept = Arc::clone(&quic_host);
+    let accept_task = tokio::spawn(async move {
+        while let Some(incoming) = quic_accept.accept_incoming().await {
+            let quic_hs = Arc::clone(&quic_accept);
+            let stx = session_tx.clone();
+            tokio::spawn(async move {
+                match quic_hs.complete_handshake(incoming).await {
+                    Ok(session) => {
+                        let _ = stx.send(session).await;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "rejected or failed viewer handshake");
+                    }
+                }
+            });
+        }
+    });
+
+    info!(addr = %quic_host.local_addr()?, "waiting for viewer connection");
+
+    let mut active: Option<ActiveSession> = None;
+    let mut next_sid: u64 = 0;
+    let mut stop_tick = tokio::time::interval(Duration::from_millis(50));
+    stop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if stop.load(Ordering::Acquire) || capture_dead.load(Ordering::Acquire) {
+            break;
+        }
+
+        tokio::select! {
+            maybe_new = session_rx.recv() => {
+                let Some(new_session) = maybe_new else {
+                    break;
+                };
+                if let Some(cur) = active.take() {
+                    info!(old_id = cur.id, "new viewer authenticated; taking over active session");
+                    teardown_active_session(
+                        cur,
+                        b"replaced by new viewer session",
+                        &active_pkt_tx,
+                        &input_guard,
+                    )
+                    .await;
+                }
+                next_sid += 1;
+                active = Some(spawn_session_task(
+                    next_sid,
+                    new_session,
+                    &active_pkt_tx,
+                    &force_keyframe,
+                    &input_guard,
+                ));
+            }
+            _ = async {
+                if let Some(cur) = active.as_mut() {
+                    let _ = (&mut cur.handle).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if active.is_some() => {
+                info!("viewer session ended; waiting for next connection");
+                active = None;
+                if let Ok(mut guard) = input_guard.lock() {
+                    guard.release_all();
+                }
+            }
+            _ = stop_tick.tick() => {}
+        }
+    }
+
+    if let Some(cur) = active.take() {
+        teardown_active_session(cur, b"host shutting down", &active_pkt_tx, &input_guard).await;
+    }
+    if let Ok(mut slot) = active_pkt_tx.lock() {
+        *slot = None;
+    }
+    quic_host.close();
+    accept_task.abort();
+    let _ = accept_task.await;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = capture_thread.join();
+    })
+    .await;
+    if let Ok(mut guard) = input_guard.lock() {
+        guard.release_all();
+    }
+
+    if capture_dead.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+        bail!("screen capture terminated unexpectedly");
+    }
+    Ok(())
+}
+
+fn spawn_session_task(
+    sid: u64,
+    session: HostSession,
+    active_pkt_tx: &Arc<std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>)>>>,
+    force_keyframe: &Arc<AtomicBool>,
+    input_guard: &Arc<std::sync::Mutex<InputGuard>>,
+) -> ActiveSession {
+    let session_stop = Arc::new(AtomicBool::new(false));
+    let conn = session.handle();
+    let mut control_tx = session.control_tx;
+    let mut control_rx = session.control_rx;
+    let video_tx = session.video;
+
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<EncodedPacket>(1);
+    if let Ok(mut slot) = active_pkt_tx.lock() {
+        *slot = Some((sid, pkt_tx));
+    }
+    force_keyframe.store(true, Ordering::Release);
+    info!(sid, "viewer authenticated and connected");
+
+    let stop_ctrl = Arc::clone(&session_stop);
+    let fk_ctrl = Arc::clone(force_keyframe);
+    let guard_ctrl = Arc::clone(input_guard);
+    let mut ctrl_task = tokio::spawn(async move {
+        loop {
+            if stop_ctrl.load(Ordering::Relaxed) {
+                break;
+            }
+            match control_rx.recv_control().await {
+                Ok(ControlMsg::RequestKeyframe { reason }) => {
+                    debug!(%reason, "viewer requested keyframe");
+                    fk_ctrl.store(true, Ordering::Release);
+                }
+                Ok(ControlMsg::Input(event)) => {
+                    if let Ok(mut guard) = guard_ctrl.lock() {
+                        guard.handle(&event);
+                    }
+                }
+                Ok(ControlMsg::Ping { client_us }) => {
+                    let _ = control_tx
+                        .send_control(&ControlMsg::Pong {
+                            client_us,
+                            host_us: unix_now_us(),
+                        })
+                        .await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    debug!(error = %err, "host control channel closed");
+                    stop_ctrl.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
+        if let Ok(mut guard) = guard_ctrl.lock() {
+            guard.release_all();
+        }
+    });
+
+    let stop_video = Arc::clone(&session_stop);
+    let conn_video = conn.clone();
+    let slot_cleanup = Arc::clone(active_pkt_tx);
+    let guard_cleanup = Arc::clone(input_guard);
+
+    let handle = tokio::spawn(async move {
+        while let Some(pkt) = pkt_rx.recv().await {
+            if stop_video.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Err(err) = video_tx.send_video_frame(&pkt).await {
+                debug!(error = %err, "video send ended");
+                break;
+            }
+        }
+        drop(pkt_rx);
+        stop_video.store(true, Ordering::Release);
+        conn_video.close(0, b"host session ended");
+        if let Ok(mut slot) = slot_cleanup.lock() {
+            if slot.as_ref().is_some_and(|(id, _)| *id == sid) {
+                *slot = None;
+            }
+        }
+        if tokio::time::timeout(Duration::from_millis(200), &mut ctrl_task)
+            .await
+            .is_err()
+        {
+            ctrl_task.abort();
+            let _ = ctrl_task.await;
+        }
+        if let Ok(mut guard) = guard_cleanup.lock() {
+            guard.release_all();
+        }
+    });
+
+    ActiveSession {
+        id: sid,
+        session_stop,
+        conn,
+        handle,
+    }
+}
+
+async fn teardown_active_session(
+    mut cur: ActiveSession,
+    close_reason: &[u8],
+    active_pkt_tx: &Arc<std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>)>>>,
+    input_guard: &Arc<std::sync::Mutex<InputGuard>>,
+) {
+    cur.session_stop.store(true, Ordering::Release);
+    cur.conn.close(3, close_reason);
+    if let Ok(mut slot) = active_pkt_tx.lock() {
+        if slot.as_ref().is_some_and(|(id, _)| *id == cur.id) {
+            *slot = None;
+        }
+    }
+    if tokio::time::timeout(Duration::from_millis(300), &mut cur.handle)
+        .await
+        .is_err()
+    {
+        cur.handle.abort();
+        let _ = cur.handle.await;
+    }
+    if let Ok(mut guard) = input_guard.lock() {
+        guard.release_all();
+    }
 }
 
 fn hostname_string() -> String {
