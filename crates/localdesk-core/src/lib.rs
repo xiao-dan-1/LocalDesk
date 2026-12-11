@@ -1,5 +1,8 @@
 use std::collections::VecDeque;
 
+pub mod quality;
+pub use quality::{evaluate_bgra_quality, FineTextCapturer, QualityMetrics};
+
 use anyhow::Result;
 use bytes::Bytes;
 use localdesk_proto::{
