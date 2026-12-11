@@ -28,6 +28,8 @@ async fn loopback_handshake_control_and_60_frames() {
             width: 1920,
             height: 1080,
             codec: VideoCodec::H264,
+            encoder_name: "h264_nvenc".to_string(),
+            chroma: ChromaFormat::Yuv444,
         },
     )
     .expect("bind QUIC host");
@@ -116,6 +118,8 @@ async fn loopback_handshake_control_and_60_frames() {
             width: 1920,
             height: 1080,
             codec: VideoCodec::H264,
+            encoder_name: "h264_nvenc".to_string(),
+            chroma: ChromaFormat::Yuv444,
         }
     );
 
@@ -193,6 +197,8 @@ async fn rejects_wrong_pairing_token() {
             width: 1280,
             height: 720,
             codec: VideoCodec::H264,
+            encoder_name: "libx264".to_string(),
+            chroma: ChromaFormat::Yuv420,
         },
     )
     .expect("bind host");
@@ -220,6 +226,8 @@ async fn rejects_wrong_cert_fingerprint() {
             width: 1280,
             height: 720,
             codec: VideoCodec::H264,
+            encoder_name: "libx264".to_string(),
+            chroma: ChromaFormat::Yuv420,
         },
     )
     .expect("bind host");

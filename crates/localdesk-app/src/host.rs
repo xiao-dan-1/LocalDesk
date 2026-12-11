@@ -172,6 +172,8 @@ pub fn prepare_host_with_capturer(
         width: enc_w,
         height: enc_h,
         codec: VideoCodec::H264,
+        encoder_name: encoder.name().to_string(),
+        chroma,
     };
 
     let quic_host = QuicHost::bind(bind, identity, host_info)?;

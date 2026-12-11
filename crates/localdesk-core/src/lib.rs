@@ -53,6 +53,63 @@ pub trait InputInjector: Send {
     fn release_all(&mut self) -> Result<()>;
 }
 
+/// NTP-style min-RTT clock offset estimator (`host_clock - client_clock` in microseconds).
+///
+/// Selects the sample with the lowest round-trip time across a sliding window so
+/// network jitter spikes never corrupt latency telemetry. Used strictly for HUD/stats,
+/// never to alter decode/present scheduling.
+#[derive(Debug)]
+pub struct ClockOffsetEstimator {
+    capacity: usize,
+    samples: VecDeque<(u64, i64)>,
+}
+
+impl Default for ClockOffsetEstimator {
+    fn default() -> Self {
+        Self::new(16)
+    }
+}
+
+impl ClockOffsetEstimator {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            samples: VecDeque::with_capacity(capacity.max(1)),
+        }
+    }
+
+    /// Records a `Ping`/`Pong` sample (`t1 = client send`, `t2 = host reply`, `t3 = client recv`)
+    /// and returns `(best_offset_us, best_rtt_us)`.
+    pub fn record_pong(
+        &mut self,
+        t1_client_us: u64,
+        t2_host_us: u64,
+        t3_recv_us: u64,
+    ) -> (i64, u64) {
+        let rtt_us = t3_recv_us.saturating_sub(t1_client_us);
+        let midpoint = ((t1_client_us as i128) + (t3_recv_us as i128)) / 2;
+        let offset_us = ((t2_host_us as i128) - midpoint)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        if self.samples.len() == self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((rtt_us, offset_us));
+        self.best().unwrap_or((offset_us, rtt_us))
+    }
+
+    /// Returns `(best_offset_us, best_rtt_us)` from the minimum-RTT sample seen so far.
+    pub fn best(&self) -> Option<(i64, u64)> {
+        self.samples
+            .iter()
+            .min_by_key(|(rtt, _)| *rtt)
+            .map(|&(rtt, off)| (off, rtt))
+    }
+
+    pub fn offset_us(&self) -> i64 {
+        self.best().map(|(off, _)| off).unwrap_or(0)
+    }
+}
+
 /// Single-frame latency breakdown derived from `FrameTimestamps`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatencySample {
@@ -64,13 +121,20 @@ pub struct LatencySample {
 }
 
 impl LatencySample {
-    /// Builds a latency sample from a frame's pipeline timestamps using saturating
-    /// subtraction to tolerate minor cross-clock skew.
+    /// Builds a latency sample from a frame's pipeline timestamps assuming zero clock skew.
     pub fn from_timestamps(ts: FrameTimestamps) -> Self {
+        Self::from_timestamps_with_offset(ts, 0)
+    }
+
+    /// Builds a latency sample subtracting `host_minus_client_us` from Host-side
+    /// timestamps (`capture_us`, `send_us`) to remove cross-machine clock skew.
+    pub fn from_timestamps_with_offset(ts: FrameTimestamps, host_minus_client_us: i64) -> Self {
         let encode_us = ts.encode_done_us.saturating_sub(ts.capture_us);
-        let net_us = ts.recv_us.saturating_sub(ts.send_us);
         let decode_us = ts.decode_done_us.saturating_sub(ts.recv_us);
-        let total_us = ts.present_us.saturating_sub(ts.capture_us);
+        let send_in_client = shift_host_to_client_us(ts.send_us, host_minus_client_us);
+        let capture_in_client = shift_host_to_client_us(ts.capture_us, host_minus_client_us);
+        let net_us = ts.recv_us.saturating_sub(send_in_client);
+        let total_us = ts.present_us.saturating_sub(capture_in_client);
         Self {
             encode_us,
             net_us,
@@ -78,6 +142,17 @@ impl LatencySample {
             total_us,
             present_us: ts.present_us,
         }
+    }
+}
+
+fn shift_host_to_client_us(host_us: u64, host_minus_client_us: i64) -> u64 {
+    let adjusted = (host_us as i128) - (host_minus_client_us as i128);
+    if adjusted <= 0 {
+        0
+    } else if adjusted >= u64::MAX as i128 {
+        u64::MAX
+    } else {
+        adjusted as u64
     }
 }
 
@@ -122,6 +197,17 @@ impl LatencyStats {
 
     pub fn push_timestamps(&mut self, ts: FrameTimestamps) {
         self.push_sample(LatencySample::from_timestamps(ts));
+    }
+
+    pub fn push_timestamps_with_offset(
+        &mut self,
+        ts: FrameTimestamps,
+        host_minus_client_us: i64,
+    ) {
+        self.push_sample(LatencySample::from_timestamps_with_offset(
+            ts,
+            host_minus_client_us,
+        ));
     }
 
     pub fn push_sample(&mut self, sample: LatencySample) {
@@ -321,5 +407,42 @@ mod tests {
         assert_ne!(f0.data, f1.data);
         assert_eq!(f0.dirty_rects[0].x, 0);
         assert_eq!(f1.dirty_rects[0].x, 8);
+    }
+
+    #[test]
+    fn clock_offset_cancels_positive_and_negative_skew_and_rejects_jitter() {
+        for skew_us in [970_000i64, -970_000i64] {
+            let mut est = ClockOffsetEstimator::new(16);
+            // Low-RTT clean sample: true one-way = 1_500us (RTT = 3_000us)
+            let t1_clean = 10_000_000u64;
+            let t2_clean = ((t1_clean as i64) + 1_500 + skew_us) as u64;
+            let t3_clean = t1_clean + 3_000;
+            let (off1, rtt1) = est.record_pong(t1_clean, t2_clean, t3_clean);
+            assert_eq!(rtt1, 3_000);
+            assert!((off1 - skew_us).abs() <= 1);
+
+            // Asymmetric jitter spike (forward 40ms, return 2ms, RTT = 42ms) should NOT replace min-RTT.
+            let t1_jit = 11_000_000u64;
+            let t2_jit = ((t1_jit as i64) + 40_000 + skew_us) as u64;
+            let t3_jit = t1_jit + 42_000;
+            let (off2, rtt2) = est.record_pong(t1_jit, t2_jit, t3_jit);
+            assert_eq!(rtt2, 3_000);
+            assert_eq!(off2, off1);
+
+            let capture_client = 20_000_000u64;
+            let ts = FrameTimestamps {
+                capture_us: ((capture_client as i64) + skew_us) as u64,
+                encode_done_us: ((capture_client as i64) + 6_000 + skew_us) as u64,
+                send_us: ((capture_client as i64) + 6_100 + skew_us) as u64,
+                recv_us: capture_client + 6_100 + 1_500,
+                decode_done_us: capture_client + 6_100 + 1_500 + 2_500,
+                present_us: capture_client + 6_100 + 1_500 + 2_500 + 200,
+            };
+            let sample = LatencySample::from_timestamps_with_offset(ts, off2);
+            assert_eq!(sample.encode_us, 6_000);
+            assert_eq!(sample.net_us, 1_500);
+            assert_eq!(sample.decode_us, 2_500);
+            assert_eq!(sample.total_us, 10_300);
+        }
     }
 }

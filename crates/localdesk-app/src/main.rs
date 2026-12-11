@@ -104,7 +104,7 @@ struct HostArgs {
     height: u32,
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
-    #[arg(long, value_enum, default_value = "420")]
+    #[arg(long, value_enum, default_value = "444")]
     chroma: ChromaArg,
     #[arg(long, default_value_t = 12000)]
     bitrate: u32,
@@ -140,7 +140,7 @@ struct LoopbackArgs {
     height: u32,
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
-    #[arg(long, value_enum, default_value = "420")]
+    #[arg(long, value_enum, default_value = "444")]
     chroma: ChromaArg,
     #[arg(long, default_value_t = 12000)]
     bitrate: u32,

@@ -132,6 +132,8 @@ pub enum ControlMsg {
         width: u32,
         height: u32,
         codec: VideoCodec,
+        encoder_name: String,
+        chroma: ChromaFormat,
     },
     Reject {
         reason: String,
@@ -291,6 +293,8 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 codec: VideoCodec::H264,
+                encoder_name: "h264_nvenc".to_string(),
+                chroma: ChromaFormat::Yuv444,
             },
             ControlMsg::Reject {
                 reason: "invalid token".to_string(),

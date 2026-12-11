@@ -6,8 +6,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use localdesk_core::EncodedPacket;
 use localdesk_proto::{
-    decode_framed, encode_framed, unix_now_us, ControlMsg, VideoCodec, VideoFrameHeader,
-    MAX_CONTROL_MSG_LEN, MAX_VIDEO_PAYLOAD_LEN,
+    decode_framed, encode_framed, unix_now_us, ChromaFormat, ControlMsg, VideoCodec,
+    VideoFrameHeader, MAX_CONTROL_MSG_LEN, MAX_VIDEO_PAYLOAD_LEN,
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rand::Rng;
@@ -72,6 +72,8 @@ pub struct HostInfo {
     pub width: u32,
     pub height: u32,
     pub codec: VideoCodec,
+    pub encoder_name: String,
+    pub chroma: ChromaFormat,
 }
 
 /// Custom TLS verifier that pins the host certificate by its SHA-256 fingerprint
@@ -408,6 +410,8 @@ impl QuicHost {
                             width: self.host_info.width,
                             height: self.host_info.height,
                             codec: self.host_info.codec,
+                            encoder_name: self.host_info.encoder_name.clone(),
+                            chroma: self.host_info.chroma,
                         })
                         .await
                         .context("send Welcome control message")?;

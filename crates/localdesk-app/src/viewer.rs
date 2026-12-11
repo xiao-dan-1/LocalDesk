@@ -1,15 +1,15 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use localdesk_core::{LatencyStats, RawFrame};
+use localdesk_core::{ClockOffsetEstimator, LatencyStats, RawFrame};
 use localdesk_media::FfmpegH264Decoder;
 use localdesk_proto::keymap::{hid_to_evdev, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
-    unix_now_us, ControlMsg, FrameTimestamps, InputEvent, InputStateTracker, MouseButton,
-    PixelFormat,
+    unix_now_us, ChromaFormat, ControlMsg, FrameTimestamps, InputEvent, InputStateTracker,
+    MouseButton, PixelFormat,
 };
 use localdesk_transport::QuicClient;
 use sdl2::event::{Event, WindowEvent};
@@ -43,21 +43,35 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     .await
     .context("connect to LocalDesk host")?;
 
-    let (host_name, stream_w, stream_h) = match welcome {
+    let (host_name, stream_w, stream_h, encoder_label) = match welcome {
         ControlMsg::Welcome {
             host_name,
             width,
             height,
+            encoder_name,
+            chroma,
             ..
-        } => (host_name, width, height),
+        } => {
+            let chroma_tag = match chroma {
+                ChromaFormat::Yuv420 => "4:2:0",
+                ChromaFormat::Yuv444 => "4:4:4",
+            };
+            let label = if encoder_name.is_empty() {
+                opts.encoder_label.clone()
+            } else {
+                format!("{encoder_name} {chroma_tag}")
+            };
+            (host_name, width, height, label)
+        }
         other => bail!("unexpected welcome message: {other:?}"),
     };
 
-    info!(%host_name, stream_w, stream_h, "connected to host");
+    info!(%host_name, stream_w, stream_h, %encoder_label, "connected to host");
 
     let latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)> =
         Arc::new((Mutex::new(None), Condvar::new()));
     let closed = Arc::new(AtomicBool::new(false));
+    let clock_offset_us = Arc::new(AtomicI64::new(0));
 
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
@@ -77,9 +91,54 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     });
 
     let closed_ctrl_rx = Arc::clone(&closed);
+    let offset_ctrl_rx = Arc::clone(&clock_offset_us);
     let ctrl_recv_task = tokio::spawn(async move {
-        while let Ok(_msg) = control_rx.recv_control().await {}
+        let mut estimator = ClockOffsetEstimator::new(16);
+        while let Ok(msg) = control_rx.recv_control().await {
+            if let ControlMsg::Pong { client_us, host_us } = msg {
+                let t3 = unix_now_us();
+                let (best_offset, best_rtt) = estimator.record_pong(client_us, host_us, t3);
+                offset_ctrl_rx.store(best_offset, Ordering::Release);
+                debug!(best_offset_us = best_offset, best_rtt_us = best_rtt, "updated clock offset");
+            }
+        }
         closed_ctrl_rx.store(true, Ordering::Release);
+    });
+
+    let ping_ctrl_tx = ctrl_out_tx.clone();
+    let ping_closed = Arc::clone(&closed);
+    let ping_task = tokio::spawn(async move {
+        // Send 3 fast initial probes so HUD/headless clock offset converges within ~200ms.
+        for i in 0..3u8 {
+            if ping_closed.load(Ordering::Acquire) {
+                return;
+            }
+            if ping_ctrl_tx
+                .send(ControlMsg::Ping {
+                    client_us: unix_now_us(),
+                })
+                .is_err()
+            {
+                return;
+            }
+            if i < 2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        while !ping_closed.load(Ordering::Acquire) {
+            interval.tick().await;
+            if ping_ctrl_tx
+                .send(ControlMsg::Ping {
+                    client_us: unix_now_us(),
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
     });
 
     let latest_rx = Arc::clone(&latest);
@@ -132,23 +191,26 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             host_name.clone(),
             stream_w,
             stream_h,
-            opts.encoder_label.clone(),
+            encoder_label.clone(),
             Arc::clone(&latest),
             Arc::clone(&closed),
+            Arc::clone(&clock_offset_us),
         )
         .await
     } else {
         let enable_input = opts.enable_input;
+        let offset_sdl = Arc::clone(&clock_offset_us);
         tokio::task::spawn_blocking(move || {
             run_sdl_loop(
                 &host_name,
                 stream_w,
                 stream_h,
-                &opts.encoder_label,
+                &encoder_label,
                 enable_input,
                 latest,
                 closed,
                 ctrl_out_tx,
+                offset_sdl,
             )
         })
         .await
@@ -157,6 +219,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
 
     conn.close(0u32.into(), b"viewer closed");
     decode_task.abort();
+    ping_task.abort();
     ctrl_send_task.abort();
     ctrl_recv_task.abort();
 
@@ -171,6 +234,7 @@ async fn run_headless_loop(
     encoder_label: String,
     latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
     closed: Arc<AtomicBool>,
+    clock_offset_us: Arc<AtomicI64>,
 ) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let mut stats = LatencyStats::new(target_frames.max(120));
@@ -193,7 +257,8 @@ async fn run_headless_loop(
             }
             if let Some((_frame, mut ts)) = guard.take() {
                 ts.present_us = unix_now_us();
-                stats.push_timestamps(ts);
+                let offset = clock_offset_us.load(Ordering::Acquire);
+                stats.push_timestamps_with_offset(ts, offset);
                 count += 1;
             } else if closed.load(Ordering::Acquire) {
                 break;
@@ -235,6 +300,7 @@ fn run_sdl_loop(
     latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
     closed: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
+    clock_offset_us: Arc<AtomicI64>,
 ) -> Result<()> {
     let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
     let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "2");
@@ -514,7 +580,8 @@ fn run_sdl_loop(
             needs_redraw = false;
             if uploaded {
                 ts.present_us = unix_now_us();
-                stats.push_timestamps(ts);
+                let offset = clock_offset_us.load(Ordering::Acquire);
+                stats.push_timestamps_with_offset(ts, offset);
             }
         } else if needs_redraw {
             needs_redraw = false;
