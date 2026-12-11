@@ -23,14 +23,18 @@ struct Cli {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum SourceArg {
+    Auto,
     Wayland,
+    Dxgi,
     Synthetic,
 }
 
 impl From<SourceArg> for CaptureSource {
     fn from(value: SourceArg) -> Self {
         match value {
+            SourceArg::Auto => CaptureSource::Auto,
             SourceArg::Wayland => CaptureSource::Wayland,
+            SourceArg::Dxgi => CaptureSource::Dxgi,
             SourceArg::Synthetic => CaptureSource::Synthetic,
         }
     }
@@ -92,7 +96,7 @@ struct VerifyArgs {
 struct HostArgs {
     #[arg(long, default_value = "0.0.0.0:9443")]
     bind: SocketAddr,
-    #[arg(long, value_enum, default_value = "wayland")]
+    #[arg(long, value_enum, default_value = "auto")]
     source: SourceArg,
     #[arg(long, default_value_t = 1280)]
     width: u32,
@@ -128,7 +132,7 @@ struct ViewerArgs {
 
 #[derive(Args)]
 struct LoopbackArgs {
-    #[arg(long, value_enum, default_value = "wayland")]
+    #[arg(long, value_enum, default_value = "auto")]
     source: SourceArg,
     #[arg(long, default_value_t = 1280)]
     width: u32,
@@ -151,6 +155,9 @@ struct LoopbackArgs {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    localdesk_capture_windows::enable_dpi_awareness();
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 

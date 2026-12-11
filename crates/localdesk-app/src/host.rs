@@ -4,8 +4,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+#[cfg(target_os = "linux")]
 use localdesk_capture_linux::WaylandPipeWireCapturer;
+#[cfg(target_os = "windows")]
+use localdesk_capture_windows::{DxgiCapturer, WindowsInputInjector};
 use localdesk_core::{InputInjector, ScreenCapturer, SyntheticCapturer, VideoEncoder};
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
@@ -17,7 +20,9 @@ use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureSource {
+    Auto,
     Wayland,
+    Dxgi,
     Synthetic,
 }
 
@@ -67,18 +72,63 @@ impl PreparedHost {
 }
 
 pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
-    let (capturer, injector): (Box<dyn ScreenCapturer>, Option<Box<dyn InputInjector>>) =
-        match opts.source {
-            CaptureSource::Wayland if opts.enable_input => {
-                let (cap, inj) = WaylandPipeWireCapturer::connect_remote_desktop_async().await?;
-                (Box::new(cap), Some(Box::new(inj)))
+    let resolved = match opts.source {
+        CaptureSource::Auto => {
+            #[cfg(target_os = "linux")]
+            {
+                CaptureSource::Wayland
             }
+            #[cfg(target_os = "windows")]
+            {
+                CaptureSource::Dxgi
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                CaptureSource::Synthetic
+            }
+        }
+        other => other,
+    };
+
+    let (capturer, injector): (Box<dyn ScreenCapturer>, Option<Box<dyn InputInjector>>) =
+        match resolved {
             CaptureSource::Wayland => {
-                (Box::new(WaylandPipeWireCapturer::connect_async().await?), None)
+                #[cfg(target_os = "linux")]
+                {
+                    if opts.enable_input {
+                        let (cap, inj) =
+                            WaylandPipeWireCapturer::connect_remote_desktop_async().await?;
+                        (Box::new(cap), Some(Box::new(inj)))
+                    } else {
+                        (Box::new(WaylandPipeWireCapturer::connect_async().await?), None)
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    bail!("--source wayland is only supported on Linux");
+                }
+            }
+            CaptureSource::Dxgi => {
+                #[cfg(target_os = "windows")]
+                {
+                    let cap = DxgiCapturer::new()?;
+                    let inj = if opts.enable_input {
+                        Some(Box::new(WindowsInputInjector::new(cap.monitor_bounds()))
+                            as Box<dyn InputInjector>)
+                    } else {
+                        None
+                    };
+                    (Box::new(cap), inj)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    bail!("--source dxgi is only supported on Windows");
+                }
             }
             CaptureSource::Synthetic => {
                 (Box::new(SyntheticCapturer::new(opts.width, opts.height)), None)
             }
+            CaptureSource::Auto => unreachable!(),
         };
 
     Ok(prepare_host_with_capturer(
@@ -88,7 +138,7 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         opts.chroma,
         opts.bitrate_kbps,
         opts.fps,
-        opts.source == CaptureSource::Synthetic,
+        resolved == CaptureSource::Synthetic,
     )?
     .with_injector(injector))
 }
@@ -333,6 +383,12 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
 }
 
 fn hostname_string() -> String {
+    if let Ok(name) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_string())

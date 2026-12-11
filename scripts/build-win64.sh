@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SDK_DIR="$ROOT/.win-sdk"
+FFMPEG_DIR="$SDK_DIR/ffmpeg"
+SDL2_DIR="$SDK_DIR/sdl2/x86_64-w64-mingw32"
+OUT_DIR="$ROOT/dist/localdesk-win64"
+
+if [[ ! -d "$FFMPEG_DIR/include" || ! -d "$SDL2_DIR/lib" ]]; then
+  echo "ERROR: Missing .win-sdk/ffmpeg or .win-sdk/sdl2. Run SDK setup first." >&2
+  exit 1
+fi
+
+export PATH="$HOME/.cargo/bin:$PATH"
+export FFMPEG_INCLUDE_DIR="$FFMPEG_DIR/include"
+export FFMPEG_LIBS_DIR="$FFMPEG_DIR/lib"
+export FFMPEG_LINK_MODE="dynamic"
+export BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="--target=x86_64-pc-windows-gnu -isystem /usr/x86_64-w64-mingw32/include"
+export RUSTFLAGS="-L $SDL2_DIR/lib ${RUSTFLAGS:-}"
+
+cargo build \
+  --offline \
+  --release \
+  --manifest-path "$ROOT/Cargo.toml" \
+  --target x86_64-pc-windows-gnu \
+  --bin localdesk
+
+EXE="$ROOT/target/x86_64-pc-windows-gnu/release/localdesk.exe"
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
+cp "$EXE" "$OUT_DIR/localdesk.exe"
+cp "$SDL2_DIR/bin/SDL2.dll" "$OUT_DIR/SDL2.dll"
+cp "$FFMPEG_DIR"/bin/*.dll "$OUT_DIR/"
+
+# Copy any non-system MinGW runtime DLLs referenced by localdesk.exe (e.g., libgcc_s_seh-1.dll).
+while IFS= read -r dll; do
+  if [[ -n "$dll" && ! -f "$OUT_DIR/$dll" ]]; then
+    src="$(x86_64-w64-mingw32-gcc -print-file-name="$dll" || true)"
+    if [[ -n "$src" && -f "$src" ]]; then
+      cp "$src" "$OUT_DIR/$dll"
+    else
+      found="$(find /usr/lib/gcc/x86_64-w64-mingw32 /usr/x86_64-w64-mingw32 -name "$dll" 2>/dev/null | head -n 1 || true)"
+      if [[ -n "$found" ]]; then
+        cp "$found" "$OUT_DIR/$dll"
+      fi
+    fi
+  fi
+done < <(x86_64-w64-mingw32-objdump -p "$EXE" | awk '/DLL Name:/ { print $3 }')
+
+ls -lh "$OUT_DIR"
+echo "WIN64_BUNDLE_READY: $OUT_DIR"

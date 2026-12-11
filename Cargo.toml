@@ -6,6 +6,7 @@ members = [
     "crates/localdesk-transport",
     "crates/localdesk-media",
     "crates/localdesk-capture-linux",
+    "crates/localdesk-capture-windows",
     "crates/localdesk-app",
 ]
 
