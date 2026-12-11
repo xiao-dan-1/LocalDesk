@@ -162,6 +162,11 @@ impl FfmpegH264Encoder {
             || self.sws_src_h != frame.height
             || self.sws_src_fmt != src_fmt
         {
+            let sws_flags = if self.input_pix_fmt == ffi::AV_PIX_FMT_YUV444P {
+                ffi::SWS_BICUBIC | ffi::SWS_FULL_CHR_H_INT | ffi::SWS_FULL_CHR_H_INP | ffi::SWS_ACCURATE_RND
+            } else {
+                ffi::SWS_FAST_BILINEAR
+            };
             let sws = SwsContext::get_context(
                 frame.width as i32,
                 frame.height as i32,
@@ -169,7 +174,7 @@ impl FfmpegH264Encoder {
                 self.width as i32,
                 self.height as i32,
                 self.input_pix_fmt,
-                ffi::SWS_FAST_BILINEAR as _,
+                sws_flags as _,
                 None,
                 None,
                 None,
@@ -338,6 +343,12 @@ fn try_open_encoder(
     ctx.set_gop_size(fps as i32);
     ctx.set_max_b_frames(0);
     ctx.set_bit_rate(i64::from(bitrate_kbps) * 1000);
+    // SAFETY: configure capped VBR rate control (`maxrate = 2x target`, `bufsize = 1s`)
+    // so crisp text/IDR frames are never starved by strict single-frame CBR caps.
+    unsafe {
+        ctx.deref_mut().rc_max_rate = i64::from(bitrate_kbps) * 2000;
+        ctx.deref_mut().rc_buffer_size = (bitrate_kbps as i32) * 1000;
+    }
 
     let opts = if name == "h264_nvenc" {
         let base = AVDictionary::new(c"preset", c"p4", 0)
@@ -346,7 +357,8 @@ fn try_open_encoder(
             .set(c"delay", c"0", 0)
             .set(c"rc-lookahead", c"0", 0)
             .set(c"forced-idr", c"1", 0)
-            .set(c"rc", c"cbr", 0);
+            .set(c"rc", c"vbr", 0)
+            .set(c"cq", c"18", 0);
         match chroma {
             ChromaFormat::Yuv420 => base.set(c"rgb_mode", c"yuv420", 0),
             ChromaFormat::Yuv444 => base
@@ -356,6 +368,7 @@ fn try_open_encoder(
     } else {
         let base = AVDictionary::new(c"preset", c"ultrafast", 0)
             .set(c"tune", c"zerolatency", 0)
+            .set(c"crf", c"18", 0)
             .set(c"repeat-headers", c"1", 0);
         match chroma {
             ChromaFormat::Yuv420 => base,
@@ -541,46 +554,42 @@ impl FfmpegH264Decoder {
     }
 
     fn extract_tight_bgra(&mut self, src: &AVFrame, width: u32, height: u32) -> Result<Vec<u8>> {
-        if self.sws.is_none()
-            || self.sws_w != src.width
-            || self.sws_h != src.height
-            || self.sws_fmt != src.format
-        {
-            self.sws = Some(
-                SwsContext::get_context(
-                    src.width,
-                    src.height,
-                    src.format,
-                    src.width,
-                    src.height,
-                    ffi::AV_PIX_FMT_BGRA,
-                    ffi::SWS_FAST_BILINEAR as _,
-                    None,
-                    None,
-                    None,
-                )
-                .ok_or_else(|| anyhow!("failed to create decoder YUV444P->BGRA SwsContext"))?,
-            );
-            self.sws_w = src.width;
-            self.sws_h = src.height;
-            self.sws_fmt = src.format;
+        let w = width as usize;
+        let h = height as usize;
+        if src.data[0].is_null() || src.data[1].is_null() || src.data[2].is_null() {
+            bail!("decoded YUV444P AVFrame has null plane pointer");
+        }
+        let y_stride = usize::try_from(src.linesize[0]).context("negative Y linesize")?;
+        let u_stride = usize::try_from(src.linesize[1]).context("negative U linesize")?;
+        let v_stride = usize::try_from(src.linesize[2]).context("negative V linesize")?;
+        if y_stride < w || u_stride < w || v_stride < w {
+            bail!("YUV444P plane linesize smaller than frame width {w}");
         }
 
-        let stride = (width as usize) * 4;
-        let mut out = vec![0u8; stride * (height as usize)];
-        let dst_slices = [out.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()];
-        let dst_strides = [stride as i32, 0, 0, 0];
-        // SAFETY: `src` is a valid decoded AVFrame and `out` is sized `stride * height` bytes.
-        unsafe {
-            self.sws.as_mut().unwrap().scale(
-                src.data.as_ptr() as *const *const u8,
-                src.linesize.as_ptr(),
-                0,
-                src.height,
-                dst_slices.as_ptr(),
-                dst_strides.as_ptr(),
-            )?;
-        }
+        // SAFETY: `src.data[0..3]` are valid for `h` rows of `*_stride` bytes each.
+        let (y_plane, u_plane, v_plane) = unsafe {
+            (
+                slice::from_raw_parts(src.data[0], y_stride * h),
+                slice::from_raw_parts(src.data[1], u_stride * h),
+                slice::from_raw_parts(src.data[2], v_stride * h),
+            )
+        };
+        let is_full_range = src.format == ffi::AV_PIX_FMT_YUVJ444P
+            || src.color_range == ffi::AVCOL_RANGE_JPEG;
+
+        let mut out = vec![0u8; w * h * 4];
+        yuv444p_to_bgra_bt601(
+            y_plane,
+            y_stride,
+            u_plane,
+            u_stride,
+            v_plane,
+            v_stride,
+            w,
+            h,
+            is_full_range,
+            &mut out,
+        );
         Ok(out)
     }
 
@@ -692,6 +701,137 @@ unsafe fn copy_plane_from_avframe(
     for y in 0..rows {
         let src_row = unsafe { slice::from_raw_parts(src_ptr.add(y * src_stride), row_bytes) };
         dst[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn yuv444p_to_bgra_bt601(
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    u_stride: usize,
+    v_plane: &[u8],
+    v_stride: usize,
+    width: usize,
+    height: usize,
+    is_full_range: bool,
+    out_bgra: &mut [u8],
+) {
+    let dst_stride = width * 4;
+    for row in 0..height {
+        let y_row = &y_plane[row * y_stride..row * y_stride + width];
+        let u_row = &u_plane[row * u_stride..row * u_stride + width];
+        let v_row = &v_plane[row * v_stride..row * v_stride + width];
+        let dst_row = &mut out_bgra[row * dst_stride..row * dst_stride + dst_stride];
+
+        if is_full_range {
+            for x in 0..width {
+                let y_s = (y_row[x] as i32) * 65536;
+                let d = u_row[x] as i32 - 128;
+                let e = v_row[x] as i32 - 128;
+                let r = ((y_s + 91881 * e + 32768) >> 16).clamp(0, 255) as u8;
+                let g = ((y_s - 22554 * d - 46802 * e + 32768) >> 16).clamp(0, 255) as u8;
+                let b = ((y_s + 116130 * d + 32768) >> 16).clamp(0, 255) as u8;
+                let p = x * 4;
+                dst_row[p] = b;
+                dst_row[p + 1] = g;
+                dst_row[p + 2] = r;
+                dst_row[p + 3] = 255;
+            }
+        } else {
+            for x in 0..width {
+                let y_s = (y_row[x] as i32 - 16).max(0) * 76309;
+                let d = u_row[x] as i32 - 128;
+                let e = v_row[x] as i32 - 128;
+                let r = ((y_s + 104597 * e + 32768) >> 16).clamp(0, 255) as u8;
+                let g = ((y_s - 25675 * d - 53279 * e + 32768) >> 16).clamp(0, 255) as u8;
+                let b = ((y_s + 132201 * d + 32768) >> 16).clamp(0, 255) as u8;
+                let p = x * 4;
+                dst_row[p] = b;
+                dst_row[p + 1] = g;
+                dst_row[p + 2] = r;
+                dst_row[p + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Converts a decoded `RawFrame` (`Bgra` or `I420`) into a tightly packed
+/// `PixelFormat::Bgra` buffer (`width * height * 4` bytes).
+pub fn raw_frame_to_bgra(frame: &RawFrame) -> Result<Vec<u8>> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let row_bytes = w * 4;
+    match frame.format {
+        PixelFormat::Bgra => {
+            let src_stride = frame.stride as usize;
+            let needed = src_stride
+                .checked_mul(h)
+                .ok_or_else(|| anyhow!("BGRA stride overflow"))?;
+            if frame.data.len() < needed {
+                bail!("BGRA buffer truncated");
+            }
+            if src_stride == row_bytes {
+                Ok(frame.data[..h * row_bytes].to_vec())
+            } else {
+                let mut out = Vec::with_capacity(h * row_bytes);
+                for y in 0..h {
+                    let start = y * src_stride;
+                    out.extend_from_slice(&frame.data[start..start + row_bytes]);
+                }
+                Ok(out)
+            }
+        }
+        PixelFormat::I420 => {
+            let uv_w = w / 2;
+            let uv_h = h / 2;
+            let y_len = w * h;
+            let uv_len = uv_w * uv_h;
+            if frame.data.len() < y_len + 2 * uv_len {
+                bail!("I420 buffer truncated");
+            }
+            let sws = SwsContext::get_context(
+                frame.width as i32,
+                frame.height as i32,
+                ffi::AV_PIX_FMT_YUV420P,
+                frame.width as i32,
+                frame.height as i32,
+                ffi::AV_PIX_FMT_BGRA,
+                ffi::SWS_FAST_BILINEAR as _,
+                None,
+                None,
+                None,
+            )
+            .ok_or_else(|| anyhow!("failed to create I420->BGRA SwsContext"))?;
+            let mut sws = sws;
+            let y_ptr = frame.data.as_ptr();
+            let u_ptr = unsafe { y_ptr.add(y_len) };
+            let v_ptr = unsafe { u_ptr.add(uv_len) };
+            let src_slices = [y_ptr, u_ptr, v_ptr, std::ptr::null()];
+            let src_strides = [w as i32, uv_w as i32, uv_w as i32, 0];
+
+            let mut out = vec![0u8; h * row_bytes];
+            let dst_slices = [
+                out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ];
+            let dst_strides = [row_bytes as i32, 0, 0, 0];
+            // SAFETY: `src_slices` and `dst_slices` point to valid buffers sized for `w x h`.
+            unsafe {
+                sws.scale(
+                    src_slices.as_ptr(),
+                    src_strides.as_ptr(),
+                    0,
+                    frame.height as i32,
+                    dst_slices.as_ptr(),
+                    dst_strides.as_ptr(),
+                )?;
+            }
+            Ok(out)
+        }
+        other => bail!("raw_frame_to_bgra does not support pixel format {other:?}"),
     }
 }
 
@@ -809,5 +949,26 @@ mod tests {
                 assert_eq!(decoded.data.len(), 640 * 360 * 4);
             }
         }
+    }
+
+    #[test]
+    fn yuv444p_to_bgra_bt601_preserves_primary_colors() {
+        // Limited-range BT.601 YUV values for: White, Black, Red, Green, Blue
+        let y = [235u8, 16, 81, 145, 41];
+        let u = [128u8, 128, 90, 54, 240];
+        let v = [128u8, 128, 240, 34, 110];
+        let mut bgra = vec![0u8; 5 * 4];
+        yuv444p_to_bgra_bt601(&y, 5, &u, 5, &v, 5, 5, 1, false, &mut bgra);
+
+        // White: (255, 255, 255)
+        assert_eq!(&bgra[0..4], &[255, 255, 255, 255]);
+        // Black: (0, 0, 0)
+        assert_eq!(&bgra[4..8], &[0, 0, 0, 255]);
+        // Red: R >= 250, G <= 5, B <= 5
+        assert!(bgra[10] >= 250 && bgra[9] <= 5 && bgra[8] <= 5);
+        // Green: G >= 250, R <= 5, B <= 5
+        assert!(bgra[13] >= 250 && bgra[14] <= 5 && bgra[12] <= 5);
+        // Blue: B >= 250, R <= 5, G <= 5
+        assert!(bgra[16] >= 250 && bgra[18] <= 5 && bgra[17] <= 5);
     }
 }
