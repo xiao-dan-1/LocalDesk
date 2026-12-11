@@ -104,6 +104,7 @@ async fn dispatch_portal_input(
                 } else {
                     KeyState::Released
                 };
+                debug!(hid = *scancode, evdev, pressed, "Wayland notify_keyboard_keycode");
                 remote_desktop
                     .notify_keyboard_keycode(session, evdev as i32, state, Default::default())
                     .await
@@ -359,6 +360,9 @@ impl WaylandPipeWireCapturer {
         let guard = Arc::new(PortalSessionGuard::RemoteDesktop(session));
         let capturer = Self::start_pipewire(fd, node_id, portal_size, Arc::clone(&guard)).await?;
         info!(?granted_devices, node_id, width = capturer.width, height = capturer.height, "Wayland RemoteDesktop input active");
+        if !granted_devices.contains(DeviceType::Keyboard) {
+            warn!("GNOME RemoteDesktop portal did not grant Keyboard device; remote typing will be ignored");
+        }
 
         let injector = WaylandInputInjector::spawn_worker(
             remote_desktop,

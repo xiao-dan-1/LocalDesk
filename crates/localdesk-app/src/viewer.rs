@@ -238,7 +238,11 @@ fn run_sdl_loop(
 ) -> Result<()> {
     let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
     let _ = sdl2::hint::set("SDL_HINT_RENDER_SCALE_QUALITY", "best");
+    let _ = sdl2::hint::set("SDL_IME_SHOW_UI", "0");
     let video = sdl.video().map_err(|e| anyhow!("sdl2 video: {e}"))?;
+    if enable_input {
+        video.text_input().stop();
+    }
 
     let (win_w, win_h) = fit_window_size(initial_w, initial_h, 1280, 720);
     let window = video
@@ -284,6 +288,11 @@ fn run_sdl_loop(
             match event {
                 Event::Quit { .. } => break 'main,
                 Event::Window { win_event, .. } => match win_event {
+                    WindowEvent::FocusGained => {
+                        if enable_input {
+                            video.text_input().stop();
+                        }
+                    }
                     WindowEvent::FocusLost | WindowEvent::Minimized | WindowEvent::Hidden => {
                         last_rctrl_tap = None;
                         if grabbed {
