@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
-    evaluate_bgra_quality, FineTextCapturer, InputInjector, LatencyStats, QualityMetrics, RawFrame,
-    ScreenCapturer, SyntheticCapturer, VideoDecoder,
+    evaluate_bgra_quality, ClipboardBackend, FineTextCapturer, InputInjector, LatencyStats,
+    QualityMetrics, RawFrame, ScreenCapturer, SyntheticCapturer, VideoDecoder,
 };
 use localdesk_media::{raw_frame_to_bgra, EncoderPreference, FfmpegH264Decoder};
 use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker, MouseButton,
+    MAX_CLIPBOARD_TEXT_BYTES,
 };
 use localdesk_transport::QuicClient;
 
@@ -64,6 +65,46 @@ impl InputInjector for RecordingInjector {
         let residual = guard.tracker.release_all();
         guard.events.extend(residual);
         Ok(())
+    }
+}
+
+struct MemoryClipboardState {
+    remote_applied: Vec<String>,
+    pending_local: VecDeque<String>,
+}
+
+struct MemoryClipboard {
+    state: Arc<Mutex<MemoryClipboardState>>,
+}
+
+impl MemoryClipboard {
+    fn new() -> (Self, Arc<Mutex<MemoryClipboardState>>) {
+        let state = Arc::new(Mutex::new(MemoryClipboardState {
+            remote_applied: Vec::new(),
+            pending_local: VecDeque::new(),
+        }));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+impl ClipboardBackend for MemoryClipboard {
+    fn set_text(&mut self, text: &str) -> Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MemoryClipboard mutex poisoned"))?;
+        guard.remote_applied.push(text.to_string());
+        Ok(())
+    }
+
+    fn poll_local_change(&mut self) -> Option<String> {
+        let mut guard = self.state.lock().ok()?;
+        guard.pending_local.pop_front()
     }
 }
 
@@ -762,6 +803,7 @@ async fn measure_session_lifecycle(
     let capturer = FineTextCapturer::new(width, height);
     let static_flag = capturer.static_flag();
     let (recorder, rec_state) = RecordingInjector::new();
+    let (mem_clip, clip_state) = MemoryClipboard::new();
 
     let prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -772,7 +814,8 @@ async fn measure_session_lifecycle(
         60,
         true,
     )?
-    .with_injector(Some(Box::new(recorder)));
+    .with_injector(Some(Box::new(recorder)))
+    .with_clipboard(Some(Box::new(mem_clip)));
 
     let addr = prepared.local_addr()?;
     let fp = prepared.fingerprint().to_string();
@@ -896,7 +939,7 @@ async fn measure_session_lifecycle(
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let t0 = Instant::now();
-    let (client_c, _) = QuicClient::connect(addr, &fp, &token, "verify-static-c").await?;
+    let (mut client_c, _) = QuicClient::connect(addr, &fp, &token, "verify-static-c").await?;
     let mut dec_c = FfmpegH264Decoder::new()?;
     let pkt_c = tokio::time::timeout(Duration::from_secs(5), client_c.video.recv_video_frame())
         .await
@@ -904,6 +947,94 @@ async fn measure_session_lifecycle(
     let _ = dec_c.decode(&pkt_c)?;
     let static_ttff_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let static_idr = pkt_c.header.is_keyframe;
+
+    // Clipboard bidirectional sync, anti-loop, & >256 KiB drop without blocking Ping/Pong.
+    let mut clip_ok = true;
+    let mut roundtrips = 0usize;
+    for i in 0..10usize {
+        let v2h = format!("viewer-to-host-{i}");
+        client_c
+            .control_tx
+            .send_control(&ControlMsg::ClipboardText(v2h.clone()))
+            .await?;
+        client_c
+            .control_tx
+            .send_control(&ControlMsg::Ping {
+                client_us: unix_now_us(),
+            })
+            .await?;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), client_c.control_rx.recv_control())
+                .await
+                .context("Suite 6 clipboard Ping barrier timeout")??;
+            match msg {
+                ControlMsg::Pong { .. } => break,
+                ControlMsg::ClipboardText(_) => {
+                    // Viewer->Host must never echo back to Viewer.
+                    clip_ok = false;
+                }
+                _ => {}
+            }
+        }
+        {
+            let guard = clip_state
+                .lock()
+                .map_err(|_| anyhow!("Suite 6 clip_state mutex poisoned"))?;
+            if guard.remote_applied.last().map(String::as_str) != Some(v2h.as_str()) {
+                clip_ok = false;
+            }
+        }
+
+        let h2v = format!("host-to-viewer-{i}");
+        {
+            let mut guard = clip_state
+                .lock()
+                .map_err(|_| anyhow!("Suite 6 clip_state mutex poisoned"))?;
+            guard.pending_local.push_back(h2v.clone());
+        }
+        let msg = tokio::time::timeout(Duration::from_secs(2), client_c.control_rx.recv_control())
+            .await
+            .context("Suite 6 host-to-viewer clipboard timeout")??;
+        if msg != ControlMsg::ClipboardText(h2v) {
+            clip_ok = false;
+        }
+        roundtrips += 1;
+    }
+
+    // Send oversized (>256 KiB) clipboard payload and verify it is ignored and Ping still completes fast.
+    let applied_before_oversize = clip_state
+        .lock()
+        .map_err(|_| anyhow!("Suite 6 clip_state mutex poisoned"))?
+        .remote_applied
+        .len();
+    let oversized = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1024);
+    client_c
+        .control_tx
+        .send_control(&ControlMsg::ClipboardText(oversized))
+        .await?;
+    let ping_t0 = Instant::now();
+    client_c
+        .control_tx
+        .send_control(&ControlMsg::Ping {
+            client_us: unix_now_us(),
+        })
+        .await?;
+    let mut ping_ok = false;
+    while let Ok(Ok(msg)) =
+        tokio::time::timeout(Duration::from_secs(1), client_c.control_rx.recv_control()).await
+    {
+        if matches!(msg, ControlMsg::Pong { .. }) {
+            ping_ok = ping_t0.elapsed() < Duration::from_millis(200);
+            break;
+        }
+    }
+    let applied_after_oversize = clip_state
+        .lock()
+        .map_err(|_| anyhow!("Suite 6 clip_state mutex poisoned"))?
+        .remote_applied
+        .len();
+    let oversize_dropped = applied_after_oversize == applied_before_oversize && ping_ok;
+
     client_c.close("verify suite 6 done");
 
     stop.store(true, Ordering::Release);
@@ -939,6 +1070,13 @@ async fn measure_session_lifecycle(
             measured: format!("{static_ttff_ms:.2} ms (idr={static_idr})"),
             threshold: "<= 300.00 ms",
             passed: static_idr && static_ttff_ms <= 300.0,
+        },
+        CheckRow {
+            suite: "6. Session Lifecycle",
+            metric: "Clipboard & Anti-Loop",
+            measured: format!("{roundtrips}/10 roundtrips, loop_free={clip_ok}, oversize_drop={oversize_dropped}"),
+            threshold: "== 10/10 & safe",
+            passed: roundtrips == 10 && clip_ok && oversize_dropped,
         },
     ])
 }

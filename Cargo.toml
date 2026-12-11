@@ -17,10 +17,11 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
-ashpd = { version = "0.13", default-features = false, features = ["screencast", "remote_desktop", "tokio"] }
+ashpd = { version = "0.13", default-features = false, features = ["screencast", "remote_desktop", "clipboard", "tokio"] }
 bincode = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 pipewire = "0.10"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.8"

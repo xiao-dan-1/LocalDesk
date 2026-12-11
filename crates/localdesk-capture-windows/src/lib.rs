@@ -228,13 +228,18 @@ pub fn composite_pointer_bgra(
 mod win_impl {
     use std::mem::size_of;
     use std::ptr;
+    use std::time::Duration;
 
     use anyhow::{anyhow, Context, Result};
-    use localdesk_core::{InputInjector, RawFrame, ScreenCapturer};
+    use localdesk_core::{ClipboardBackend, InputInjector, RawFrame, ScreenCapturer};
     use localdesk_proto::keymap::hid_to_win_scancode;
-    use localdesk_proto::{unix_now_us, InputEvent, InputStateTracker, MouseButton, PixelFormat};
+    use localdesk_proto::{
+        unix_now_us, InputEvent, InputStateTracker, MouseButton, PixelFormat,
+        MAX_CLIPBOARD_TEXT_BYTES,
+    };
     use tracing::{debug, info, warn};
     use windows::core::Interface;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -254,6 +259,13 @@ mod win_impl {
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         SRCCOPY,
+    };
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
     };
     use windows::Win32::System::Power::{
         SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -929,10 +941,134 @@ mod win_impl {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..end])
     }
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    /// Windows native `CF_UNICODETEXT` clipboard backend with sequence-number polling.
+    pub struct WindowsClipboard {
+        last_seq: u32,
+    }
+
+    impl WindowsClipboard {
+        pub fn new() -> Self {
+            Self {
+                last_seq: unsafe { GetClipboardSequenceNumber() },
+            }
+        }
+    }
+
+    impl Default for WindowsClipboard {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl ClipboardBackend for WindowsClipboard {
+        fn set_text(&mut self, text: &str) -> Result<()> {
+            if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                return Ok(());
+            }
+            let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = utf16.len() * size_of::<u16>();
+
+            let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }
+                .context("GlobalAlloc for clipboard text")?;
+            let locked = unsafe { GlobalLock(hmem) } as *mut u16;
+            if locked.is_null() {
+                unsafe {
+                    let _ = GlobalFree(hmem);
+                }
+                return Err(anyhow!("GlobalLock returned null"));
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(utf16.as_ptr(), locked, utf16.len());
+                let _ = GlobalUnlock(hmem);
+            }
+
+            if let Err(err) = open_clipboard_retry() {
+                unsafe {
+                    let _ = GlobalFree(hmem);
+                }
+                return Err(err);
+            }
+
+            let set_res = unsafe {
+                let _ = EmptyClipboard();
+                SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0))
+            };
+            unsafe {
+                let _ = CloseClipboard();
+            }
+            if let Err(err) = set_res {
+                unsafe {
+                    let _ = GlobalFree(hmem);
+                }
+                return Err(err).context("SetClipboardData(CF_UNICODETEXT) failed");
+            }
+
+            self.last_seq = unsafe { GetClipboardSequenceNumber() };
+            Ok(())
+        }
+
+        fn poll_local_change(&mut self) -> Option<String> {
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            if seq == self.last_seq {
+                return None;
+            }
+            self.last_seq = seq;
+
+            if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_err() {
+                return None;
+            }
+            if open_clipboard_retry().is_err() {
+                return None;
+            }
+
+            let text = unsafe {
+                let res = GetClipboardData(CF_UNICODETEXT)
+                    .ok()
+                    .and_then(|handle| read_unicode_handle(HGLOBAL(handle.0)));
+                let _ = CloseClipboard();
+                res
+            };
+            text.filter(|s| !s.is_empty() && s.len() <= MAX_CLIPBOARD_TEXT_BYTES)
+        }
+    }
+
+    fn open_clipboard_retry() -> Result<()> {
+        for attempt in 0..3 {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                return Ok(());
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        unsafe { OpenClipboard(None) }.context("OpenClipboard failed after retries")
+    }
+
+    unsafe fn read_unicode_handle(hmem: HGLOBAL) -> Option<String> {
+        if hmem.is_invalid() {
+            return None;
+        }
+        let ptr = GlobalLock(hmem) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let max_units = (MAX_CLIPBOARD_TEXT_BYTES / 2) + 2;
+        let mut len = 0usize;
+        while len < max_units && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let decoded = String::from_utf16(slice).ok();
+        let _ = GlobalUnlock(hmem);
+        decoded
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use win_impl::{enable_dpi_awareness, DxgiCapturer, WindowsInputInjector};
+pub use win_impl::{enable_dpi_awareness, DxgiCapturer, WindowsClipboard, WindowsInputInjector};
 
 #[cfg(test)]
 mod tests {

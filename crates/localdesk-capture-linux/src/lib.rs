@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -8,14 +9,18 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
 use ashpd::desktop::remote_desktop::{
     Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions,
 };
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
-use localdesk_core::{InputInjector, RawFrame, ScreenCapturer};
+use futures_util::StreamExt;
+use localdesk_core::{ClipboardBackend, InputInjector, RawFrame, ScreenCapturer};
 use localdesk_proto::keymap::{hid_to_evdev, mouse_button_to_evdev};
-use localdesk_proto::{unix_now_us, InputEvent, InputStateTracker, PixelFormat};
+use localdesk_proto::{
+    unix_now_us, InputEvent, InputStateTracker, PixelFormat, MAX_CLIPBOARD_TEXT_BYTES,
+};
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
@@ -47,6 +52,195 @@ pub struct WaylandInputInjector {
     cmd_tx: mpsc::UnboundedSender<InputEvent>,
     tracker: InputStateTracker,
     _portal_session: Arc<PortalSessionGuard>,
+}
+
+/// Wayland text clipboard backend backed by `org.freedesktop.portal.Clipboard`
+/// bound to the active `RemoteDesktop` session.
+pub struct WaylandClipboard {
+    set_tx: mpsc::UnboundedSender<()>,
+    remote_text: Arc<Mutex<Option<String>>>,
+    local_rx: mpsc::UnboundedReceiver<String>,
+    _portal_session: Arc<PortalSessionGuard>,
+}
+
+impl WaylandClipboard {
+    async fn spawn_worker(
+        clipboard: Clipboard,
+        session: Arc<PortalSessionGuard>,
+    ) -> Result<Self> {
+        let rd_session = match &*session {
+            PortalSessionGuard::RemoteDesktop(s) => s,
+            PortalSessionGuard::ScreenCast(_) => {
+                return Err(anyhow!("clipboard requires a RemoteDesktop session"));
+            }
+        };
+        let session_tag = format!("{rd_session:?}");
+        let signal_cb = Clipboard::with_connection(clipboard.connection().clone())
+            .await
+            .context("create clipboard signal proxy")?;
+
+        let (set_tx, mut set_rx) = mpsc::unbounded_channel::<()>();
+        let (local_tx, local_rx) = mpsc::unbounded_channel::<String>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+        let remote_text: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let remote_worker = Arc::clone(&remote_text);
+        let worker_session = Arc::clone(&session);
+
+        tokio::spawn(async move {
+            let owner_res = signal_cb
+                .receive_selection_owner_changed::<RemoteDesktop>()
+                .await
+                .context("subscribe SelectionOwnerChanged");
+            let transfer_res = signal_cb
+                .receive_selection_transfer::<RemoteDesktop>()
+                .await
+                .context("subscribe SelectionTransfer");
+
+            let (owner_stream, transfer_stream) = match (owner_res, transfer_res) {
+                (Ok(o), Ok(t)) => {
+                    let _ = ready_tx.send(Ok(()));
+                    (o, t)
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let mut owner_stream = std::pin::pin!(owner_stream);
+            let mut transfer_stream = std::pin::pin!(transfer_stream);
+            let rd_sess = match &*worker_session {
+                PortalSessionGuard::RemoteDesktop(s) => s,
+                PortalSessionGuard::ScreenCast(_) => return,
+            };
+
+            loop {
+                tokio::select! {
+                    Some(()) = set_rx.recv() => {
+                        let mimes = ["text/plain;charset=utf-8", "text/plain"];
+                        if let Err(err) = clipboard
+                            .set_selection(rd_sess, SetSelectionOptions::default().set_mime_types(&mimes))
+                            .await
+                        {
+                            debug!(error = %err, "Wayland clipboard set_selection failed");
+                        }
+                    }
+                    Some((sig_sess, changed)) = owner_stream.next() => {
+                        if format!("{sig_sess:?}") != session_tag {
+                            continue;
+                        }
+                        if changed.session_is_owner() == Some(true) {
+                            continue;
+                        }
+                        let mime = changed
+                            .mime_types()
+                            .iter()
+                            .find(|m| m.eq_ignore_ascii_case("text/plain;charset=utf-8"))
+                            .or_else(|| changed.mime_types().iter().find(|m| m.starts_with("text/plain")))
+                            .cloned();
+                        let Some(mime) = mime else { continue };
+                        match clipboard.selection_read(rd_sess, &mime).await {
+                            Ok(fd) => {
+                                let std_fd: OwnedFd = fd.into();
+                                if let Ok(Ok(Some(text))) = tokio::task::spawn_blocking(move || read_fd_limited(std_fd)).await {
+                                    let _ = local_tx.send(text);
+                                }
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "Wayland clipboard selection_read failed");
+                            }
+                        }
+                    }
+                    Some((sig_sess, mime_type, serial)) = transfer_stream.next() => {
+                        if format!("{sig_sess:?}") != session_tag {
+                            continue;
+                        }
+                        let payload = remote_worker.lock().ok().and_then(|g| g.clone());
+                        let valid_mime = mime_type.starts_with("text/plain");
+                        let mut wrote_ok = false;
+                        if valid_mime {
+                            if let Some(text) = payload {
+                                match clipboard.selection_write(rd_sess, serial).await {
+                                    Ok(fd) => {
+                                        let bytes = text.into_bytes();
+                                        let std_fd: OwnedFd = fd.into();
+                                        wrote_ok = tokio::task::spawn_blocking(move || {
+                                            let mut f = fs::File::from(std_fd);
+                                            f.write_all(&bytes).is_ok()
+                                        })
+                                        .await
+                                        .unwrap_or(false);
+                                    }
+                                    Err(err) => {
+                                        debug!(error = %err, "Wayland clipboard selection_write failed");
+                                    }
+                                }
+                            }
+                        }
+                        if let Err(err) = clipboard.selection_write_done(rd_sess, serial, wrote_ok).await {
+                            debug!(error = %err, "Wayland clipboard selection_write_done failed");
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        ready_rx
+            .await
+            .context("Wayland clipboard worker exited during startup")??;
+
+        Ok(Self {
+            set_tx,
+            remote_text,
+            local_rx,
+            _portal_session: session,
+        })
+    }
+}
+
+impl ClipboardBackend for WaylandClipboard {
+    fn set_text(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            return Ok(());
+        }
+        if let Ok(mut guard) = self.remote_text.lock() {
+            *guard = Some(text.to_string());
+        }
+        self.set_tx
+            .send(())
+            .map_err(|_| anyhow!("Wayland clipboard worker stopped"))
+    }
+
+    fn poll_local_change(&mut self) -> Option<String> {
+        let mut latest = None;
+        while let Ok(text) = self.local_rx.try_recv() {
+            if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                latest = Some(text);
+            }
+        }
+        latest
+    }
+}
+
+fn read_fd_limited(fd: OwnedFd) -> Result<Option<String>> {
+    let mut file = fs::File::from(fd);
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > MAX_CLIPBOARD_TEXT_BYTES {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(buf).ok())
 }
 
 impl WaylandInputInjector {
@@ -275,6 +469,14 @@ impl WaylandPipeWireCapturer {
     /// Connects a merged `RemoteDesktop + ScreenCast` portal session returning both the
     /// PipeWire screen capturer and a bound Wayland input injector.
     pub async fn connect_remote_desktop_async() -> Result<(Self, WaylandInputInjector)> {
+        let (cap, inj, _clip) = Self::connect_remote_desktop_with_clipboard_async().await?;
+        Ok((cap, inj))
+    }
+
+    /// Connects a merged `RemoteDesktop + ScreenCast + Clipboard` portal session,
+    /// returning the capturer, input injector, and optional clipboard backend.
+    pub async fn connect_remote_desktop_with_clipboard_async(
+    ) -> Result<(Self, WaylandInputInjector, Option<WaylandClipboard>)> {
         let remote_desktop = RemoteDesktop::new()
             .await
             .context("connect to org.freedesktop.portal.RemoteDesktop")?;
@@ -313,6 +515,20 @@ impl WaylandPipeWireCapturer {
             )
             .await
             .context("select ScreenCast sources on RemoteDesktop session")?;
+
+        let clipboard_portal = match Clipboard::new().await {
+            Ok(cb) => match cb.request(&session, Default::default()).await {
+                Ok(()) => Some(cb),
+                Err(err) => {
+                    warn!(error = %err, "org.freedesktop.portal.Clipboard request failed; clipboard sync disabled");
+                    None
+                }
+            },
+            Err(err) => {
+                warn!(error = %err, "org.freedesktop.portal.Clipboard unavailable; clipboard sync disabled");
+                None
+            }
+        };
 
         let response = match remote_desktop
             .start(&session, None, Default::default())
@@ -366,12 +582,25 @@ impl WaylandPipeWireCapturer {
 
         let injector = WaylandInputInjector::spawn_worker(
             remote_desktop,
-            guard,
+            Arc::clone(&guard),
             node_id,
             capturer.width,
             capturer.height,
         );
-        Ok((capturer, injector))
+        let clipboard = match clipboard_portal {
+            Some(cb) => match WaylandClipboard::spawn_worker(cb, guard).await {
+                Ok(w) => {
+                    info!("Wayland portal clipboard sync active");
+                    Some(w)
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to start Wayland clipboard worker");
+                    None
+                }
+            },
+            None => None,
+        };
+        Ok((capturer, injector, clipboard))
     }
 
     async fn start_pipewire(

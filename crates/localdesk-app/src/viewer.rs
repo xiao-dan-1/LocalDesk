@@ -8,8 +8,8 @@ use localdesk_core::{ClockOffsetEstimator, LatencyStats, RawFrame};
 use localdesk_media::FfmpegH264Decoder;
 use localdesk_proto::keymap::{hid_to_evdev, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
-    unix_now_us, ChromaFormat, ControlMsg, FrameTimestamps, InputEvent, InputStateTracker,
-    MouseButton, PixelFormat,
+    unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, FrameTimestamps, InputEvent,
+    InputStateTracker, MouseButton, PixelFormat,
 };
 use localdesk_transport::{default_config_dir, KnownHostEntry, KnownHosts, QuicClient};
 use sdl2::event::{Event, WindowEvent};
@@ -163,6 +163,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         Arc::new((Mutex::new(None), Condvar::new()));
     let closed = Arc::new(AtomicBool::new(false));
     let clock_offset_us = Arc::new(AtomicI64::new(0));
+    let incoming_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
@@ -183,14 +184,23 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
 
     let closed_ctrl_rx = Arc::clone(&closed);
     let offset_ctrl_rx = Arc::clone(&clock_offset_us);
+    let clip_ctrl_rx = Arc::clone(&incoming_clip);
     let ctrl_recv_task = tokio::spawn(async move {
         let mut estimator = ClockOffsetEstimator::new(16);
         while let Ok(msg) = control_rx.recv_control().await {
-            if let ControlMsg::Pong { client_us, host_us } = msg {
-                let t3 = unix_now_us();
-                let (best_offset, best_rtt) = estimator.record_pong(client_us, host_us, t3);
-                offset_ctrl_rx.store(best_offset, Ordering::Release);
-                debug!(best_offset_us = best_offset, best_rtt_us = best_rtt, "updated clock offset");
+            match msg {
+                ControlMsg::Pong { client_us, host_us } => {
+                    let t3 = unix_now_us();
+                    let (best_offset, best_rtt) = estimator.record_pong(client_us, host_us, t3);
+                    offset_ctrl_rx.store(best_offset, Ordering::Release);
+                    debug!(best_offset_us = best_offset, best_rtt_us = best_rtt, "updated clock offset");
+                }
+                ControlMsg::ClipboardText(text) => {
+                    if let Ok(mut guard) = clip_ctrl_rx.lock() {
+                        *guard = Some(text);
+                    }
+                }
+                _ => {}
             }
         }
         closed_ctrl_rx.store(true, Ordering::Release);
@@ -291,6 +301,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     } else {
         let enable_input = opts.enable_input;
         let offset_sdl = Arc::clone(&clock_offset_us);
+        let clip_sdl = Arc::clone(&incoming_clip);
         tokio::task::spawn_blocking(move || {
             run_sdl_loop(
                 &host_name,
@@ -302,6 +313,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 closed,
                 ctrl_out_tx,
                 offset_sdl,
+                clip_sdl,
             )
         })
         .await
@@ -392,6 +404,7 @@ fn run_sdl_loop(
     closed: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     clock_offset_us: Arc<AtomicI64>,
+    incoming_clip: Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
     let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
     let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "2");
@@ -438,6 +451,10 @@ fn run_sdl_loop(
     let mut last_rctrl_tap: Option<Instant> = None;
     let mut tracker = InputStateTracker::new();
     let mut coalescer = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
+    let mut clip_guard = ClipboardGuard::new();
+    let mut last_local_clip: Option<String> = video.clipboard().clipboard_text().ok();
+    let mut last_clip_poll = Instant::now();
+    let mut window_focused = true;
 
     'main: loop {
         if closed.load(Ordering::Acquire) {
@@ -453,8 +470,15 @@ fn run_sdl_loop(
                 Event::Quit { .. } => break 'main,
                 Event::Window { win_event, .. } => match win_event {
                     WindowEvent::FocusGained => {
+                        window_focused = true;
                         if enable_input {
                             video.text_input().stop();
+                            sync_local_clipboard_to_host(
+                                &video,
+                                &ctrl_tx,
+                                &mut clip_guard,
+                                &mut last_local_clip,
+                            );
                         }
                     }
                     WindowEvent::Resized(..)
@@ -463,6 +487,7 @@ fn run_sdl_loop(
                         needs_redraw = true;
                     }
                     WindowEvent::FocusLost | WindowEvent::Minimized | WindowEvent::Hidden => {
+                        window_focused = false;
                         last_rctrl_tap = None;
                         if grabbed {
                             grabbed = false;
@@ -631,6 +656,14 @@ fn run_sdl_loop(
                         emit_input(&ctrl_tx, &mut tracker, InputEvent::MouseWheel { dx, dy });
                     }
                 }
+                Event::ClipboardUpdate { .. } if enable_input => {
+                    sync_local_clipboard_to_host(
+                        &video,
+                        &ctrl_tx,
+                        &mut clip_guard,
+                        &mut last_local_clip,
+                    );
+                }
                 _ => {}
             }
         }
@@ -638,6 +671,22 @@ fn run_sdl_loop(
         if enable_input {
             if let Some(ev) = coalescer.poll_due(Instant::now()) {
                 emit_input(&ctrl_tx, &mut tracker, ev);
+            }
+            if let Some(remote_text) = incoming_clip.lock().ok().and_then(|mut g| g.take()) {
+                if let Some(clean_text) = clip_guard.accept_remote(&remote_text) {
+                    if video.clipboard().set_clipboard_text(&clean_text).is_ok() {
+                        last_local_clip = Some(clean_text);
+                    }
+                }
+            }
+            if window_focused && last_clip_poll.elapsed() >= Duration::from_millis(250) {
+                sync_local_clipboard_to_host(
+                    &video,
+                    &ctrl_tx,
+                    &mut clip_guard,
+                    &mut last_local_clip,
+                );
+                last_clip_poll = Instant::now();
             }
         }
 
@@ -830,6 +879,22 @@ fn emit_release_all(
 ) {
     let _ = tracker.release_all();
     let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::ReleaseAll));
+}
+
+fn sync_local_clipboard_to_host(
+    video: &sdl2::VideoSubsystem,
+    ctrl_tx: &mpsc::UnboundedSender<ControlMsg>,
+    clip_guard: &mut ClipboardGuard,
+    last_local_clip: &mut Option<String>,
+) {
+    if let Ok(text) = video.clipboard().clipboard_text() {
+        if last_local_clip.as_deref() != Some(text.as_str()) {
+            *last_local_clip = Some(text.clone());
+            if let Some(to_send) = clip_guard.should_send_local(&text) {
+                let _ = ctrl_tx.send(ControlMsg::ClipboardText(to_send));
+            }
+        }
+    }
 }
 
 fn sdl_mouse_button(btn: SdlMouseButton) -> Option<MouseButton> {

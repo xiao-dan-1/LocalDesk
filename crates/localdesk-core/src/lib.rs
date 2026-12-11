@@ -53,6 +53,12 @@ pub trait InputInjector: Send {
     fn release_all(&mut self) -> Result<()>;
 }
 
+/// Platform text clipboard abstraction for loop-safe Host synchronization.
+pub trait ClipboardBackend: Send {
+    fn set_text(&mut self, text: &str) -> Result<()>;
+    fn poll_local_change(&mut self) -> Option<String>;
+}
+
 /// NTP-style min-RTT clock offset estimator (`host_clock - client_clock` in microseconds).
 ///
 /// Selects the sample with the lowest round-trip time across a sliding window so

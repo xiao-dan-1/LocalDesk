@@ -8,13 +8,15 @@ use anyhow::{bail, Context, Result};
 #[cfg(target_os = "linux")]
 use localdesk_capture_linux::WaylandPipeWireCapturer;
 #[cfg(target_os = "windows")]
-use localdesk_capture_windows::{DxgiCapturer, WindowsInputInjector};
+use localdesk_capture_windows::{DxgiCapturer, WindowsClipboard, WindowsInputInjector};
 use localdesk_core::{
-    EncodedPacket, InputInjector, RawFrame, ScreenCapturer, SyntheticCapturer, VideoEncoder,
+    ClipboardBackend, EncodedPacket, InputInjector, RawFrame, ScreenCapturer, SyntheticCapturer,
+    VideoEncoder,
 };
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
-    unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker, VideoCodec,
+    unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, InputEvent, InputStateTracker,
+    VideoCodec,
 };
 use localdesk_transport::{HostIdentity, HostInfo, HostSession, QuicHost, SessionHandle};
 use tokio::sync::mpsc;
@@ -48,6 +50,7 @@ pub struct PreparedHost {
     pub capturer: Box<dyn ScreenCapturer>,
     pub encoder: FfmpegH264Encoder,
     pub injector: Option<Box<dyn InputInjector>>,
+    pub clipboard: Option<Box<dyn ClipboardBackend>>,
     pub fps: u32,
     pub pace_to_fps: bool,
 }
@@ -55,6 +58,11 @@ pub struct PreparedHost {
 impl PreparedHost {
     pub fn with_injector(mut self, injector: Option<Box<dyn InputInjector>>) -> Self {
         self.injector = injector;
+        self
+    }
+
+    pub fn with_clipboard(mut self, clipboard: Option<Box<dyn ClipboardBackend>>) -> Self {
+        self.clipboard = clipboard;
         self
     }
 
@@ -94,46 +102,60 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         other => other,
     };
 
-    let (capturer, injector): (Box<dyn ScreenCapturer>, Option<Box<dyn InputInjector>>) =
-        match resolved {
-            CaptureSource::Wayland => {
-                #[cfg(target_os = "linux")]
-                {
-                    if opts.enable_input {
-                        let (cap, inj) =
-                            WaylandPipeWireCapturer::connect_remote_desktop_async().await?;
-                        (Box::new(cap), Some(Box::new(inj)))
-                    } else {
-                        (Box::new(WaylandPipeWireCapturer::connect_async().await?), None)
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    bail!("--source wayland is only supported on Linux");
+    let (capturer, injector, clipboard): (
+        Box<dyn ScreenCapturer>,
+        Option<Box<dyn InputInjector>>,
+        Option<Box<dyn ClipboardBackend>>,
+    ) = match resolved {
+        CaptureSource::Wayland => {
+            #[cfg(target_os = "linux")]
+            {
+                if opts.enable_input {
+                    let (cap, inj, clip) =
+                        WaylandPipeWireCapturer::connect_remote_desktop_with_clipboard_async()
+                            .await?;
+                    let clip_box = clip.map(|c| Box::new(c) as Box<dyn ClipboardBackend>);
+                    (Box::new(cap), Some(Box::new(inj)), clip_box)
+                } else {
+                    (
+                        Box::new(WaylandPipeWireCapturer::connect_async().await?),
+                        None,
+                        None,
+                    )
                 }
             }
-            CaptureSource::Dxgi => {
-                #[cfg(target_os = "windows")]
-                {
-                    let cap = DxgiCapturer::new()?;
-                    let inj = if opts.enable_input {
+            #[cfg(not(target_os = "linux"))]
+            {
+                bail!("--source wayland is only supported on Linux");
+            }
+        }
+        CaptureSource::Dxgi => {
+            #[cfg(target_os = "windows")]
+            {
+                let cap = DxgiCapturer::new()?;
+                let (inj, clip) = if opts.enable_input {
+                    (
                         Some(Box::new(WindowsInputInjector::new(cap.monitor_bounds()))
-                            as Box<dyn InputInjector>)
-                    } else {
-                        None
-                    };
-                    (Box::new(cap), inj)
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    bail!("--source dxgi is only supported on Windows");
-                }
+                            as Box<dyn InputInjector>),
+                        Some(Box::new(WindowsClipboard::new()) as Box<dyn ClipboardBackend>),
+                    )
+                } else {
+                    (None, None)
+                };
+                (Box::new(cap), inj, clip)
             }
-            CaptureSource::Synthetic => {
-                (Box::new(SyntheticCapturer::new(opts.width, opts.height)), None)
+            #[cfg(not(target_os = "windows"))]
+            {
+                bail!("--source dxgi is only supported on Windows");
             }
-            CaptureSource::Auto => unreachable!(),
-        };
+        }
+        CaptureSource::Synthetic => (
+            Box::new(SyntheticCapturer::new(opts.width, opts.height)),
+            None,
+            None,
+        ),
+        CaptureSource::Auto => unreachable!(),
+    };
 
     let identity = if opts.ephemeral {
         let base = HostIdentity::generate().context("generate ephemeral host TLS identity")?;
@@ -164,7 +186,8 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         resolved == CaptureSource::Synthetic,
         identity,
     )?
-    .with_injector(injector))
+    .with_injector(injector)
+    .with_clipboard(clipboard))
 }
 
 pub fn prepare_host_with_capturer(
@@ -227,6 +250,7 @@ fn prepare_host_with_capturer_identity(
         capturer,
         encoder,
         injector: None,
+        clipboard: None,
         fps: fps.max(1),
         pace_to_fps,
     })
@@ -322,6 +346,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         mut capturer,
         mut encoder,
         injector,
+        clipboard: _single_clip,
         fps,
         pace_to_fps,
     } = prepared;
@@ -461,12 +486,14 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
         mut capturer,
         mut encoder,
         injector,
+        clipboard,
         fps,
         pace_to_fps,
     } = prepared;
 
     let quic_host = Arc::new(quic_host);
     let input_guard = Arc::new(std::sync::Mutex::new(InputGuard::new(injector)));
+    let clipboard_backend = Arc::new(std::sync::Mutex::new(clipboard));
     let active_pkt_tx: Arc<std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>)>>> =
         Arc::new(std::sync::Mutex::new(None));
     let force_keyframe = Arc::new(AtomicBool::new(true));
@@ -627,6 +654,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                     &active_pkt_tx,
                     &force_keyframe,
                     &input_guard,
+                    &clipboard_backend,
                 ));
             }
             _ = async {
@@ -675,6 +703,7 @@ fn spawn_session_task(
     active_pkt_tx: &Arc<std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>)>>>,
     force_keyframe: &Arc<AtomicBool>,
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
+    clipboard_backend: &Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
 ) -> ActiveSession {
     let session_stop = Arc::new(AtomicBool::new(false));
     let conn = session.handle();
@@ -689,9 +718,54 @@ fn spawn_session_task(
     }
     info!(sid, "viewer authenticated and connected");
 
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let stop_send = Arc::clone(&session_stop);
+    let ctrl_send_task = tokio::spawn(async move {
+        while let Some(msg) = ctrl_out_rx.recv().await {
+            if stop_send.load(Ordering::Relaxed) {
+                break;
+            }
+            if control_tx.send_control(&msg).await.is_err() {
+                stop_send.store(true, Ordering::Release);
+                break;
+            }
+        }
+    });
+
+    let clip_guard = Arc::new(std::sync::Mutex::new(ClipboardGuard::new()));
+    let stop_clip = Arc::clone(&session_stop);
+    let clip_backend_poll = Arc::clone(clipboard_backend);
+    let clip_guard_poll = Arc::clone(&clip_guard);
+    let clip_tx = ctrl_out_tx.clone();
+    let clip_poll_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(200));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !stop_clip.load(Ordering::Acquire) {
+            interval.tick().await;
+            let polled = clip_backend_poll
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().and_then(|cb| cb.poll_local_change()));
+            if let Some(raw_text) = polled {
+                let to_send = clip_guard_poll
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.should_send_local(&raw_text));
+                if let Some(text) = to_send {
+                    if clip_tx.send(ControlMsg::ClipboardText(text)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
     let stop_ctrl = Arc::clone(&session_stop);
     let fk_ctrl = Arc::clone(force_keyframe);
     let guard_ctrl = Arc::clone(input_guard);
+    let clip_backend_rx = Arc::clone(clipboard_backend);
+    let clip_guard_rx = Arc::clone(&clip_guard);
+    let pong_tx = ctrl_out_tx;
     let mut ctrl_task = tokio::spawn(async move {
         loop {
             if stop_ctrl.load(Ordering::Relaxed) {
@@ -707,13 +781,26 @@ fn spawn_session_task(
                         guard.handle(&event);
                     }
                 }
+                Ok(ControlMsg::ClipboardText(text)) => {
+                    let accepted = clip_guard_rx
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.accept_remote(&text));
+                    if let Some(clean_text) = accepted {
+                        if let Ok(mut cb_slot) = clip_backend_rx.lock() {
+                            if let Some(cb) = cb_slot.as_mut() {
+                                if let Err(err) = cb.set_text(&clean_text) {
+                                    warn!(error = %err, "host clipboard set_text failed");
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok(ControlMsg::Ping { client_us }) => {
-                    let _ = control_tx
-                        .send_control(&ControlMsg::Pong {
-                            client_us,
-                            host_us: unix_now_us(),
-                        })
-                        .await;
+                    let _ = pong_tx.send(ControlMsg::Pong {
+                        client_us,
+                        host_us: unix_now_us(),
+                    });
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -756,6 +843,8 @@ fn spawn_session_task(
         drop(pkt_rx);
         stop_video.store(true, Ordering::Release);
         conn_video.close(0, b"host session ended");
+        clip_poll_task.abort();
+        ctrl_send_task.abort();
         if let Ok(mut slot) = slot_cleanup.lock() {
             if slot.as_ref().is_some_and(|(id, _)| *id == sid) {
                 *slot = None;
@@ -769,6 +858,8 @@ fn spawn_session_task(
             ctrl_task.abort();
             let _ = ctrl_task.await;
         }
+        let _ = clip_poll_task.await;
+        let _ = ctrl_send_task.await;
         if let Ok(mut guard) = guard_cleanup.lock() {
             guard.release_all();
         }

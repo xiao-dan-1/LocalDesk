@@ -14,6 +14,9 @@ pub const MAX_CONTROL_MSG_LEN: usize = 1024 * 1024;
 /// Maximum byte size of a single encoded video frame payload (16 MiB).
 pub const MAX_VIDEO_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 
+/// Maximum UTF-8 byte length accepted for clipboard text synchronization (256 KiB).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
+
 /// Errors produced when serializing or deserializing protocol messages.
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -233,6 +236,47 @@ impl InputStateTracker {
     }
 }
 
+/// Loop-safe, size-bounded text clipboard state filter.
+///
+/// Tracks the most recently synchronized clipboard payload so writing remote text
+/// into the local OS clipboard never echoes back to the sender as a new local change.
+#[derive(Debug, Default)]
+pub struct ClipboardGuard {
+    last_synced: Option<String>,
+}
+
+impl ClipboardGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `Some(text)` if a locally observed clipboard change should be sent
+    /// to the peer (non-empty, `<= MAX_CLIPBOARD_TEXT_BYTES`, and not matching `last_synced`).
+    pub fn should_send_local(&mut self, text: &str) -> Option<String> {
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            return None;
+        }
+        if self.last_synced.as_deref() == Some(text) {
+            return None;
+        }
+        self.last_synced = Some(text.to_string());
+        Some(text.to_string())
+    }
+
+    /// Returns `Some(text)` if a peer `ClipboardText` payload should be applied to
+    /// the local OS clipboard, recording it to suppress echo feedback.
+    pub fn accept_remote(&mut self, text: &str) -> Option<String> {
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            return None;
+        }
+        if self.last_synced.as_deref() == Some(text) {
+            return None;
+        }
+        self.last_synced = Some(text.to_string());
+        Some(text.to_string())
+    }
+}
+
 /// Serializes `value` with a 4-byte little-endian length prefix, enforcing `max_len`.
 pub fn encode_framed<T: Serialize>(value: &T, max_len: usize) -> Result<Vec<u8>, ProtoError> {
     let payload = bincode::serialize(value)?;
@@ -410,5 +454,29 @@ mod tests {
             ]
         );
         assert!(tracker.release_all().is_empty());
+    }
+
+    #[test]
+    fn clipboard_guard_prevents_echo_loop_and_enforces_size_limit() {
+        let mut host_guard = ClipboardGuard::new();
+        let mut viewer_guard = ClipboardGuard::new();
+
+        // Viewer copies "hello" -> Host applies -> Host local poll sees "hello" -> suppressed!
+        let outgoing = viewer_guard.should_send_local("hello").expect("send hello");
+        let to_apply = host_guard.accept_remote(&outgoing).expect("host accept");
+        assert_eq!(to_apply, "hello");
+        assert!(host_guard.should_send_local(&to_apply).is_none());
+
+        // Host copies "world" -> Viewer applies -> Viewer local poll sees "world" -> suppressed!
+        let back = host_guard.should_send_local("world").expect("send world");
+        let v_apply = viewer_guard.accept_remote(&back).expect("viewer accept");
+        assert_eq!(v_apply, "world");
+        assert!(viewer_guard.should_send_local(&v_apply).is_none());
+
+        // Empty and > 256 KiB payloads are ignored cleanly.
+        assert!(viewer_guard.should_send_local("").is_none());
+        let oversized = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
+        assert!(viewer_guard.should_send_local(&oversized).is_none());
+        assert!(host_guard.accept_remote(&oversized).is_none());
     }
 }
