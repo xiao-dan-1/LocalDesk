@@ -16,7 +16,7 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
-ashpd = { version = "0.13", default-features = false, features = ["screencast", "tokio"] }
+ashpd = { version = "0.13", default-features = false, features = ["screencast", "remote_desktop", "tokio"] }
 bincode = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }

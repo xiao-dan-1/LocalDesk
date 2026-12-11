@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use localdesk_capture_linux::WaylandPipeWireCapturer;
-use localdesk_core::{ScreenCapturer, SyntheticCapturer, VideoEncoder};
+use localdesk_core::{InputInjector, ScreenCapturer, SyntheticCapturer, VideoEncoder};
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
-use localdesk_proto::{unix_now_us, ChromaFormat, ControlMsg, VideoCodec};
+use localdesk_proto::{
+    unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker, VideoCodec,
+};
 use localdesk_transport::{HostIdentity, HostInfo, QuicHost};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -29,17 +31,24 @@ pub struct HostOptions {
     pub chroma: ChromaFormat,
     pub bitrate_kbps: u32,
     pub fps: u32,
+    pub enable_input: bool,
 }
 
 pub struct PreparedHost {
     pub quic_host: QuicHost,
     pub capturer: Box<dyn ScreenCapturer>,
     pub encoder: FfmpegH264Encoder,
+    pub injector: Option<Box<dyn InputInjector>>,
     pub fps: u32,
     pub pace_to_fps: bool,
 }
 
 impl PreparedHost {
+    pub fn with_injector(mut self, injector: Option<Box<dyn InputInjector>>) -> Self {
+        self.injector = injector;
+        self
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr> {
         self.quic_host.local_addr()
     }
@@ -58,14 +67,21 @@ impl PreparedHost {
 }
 
 pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
-    let capturer: Box<dyn ScreenCapturer> = match opts.source {
-        CaptureSource::Wayland => {
-            Box::new(WaylandPipeWireCapturer::connect_async().await?)
-        }
-        CaptureSource::Synthetic => Box::new(SyntheticCapturer::new(opts.width, opts.height)),
-    };
+    let (capturer, injector): (Box<dyn ScreenCapturer>, Option<Box<dyn InputInjector>>) =
+        match opts.source {
+            CaptureSource::Wayland if opts.enable_input => {
+                let (cap, inj) = WaylandPipeWireCapturer::connect_remote_desktop_async().await?;
+                (Box::new(cap), Some(Box::new(inj)))
+            }
+            CaptureSource::Wayland => {
+                (Box::new(WaylandPipeWireCapturer::connect_async().await?), None)
+            }
+            CaptureSource::Synthetic => {
+                (Box::new(SyntheticCapturer::new(opts.width, opts.height)), None)
+            }
+        };
 
-    prepare_host_with_capturer(
+    Ok(prepare_host_with_capturer(
         opts.bind,
         capturer,
         opts.encoder,
@@ -73,7 +89,8 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         opts.bitrate_kbps,
         opts.fps,
         opts.source == CaptureSource::Synthetic,
-    )
+    )?
+    .with_injector(injector))
 }
 
 pub fn prepare_host_with_capturer(
@@ -110,6 +127,7 @@ pub fn prepare_host_with_capturer(
         quic_host,
         capturer,
         encoder,
+        injector: None,
         fps: fps.max(1),
         pace_to_fps,
     })
@@ -133,11 +151,65 @@ pub async fn run_host(opts: HostOptions) -> Result<()> {
     serve_single_session(prepared, stop).await
 }
 
+struct InputGuard {
+    injector: Option<Box<dyn InputInjector>>,
+    tracker: InputStateTracker,
+}
+
+impl InputGuard {
+    fn new(injector: Option<Box<dyn InputInjector>>) -> Self {
+        Self {
+            injector,
+            tracker: InputStateTracker::new(),
+        }
+    }
+
+    fn handle(&mut self, event: &InputEvent) {
+        if matches!(event, InputEvent::ReleaseAll) {
+            self.release_all();
+            return;
+        }
+        self.tracker.apply(event);
+        if let Some(inj) = self.injector.as_mut() {
+            if let Err(err) = inj.inject(event) {
+                warn!(error = %err, "input injection failed");
+            }
+        }
+    }
+
+    fn release_all(&mut self) {
+        let released = self.tracker.release_all();
+        if let Some(inj) = self.injector.as_mut() {
+            for ev in &released {
+                if let Err(err) = inj.inject(ev) {
+                    warn!(error = %err, "release_all inject failed");
+                }
+            }
+            if let Err(err) = inj.release_all() {
+                warn!(error = %err, "injector release_all failed");
+            }
+        }
+    }
+}
+
+impl Drop for InputGuard {
+    fn drop(&mut self) {
+        if self.tracker.active_count() > 0 {
+            debug!(
+                held = self.tracker.active_count(),
+                "releasing held inputs on disconnect"
+            );
+            self.release_all();
+        }
+    }
+}
+
 pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Result<()> {
     let PreparedHost {
         quic_host,
         mut capturer,
         mut encoder,
+        injector,
         fps,
         pace_to_fps,
     } = prepared;
@@ -156,7 +228,8 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
 
     let fk_ctrl = Arc::clone(&force_keyframe);
     let stop_ctrl = Arc::clone(&session_stop);
-    let ctrl_task = tokio::spawn(async move {
+    let mut ctrl_task = tokio::spawn(async move {
+        let mut input_guard = InputGuard::new(injector);
         loop {
             if stop_ctrl.load(Ordering::Relaxed) {
                 break;
@@ -165,6 +238,9 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
                 Ok(ControlMsg::RequestKeyframe { reason }) => {
                     debug!(%reason, "viewer requested keyframe");
                     fk_ctrl.store(true, Ordering::Release);
+                }
+                Ok(ControlMsg::Input(event)) => {
+                    input_guard.handle(&event);
                 }
                 Ok(ControlMsg::Ping { client_us }) => {
                     let _ = control_tx
@@ -182,6 +258,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
                 }
             }
         }
+        input_guard.release_all();
     });
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel(1);
@@ -240,7 +317,13 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
 
     session_stop.store(true, Ordering::Release);
     conn.close(0u32.into(), b"host session ended");
-    ctrl_task.abort();
+    if tokio::time::timeout(Duration::from_millis(200), &mut ctrl_task)
+        .await
+        .is_err()
+    {
+        ctrl_task.abort();
+        let _ = ctrl_task.await;
+    }
     let _ = tokio::task::spawn_blocking(move || {
         let _ = capture_thread.join();
     })

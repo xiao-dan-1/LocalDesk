@@ -106,6 +106,9 @@ struct HostArgs {
     bitrate: u32,
     #[arg(long, default_value_t = 60)]
     fps: u32,
+    /// Disable remote input injection (screen-only host).
+    #[arg(long, default_value_t = false)]
+    no_input: bool,
 }
 
 #[derive(Args)]
@@ -164,6 +167,7 @@ async fn main() -> Result<()> {
                 chroma: args.chroma.into(),
                 bitrate_kbps: args.bitrate,
                 fps: args.fps,
+                enable_input: !args.no_input,
             })
             .await
         }
@@ -193,6 +197,7 @@ async fn main() -> Result<()> {
                 chroma,
                 bitrate_kbps: args.bitrate,
                 fps: args.fps,
+                enable_input: args.enable_input,
             })
             .await?;
 

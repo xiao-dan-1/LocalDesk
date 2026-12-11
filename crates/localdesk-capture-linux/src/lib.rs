@@ -1,21 +1,32 @@
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use ashpd::desktop::remote_desktop::{
+    Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions,
+};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
-use localdesk_core::{RawFrame, ScreenCapturer};
-use localdesk_proto::{unix_now_us, PixelFormat};
+use localdesk_core::{InputInjector, RawFrame, ScreenCapturer};
+use localdesk_proto::keymap::{hid_to_evdev, mouse_button_to_evdev};
+use localdesk_proto::{unix_now_us, InputEvent, InputStateTracker, PixelFormat};
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
 use spa::param::video::{VideoFormat, VideoInfoRaw};
 use spa::pod::Pod;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
+
+enum PortalSessionGuard {
+    #[allow(dead_code)]
+    ScreenCast(Session<Screencast>),
+    RemoteDesktop(Session<RemoteDesktop>),
+}
 
 /// Wayland desktop screen capturer backed by `xdg-desktop-portal` ScreenCast + PipeWire.
 pub struct WaylandPipeWireCapturer {
@@ -25,12 +36,161 @@ pub struct WaylandPipeWireCapturer {
     quit_tx: pw::channel::Sender<()>,
     thread: Option<JoinHandle<()>>,
     // Keeping the Portal session alive keeps the PipeWire ScreenCast node active.
-    _portal_session: Session<Screencast>,
+    _portal_session: Arc<PortalSessionGuard>,
+}
+
+/// Wayland input injector backed by an active `org.freedesktop.portal.RemoteDesktop`
+/// session shared with [`WaylandPipeWireCapturer`].
+pub struct WaylandInputInjector {
+    cmd_tx: mpsc::UnboundedSender<InputEvent>,
+    tracker: InputStateTracker,
+    _portal_session: Arc<PortalSessionGuard>,
+}
+
+impl WaylandInputInjector {
+    fn spawn_worker(
+        remote_desktop: RemoteDesktop,
+        session: Arc<PortalSessionGuard>,
+        stream_node_id: u32,
+        stream_width: u32,
+        stream_height: u32,
+    ) -> Self {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InputEvent>();
+        let worker_session = Arc::clone(&session);
+        tokio::spawn(async move {
+            let rd_session = match &*worker_session {
+                PortalSessionGuard::RemoteDesktop(s) => s,
+                PortalSessionGuard::ScreenCast(_) => return,
+            };
+            while let Some(ev) = cmd_rx.recv().await {
+                if let Err(err) = dispatch_portal_input(
+                    &remote_desktop,
+                    rd_session,
+                    stream_node_id,
+                    stream_width,
+                    stream_height,
+                    &ev,
+                )
+                .await
+                {
+                    warn!(error = %err, "Wayland RemoteDesktop input injection failed");
+                }
+            }
+        });
+
+        Self {
+            cmd_tx,
+            tracker: InputStateTracker::new(),
+            _portal_session: session,
+        }
+    }
+}
+
+async fn dispatch_portal_input(
+    remote_desktop: &RemoteDesktop,
+    session: &Session<RemoteDesktop>,
+    stream_node_id: u32,
+    stream_width: u32,
+    stream_height: u32,
+    event: &InputEvent,
+) -> Result<()> {
+    match event {
+        InputEvent::Key { scancode, pressed } => {
+            if let Some(evdev) = hid_to_evdev(*scancode) {
+                let state = if *pressed {
+                    KeyState::Pressed
+                } else {
+                    KeyState::Released
+                };
+                remote_desktop
+                    .notify_keyboard_keycode(session, evdev as i32, state, Default::default())
+                    .await
+                    .context("notify_keyboard_keycode")?;
+            }
+        }
+        InputEvent::MouseMoveAbs { x, y } => {
+            let px = f64::from(x.clamp(0.0, 1.0)) * f64::from(stream_width.max(1));
+            let py = f64::from(y.clamp(0.0, 1.0)) * f64::from(stream_height.max(1));
+            remote_desktop
+                .notify_pointer_motion_absolute(session, stream_node_id, px, py, Default::default())
+                .await
+                .context("notify_pointer_motion_absolute")?;
+        }
+        InputEvent::MouseButton { button, pressed } => {
+            let state = if *pressed {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            };
+            remote_desktop
+                .notify_pointer_button(
+                    session,
+                    mouse_button_to_evdev(*button),
+                    state,
+                    Default::default(),
+                )
+                .await
+                .context("notify_pointer_button")?;
+        }
+        InputEvent::MouseWheel { dx, dy } => {
+            if *dy != 0 {
+                // Portal vertical axis uses positive=down; InputEvent uses positive=up.
+                remote_desktop
+                    .notify_pointer_axis_discrete(
+                        session,
+                        Axis::Vertical,
+                        -(*dy),
+                        Default::default(),
+                    )
+                    .await
+                    .context("notify_pointer_axis_discrete(Vertical)")?;
+            }
+            if *dx != 0 {
+                remote_desktop
+                    .notify_pointer_axis_discrete(
+                        session,
+                        Axis::Horizontal,
+                        *dx,
+                        Default::default(),
+                    )
+                    .await
+                    .context("notify_pointer_axis_discrete(Horizontal)")?;
+            }
+        }
+        InputEvent::ReleaseAll => {}
+    }
+    Ok(())
+}
+
+impl InputInjector for WaylandInputInjector {
+    fn inject(&mut self, event: &InputEvent) -> Result<()> {
+        if matches!(event, InputEvent::ReleaseAll) {
+            return self.release_all();
+        }
+        self.tracker.apply(event);
+        self.cmd_tx
+            .send(event.clone())
+            .map_err(|_| anyhow!("Wayland RemoteDesktop input worker stopped"))
+    }
+
+    fn release_all(&mut self) -> Result<()> {
+        for ev in self.tracker.release_all() {
+            let _ = self.cmd_tx.send(ev);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WaylandInputInjector {
+    fn drop(&mut self) {
+        if self.tracker.active_count() > 0 {
+            let _ = self.release_all();
+        }
+    }
 }
 
 impl WaylandPipeWireCapturer {
-    /// Prompts the user via the desktop portal ScreenCast dialog and starts a
-    /// PipeWire capture loop on a dedicated background thread.
+    /// Connects a screen-only Wayland ScreenCast + PipeWire session (no input injection).
     pub async fn connect_async() -> Result<Self> {
         let screencast = Screencast::new()
             .await
@@ -100,6 +260,120 @@ impl WaylandPipeWireCapturer {
             .await
             .context("open PipeWire remote fd from ScreenCast portal")?;
 
+        Self::start_pipewire(
+            fd,
+            node_id,
+            portal_size,
+            Arc::new(PortalSessionGuard::ScreenCast(session)),
+        )
+        .await
+    }
+
+    /// Connects a merged `RemoteDesktop + ScreenCast` portal session returning both the
+    /// PipeWire screen capturer and a bound Wayland input injector.
+    pub async fn connect_remote_desktop_async() -> Result<(Self, WaylandInputInjector)> {
+        let remote_desktop = RemoteDesktop::new()
+            .await
+            .context("connect to org.freedesktop.portal.RemoteDesktop")?;
+        let screencast = Screencast::new()
+            .await
+            .context("connect to org.freedesktop.portal.ScreenCast")?;
+        let session = remote_desktop
+            .create_session(Default::default())
+            .await
+            .context("create RemoteDesktop portal session")?;
+
+        let token_path = token_path_for("wayland_rd_restore_token");
+        let saved_token = token_path.as_deref().and_then(load_restore_token);
+
+        let mut dev_opts = SelectDevicesOptions::default()
+            .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
+            .set_persist_mode(PersistMode::ExplicitlyRevoked);
+        if let Some(ref tok) = saved_token {
+            info!("reusing saved Wayland RemoteDesktop restore_token");
+            dev_opts = dev_opts.set_restore_token(tok.as_str());
+        }
+
+        remote_desktop
+            .select_devices(&session, dev_opts)
+            .await
+            .context("select RemoteDesktop devices")?;
+
+        screencast
+            .select_sources(
+                &session,
+                SelectSourcesOptions::default()
+                    .set_cursor_mode(CursorMode::Embedded)
+                    .set_sources(SourceType::Monitor | SourceType::Window)
+                    .set_multiple(false)
+                    .set_persist_mode(PersistMode::DoNot),
+            )
+            .await
+            .context("select ScreenCast sources on RemoteDesktop session")?;
+
+        let response = match remote_desktop
+            .start(&session, None, Default::default())
+            .await
+            .context("start RemoteDesktop portal prompt")
+            .and_then(|req| req.response().context("read RemoteDesktop start response"))
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if saved_token.is_some() {
+                    if let Some(ref path) = token_path {
+                        warn!(path = %path.display(), "clearing stale Wayland RemoteDesktop restore_token after failed start");
+                        clear_restore_token(path);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(new_token) = response.restore_token() {
+            if let Some(ref path) = token_path {
+                if let Err(err) = save_restore_token(path, new_token) {
+                    warn!(error = %err, path = %path.display(), "failed to save Wayland RemoteDesktop restore_token");
+                } else {
+                    info!(path = %path.display(), "saved Wayland RemoteDesktop restore_token for silent reconnect");
+                }
+            }
+        }
+
+        let granted_devices = response.devices();
+        let stream_info = response
+            .streams()
+            .first()
+            .ok_or_else(|| anyhow!("RemoteDesktop portal returned no streams"))?;
+        let node_id = stream_info.pipe_wire_node_id();
+        let portal_size = stream_info
+            .size()
+            .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
+
+        let fd = screencast
+            .open_pipe_wire_remote(&session, Default::default())
+            .await
+            .context("open PipeWire remote fd from RemoteDesktop session")?;
+
+        let guard = Arc::new(PortalSessionGuard::RemoteDesktop(session));
+        let capturer = Self::start_pipewire(fd, node_id, portal_size, Arc::clone(&guard)).await?;
+        info!(?granted_devices, node_id, width = capturer.width, height = capturer.height, "Wayland RemoteDesktop input active");
+
+        let injector = WaylandInputInjector::spawn_worker(
+            remote_desktop,
+            guard,
+            node_id,
+            capturer.width,
+            capturer.height,
+        );
+        Ok((capturer, injector))
+    }
+
+    async fn start_pipewire(
+        fd: OwnedFd,
+        node_id: u32,
+        portal_size: Option<(u32, u32)>,
+        portal_session: Arc<PortalSessionGuard>,
+    ) -> Result<Self> {
         let latest = Arc::new((Mutex::new(None), Condvar::new()));
         let (quit_tx, quit_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(u32, u32)>>();
@@ -125,7 +399,7 @@ impl WaylandPipeWireCapturer {
             latest,
             quit_tx,
             thread: Some(thread),
-            _portal_session: session,
+            _portal_session: portal_session,
         })
     }
 }
@@ -435,12 +709,17 @@ fn build_enum_format_pod() -> Result<Vec<u8>> {
 }
 
 fn default_token_path() -> Option<PathBuf> {
+    token_path_for("wayland_restore_token")
+}
+
+fn token_path_for(filename: &str) -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("localdesk/wayland_restore_token"));
+            return Some(PathBuf::from(xdg).join("localdesk").join(filename));
         }
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/localdesk/wayland_restore_token"))
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".config/localdesk").join(filename))
 }
 
 fn load_restore_token(path: &Path) -> Option<String> {
