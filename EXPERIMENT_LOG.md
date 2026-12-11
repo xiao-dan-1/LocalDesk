@@ -42,4 +42,9 @@ Rule: One isolated change per commit → immediate offline release 1080p60 measu
 
 | 22 | `80c3d10` | Add NTP min-RTT `ClockOffsetEstimator` via `Ping/Pong`, advertise `encoder_name` + `chroma` in `ControlMsg::Welcome`, and set default `--chroma 444` | Eliminate ~`0.77–0.97s` cross-machine clock skew distortion in HUD/telemetry and preserve text sharpness by default | Linux `cargo test`: **27/27 ok**; Linux/Win11 `verify`: **19/19 PASS**; Live Win11 `2560x1440` DXGI: default `h264_nvenc 4:4:4` (`63.7 fps`, `enc 8.33ms`); `4:2:0` (`86.9 fps`) `offset=-772966us (RTT 5.32ms)` → **`net_p50=3.83ms`, `total_p50=17.60ms`** |
 
+| 23 | `b4b00ed` | Persist Host TLS identity/token (`host_cert.der`/`host_key.der`/`host_token`, Unix `0700`/`0600`) and add Viewer TOFU + `known_hosts` zero-arg reconnect (`--tofu` / MITM mismatch guard) | Eliminate manual 64-char SHA-256 fingerprint copy-paste across restarts and reconnects | Linux `cargo test`: **30/30 ok** (0 warnings); `verify`: **19/19 PASS**; Live Win11 restart check: identical fingerprint & token `799400` persisted; Linux `--tofu --token` pinned `known_hosts` (`0600`) → zero-arg `--addr` reconnect ok → spoofed fingerprint rejected |
+
+| 24 | `92733b1` | Implement loop-safe, 256 KiB-bounded bidirectional text clipboard (`ClipboardGuard`, `WindowsClipboard` `CF_UNICODETEXT`, `WaylandClipboard` `org.freedesktop.portal.Clipboard`, Viewer SDL2 sync) + Suite 6 clipboard check | Enable seamless copy-paste across Windows ↔ Linux without echo loops or control-stream stalls | Linux `cargo test`: **31/31 ok** (0 warnings); Linux `verify`: **20/20 PASS** (`Clipboard 10/10 roundtrips`, `Static TTFF=21.60ms`); Win11 `verify`: **20/20 PASS** (`Static TTFF=18.44ms`, `Clipboard 10/10`); Live Win11 E2E: `V2H` `localdesk-linux-to-win-123` (`echo_free=true`), `H2V` `localdesk-win-to-linux-456`, `300 KiB` oversize dropped (`rtt=46.15ms`) |
+
+
 
