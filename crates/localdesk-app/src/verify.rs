@@ -6,14 +6,66 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
-    evaluate_bgra_quality, FineTextCapturer, LatencyStats, QualityMetrics, RawFrame,
+    evaluate_bgra_quality, FineTextCapturer, InputInjector, LatencyStats, QualityMetrics, RawFrame,
     ScreenCapturer, SyntheticCapturer, VideoDecoder,
 };
 use localdesk_media::{raw_frame_to_bgra, EncoderPreference, FfmpegH264Decoder};
-use localdesk_proto::{unix_now_us, ChromaFormat, ControlMsg};
+use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
+use localdesk_proto::{
+    unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker, MouseButton,
+};
 use localdesk_transport::QuicClient;
 
 use crate::host::{prepare_host_with_capturer, serve_single_session};
+
+struct RecordingInputState {
+    events: Vec<InputEvent>,
+    tracker: InputStateTracker,
+    release_all_calls: usize,
+}
+
+struct RecordingInjector {
+    state: Arc<Mutex<RecordingInputState>>,
+}
+
+impl RecordingInjector {
+    fn new() -> (Self, Arc<Mutex<RecordingInputState>>) {
+        let state = Arc::new(Mutex::new(RecordingInputState {
+            events: Vec::new(),
+            tracker: InputStateTracker::new(),
+            release_all_calls: 0,
+        }));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+}
+
+impl InputInjector for RecordingInjector {
+    fn inject(&mut self, event: &InputEvent) -> Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?;
+        guard.tracker.apply(event);
+        guard.events.push(event.clone());
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?;
+        guard.release_all_calls += 1;
+        let residual = guard.tracker.release_all();
+        guard.events.extend(residual);
+        Ok(())
+    }
+}
 
 struct CheckRow {
     suite: &'static str,
@@ -177,6 +229,12 @@ pub async fn run_verify(encoder: EncoderPreference, width: u32, height: u32) -> 
         threshold: "== 0",
         passed: idle_frames == 0,
     });
+
+    // Suite 5: Input ordering/delivery, Control RTT, & hard-disconnect anti-stuck-key
+    let mut input_rows = measure_input_and_safety(encoder, width, height)
+        .await
+        .context("Suite 5 (input & safety)")?;
+    rows.append(&mut input_rows);
 
     print_summary_table(width, height, &rows);
 
@@ -451,6 +509,243 @@ async fn measure_static_idle_frames(
     let _ = host_task.await;
 
     Ok(idle_count)
+}
+
+async fn measure_input_and_safety(
+    encoder: EncoderPreference,
+    width: u32,
+    height: u32,
+) -> Result<Vec<CheckRow>> {
+    // Phase A: 200 mouse moves interleaved with 50 discrete key/click/wheel events + 20 Ping/Pong RTTs.
+    let (recorder_a, state_a) = RecordingInjector::new();
+    let prepared_a = prepare_host_with_capturer(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Box::new(SyntheticCapturer::new(width, height)),
+        encoder,
+        ChromaFormat::Yuv420,
+        12000,
+        60,
+        true,
+    )?
+    .with_injector(Some(Box::new(recorder_a)));
+    let addr_a = prepared_a.local_addr()?;
+    let fp_a = prepared_a.fingerprint().to_string();
+    let token_a = prepared_a.pairing_token().to_string();
+
+    let stop_a = Arc::new(AtomicBool::new(false));
+    let stop_host_a = Arc::clone(&stop_a);
+    let host_task_a = tokio::spawn(async move { serve_single_session(prepared_a, stop_host_a).await });
+
+    let (mut client_a, _) = QuicClient::connect(addr_a, &fp_a, &token_a, "verify-input-a").await?;
+
+    let mut expected_discrete = Vec::with_capacity(50);
+    for i in 0..20u32 {
+        let sc = 0x04 + (i % 26);
+        expected_discrete.push(InputEvent::Key {
+            scancode: sc,
+            pressed: true,
+        });
+        expected_discrete.push(InputEvent::Key {
+            scancode: sc,
+            pressed: false,
+        });
+    }
+    for btn in [
+        MouseButton::Left,
+        MouseButton::Right,
+        MouseButton::Middle,
+        MouseButton::X1,
+    ] {
+        expected_discrete.push(InputEvent::MouseButton {
+            button: btn,
+            pressed: true,
+        });
+        expected_discrete.push(InputEvent::MouseButton {
+            button: btn,
+            pressed: false,
+        });
+    }
+    expected_discrete.push(InputEvent::MouseWheel { dx: 0, dy: 1 });
+    expected_discrete.push(InputEvent::MouseWheel { dx: -1, dy: -2 });
+    assert_eq!(expected_discrete.len(), 50);
+
+    for i in 0..200usize {
+        let t = (i as f32) / 199.0;
+        client_a
+            .control_tx
+            .send_control(&ControlMsg::Input(InputEvent::MouseMoveAbs {
+                x: t,
+                y: 1.0 - t,
+            }))
+            .await?;
+        if i % 4 == 0 {
+            let idx = i / 4;
+            client_a
+                .control_tx
+                .send_control(&ControlMsg::Input(expected_discrete[idx].clone()))
+                .await?;
+        }
+    }
+
+    let mut rtts_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        client_a
+            .control_tx
+            .send_control(&ControlMsg::Ping {
+                client_us: unix_now_us(),
+            })
+            .await?;
+        loop {
+            let msg = tokio::time::timeout(
+                Duration::from_secs(2),
+                client_a.control_rx.recv_control(),
+            )
+            .await
+            .context("timed out waiting for Pong in Suite 5")??;
+            if matches!(msg, ControlMsg::Pong { .. }) {
+                rtts_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                break;
+            }
+        }
+    }
+
+    let (matched_discrete, received_moves) = {
+        let guard = state_a
+            .lock()
+            .map_err(|_| anyhow!("Suite 5 state_a mutex poisoned"))?;
+        let discrete: Vec<InputEvent> = guard
+            .events
+            .iter()
+            .filter(|ev| !matches!(ev, InputEvent::MouseMoveAbs { .. }))
+            .cloned()
+            .collect();
+        let moves = guard
+            .events
+            .iter()
+            .filter(|ev| matches!(ev, InputEvent::MouseMoveAbs { .. }))
+            .count();
+        let matched = expected_discrete
+            .iter()
+            .zip(discrete.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let exact_match = discrete == expected_discrete;
+        let count = if exact_match { 50 } else { matched };
+        (count, moves)
+    };
+
+    stop_a.store(true, Ordering::Release);
+    client_a.close("verify input phase A done");
+    let _ = host_task_a.await;
+
+    rtts_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95_idx = ((rtts_ms.len() * 95) / 100).min(rtts_ms.len().saturating_sub(1));
+    let rtt_p95_ms = rtts_ms[p95_idx];
+
+    // Phase B: Hard disconnect while Ctrl + A + MouseLeft are held; verify InputGuard releases all.
+    let (recorder_b, state_b) = RecordingInjector::new();
+    let prepared_b = prepare_host_with_capturer(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Box::new(SyntheticCapturer::new(width, height)),
+        encoder,
+        ChromaFormat::Yuv420,
+        12000,
+        60,
+        true,
+    )?
+    .with_injector(Some(Box::new(recorder_b)));
+    let addr_b = prepared_b.local_addr()?;
+    let fp_b = prepared_b.fingerprint().to_string();
+    let token_b = prepared_b.pairing_token().to_string();
+
+    let stop_b = Arc::new(AtomicBool::new(false));
+    let stop_host_b = Arc::clone(&stop_b);
+    let host_task_b = tokio::spawn(async move { serve_single_session(prepared_b, stop_host_b).await });
+
+    let (mut client_b, _) = QuicClient::connect(addr_b, &fp_b, &token_b, "verify-input-b").await?;
+    for held in [
+        InputEvent::Key {
+            scancode: HID_KEY_LEFT_CTRL,
+            pressed: true,
+        },
+        InputEvent::Key {
+            scancode: 0x04,
+            pressed: true,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+    ] {
+        client_b
+            .control_tx
+            .send_control(&ControlMsg::Input(held))
+            .await?;
+    }
+
+    // Ping/Pong barrier proves Host injected all 3 press events before simulated crash.
+    client_b
+        .control_tx
+        .send_control(&ControlMsg::Ping {
+            client_us: unix_now_us(),
+        })
+        .await?;
+    loop {
+        let msg = tokio::time::timeout(
+            Duration::from_secs(2),
+            client_b.control_rx.recv_control(),
+        )
+        .await
+        .context("timed out waiting for Pong barrier in Suite 5 Phase B")??;
+        if matches!(msg, ControlMsg::Pong { .. }) {
+            break;
+        }
+    }
+
+    let held_before = state_b
+        .lock()
+        .map_err(|_| anyhow!("Suite 5 state_b mutex poisoned"))?
+        .tracker
+        .active_count();
+
+    // Simulate hard disconnect without sending ReleaseAll or key-up events.
+    client_b.close("simulated viewer crash");
+    tokio::time::timeout(Duration::from_secs(5), host_task_b)
+        .await
+        .context("host session did not exit after client disconnect in Suite 5 Phase B")?
+        .context("host task join error in Suite 5 Phase B")??;
+
+    let (residual_held, release_calls) = {
+        let guard = state_b
+            .lock()
+            .map_err(|_| anyhow!("Suite 5 state_b mutex poisoned"))?;
+        (guard.tracker.active_count(), guard.release_all_calls)
+    };
+
+    Ok(vec![
+        CheckRow {
+            suite: "5. Input & Safety",
+            metric: "Key/Click Order & Drop",
+            measured: format!("{matched_discrete}/50 (+{received_moves} moves)"),
+            threshold: "== 50/50",
+            passed: matched_discrete == 50 && received_moves == 200,
+        },
+        CheckRow {
+            suite: "5. Input & Safety",
+            metric: "Control Stream RTT P95",
+            measured: format!("{rtt_p95_ms:.2} ms"),
+            threshold: "< 5.00 ms",
+            passed: rtt_p95_ms < 5.0,
+        },
+        CheckRow {
+            suite: "5. Input & Safety",
+            metric: "Disconnect Residual Held",
+            measured: format!("{residual_held} (from {held_before} held)"),
+            threshold: "== 0",
+            passed: held_before == 3 && residual_held == 0 && release_calls >= 1,
+        },
+    ])
 }
 
 fn print_summary_table(width: u32, height: u32, rows: &[CheckRow]) {
