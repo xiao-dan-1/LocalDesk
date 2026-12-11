@@ -1,0 +1,400 @@
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::{PersistMode, Session};
+use localdesk_core::{RawFrame, ScreenCapturer};
+use localdesk_proto::{unix_now_us, PixelFormat};
+use pipewire as pw;
+use pw::properties::properties;
+use pw::spa;
+use spa::param::video::{VideoFormat, VideoInfoRaw};
+use spa::pod::Pod;
+use tokio::sync::oneshot;
+use tracing::{debug, info, warn};
+
+/// Wayland desktop screen capturer backed by `xdg-desktop-portal` ScreenCast + PipeWire.
+pub struct WaylandPipeWireCapturer {
+    width: u32,
+    height: u32,
+    latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    quit_tx: pw::channel::Sender<()>,
+    thread: Option<JoinHandle<()>>,
+    // Keeping the Portal session alive keeps the PipeWire ScreenCast node active.
+    _portal_session: Session<Screencast>,
+}
+
+impl WaylandPipeWireCapturer {
+    /// Prompts the user via the desktop portal ScreenCast dialog and starts a
+    /// PipeWire capture loop on a dedicated background thread.
+    pub async fn connect_async() -> Result<Self> {
+        let screencast = Screencast::new()
+            .await
+            .context("connect to org.freedesktop.portal.ScreenCast")?;
+        let session = screencast
+            .create_session(Default::default())
+            .await
+            .context("create ScreenCast portal session")?;
+
+        screencast
+            .select_sources(
+                &session,
+                SelectSourcesOptions::default()
+                    .set_cursor_mode(CursorMode::Embedded)
+                    .set_sources(SourceType::Monitor | SourceType::Window)
+                    .set_multiple(false)
+                    .set_persist_mode(PersistMode::DoNot),
+            )
+            .await
+            .context("select ScreenCast sources")?;
+
+        let response = screencast
+            .start(&session, None, Default::default())
+            .await
+            .context("start ScreenCast portal prompt")?
+            .response()
+            .context("read ScreenCast start response")?;
+
+        let stream_info = response
+            .streams()
+            .first()
+            .ok_or_else(|| anyhow!("ScreenCast portal returned no streams"))?;
+        let node_id = stream_info.pipe_wire_node_id();
+        let portal_size = stream_info
+            .size()
+            .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
+
+        let fd = screencast
+            .open_pipe_wire_remote(&session, Default::default())
+            .await
+            .context("open PipeWire remote fd from ScreenCast portal")?;
+
+        let latest = Arc::new((Mutex::new(None), Condvar::new()));
+        let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(u32, u32)>>();
+
+        let latest_bg = Arc::clone(&latest);
+        let thread = thread::Builder::new()
+            .name("localdesk-pw-capture".to_string())
+            .spawn(move || {
+                run_pipewire_loop(fd, node_id, portal_size, latest_bg, quit_rx, ready_tx);
+            })
+            .context("spawn PipeWire capture thread")?;
+
+        let (width, height) = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+            .await
+            .context("timed out waiting for PipeWire stream format negotiation")?
+            .context("PipeWire thread exited before negotiating format")??;
+
+        info!(node_id, width, height, "Wayland PipeWire capture active");
+
+        Ok(Self {
+            width,
+            height,
+            latest,
+            quit_tx,
+            thread: Some(thread),
+            _portal_session: session,
+        })
+    }
+}
+
+impl ScreenCapturer for WaylandPipeWireCapturer {
+    fn resolution(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+        let (lock, cvar) = &*self.latest;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| anyhow!("PipeWire frame mutex poisoned"))?;
+        if let Some(frame) = guard.take() {
+            return Ok(Some(frame));
+        }
+
+        let (mut guard, _) = cvar
+            .wait_timeout(guard, Duration::from_millis(50))
+            .map_err(|_| anyhow!("PipeWire frame mutex poisoned"))?;
+        Ok(guard.take())
+    }
+}
+
+impl Drop for WaylandPipeWireCapturer {
+    fn drop(&mut self) {
+        let _ = self.quit_tx.send(());
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct StreamState {
+    format: VideoInfoRaw,
+    negotiated: bool,
+    seq: u64,
+    ready_tx: Option<oneshot::Sender<Result<(u32, u32)>>>,
+    latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+}
+
+fn run_pipewire_loop(
+    fd: std::os::fd::OwnedFd,
+    node_id: u32,
+    portal_size: Option<(u32, u32)>,
+    latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    quit_rx: pw::channel::Receiver<()>,
+    ready_tx: oneshot::Sender<Result<(u32, u32)>>,
+) {
+    pw::init();
+
+    let res = (|| -> Result<()> {
+        let mainloop =
+            pw::main_loop::MainLoopRc::new(None).context("create PipeWire MainLoop")?;
+        let context =
+            pw::context::ContextRc::new(&mainloop, None).context("create PipeWire Context")?;
+        let core = context
+            .connect_fd_rc(fd, None)
+            .context("connect PipeWire Context to portal fd")?;
+
+        let _quit_listener = quit_rx.attach(mainloop.loop_(), {
+            let mainloop = mainloop.clone();
+            move |_| mainloop.quit()
+        });
+
+        let stream = pw::stream::StreamBox::new(
+            &core,
+            "localdesk-wayland-capture",
+            properties! {
+                *pw::keys::MEDIA_TYPE => "Video",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Screen",
+            },
+        )
+        .context("create PipeWire video stream")?;
+
+        let state = StreamState {
+            format: Default::default(),
+            negotiated: false,
+            seq: 0,
+            ready_tx: Some(ready_tx),
+            latest,
+        };
+
+        let _listener = stream
+            .add_local_listener_with_user_data(state)
+            .state_changed(|_, _, old, new| {
+                debug!(?old, ?new, "PipeWire stream state changed");
+            })
+            .param_changed(move |_, user_data, id, param| {
+                let Some(param) = param else {
+                    return;
+                };
+                if id != spa::param::ParamType::Format.as_raw() {
+                    return;
+                }
+
+                let Ok((media_type, media_subtype)) =
+                    spa::param::format_utils::parse_format(param)
+                else {
+                    return;
+                };
+                if media_type != spa::param::format::MediaType::Video
+                    || media_subtype != spa::param::format::MediaSubtype::Raw
+                {
+                    return;
+                }
+
+                if let Err(err) = user_data.format.parse(param) {
+                    warn!(?err, "failed to parse PipeWire VideoInfoRaw");
+                    return;
+                }
+
+                let size = user_data.format.size();
+                let w = if size.width > 0 {
+                    size.width
+                } else {
+                    portal_size.map(|s| s.0).unwrap_or(1920)
+                };
+                let h = if size.height > 0 {
+                    size.height
+                } else {
+                    portal_size.map(|s| s.1).unwrap_or(1080)
+                };
+
+                user_data.negotiated = true;
+                info!(
+                    width = w,
+                    height = h,
+                    format = ?user_data.format.format(),
+                    "PipeWire stream format negotiated"
+                );
+                if let Some(tx) = user_data.ready_tx.take() {
+                    let _ = tx.send(Ok((w, h)));
+                }
+            })
+            .process(|stream, user_data| {
+                if !user_data.negotiated {
+                    return;
+                }
+                let Some(mut buffer) = stream.dequeue_buffer() else {
+                    return;
+                };
+                let datas = buffer.datas_mut();
+                if datas.is_empty() {
+                    return;
+                }
+
+                let data = &mut datas[0];
+                let chunk_offset = data.chunk().offset() as usize;
+                let chunk_size = data.chunk().size() as usize;
+                let chunk_stride = data.chunk().stride();
+                let Some(slice) = data.data() else {
+                    return;
+                };
+                if chunk_size == 0 || chunk_offset + chunk_size > slice.len() {
+                    return;
+                }
+
+                let width = user_data.format.size().width;
+                let height = user_data.format.size().height;
+                if width == 0 || height == 0 {
+                    return;
+                }
+
+                let stride = if chunk_stride > 0 {
+                    chunk_stride as u32
+                } else {
+                    width * 4
+                };
+                let expected_bytes = (stride as usize).saturating_mul(height as usize);
+                let frame_slice = &slice[chunk_offset..chunk_offset + chunk_size];
+                if frame_slice.len() < expected_bytes {
+                    return;
+                }
+
+                let mut pixels = frame_slice[..expected_bytes].to_vec();
+                let pw_fmt = user_data.format.format();
+                if pw_fmt == VideoFormat::RGBA || pw_fmt == VideoFormat::RGBx {
+                    // Convert RGBA/RGBx -> BGRA in place by swapping R and B channels.
+                    for row in pixels.chunks_exact_mut(stride as usize) {
+                        for px in row[..(width as usize * 4)].chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                        }
+                    }
+                } else if pw_fmt != VideoFormat::BGRA && pw_fmt != VideoFormat::BGRx {
+                    warn!(?pw_fmt, "unsupported PipeWire pixel format");
+                    return;
+                }
+
+                let frame = RawFrame {
+                    seq: user_data.seq,
+                    width,
+                    height,
+                    stride,
+                    format: PixelFormat::Bgra,
+                    data: pixels,
+                    dirty_rects: Vec::new(),
+                    capture_us: unix_now_us(),
+                };
+                user_data.seq += 1;
+
+                let (lock, cvar) = &*user_data.latest;
+                if let Ok(mut guard) = lock.lock() {
+                    // Latest-frame drop policy: replace any unconsumed frame so
+                    // capture queue latency stays near zero.
+                    *guard = Some(frame);
+                    cvar.notify_one();
+                }
+            })
+            .register()
+            .context("register PipeWire stream listener")?;
+
+        let format_pod_bytes = build_enum_format_pod()?;
+        let mut params = [Pod::from_bytes(&format_pod_bytes)
+            .ok_or_else(|| anyhow!("failed to build SPA EnumFormat Pod"))?];
+
+        stream
+            .connect(
+                spa::utils::Direction::Input,
+                Some(node_id),
+                pw::stream::StreamFlags::AUTOCONNECT
+                    | pw::stream::StreamFlags::MAP_BUFFERS
+                    | pw::stream::StreamFlags::RT_PROCESS,
+                &mut params,
+            )
+            .context("connect PipeWire input stream")?;
+
+        mainloop.run();
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        warn!(error = %err, "PipeWire capture loop failed");
+    }
+}
+
+fn build_enum_format_pod() -> Result<Vec<u8>> {
+    let obj = spa::pod::object!(
+        spa::utils::SpaTypes::ObjectParamFormat,
+        spa::param::ParamType::EnumFormat,
+        spa::pod::property!(
+            spa::param::format::FormatProperties::MediaType,
+            Id,
+            spa::param::format::MediaType::Video
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::MediaSubtype,
+            Id,
+            spa::param::format::MediaSubtype::Raw
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoFormat,
+            Choice,
+            Enum,
+            Id,
+            VideoFormat::BGRx,
+            VideoFormat::BGRx,
+            VideoFormat::BGRA,
+            VideoFormat::RGBx,
+            VideoFormat::RGBA,
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoSize,
+            Choice,
+            Range,
+            Rectangle,
+            spa::utils::Rectangle {
+                width: 1920,
+                height: 1080
+            },
+            spa::utils::Rectangle {
+                width: 1,
+                height: 1
+            },
+            spa::utils::Rectangle {
+                width: 8192,
+                height: 8192
+            }
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoFramerate,
+            Choice,
+            Range,
+            Fraction,
+            spa::utils::Fraction { num: 60, denom: 1 },
+            spa::utils::Fraction { num: 0, denom: 1 },
+            spa::utils::Fraction { num: 120, denom: 1 }
+        ),
+    );
+
+    let serialized = spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .map_err(|err| anyhow!("serialize SPA EnumFormat Pod: {err:?}"))?
+    .0
+    .into_inner();
+    Ok(serialized)
+}

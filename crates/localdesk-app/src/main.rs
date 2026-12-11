@@ -1,0 +1,179 @@
+mod host;
+mod viewer;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use host::{prepare_host, run_host, serve_single_session, CaptureSource, HostOptions};
+use localdesk_media::EncoderPreference;
+use tracing_subscriber::EnvFilter;
+use viewer::{run_viewer, ViewerOptions};
+
+#[derive(Parser)]
+#[command(name = "localdesk", about = "Low-latency LAN remote desktop PoC")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SourceArg {
+    Wayland,
+    Synthetic,
+}
+
+impl From<SourceArg> for CaptureSource {
+    fn from(value: SourceArg) -> Self {
+        match value {
+            SourceArg::Wayland => CaptureSource::Wayland,
+            SourceArg::Synthetic => CaptureSource::Synthetic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EncoderArg {
+    Auto,
+    Nvenc,
+    X264,
+}
+
+impl From<EncoderArg> for EncoderPreference {
+    fn from(value: EncoderArg) -> Self {
+        match value {
+            EncoderArg::Auto => EncoderPreference::Auto,
+            EncoderArg::Nvenc => EncoderPreference::Nvenc,
+            EncoderArg::X264 => EncoderPreference::X264,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Host(HostArgs),
+    Viewer(ViewerArgs),
+    Loopback(LoopbackArgs),
+}
+
+#[derive(Args)]
+struct HostArgs {
+    #[arg(long, default_value = "0.0.0.0:9443")]
+    bind: SocketAddr,
+    #[arg(long, value_enum, default_value = "wayland")]
+    source: SourceArg,
+    #[arg(long, default_value_t = 1280)]
+    width: u32,
+    #[arg(long, default_value_t = 720)]
+    height: u32,
+    #[arg(long, value_enum, default_value = "auto")]
+    encoder: EncoderArg,
+    #[arg(long, default_value_t = 8000)]
+    bitrate: u32,
+    #[arg(long, default_value_t = 60)]
+    fps: u32,
+}
+
+#[derive(Args)]
+struct ViewerArgs {
+    #[arg(long)]
+    addr: SocketAddr,
+    #[arg(long)]
+    fingerprint: String,
+    #[arg(long)]
+    token: String,
+    #[arg(long)]
+    headless_frames: Option<usize>,
+}
+
+#[derive(Args)]
+struct LoopbackArgs {
+    #[arg(long, value_enum, default_value = "wayland")]
+    source: SourceArg,
+    #[arg(long, default_value_t = 1280)]
+    width: u32,
+    #[arg(long, default_value_t = 720)]
+    height: u32,
+    #[arg(long, value_enum, default_value = "auto")]
+    encoder: EncoderArg,
+    #[arg(long, default_value_t = 8000)]
+    bitrate: u32,
+    #[arg(long, default_value_t = 60)]
+    fps: u32,
+    #[arg(long)]
+    headless_frames: Option<usize>,
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<()> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Host(args) => {
+            run_host(HostOptions {
+                bind: args.bind,
+                source: args.source.into(),
+                width: args.width,
+                height: args.height,
+                encoder: args.encoder.into(),
+                bitrate_kbps: args.bitrate,
+                fps: args.fps,
+            })
+            .await
+        }
+        Commands::Viewer(args) => {
+            run_viewer(ViewerOptions {
+                addr: args.addr,
+                fingerprint: args.fingerprint,
+                token: args.token,
+                headless_frames: args.headless_frames,
+                encoder_label: "h264".to_string(),
+            })
+            .await
+        }
+        Commands::Loopback(args) => {
+            let prepared = prepare_host(HostOptions {
+                bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                source: args.source.into(),
+                width: args.width,
+                height: args.height,
+                encoder: args.encoder.into(),
+                bitrate_kbps: args.bitrate,
+                fps: args.fps,
+            })
+            .await?;
+
+            let addr = prepared.local_addr()?;
+            let fingerprint = prepared.fingerprint().to_string();
+            let token = prepared.pairing_token().to_string();
+            let encoder_label = prepared.encoder_name().to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_host = Arc::clone(&stop);
+
+            let host_task = tokio::spawn(async move {
+                if let Err(err) = serve_single_session(prepared, stop_host).await {
+                    tracing::warn!(error = %err, "loopback host ended with error");
+                }
+            });
+
+            let viewer_res = run_viewer(ViewerOptions {
+                addr,
+                fingerprint,
+                token,
+                headless_frames: args.headless_frames,
+                encoder_label,
+            })
+            .await
+            .context("loopback viewer failed");
+
+            stop.store(true, Ordering::Release);
+            let _ = host_task.await;
+            viewer_res
+        }
+    }
+}

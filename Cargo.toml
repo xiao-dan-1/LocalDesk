@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/localdesk-proto",
+    "crates/localdesk-core",
+    "crates/localdesk-transport",
+    "crates/localdesk-media",
+    "crates/localdesk-capture-linux",
+    "crates/localdesk-app",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+ashpd = { version = "0.13", default-features = false, features = ["screencast", "tokio"] }
+bincode = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+pipewire = "0.10"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.8"
+rcgen = "0.13"
+rsmpeg = { version = "0.18", features = ["ffmpeg8", "link_system_ffmpeg"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sdl2 = "0.37"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

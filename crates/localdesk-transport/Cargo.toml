@@ -1,0 +1,20 @@
+[package]
+name = "localdesk-transport"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+bincode = { workspace = true }
+bytes = { workspace = true }
+localdesk-core = { path = "../localdesk-core" }
+localdesk-proto = { path = "../localdesk-proto" }
+quinn = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

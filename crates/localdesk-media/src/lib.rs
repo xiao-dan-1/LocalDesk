@@ -1,0 +1,653 @@
+use std::ffi::{CStr, CString};
+use std::slice;
+
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::{Bytes, BytesMut};
+use localdesk_core::{EncodedPacket, RawFrame, VideoDecoder, VideoEncoder};
+use localdesk_proto::{
+    unix_now_us, ChromaFormat, FrameTimestamps, PixelFormat, VideoCodec, VideoFrameHeader,
+};
+use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVPacket};
+use rsmpeg::avutil::{AVDictionary, AVFrame, AVRational};
+use rsmpeg::error::RsmpegError;
+use rsmpeg::ffi;
+use rsmpeg::swscale::SwsContext;
+use rsmpeg::UnsafeDerefMut;
+use tracing::{info, warn};
+
+/// Preferred H.264 encoder backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderPreference {
+    Auto,
+    Nvenc,
+    X264,
+}
+
+/// Configuration for `FfmpegH264Encoder`.
+#[derive(Debug, Clone, Copy)]
+pub struct EncoderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub preference: EncoderPreference,
+}
+
+/// Low-latency FFmpeg H.264 encoder (`h264_nvenc` / `libx264`).
+pub struct FfmpegH264Encoder {
+    backend_name: &'static str,
+    width: u32,
+    height: u32,
+    codec_ctx: AVCodecContext,
+    yuv_frame: AVFrame,
+    sws: Option<SwsContext>,
+    sws_src_w: u32,
+    sws_src_h: u32,
+    sws_src_fmt: ffi::AVPixelFormat,
+}
+
+// SAFETY: `FfmpegH264Encoder` exclusively owns its FFmpeg contexts and is only
+// accessed via `&mut self`.
+unsafe impl Send for FfmpegH264Encoder {}
+
+impl FfmpegH264Encoder {
+    pub fn new(config: EncoderConfig) -> Result<Self> {
+        let width = (config.width & !1).max(16);
+        let height = (config.height & !1).max(16);
+        let fps = config.fps.max(1);
+        let bitrate_kbps = config.bitrate_kbps.max(200);
+
+        let (backend_name, codec_ctx) = match config.preference {
+            EncoderPreference::Auto => {
+                match try_open_encoder("h264_nvenc", width, height, fps, bitrate_kbps) {
+                    Ok(ctx) => {
+                        info!(width, height, fps, bitrate_kbps, "initialized h264_nvenc encoder");
+                        ("h264_nvenc", ctx)
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "h264_nvenc unavailable, falling back to libx264 zerolatency"
+                        );
+                        let ctx = try_open_encoder("libx264", width, height, fps, bitrate_kbps)
+                            .context("open fallback libx264 encoder")?;
+                        info!(width, height, fps, bitrate_kbps, "initialized libx264 encoder");
+                        ("libx264", ctx)
+                    }
+                }
+            }
+            EncoderPreference::Nvenc => {
+                let ctx = try_open_encoder("h264_nvenc", width, height, fps, bitrate_kbps)
+                    .context("open h264_nvenc encoder")?;
+                ("h264_nvenc", ctx)
+            }
+            EncoderPreference::X264 => {
+                let ctx = try_open_encoder("libx264", width, height, fps, bitrate_kbps)
+                    .context("open libx264 encoder")?;
+                ("libx264", ctx)
+            }
+        };
+
+        let mut yuv_frame = AVFrame::new();
+        yuv_frame.set_width(width as i32);
+        yuv_frame.set_height(height as i32);
+        yuv_frame.set_format(ffi::AV_PIX_FMT_YUV420P);
+        yuv_frame
+            .get_buffer(32)
+            .context("allocate encoder YUV420P AVFrame buffer")?;
+
+        Ok(Self {
+            backend_name,
+            width,
+            height,
+            codec_ctx,
+            yuv_frame,
+            sws: None,
+            sws_src_w: 0,
+            sws_src_h: 0,
+            sws_src_fmt: ffi::AV_PIX_FMT_NONE,
+        })
+    }
+
+    pub fn output_resolution(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn prepare_yuv_frame(&mut self, frame: &RawFrame) -> Result<()> {
+        self.yuv_frame
+            .make_writable()
+            .context("make encoder YUV420P AVFrame writable")?;
+
+        match frame.format {
+            PixelFormat::Bgra if frame.width == self.width && frame.height == self.height => {
+                self.convert_via_sws(frame, ffi::AV_PIX_FMT_BGRA)
+            }
+            PixelFormat::Bgra => self.convert_via_sws(frame, ffi::AV_PIX_FMT_BGRA),
+            PixelFormat::I420 if frame.width == self.width && frame.height == self.height => {
+                copy_i420_into_avframe(frame, &mut self.yuv_frame)
+            }
+            PixelFormat::I420 => self.convert_via_sws(frame, ffi::AV_PIX_FMT_YUV420P),
+            PixelFormat::Nv12 => self.convert_via_sws(frame, ffi::AV_PIX_FMT_NV12),
+            PixelFormat::I444 => self.convert_via_sws(frame, ffi::AV_PIX_FMT_YUV444P),
+        }
+    }
+
+    fn convert_via_sws(&mut self, frame: &RawFrame, src_fmt: ffi::AVPixelFormat) -> Result<()> {
+        if self.sws.is_none()
+            || self.sws_src_w != frame.width
+            || self.sws_src_h != frame.height
+            || self.sws_src_fmt != src_fmt
+        {
+            let sws = SwsContext::get_context(
+                frame.width as i32,
+                frame.height as i32,
+                src_fmt,
+                self.width as i32,
+                self.height as i32,
+                ffi::AV_PIX_FMT_YUV420P,
+                ffi::SWS_FAST_BILINEAR as _,
+                None,
+                None,
+                None,
+            )
+            .ok_or_else(|| anyhow!("failed to create SwsContext for encoder"))?;
+            self.sws = Some(sws);
+            self.sws_src_w = frame.width;
+            self.sws_src_h = frame.height;
+            self.sws_src_fmt = src_fmt;
+        }
+
+        let sws = self.sws.as_mut().unwrap();
+        match src_fmt {
+            ffi::AV_PIX_FMT_BGRA => {
+                let needed = (frame.stride as usize)
+                    .checked_mul(frame.height as usize)
+                    .ok_or_else(|| anyhow!("stride overflow"))?;
+                if frame.data.len() < needed {
+                    bail!(
+                        "BGRA frame too small: got {} bytes, expected at least {}",
+                        frame.data.len(),
+                        needed
+                    );
+                }
+                let src_slices = [frame.data.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null()];
+                let src_strides = [frame.stride as i32, 0, 0, 0];
+                // SAFETY: `src_slices` points to a valid BGRA buffer of `frame.height` rows
+                // with `frame.stride` bytes per row, and `self.yuv_frame` is allocated and writable.
+                unsafe {
+                    sws.scale(
+                        src_slices.as_ptr(),
+                        src_strides.as_ptr(),
+                        0,
+                        frame.height as i32,
+                        self.yuv_frame.data.as_ptr(),
+                        self.yuv_frame.linesize.as_ptr(),
+                    )?;
+                }
+                Ok(())
+            }
+            ffi::AV_PIX_FMT_YUV420P => {
+                let y_size = (frame.width * frame.height) as usize;
+                let uv_w = (frame.width / 2) as usize;
+                let uv_h = (frame.height / 2) as usize;
+                let uv_size = uv_w * uv_h;
+                if frame.data.len() < y_size + 2 * uv_size {
+                    bail!("I420 frame buffer truncated");
+                }
+                let y_ptr = frame.data.as_ptr();
+                let u_ptr = unsafe { y_ptr.add(y_size) };
+                let v_ptr = unsafe { u_ptr.add(uv_size) };
+                let src_slices = [y_ptr, u_ptr, v_ptr, std::ptr::null()];
+                let src_strides = [frame.width as i32, uv_w as i32, uv_w as i32, 0];
+                unsafe {
+                    sws.scale(
+                        src_slices.as_ptr(),
+                        src_strides.as_ptr(),
+                        0,
+                        frame.height as i32,
+                        self.yuv_frame.data.as_ptr(),
+                        self.yuv_frame.linesize.as_ptr(),
+                    )?;
+                }
+                Ok(())
+            }
+            _ => bail!("unsupported SwsContext input pixel format {src_fmt}"),
+        }
+    }
+}
+
+impl VideoEncoder for FfmpegH264Encoder {
+    fn name(&self) -> &'static str {
+        self.backend_name
+    }
+
+    fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket> {
+        self.prepare_yuv_frame(frame)?;
+        self.yuv_frame.set_pts(frame.seq as i64);
+        if force_keyframe || frame.seq == 0 {
+            self.yuv_frame
+                .set_pict_type(ffi::AV_PICTURE_TYPE_I);
+        } else {
+            self.yuv_frame
+                .set_pict_type(ffi::AV_PICTURE_TYPE_NONE);
+        }
+
+        self.codec_ctx
+            .send_frame(Some(&self.yuv_frame))
+            .context("send frame to H.264 encoder")?;
+
+        let mut out = BytesMut::new();
+        let mut is_keyframe = false;
+
+        loop {
+            match self.codec_ctx.receive_packet() {
+                Ok(pkt) => {
+                    if (pkt.flags & ffi::AV_PKT_FLAG_KEY as i32) != 0 {
+                        is_keyframe = true;
+                    }
+                    if !pkt.data.is_null() && pkt.size > 0 {
+                        // SAFETY: FFmpeg guarantees `pkt.data` is valid for `pkt.size` bytes.
+                        let slice =
+                            unsafe { slice::from_raw_parts(pkt.data, pkt.size as usize) };
+                        out.extend_from_slice(slice);
+                    }
+                }
+                Err(RsmpegError::EncoderDrainError) => break,
+                Err(err) => return Err(err).context("receive packet from H.264 encoder"),
+            }
+        }
+
+        if out.is_empty() {
+            bail!("encoder {} produced no packet for seq {}", self.backend_name, frame.seq);
+        }
+
+        let payload: Bytes = out.freeze();
+        let header = VideoFrameHeader {
+            seq: frame.seq,
+            width: self.width,
+            height: self.height,
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            is_keyframe,
+            timestamps: FrameTimestamps {
+                capture_us: frame.capture_us,
+                encode_done_us: unix_now_us(),
+                ..Default::default()
+            },
+            payload_len: u32::try_from(payload.len())?,
+        };
+
+        Ok(EncodedPacket { header, payload })
+    }
+}
+
+fn try_open_encoder(
+    name: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+) -> Result<AVCodecContext> {
+    let cname = CString::new(name)?;
+    let codec = AVCodec::find_encoder_by_name(&cname)
+        .ok_or_else(|| anyhow!("FFmpeg encoder '{name}' not found"))?;
+    let mut ctx = AVCodecContext::new(&codec);
+    ctx.set_width(width as i32);
+    ctx.set_height(height as i32);
+    ctx.set_pix_fmt(ffi::AV_PIX_FMT_YUV420P);
+    ctx.set_time_base(AVRational {
+        num: 1,
+        den: fps as i32,
+    });
+    ctx.set_framerate(AVRational {
+        num: fps as i32,
+        den: 1,
+    });
+    ctx.set_gop_size(fps as i32);
+    ctx.set_max_b_frames(0);
+    ctx.set_bit_rate(i64::from(bitrate_kbps) * 1000);
+
+    let opts = if name == "h264_nvenc" {
+        AVDictionary::new(c"preset", c"p1", 0)
+            .set(c"tune", c"ull", 0)
+            .set(c"zerolatency", c"1", 0)
+            .set(c"delay", c"0", 0)
+            .set(c"rc-lookahead", c"0", 0)
+            .set(c"forced-idr", c"1", 0)
+            .set(c"rc", c"cbr", 0)
+    } else {
+        AVDictionary::new(c"preset", c"ultrafast", 0)
+            .set(c"tune", c"zerolatency", 0)
+            .set(c"repeat-headers", c"1", 0)
+    };
+
+    ctx.open(Some(opts))
+        .with_context(|| format!("avcodec_open2 failed for '{name}'"))?;
+    Ok(ctx)
+}
+
+fn copy_i420_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    let expected = w * h + 2 * uv_w * uv_h;
+    if frame.data.len() < expected {
+        bail!("I420 frame smaller than expected");
+    }
+
+    let src_y = &frame.data[..w * h];
+    let src_u = &frame.data[w * h..w * h + uv_w * uv_h];
+    let src_v = &frame.data[w * h + uv_w * uv_h..expected];
+
+    unsafe {
+        copy_plane_to_avframe(src_y, w, h, dst.data[0], dst.linesize[0] as usize);
+        copy_plane_to_avframe(src_u, uv_w, uv_h, dst.data[1], dst.linesize[1] as usize);
+        copy_plane_to_avframe(src_v, uv_w, uv_h, dst.data[2], dst.linesize[2] as usize);
+    }
+    Ok(())
+}
+
+unsafe fn copy_plane_to_avframe(
+    src: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    dst_ptr: *mut u8,
+    dst_stride: usize,
+) {
+    for y in 0..rows {
+        let src_row = &src[y * row_bytes..(y + 1) * row_bytes];
+        let dst_row = unsafe { slice::from_raw_parts_mut(dst_ptr.add(y * dst_stride), row_bytes) };
+        dst_row.copy_from_slice(src_row);
+    }
+}
+
+/// Low-latency FFmpeg H.264 software decoder (`thread_count = 1`, `AV_CODEC_FLAG_LOW_DELAY`).
+pub struct FfmpegH264Decoder {
+    codec_ctx: AVCodecContext,
+    sws: Option<SwsContext>,
+    sws_w: i32,
+    sws_h: i32,
+    sws_fmt: ffi::AVPixelFormat,
+    i420_frame: AVFrame,
+}
+
+// SAFETY: `FfmpegH264Decoder` exclusively owns its FFmpeg contexts and is only
+// accessed via `&mut self`.
+unsafe impl Send for FfmpegH264Decoder {}
+
+impl FfmpegH264Decoder {
+    pub fn new() -> Result<Self> {
+        let codec = AVCodec::find_decoder(ffi::AV_CODEC_ID_H264)
+            .ok_or_else(|| anyhow!("FFmpeg H.264 decoder not found"))?;
+        let mut ctx = AVCodecContext::new(&codec);
+        ctx.set_flags(ctx.flags | ffi::AV_CODEC_FLAG_LOW_DELAY as i32);
+        // SAFETY: setting `thread_count = 1` before `open()` avoids multi-frame
+        // reorder/threading buffering latency.
+        unsafe {
+            ctx.deref_mut().thread_count = 1;
+        }
+        ctx.open(None).context("open H.264 decoder")?;
+
+        Ok(Self {
+            codec_ctx: ctx,
+            sws: None,
+            sws_w: 0,
+            sws_h: 0,
+            sws_fmt: ffi::AV_PIX_FMT_NONE,
+            i420_frame: AVFrame::new(),
+        })
+    }
+
+    /// Decodes `packet` into a tightly packed `PixelFormat::I420` `RawFrame` and
+    /// returns updated `FrameTimestamps` with `decode_done_us` populated.
+    pub fn decode_with_timestamps(
+        &mut self,
+        packet: &EncodedPacket,
+    ) -> Result<(RawFrame, FrameTimestamps)> {
+        if packet.payload.is_empty() {
+            bail!("cannot decode empty H.264 packet");
+        }
+
+        let mut av_pkt = AVPacket::new();
+        let len_i32 = i32::try_from(packet.payload.len()).context("packet too large")?;
+        // SAFETY: `av_new_packet` allocates a refcounted buffer of `len_i32` bytes
+        // with FFmpeg's required padding.
+        let alloc_rc = unsafe { ffi::av_new_packet(av_pkt.as_mut_ptr(), len_i32) };
+        if alloc_rc < 0 {
+            bail!("av_new_packet failed with error {alloc_rc}");
+        }
+        // SAFETY: `av_pkt.data` is valid for `packet.payload.len()` bytes after `av_new_packet`.
+        unsafe {
+            slice::from_raw_parts_mut(av_pkt.data, packet.payload.len())
+                .copy_from_slice(&packet.payload);
+        }
+        av_pkt.set_pts(packet.header.seq as i64);
+        av_pkt.set_dts(packet.header.seq as i64);
+
+        self.codec_ctx
+            .send_packet(Some(&av_pkt))
+            .context("send packet to H.264 decoder")?;
+
+        let av_frame = self
+            .codec_ctx
+            .receive_frame()
+            .context("receive decoded frame from H.264 decoder")?;
+
+        let width = u32::try_from(av_frame.width).context("invalid decoded width")?;
+        let height = u32::try_from(av_frame.height).context("invalid decoded height")?;
+        let data = self.extract_tight_i420(&av_frame, width, height)?;
+
+        let mut timestamps = packet.header.timestamps;
+        timestamps.decode_done_us = unix_now_us();
+
+        let raw = RawFrame {
+            seq: packet.header.seq,
+            width,
+            height,
+            stride: width,
+            format: PixelFormat::I420,
+            data,
+            dirty_rects: Vec::new(),
+            capture_us: timestamps.capture_us,
+        };
+
+        Ok((raw, timestamps))
+    }
+
+    fn extract_tight_i420(&mut self, src: &AVFrame, width: u32, height: u32) -> Result<Vec<u8>> {
+        let w = width as usize;
+        let h = height as usize;
+        let uv_w = w / 2;
+        let uv_h = h / 2;
+        let total = w * h + 2 * uv_w * uv_h;
+        let mut out = vec![0u8; total];
+
+        if src.format == ffi::AV_PIX_FMT_YUV420P {
+            let (y_slice, rest) = out.split_at_mut(w * h);
+            let (u_slice, v_slice) = rest.split_at_mut(uv_w * uv_h);
+            unsafe {
+                copy_plane_from_avframe(src.data[0], src.linesize[0] as usize, w, h, y_slice);
+                copy_plane_from_avframe(src.data[1], src.linesize[1] as usize, uv_w, uv_h, u_slice);
+                copy_plane_from_avframe(src.data[2], src.linesize[2] as usize, uv_w, uv_h, v_slice);
+            }
+            return Ok(out);
+        }
+
+        // Convert non-YUV420P decoder output (e.g., NV12) to YUV420P.
+        if self.sws.is_none()
+            || self.sws_w != src.width
+            || self.sws_h != src.height
+            || self.sws_fmt != src.format
+        {
+            self.sws = Some(
+                SwsContext::get_context(
+                    src.width,
+                    src.height,
+                    src.format,
+                    src.width,
+                    src.height,
+                    ffi::AV_PIX_FMT_YUV420P,
+                    ffi::SWS_FAST_BILINEAR as _,
+                    None,
+                    None,
+                    None,
+                )
+                .ok_or_else(|| anyhow!("failed to create decoder SwsContext"))?,
+            );
+            self.sws_w = src.width;
+            self.sws_h = src.height;
+            self.sws_fmt = src.format;
+
+            let mut converted = AVFrame::new();
+            converted.set_width(src.width);
+            converted.set_height(src.height);
+            converted.set_format(ffi::AV_PIX_FMT_YUV420P);
+            converted.get_buffer(32)?;
+            self.i420_frame = converted;
+        }
+
+        self.i420_frame.make_writable()?;
+        self.sws
+            .as_mut()
+            .unwrap()
+            .scale_frame(src, 0, src.height, &mut self.i420_frame)?;
+
+        let (y_slice, rest) = out.split_at_mut(w * h);
+        let (u_slice, v_slice) = rest.split_at_mut(uv_w * uv_h);
+        unsafe {
+            copy_plane_from_avframe(
+                self.i420_frame.data[0],
+                self.i420_frame.linesize[0] as usize,
+                w,
+                h,
+                y_slice,
+            );
+            copy_plane_from_avframe(
+                self.i420_frame.data[1],
+                self.i420_frame.linesize[1] as usize,
+                uv_w,
+                uv_h,
+                u_slice,
+            );
+            copy_plane_from_avframe(
+                self.i420_frame.data[2],
+                self.i420_frame.linesize[2] as usize,
+                uv_w,
+                uv_h,
+                v_slice,
+            );
+        }
+        Ok(out)
+    }
+}
+
+impl VideoDecoder for FfmpegH264Decoder {
+    fn name(&self) -> &'static str {
+        "ffmpeg-h264"
+    }
+
+    fn decode(&mut self, packet: &EncodedPacket) -> Result<RawFrame> {
+        let (frame, _) = self.decode_with_timestamps(packet)?;
+        Ok(frame)
+    }
+}
+
+unsafe fn copy_plane_from_avframe(
+    src_ptr: *const u8,
+    src_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    dst: &mut [u8],
+) {
+    for y in 0..rows {
+        let src_row = unsafe { slice::from_raw_parts(src_ptr.add(y * src_stride), row_bytes) };
+        dst[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+    }
+}
+
+/// Lists available H.264 encoder names compiled into the linked FFmpeg library.
+pub fn available_h264_encoders() -> Vec<String> {
+    let candidates = ["h264_nvenc", "h264_vaapi", "h264_qsv", "libx264"];
+    candidates
+        .iter()
+        .filter_map(|&name| {
+            let cname = CString::new(name).ok()?;
+            AVCodec::find_encoder_by_name(&cname as &CStr).map(|_| name.to_string())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localdesk_core::{ScreenCapturer, SyntheticCapturer};
+
+    #[test]
+    fn x264_encode_decode_30_frames() {
+        let mut cap = SyntheticCapturer::new(640, 360);
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate_kbps: 4000,
+            preference: EncoderPreference::X264,
+        })
+        .expect("init libx264 encoder");
+        let mut dec = FfmpegH264Decoder::new().expect("init H.264 decoder");
+
+        let mut enc_us_sum = 0u64;
+        let mut dec_us_sum = 0u64;
+
+        for i in 0..30 {
+            let raw = cap.next_frame().unwrap().unwrap();
+            let pkt = enc.encode(&raw, false).expect("encode frame");
+            if i == 0 {
+                assert!(pkt.header.is_keyframe, "first frame must be a keyframe");
+            }
+            enc_us_sum += pkt
+                .header
+                .timestamps
+                .encode_done_us
+                .saturating_sub(pkt.header.timestamps.capture_us);
+
+            let (decoded, ts) = dec.decode_with_timestamps(&pkt).expect("decode frame");
+            dec_us_sum += ts.decode_done_us.saturating_sub(pkt.header.timestamps.encode_done_us);
+
+            assert_eq!(decoded.width, 640);
+            assert_eq!(decoded.height, 360);
+            assert_eq!(decoded.format, PixelFormat::I420);
+            assert_eq!(decoded.data.len(), 640 * 360 * 3 / 2);
+            assert_eq!(decoded.seq, raw.seq);
+        }
+
+        println!(
+            "x264 640x360 avg encode={:.2}ms, decode={:.2}ms",
+            (enc_us_sum as f64) / 30_000.0,
+            (dec_us_sum as f64) / 30_000.0
+        );
+    }
+
+    #[test]
+    fn auto_encoder_smoke_test() {
+        let mut cap = SyntheticCapturer::new(640, 360);
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate_kbps: 4000,
+            preference: EncoderPreference::Auto,
+        })
+        .expect("init auto encoder");
+        let mut dec = FfmpegH264Decoder::new().expect("init H.264 decoder");
+
+        println!("auto selected encoder: {}", enc.name());
+        for _ in 0..15 {
+            let raw = cap.next_frame().unwrap().unwrap();
+            let pkt = enc.encode(&raw, false).expect("encode auto frame");
+            let decoded = dec.decode(&pkt).expect("decode auto frame");
+            assert_eq!(decoded.width, 640);
+            assert_eq!(decoded.height, 360);
+        }
+    }
+}

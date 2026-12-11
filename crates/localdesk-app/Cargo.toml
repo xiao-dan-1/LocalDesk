@@ -1,0 +1,22 @@
+[package]
+name = "localdesk-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "localdesk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+localdesk-capture-linux = { path = "../localdesk-capture-linux" }
+localdesk-core = { path = "../localdesk-core" }
+localdesk-media = { path = "../localdesk-media" }
+localdesk-proto = { path = "../localdesk-proto" }
+localdesk-transport = { path = "../localdesk-transport" }
+sdl2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

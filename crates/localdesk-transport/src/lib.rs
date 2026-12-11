@@ -1,0 +1,519 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
+use localdesk_core::EncodedPacket;
+use localdesk_proto::{
+    decode_framed, encode_framed, unix_now_us, ControlMsg, VideoCodec, VideoFrameHeader,
+    MAX_CONTROL_MSG_LEN, MAX_VIDEO_PAYLOAD_LEN,
+};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rand::Rng;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use sha2::{Digest, Sha256};
+
+const ALPN_LOCALDESK: &[u8] = b"localdesk-v1";
+
+#[allow(deprecated)]
+fn ensure_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Self-signed TLS identity and one-time pairing token for a QUIC host.
+#[derive(Clone)]
+pub struct HostIdentity {
+    pub cert_der: CertificateDer<'static>,
+    pub key_der: Vec<u8>,
+    pub fingerprint_sha256: String,
+    pub pairing_token: String,
+}
+
+impl std::fmt::Debug for HostIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostIdentity")
+            .field("fingerprint_sha256", &self.fingerprint_sha256)
+            .field("pairing_token", &self.pairing_token)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostIdentity {
+    /// Generates a fresh self-signed TLS certificate (`localdesk.local`) and
+    /// a 6-digit numeric pairing token.
+    pub fn generate() -> Result<Self> {
+        let certified = rcgen::generate_simple_self_signed(vec!["localdesk.local".to_string()])
+            .context("generate self-signed host certificate")?;
+        let cert_der = certified.cert.der().clone();
+        let key_der = certified.key_pair.serialize_der();
+        let digest = Sha256::digest(cert_der.as_ref());
+        let fingerprint_sha256 = hex_encode(&digest);
+        let token_num: u32 = rand::thread_rng().gen_range(0..1_000_000);
+        let pairing_token = format!("{token_num:06}");
+
+        Ok(Self {
+            cert_der,
+            key_der,
+            fingerprint_sha256,
+            pairing_token,
+        })
+    }
+}
+
+/// Host metadata advertised in `ControlMsg::Welcome`.
+#[derive(Debug, Clone)]
+pub struct HostInfo {
+    pub host_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub codec: VideoCodec,
+}
+
+/// Custom TLS verifier that pins the host certificate by its SHA-256 fingerprint
+/// rather than relying on system/WebPKI root CAs.
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    expected_sha256: [u8; 32],
+    supported_algs: WebPkiSupportedAlgorithms,
+}
+
+impl PinnedCertVerifier {
+    #[allow(deprecated)]
+    fn from_hex(fingerprint_hex: &str) -> Result<Self> {
+        let expected_sha256 = hex_decode_32(fingerprint_hex)?;
+        let supported_algs =
+            rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        Ok(Self {
+            expected_sha256,
+            supported_algs,
+        })
+    }
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        let actual = Sha256::digest(end_entity.as_ref());
+        if actual.as_slice() == self.expected_sha256 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::General(
+                "host certificate SHA-256 fingerprint mismatch".to_string(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.supported_algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported_algs.supported_schemes()
+    }
+}
+
+/// Sends encoded video frames over per-frame unidirectional QUIC streams.
+#[derive(Clone)]
+pub struct VideoSender {
+    conn: quinn::Connection,
+}
+
+impl VideoSender {
+    /// Stamps `send_us = unix_now_us()`, opens a unidirectional QUIC stream,
+    /// writes the framed `VideoFrameHeader` followed by the raw payload bytes,
+    /// and finishes the stream.
+    pub async fn send_video_frame(&self, packet: &EncodedPacket) -> Result<()> {
+        let mut header = packet.header;
+        header.timestamps.send_us = unix_now_us();
+        header.payload_len = u32::try_from(packet.payload.len())
+            .context("video payload length exceeds u32")?;
+        if (header.payload_len as usize) > MAX_VIDEO_PAYLOAD_LEN {
+            bail!(
+                "video payload {} exceeds maximum {}",
+                header.payload_len,
+                MAX_VIDEO_PAYLOAD_LEN
+            );
+        }
+
+        let header_bytes = encode_framed(&header, MAX_CONTROL_MSG_LEN)
+            .context("encode video frame header")?;
+
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .context("open unidirectional video stream")?;
+        send.write_all(&header_bytes)
+            .await
+            .context("write video frame header")?;
+        send.write_all(&packet.payload)
+            .await
+            .context("write video frame payload")?;
+        send.finish().context("finish video stream")?;
+        Ok(())
+    }
+}
+
+/// Receives encoded video frames from unidirectional QUIC streams.
+#[derive(Clone)]
+pub struct VideoReceiver {
+    conn: quinn::Connection,
+}
+
+impl VideoReceiver {
+    /// Accepts the next unidirectional video stream, reads the framed header
+    /// and payload, and stamps `recv_us = unix_now_us()`.
+    pub async fn recv_video_frame(&self) -> Result<EncodedPacket> {
+        let mut recv = self
+            .conn
+            .accept_uni()
+            .await
+            .context("accept unidirectional video stream")?;
+
+        let mut len_buf = [0u8; 4];
+        recv.read_exact(&mut len_buf)
+            .await
+            .context("read video header length")?;
+        let header_len = u32::from_le_bytes(len_buf) as usize;
+        if header_len > MAX_CONTROL_MSG_LEN {
+            bail!(
+                "video header length {header_len} exceeds maximum {MAX_CONTROL_MSG_LEN}"
+            );
+        }
+
+        let mut header_buf = vec![0u8; 4 + header_len];
+        header_buf[..4].copy_from_slice(&len_buf);
+        recv.read_exact(&mut header_buf[4..])
+            .await
+            .context("read video frame header")?;
+
+        let mut header: VideoFrameHeader =
+            decode_framed(&header_buf, MAX_CONTROL_MSG_LEN).context("decode video frame header")?;
+        let payload_len = header.payload_len as usize;
+        if payload_len > MAX_VIDEO_PAYLOAD_LEN {
+            bail!(
+                "video payload length {payload_len} exceeds maximum {MAX_VIDEO_PAYLOAD_LEN}"
+            );
+        }
+
+        let mut payload = vec![0u8; payload_len];
+        recv.read_exact(&mut payload)
+            .await
+            .context("read video frame payload")?;
+
+        header.timestamps.recv_us = unix_now_us();
+
+        Ok(EncodedPacket {
+            header,
+            payload: Bytes::from(payload),
+        })
+    }
+}
+
+/// Reliable control message writer backed by the session's control stream.
+pub struct ControlSender {
+    send: quinn::SendStream,
+}
+
+impl ControlSender {
+    pub async fn send_control(&mut self, msg: &ControlMsg) -> Result<()> {
+        let framed = encode_framed(msg, MAX_CONTROL_MSG_LEN).context("encode control message")?;
+        self.send
+            .write_all(&framed)
+            .await
+            .context("write control message")?;
+        Ok(())
+    }
+}
+
+/// Reliable control message reader backed by the session's control stream.
+pub struct ControlReceiver {
+    recv: quinn::RecvStream,
+}
+
+impl ControlReceiver {
+    pub async fn recv_control(&mut self) -> Result<ControlMsg> {
+        let mut len_buf = [0u8; 4];
+        self.recv
+            .read_exact(&mut len_buf)
+            .await
+            .context("read control message length")?;
+        let msg_len = u32::from_le_bytes(len_buf) as usize;
+        if msg_len > MAX_CONTROL_MSG_LEN {
+            bail!("control message length {msg_len} exceeds maximum {MAX_CONTROL_MSG_LEN}");
+        }
+
+        let mut buf = vec![0u8; 4 + msg_len];
+        buf[..4].copy_from_slice(&len_buf);
+        self.recv
+            .read_exact(&mut buf[4..])
+            .await
+            .context("read control message payload")?;
+        decode_framed(&buf, MAX_CONTROL_MSG_LEN).context("decode control message")
+    }
+}
+
+/// Authenticated QUIC session on the Host (screen-sharing) side.
+pub struct HostSession {
+    pub video: VideoSender,
+    pub control_tx: ControlSender,
+    pub control_rx: ControlReceiver,
+    pub conn: quinn::Connection,
+}
+
+impl HostSession {
+    pub fn close(&self, reason: &str) {
+        self.conn.close(0u32.into(), reason.as_bytes());
+    }
+}
+
+/// Authenticated QUIC session on the Viewer (controlling) side.
+pub struct ClientSession {
+    pub video: VideoReceiver,
+    pub control_tx: ControlSender,
+    pub control_rx: ControlReceiver,
+    pub conn: quinn::Connection,
+}
+
+impl ClientSession {
+    pub fn close(&self, reason: &str) {
+        self.conn.close(0u32.into(), reason.as_bytes());
+    }
+}
+
+/// QUIC server listening for incoming viewer sessions.
+pub struct QuicHost {
+    endpoint: quinn::Endpoint,
+    identity: HostIdentity,
+    host_info: HostInfo,
+}
+
+impl QuicHost {
+    pub fn bind(addr: SocketAddr, identity: HostIdentity, host_info: HostInfo) -> Result<Self> {
+        ensure_crypto_provider();
+
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
+        let mut server_crypto = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![identity.cert_der.clone()], key_der)
+            .context("build rustls server config")?;
+        server_crypto.alpn_protocols = vec![ALPN_LOCALDESK.to_vec()];
+
+        let quic_crypto = QuicServerConfig::try_from(server_crypto)
+            .context("build quinn server crypto config")?;
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        server_config.transport_config(default_transport_config());
+
+        let endpoint = quinn::Endpoint::server(server_config, addr)
+            .with_context(|| format!("bind QUIC host endpoint on {addr}"))?;
+
+        Ok(Self {
+            endpoint,
+            identity,
+            host_info,
+        })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.endpoint.local_addr()?)
+    }
+
+    pub fn identity(&self) -> &HostIdentity {
+        &self.identity
+    }
+
+    /// Accepts the next incoming QUIC connection and enforces the pairing-token
+    /// handshake (`Hello` -> `Welcome` or `Reject`).
+    pub async fn accept(&self) -> Result<HostSession> {
+        let incoming = self
+            .endpoint
+            .accept()
+            .await
+            .ok_or_else(|| anyhow!("QUIC host endpoint closed"))?;
+        let conn = incoming.await.context("complete QUIC handshake")?;
+
+        let (send, recv) = conn
+            .accept_bi()
+            .await
+            .context("accept control bidirectional stream")?;
+        let mut control_tx = ControlSender { send };
+        let mut control_rx = ControlReceiver { recv };
+
+        match control_rx.recv_control().await? {
+            ControlMsg::Hello {
+                pairing_token,
+                client_name,
+            } => {
+                if pairing_token != self.identity.pairing_token {
+                    let _ = control_tx
+                        .send_control(&ControlMsg::Reject {
+                            reason: "invalid pairing token".to_string(),
+                        })
+                        .await;
+                    let _ = control_tx.send.finish();
+                    conn.close(1u32.into(), b"invalid pairing token");
+                    bail!("rejected client '{client_name}': invalid pairing token");
+                }
+
+                control_tx
+                    .send_control(&ControlMsg::Welcome {
+                        host_name: self.host_info.host_name.clone(),
+                        width: self.host_info.width,
+                        height: self.host_info.height,
+                        codec: self.host_info.codec,
+                    })
+                    .await
+                    .context("send Welcome control message")?;
+
+                Ok(HostSession {
+                    video: VideoSender { conn: conn.clone() },
+                    control_tx,
+                    control_rx,
+                    conn,
+                })
+            }
+            other => {
+                conn.close(2u32.into(), b"expected Hello");
+                bail!("expected ControlMsg::Hello, got {other:?}");
+            }
+        }
+    }
+}
+
+/// QUIC client connector for the Viewer.
+pub struct QuicClient;
+
+impl QuicClient {
+    /// Connects to `addr`, pins the host's SHA-256 certificate fingerprint, and
+    /// completes the `Hello`/`Welcome` pairing handshake.
+    pub async fn connect(
+        addr: SocketAddr,
+        expected_fingerprint: &str,
+        pairing_token: &str,
+        client_name: &str,
+    ) -> Result<(ClientSession, ControlMsg)> {
+        ensure_crypto_provider();
+
+        let verifier = Arc::new(PinnedCertVerifier::from_hex(expected_fingerprint)?);
+        let mut client_crypto = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        client_crypto.alpn_protocols = vec![ALPN_LOCALDESK.to_vec()];
+
+        let quic_crypto = QuicClientConfig::try_from(client_crypto)
+            .context("build quinn client crypto config")?;
+        let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        client_config.transport_config(default_transport_config());
+
+        let bind_addr = match addr {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        let mut endpoint =
+            quinn::Endpoint::client(bind_addr).context("create QUIC client endpoint")?;
+        endpoint.set_default_client_config(client_config);
+
+        let conn = endpoint
+            .connect(addr, "localdesk.local")
+            .context("start QUIC connect")?
+            .await
+            .context("QUIC handshake failed")?;
+
+        let (send, recv) = conn
+            .open_bi()
+            .await
+            .context("open control bidirectional stream")?;
+        let mut control_tx = ControlSender { send };
+        let mut control_rx = ControlReceiver { recv };
+
+        control_tx
+            .send_control(&ControlMsg::Hello {
+                pairing_token: pairing_token.to_string(),
+                client_name: client_name.to_string(),
+            })
+            .await
+            .context("send Hello control message")?;
+
+        let reply = control_rx
+            .recv_control()
+            .await
+            .context("receive handshake response")?;
+        match &reply {
+            ControlMsg::Welcome { .. } => Ok((
+                ClientSession {
+                    video: VideoReceiver { conn: conn.clone() },
+                    control_tx,
+                    control_rx,
+                    conn,
+                },
+                reply,
+            )),
+            ControlMsg::Reject { reason } => {
+                conn.close(1u32.into(), reason.as_bytes());
+                bail!("host rejected pairing: {reason}");
+            }
+            other => {
+                conn.close(2u32.into(), b"unexpected handshake reply");
+                bail!("unexpected handshake response: {other:?}");
+            }
+        }
+    }
+}
+
+fn default_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut cfg = quinn::TransportConfig::default();
+    cfg.max_concurrent_uni_streams(256u32.into());
+    cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+    Arc::new(cfg)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode_32(hex: &str) -> Result<[u8; 32]> {
+    let clean: String = hex.chars().filter(|c| *c != ':').collect();
+    if clean.len() != 64 {
+        bail!(
+            "expected 64 hex chars for SHA-256 fingerprint, got {}",
+            clean.len()
+        );
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in clean.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).context("non-UTF-8 fingerprint")?;
+        out[i] = u8::from_str_radix(s, 16).context("invalid hex in SHA-256 fingerprint")?;
+    }
+    Ok(out)
+}

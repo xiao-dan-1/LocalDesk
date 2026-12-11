@@ -1,0 +1,11 @@
+[package]
+name = "localdesk-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+localdesk-proto = { path = "../localdesk-proto" }
+thiserror = { workspace = true }

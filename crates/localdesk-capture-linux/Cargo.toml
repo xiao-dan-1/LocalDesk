@@ -1,0 +1,14 @@
+[package]
+name = "localdesk-capture-linux"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+ashpd = { workspace = true }
+localdesk-core = { path = "../localdesk-core" }
+localdesk-proto = { path = "../localdesk-proto" }
+pipewire = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
