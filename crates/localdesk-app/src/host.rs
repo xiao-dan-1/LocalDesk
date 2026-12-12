@@ -18,7 +18,7 @@ use localdesk_core::{
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, InputEvent, InputStateTracker,
-    VideoCodec, UNLOCK_CLIENT_NAME,
+    UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
@@ -168,8 +168,9 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
                 let cap = DxgiCapturer::new()?;
                 let (inj, clip) = if opts.enable_input {
                     (
-                        Some(Box::new(WindowsInputInjector::new(cap.monitor_bounds()))
-                            as Box<dyn InputInjector>),
+                        Some(Box::new(WindowsInputInjector::new_shared(
+                            cap.shared_monitor_bounds(),
+                        )) as Box<dyn InputInjector>),
                         Some(Box::new(WindowsClipboard::new()) as Box<dyn ClipboardBackend>),
                     )
                 } else {
@@ -272,7 +273,7 @@ fn prepare_host_with_capturer_identity(
         host_name: hostname_string(),
         width: enc_w,
         height: enc_h,
-        codec: VideoCodec::H264,
+        codec: encoder.codec(),
         encoder_name: encoder.name().to_string(),
         chroma,
     };
@@ -474,6 +475,8 @@ impl HostTelemetryRecorder {
     }
 
     fn record_sent_packet(&mut self, pkt: &EncodedPacket) {
+        self.meta.width = pkt.header.width;
+        self.meta.height = pkt.header.height;
         let mut ts = pkt.header.timestamps;
         ts.present_us = unix_now_us();
         self.window_stats.push_timestamps(ts);
@@ -628,7 +631,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         pace_to_fps,
     } = prepared;
 
-    let meta = HostTelemetryMeta::from_host_info(quic_host.host_info());
+    let meta = HostTelemetryMeta::from_host_info(&quic_host.host_info());
     info!(addr = %quic_host.local_addr()?, "waiting for viewer connection");
     let session = quic_host.accept().await?;
     info!("viewer authenticated and connected");
@@ -933,7 +936,6 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
         pace_to_fps,
     } = prepared;
 
-    let meta = HostTelemetryMeta::from_host_info(quic_host.host_info());
     let quic_host = Arc::new(quic_host);
     let can_unlock = compute_can_unlock().await;
     let unlock_coord = Arc::new(UnlockCoordinator::new());
@@ -953,6 +955,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
     let avail_cap = Arc::clone(&capture_available);
     let tx_slot_cap = Arc::clone(&active_pkt_tx);
     let input_guard_cap = Arc::clone(&input_guard);
+    let quic_host_cap = Arc::clone(&quic_host);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
     let capture_thread = thread::Builder::new()
@@ -1032,26 +1035,48 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
 
                 match cap_res {
                     Ok(Some(raw)) => {
-                        if raw.width != encoder_cfg.width || raw.height != encoder_cfg.height {
+                        let target_w = (raw.width & !1).max(16);
+                        let target_h = (raw.height & !1).max(16);
+                        if target_w != encoder_cfg.width || target_h != encoder_cfg.height {
+                            let old_w = encoder_cfg.width;
+                            let old_h = encoder_cfg.height;
+                            let rebuild_start = Instant::now();
+                            if let Ok(mut guard) = input_guard_cap.lock() {
+                                guard.release_all();
+                            }
                             let mut next_cfg = encoder_cfg.clone();
-                            next_cfg.width = raw.width.max(16);
-                            next_cfg.height = raw.height.max(16);
+                            next_cfg.width = target_w;
+                            next_cfg.height = target_h;
                             match FfmpegH264Encoder::new(next_cfg.clone()) {
                                 Ok(new_enc) => {
                                     encoder = new_enc;
                                     encoder_cfg = next_cfg;
+                                    let (enc_w, enc_h) = encoder.output_resolution();
+                                    quic_host_cap.update_stream_info(
+                                        enc_w,
+                                        enc_h,
+                                        encoder.codec(),
+                                        encoder.name(),
+                                    );
                                     fk_cap.store(true, Ordering::Release);
+                                    last_encoded_at = None;
                                     info!(
-                                        width = raw.width,
-                                        height = raw.height,
-                                        "rebuilt encoder after capture resolution change"
+                                        old_w,
+                                        old_h,
+                                        new_w = enc_w,
+                                        new_h = enc_h,
+                                        encoder = encoder.name(),
+                                        recovery_ms = rebuild_start.elapsed().as_secs_f64() * 1000.0,
+                                        "rebuilt host encoder after capture resolution change"
                                     );
                                 }
                                 Err(err) => {
                                     warn!(
                                         error = %err,
-                                        width = raw.width,
-                                        height = raw.height,
+                                        old_w,
+                                        old_h,
+                                        new_w = raw.width,
+                                        new_h = raw.height,
                                         "failed to rebuild encoder for new capture resolution"
                                     );
                                 }
@@ -1183,10 +1208,11 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                     .await;
                 }
                 next_sid += 1;
+                let live_meta = HostTelemetryMeta::from_host_info(&quic_host.host_info());
                 active = Some(spawn_session_task(
                     next_sid,
                     new_session,
-                    meta.clone(),
+                    live_meta,
                     &active_pkt_tx,
                     &force_keyframe,
                     &input_guard,

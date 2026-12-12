@@ -12,9 +12,24 @@ use localdesk_core::{
 use localdesk_media::{raw_frame_to_bgra, EncoderPreference, FfmpegH264Decoder};
 use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
 use localdesk_proto::{
-    unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker, MouseButton,
+    unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker, MouseButton, VideoCodec,
     MAX_CLIPBOARD_TEXT_BYTES,
 };
+
+fn decoder_for_welcome(welcome: &ControlMsg) -> Result<FfmpegH264Decoder> {
+    let codec = match welcome {
+        ControlMsg::Welcome { codec, .. } => *codec,
+        _ => VideoCodec::H264,
+    };
+    FfmpegH264Decoder::new_for_codec(codec)
+}
+
+fn welcome_encoder_name(welcome: &ControlMsg) -> String {
+    match welcome {
+        ControlMsg::Welcome { encoder_name, .. } if !encoder_name.is_empty() => encoder_name.clone(),
+        _ => "unknown".to_string(),
+    }
+}
 use localdesk_transport::QuicClient;
 
 use crate::host::{prepare_host_with_capturer, serve_sessions, serve_single_session};
@@ -209,14 +224,19 @@ pub async fn run_verify(encoder: EncoderPreference, width: u32, height: u32) -> 
         passed: chroma_gain > 3.0,
     });
 
-    // Suite 2: 1080p60 steady-state latency & FPS
-    for (label, chroma) in [
-        ("2. Latency (4:2:0)", ChromaFormat::Yuv420),
-        ("2. Latency (4:4:4)", ChromaFormat::Yuv444),
+    // Suite 2: 1080p60/1440p60 steady-state latency & FPS
+    let mut codec_notes = Vec::new();
+    for (label, chroma_tag, chroma) in [
+        ("2. Latency (4:2:0)", "4:2:0", ChromaFormat::Yuv420),
+        ("2. Latency (4:4:4)", "4:4:4", ChromaFormat::Yuv444),
     ] {
-        let rep = measure_latency_60fps(encoder, chroma, width, height)
+        let (rep, enc_name, dec_name) = measure_latency_60fps(encoder, chroma, width, height)
             .await
             .with_context(|| format!("{label} benchmark"))?;
+        codec_notes.push(format!(
+            "{chroma_tag} [{enc_name} -> {dec_name}]: dec P50/P95={:.2}/{:.2}ms, enc P50/P95={:.2}/{:.2}ms",
+            rep.decode.p50_ms, rep.decode.p95_ms, rep.encode.p50_ms, rep.encode.p95_ms
+        ));
         rows.push(CheckRow {
             suite: label,
             metric: "Throughput FPS",
@@ -283,7 +303,13 @@ pub async fn run_verify(encoder: EncoderPreference, width: u32, height: u32) -> 
         .context("Suite 6 (session lifecycle)")?;
     rows.append(&mut lifecycle_rows);
 
-    print_summary_table(width, height, &rows);
+    // Suite 7: Mid-session dynamic resolution change (< 500ms, IDR, SSIM, zero stuck keys, Welcome sync)
+    let mut dynamic_res_rows = measure_dynamic_resolution(encoder, width, height)
+        .await
+        .context("Suite 7 (dynamic resolution)")?;
+    rows.append(&mut dynamic_res_rows);
+
+    print_summary_table(width, height, &rows, &codec_notes);
 
     let failed = rows.iter().filter(|r| !r.passed).count();
     if failed > 0 {
@@ -316,8 +342,8 @@ async fn measure_text_quality(
     let stop_host = Arc::clone(&stop);
     let host_task = tokio::spawn(async move { serve_single_session(prepared, stop_host).await });
 
-    let (client, _) = QuicClient::connect(addr, &fp, &token, "verify-quality").await?;
-    let mut decoder = FfmpegH264Decoder::new()?;
+    let (client, welcome) = QuicClient::connect(addr, &fp, &token, "verify-quality").await?;
+    let mut decoder = decoder_for_welcome(&welcome)?;
 
     let mut target_metrics: Option<QualityMetrics> = None;
     for _ in 0..10 {
@@ -357,7 +383,7 @@ async fn measure_latency_60fps(
     chroma: ChromaFormat,
     width: u32,
     height: u32,
-) -> Result<localdesk_core::LatencyReport> {
+) -> Result<(localdesk_core::LatencyReport, String, &'static str)> {
     let capturer = Box::new(SyntheticCapturer::new(width, height));
     let prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -376,7 +402,8 @@ async fn measure_latency_60fps(
     let stop_host = Arc::clone(&stop);
     let host_task = tokio::spawn(async move { serve_single_session(prepared, stop_host).await });
 
-    let (client, _) = QuicClient::connect(addr, &fp, &token, "verify-latency").await?;
+    let (client, welcome) = QuicClient::connect(addr, &fp, &token, "verify-latency").await?;
+    let enc_name = welcome_encoder_name(&welcome);
     let video_rx = client.video.clone();
     let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel(4);
     let recv_task = tokio::spawn(async move {
@@ -392,7 +419,7 @@ async fn measure_latency_60fps(
         }
     });
 
-    let mut decoder = FfmpegH264Decoder::new()?;
+    let mut decoder = decoder_for_welcome(&welcome)?;
     let mut stats = LatencyStats::new(60);
 
     for idx in 0..65 {
@@ -400,21 +427,24 @@ async fn measure_latency_60fps(
             .recv()
             .await
             .ok_or_else(|| anyhow!("video channel closed at frame {idx}/65 in Suite 2"))?;
-        let (_raw, mut ts) = decoder.decode_with_timestamps(&pkt)?;
+        let (raw, mut ts) = decoder.decode_with_timestamps(&pkt)?;
         ts.present_us = unix_now_us();
+        decoder.recycle_buffer(raw.data);
         if idx >= 5 {
             stats.push_timestamps(ts);
         }
     }
 
+    let dec_name = decoder.name();
     stop.store(true, Ordering::Release);
     client.close("verify done");
     let _ = recv_task.await;
     let _ = host_task.await;
 
-    stats
+    let report = stats
         .report()
-        .ok_or_else(|| anyhow!("no latency samples recorded"))
+        .ok_or_else(|| anyhow!("no latency samples recorded"))?;
+    Ok((report, enc_name, dec_name))
 }
 
 async fn measure_pli_recovery(
@@ -440,8 +470,8 @@ async fn measure_pli_recovery(
     let stop_host = Arc::clone(&stop);
     let host_task = tokio::spawn(async move { serve_single_session(prepared, stop_host).await });
 
-    let (mut client, _) = QuicClient::connect(addr, &fp, &token, "verify-pli").await?;
-    let mut decoder = FfmpegH264Decoder::new()?;
+    let (mut client, welcome) = QuicClient::connect(addr, &fp, &token, "verify-pli").await?;
+    let mut decoder = decoder_for_welcome(&welcome)?;
 
     let mut pli_sent_at: Option<Instant> = None;
     let mut recovery_result: Option<(f64, f64)> = None;
@@ -835,9 +865,9 @@ async fn measure_session_lifecycle(
 
     let mut reconnect_ok = 0usize;
     for cycle in 0..5usize {
-        let (client, _) =
+        let (client, welcome) =
             QuicClient::connect(addr, &fp, &token, &format!("verify-reconn-{cycle}")).await?;
-        let mut decoder = FfmpegH264Decoder::new()?;
+        let mut decoder = decoder_for_welcome(&welcome)?;
         let mut decoded = 0usize;
         for f in 0..2usize {
             let pkt =
@@ -907,8 +937,8 @@ async fn measure_session_lifecycle(
         .tracker
         .active_count();
 
-    let (client_b, _) = QuicClient::connect(addr, &fp, &token, "verify-takeover-b").await?;
-    let mut dec_b = FfmpegH264Decoder::new()?;
+    let (client_b, welcome_b) = QuicClient::connect(addr, &fp, &token, "verify-takeover-b").await?;
+    let mut dec_b = decoder_for_welcome(&welcome_b)?;
     let mut takeover_idr = false;
     for _ in 0..2usize {
         let pkt_b =
@@ -939,8 +969,8 @@ async fn measure_session_lifecycle(
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let t0 = Instant::now();
-    let (mut client_c, _) = QuicClient::connect(addr, &fp, &token, "verify-static-c").await?;
-    let mut dec_c = FfmpegH264Decoder::new()?;
+    let (mut client_c, welcome_c) = QuicClient::connect(addr, &fp, &token, "verify-static-c").await?;
+    let mut dec_c = decoder_for_welcome(&welcome_c)?;
     let pkt_c = tokio::time::timeout(Duration::from_secs(5), client_c.video.recv_video_frame())
         .await
         .context("Suite 6 Viewer C static-desktop first frame timeout")??;
@@ -1081,9 +1111,280 @@ async fn measure_session_lifecycle(
     ])
 }
 
-fn print_summary_table(width: u32, height: u32, rows: &[CheckRow]) {
+struct DynamicResolutionCapturer {
+    primary: FineTextCapturer,
+    alternate: FineTextCapturer,
+    use_alt: Arc<AtomicBool>,
+    recorded: Arc<Mutex<HashMap<u64, (u32, u32, Vec<u8>)>>>,
+    seq: u64,
+}
+
+impl DynamicResolutionCapturer {
+    #[allow(clippy::type_complexity)]
+    fn new(
+        width: u32,
+        height: u32,
+        alt_width: u32,
+        alt_height: u32,
+    ) -> (
+        Self,
+        Arc<AtomicBool>,
+        Arc<Mutex<HashMap<u64, (u32, u32, Vec<u8>)>>>,
+    ) {
+        let use_alt = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::new(Mutex::new(HashMap::new()));
+        let cap = Self {
+            primary: FineTextCapturer::new(width, height),
+            alternate: FineTextCapturer::new(alt_width, alt_height),
+            use_alt: Arc::clone(&use_alt),
+            recorded: Arc::clone(&recorded),
+            seq: 0,
+        };
+        (cap, use_alt, recorded)
+    }
+}
+
+impl ScreenCapturer for DynamicResolutionCapturer {
+    fn resolution(&self) -> (u32, u32) {
+        if self.use_alt.load(Ordering::Acquire) {
+            self.alternate.resolution()
+        } else {
+            self.primary.resolution()
+        }
+    }
+
+    fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+        let maybe = if self.use_alt.load(Ordering::Acquire) {
+            self.alternate.next_frame()?
+        } else {
+            self.primary.next_frame()?
+        };
+        Ok(maybe.map(|mut frame| {
+            frame.seq = self.seq;
+            self.seq += 1;
+            if let Ok(mut map) = self.recorded.lock() {
+                if map.len() > 32 {
+                    if let Some(&oldest) = map.keys().min() {
+                        map.remove(&oldest);
+                    }
+                }
+                map.insert(frame.seq, (frame.width, frame.height, frame.data.clone()));
+            }
+            frame
+        }))
+    }
+}
+
+async fn measure_dynamic_resolution(
+    encoder: EncoderPreference,
+    width: u32,
+    height: u32,
+) -> Result<Vec<CheckRow>> {
+    let (alt_w, alt_h) = if width > 1920 {
+        (1920u32, 1080u32)
+    } else {
+        (1280u32, 720u32)
+    };
+    let (capturer, use_alt, recorded) = DynamicResolutionCapturer::new(width, height, alt_w, alt_h);
+    let (inj, inj_state) = RecordingInjector::new();
+
+    let prepared = prepare_host_with_capturer(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Box::new(capturer),
+        encoder,
+        ChromaFormat::Yuv444,
+        12000,
+        60,
+        true,
+    )?
+    .with_injector(Some(Box::new(inj)));
+    let addr = prepared.local_addr()?;
+    let fp = prepared.fingerprint().to_string();
+    let token = prepared.pairing_token().to_string();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_host = Arc::clone(&stop);
+    let host_task = tokio::spawn(async move { serve_sessions(prepared, stop_host).await });
+
+    let (mut client, welcome) = QuicClient::connect(addr, &fp, &token, "verify-dynres-1").await?;
+    let mut decoder = decoder_for_welcome(&welcome)?;
+
+    // Warm up at initial resolution before switching.
+    let mut init_ok = false;
+    for _ in 0..10 {
+        let pkt = tokio::time::timeout(Duration::from_secs(3), client.video.recv_video_frame())
+            .await
+            .context("Suite 7 initial frame timeout")??;
+        let decoded = decoder.decode(&pkt)?;
+        decoder.recycle_buffer(decoded.data);
+        if decoded.width == width && decoded.height == height {
+            init_ok = true;
+            break;
+        }
+    }
+    if !init_ok {
+        bail!("Suite 7 never received initial {width}x{height} frame");
+    }
+
+    // Hold a modifier key across the resize to verify anti-stuck-key ReleaseAll runs on resize.
+    client
+        .control_tx
+        .send_control(&ControlMsg::Input(InputEvent::Key {
+            scancode: HID_KEY_LEFT_CTRL,
+            pressed: true,
+        }))
+        .await?;
+    let held_deadline = Instant::now() + Duration::from_secs(1);
+    let mut held_before = 0usize;
+    while Instant::now() < held_deadline {
+        held_before = inj_state
+            .lock()
+            .map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?
+            .tracker
+            .active_count();
+        if held_before == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Switch to alternate resolution.
+    let down_started = Instant::now();
+    use_alt.store(true, Ordering::Release);
+    let mut down_ms = 0.0;
+    let mut down_idr = false;
+    let mut down_ssim = 0.0;
+    let deadline_down = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline_down {
+        let pkt = tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame())
+            .await
+            .context("Suite 7 downscale frame timeout")??;
+        let seq = pkt.header.seq;
+        let is_key = pkt.header.is_keyframe;
+        let decoded = decoder.decode(&pkt)?;
+        if decoded.width == alt_w && decoded.height == alt_h {
+            down_ms = down_started.elapsed().as_secs_f64() * 1000.0;
+            down_idr = is_key;
+            let cand_bgra = raw_frame_to_bgra(&decoded)?;
+            decoder.recycle_buffer(decoded.data);
+            let ref_entry = recorded
+                .lock()
+                .map_err(|_| anyhow!("Suite 7 recorded mutex poisoned"))?
+                .get(&seq)
+                .cloned()
+                .ok_or_else(|| anyhow!("Suite 7 missing reference frame seq={seq}"))?;
+            if ref_entry.0 == alt_w && ref_entry.1 == alt_h {
+                down_ssim = evaluate_bgra_quality(&ref_entry.2, &cand_bgra, alt_w, alt_h).ssim_luma;
+            }
+            break;
+        }
+        decoder.recycle_buffer(decoded.data);
+    }
+
+    let (held_after_resize, release_calls) = {
+        let guard = inj_state
+            .lock()
+            .map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?;
+        (guard.tracker.active_count(), guard.release_all_calls)
+    };
+
+    // Switch back to original resolution within the same active session.
+    let up_started = Instant::now();
+    use_alt.store(false, Ordering::Release);
+    let mut up_ms = 0.0;
+    let mut up_idr = false;
+    let mut up_ssim = 0.0;
+    let deadline_up = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline_up {
+        let pkt = tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame())
+            .await
+            .context("Suite 7 restore-res frame timeout")??;
+        let seq = pkt.header.seq;
+        let is_key = pkt.header.is_keyframe;
+        let decoded = decoder.decode(&pkt)?;
+        if decoded.width == width && decoded.height == height {
+            up_ms = up_started.elapsed().as_secs_f64() * 1000.0;
+            up_idr = is_key;
+            let cand_bgra = raw_frame_to_bgra(&decoded)?;
+            decoder.recycle_buffer(decoded.data);
+            let ref_entry = recorded
+                .lock()
+                .map_err(|_| anyhow!("Suite 7 recorded mutex poisoned"))?
+                .get(&seq)
+                .cloned()
+                .ok_or_else(|| anyhow!("Suite 7 missing reference frame seq={seq}"))?;
+            if ref_entry.0 == width && ref_entry.1 == height {
+                up_ssim = evaluate_bgra_quality(&ref_entry.2, &cand_bgra, width, height).ssim_luma;
+            }
+            break;
+        }
+        decoder.recycle_buffer(decoded.data);
+    }
+
+    // Flip once more to alternate resolution and confirm a fresh connection's `Welcome` reflects it.
+    use_alt.store(true, Ordering::Release);
+    let deadline_sync = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline_sync {
+        let pkt = tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame())
+            .await
+            .context("Suite 7 welcome-sync pre-frame timeout")??;
+        let w = pkt.header.width;
+        let h = pkt.header.height;
+        let decoded = decoder.decode(&pkt)?;
+        decoder.recycle_buffer(decoded.data);
+        if w == alt_w && h == alt_h {
+            break;
+        }
+    }
+    client.close("verify suite 7 phase 1 done");
+
+    let (client2, welcome2) = QuicClient::connect(addr, &fp, &token, "verify-dynres-2").await?;
+    let welcome_sync = matches!(
+        welcome2,
+        ControlMsg::Welcome { width: w2, height: h2, .. } if w2 == alt_w && h2 == alt_h
+    );
+    client2.close("verify suite 7 done");
+
+    stop.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), host_task)
+        .await
+        .context("Suite 7 persistent host did not shut down cleanly")?
+        .context("Suite 7 host task join error")??;
+
+    let max_ms = down_ms.max(up_ms);
+    let idr_ok = down_idr && up_idr;
+    let min_ssim = down_ssim.min(up_ssim);
+
+    Ok(vec![
+        CheckRow {
+            suite: "7. Dynamic Resolution",
+            metric: "Resize Recovery Time",
+            measured: format!("max={max_ms:.2}ms ({down_ms:.1}/{up_ms:.1}, idr={idr_ok})"),
+            threshold: "<= 500.00 ms",
+            passed: idr_ok && max_ms > 0.0 && max_ms <= 500.0,
+        },
+        CheckRow {
+            suite: "7. Dynamic Resolution",
+            metric: "Post-Resize Quality",
+            measured: format!(
+                "ssim={min_ssim:.4}, held={held_after_resize}/{held_before}, wsync={welcome_sync}"
+            ),
+            threshold: ">= 0.96 & safe",
+            passed: min_ssim >= 0.96
+                && held_before == 1
+                && held_after_resize == 0
+                && release_calls >= 1
+                && welcome_sync,
+        },
+    ])
+}
+
+fn print_summary_table(width: u32, height: u32, rows: &[CheckRow], codec_notes: &[String]) {
     println!();
     println!("=== LocalDesk Automated Verification ({width}x{height} over 127.0.0.1 QUIC) ===");
+    for note in codec_notes {
+        println!("{note}");
+    }
     println!(
         "{:<24} | {:<23} | {:<32} | {:<12} | {}",
         "Suite", "Metric", "Measured", "Threshold", "Status"

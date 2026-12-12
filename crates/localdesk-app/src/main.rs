@@ -54,6 +54,8 @@ impl From<SourceArg> for CaptureSource {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum EncoderArg {
     Auto,
+    #[value(name = "hevc-nvenc")]
+    HevcNvenc,
     Nvenc,
     X264,
 }
@@ -62,6 +64,7 @@ impl From<EncoderArg> for EncoderPreference {
     fn from(value: EncoderArg) -> Self {
         match value {
             EncoderArg::Auto => EncoderPreference::Auto,
+            EncoderArg::HevcNvenc => EncoderPreference::HevcNvenc,
             EncoderArg::Nvenc => EncoderPreference::Nvenc,
             EncoderArg::X264 => EncoderPreference::X264,
         }

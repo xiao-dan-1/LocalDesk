@@ -466,9 +466,9 @@ mod win_impl {
     use std::mem::size_of;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::{anyhow, Context, Result};
     use localdesk_core::{ClipboardBackend, InputInjector, RawFrame, ScreenCapturer};
@@ -543,8 +543,7 @@ mod win_impl {
         }
     }
 
-    /// DXGI Desktop Duplication screen capturer for Windows 8+/10/11.
-    pub struct DxgiCapturer {
+    struct DxgiPipeline {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         output1: IDXGIOutput1,
@@ -552,9 +551,179 @@ mod win_impl {
         staging: ID3D11Texture2D,
         bounds: MonitorBounds,
         clean_bgra: Option<Vec<u8>>,
+    }
+
+    fn acquire_dxgi_pipeline() -> Result<DxgiPipeline> {
+        let factory: IDXGIFactory1 =
+            unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
+
+        struct Candidate {
+            adapter: IDXGIAdapter1,
+            output: IDXGIOutput,
+            bounds: MonitorBounds,
+            is_primary: bool,
+            area: u64,
+            adapter_name: String,
+        }
+
+        let mut best: Option<Candidate> = None;
+
+        for adapter_idx in 0.. {
+            let adapter = match unsafe { factory.EnumAdapters1(adapter_idx) } {
+                Ok(a) => a,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(e).context("IDXGIAdapter1 enumeration failed"),
+            };
+            let desc = unsafe { adapter.GetDesc1() }.context("IDXGIAdapter1::GetDesc1")?;
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let adapter_name = utf16_cstr(&desc.Description);
+
+            for out_idx in 0.. {
+                let output = match unsafe { adapter.EnumOutputs(out_idx) } {
+                    Ok(o) => o,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => return Err(e).context("IDXGIAdapter::EnumOutputs failed"),
+                };
+                let odesc = unsafe { output.GetDesc() }.context("IDXGIOutput::GetDesc")?;
+                if !odesc.AttachedToDesktop.as_bool() {
+                    continue;
+                }
+                let rc = odesc.DesktopCoordinates;
+                let w = (rc.right - rc.left).max(0) as u32;
+                let h = (rc.bottom - rc.top).max(0) as u32;
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let is_primary = rc.left == 0 && rc.top == 0;
+                let area = u64::from(w) * u64::from(h);
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => {
+                        (is_primary && !prev.is_primary)
+                            || (is_primary == prev.is_primary && area > prev.area)
+                    }
+                };
+                if replace {
+                    best = Some(Candidate {
+                        adapter: adapter.clone(),
+                        output,
+                        bounds: MonitorBounds {
+                            left: rc.left,
+                            top: rc.top,
+                            width: w,
+                            height: h,
+                        },
+                        is_primary,
+                        area,
+                        adapter_name: adapter_name.clone(),
+                    });
+                }
+            }
+        }
+
+        let chosen = best.ok_or_else(|| {
+            anyhow!("no attached desktop monitor found via DXGI (check interactive Session 1)")
+        })?;
+
+        info!(
+            adapter = %chosen.adapter_name,
+            left = chosen.bounds.left,
+            top = chosen.bounds.top,
+            width = chosen.bounds.width,
+            height = chosen.bounds.height,
+            "selected DXGI desktop output"
+        );
+
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                &chosen.adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .context("D3D11CreateDevice on DXGI adapter failed")?;
+
+        let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
+        let context =
+            context.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
+        let output1: IDXGIOutput1 = chosen
+            .output
+            .cast()
+            .context("IDXGIOutput does not support IDXGIOutput1")?;
+
+        let duplication = unsafe { output1.DuplicateOutput(&device) }
+            .context("IDXGIOutput1::DuplicateOutput failed (Session 0 or protected desktop?)")?;
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: chosen.bounds.width,
+            Height: chosen.bounds.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .context("CreateTexture2D(staging) failed")?;
+        let staging = staging.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?;
+
+        let clean_bgra = match capture_gdi_desktop_bgra(chosen.bounds) {
+            Ok(buf) => {
+                debug!(
+                    width = chosen.bounds.width,
+                    height = chosen.bounds.height,
+                    "captured initial GDI fallback desktop frame"
+                );
+                Some(buf)
+            }
+            Err(err) => {
+                warn!(error = %err, "initial GDI fallback frame unavailable");
+                None
+            }
+        };
+
+        Ok(DxgiPipeline {
+            device,
+            context,
+            output1,
+            duplication,
+            staging,
+            bounds: chosen.bounds,
+            clean_bgra,
+        })
+    }
+
+    /// DXGI Desktop Duplication screen capturer for Windows 8+/10/11.
+    pub struct DxgiCapturer {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        output1: IDXGIOutput1,
+        duplication: Option<IDXGIOutputDuplication>,
+        staging: ID3D11Texture2D,
+        bounds: MonitorBounds,
+        shared_bounds: Arc<Mutex<MonitorBounds>>,
+        clean_bgra: Option<Vec<u8>>,
         pointer: PointerState,
         pointer_buf: Vec<u8>,
         pending_initial_frame: bool,
+        last_recreate_warn: Option<Instant>,
         seq: u64,
     }
 
@@ -575,135 +744,7 @@ mod win_impl {
         /// virtual adapters and preferring the primary monitor (`(0, 0)`).
         pub fn new() -> Result<Self> {
             enable_dpi_awareness();
-            let factory: IDXGIFactory1 =
-                unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
-
-            struct Candidate {
-                adapter: IDXGIAdapter1,
-                output: IDXGIOutput,
-                bounds: MonitorBounds,
-                is_primary: bool,
-                area: u64,
-                adapter_name: String,
-            }
-
-            let mut best: Option<Candidate> = None;
-
-            for adapter_idx in 0.. {
-                let adapter = match unsafe { factory.EnumAdapters1(adapter_idx) } {
-                    Ok(a) => a,
-                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                    Err(e) => return Err(e).context("IDXGIAdapter1 enumeration failed"),
-                };
-                let desc = unsafe { adapter.GetDesc1() }.context("IDXGIAdapter1::GetDesc1")?;
-                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                    continue;
-                }
-                let adapter_name = utf16_cstr(&desc.Description);
-
-                for out_idx in 0.. {
-                    let output = match unsafe { adapter.EnumOutputs(out_idx) } {
-                        Ok(o) => o,
-                        Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                        Err(e) => return Err(e).context("IDXGIAdapter::EnumOutputs failed"),
-                    };
-                    let odesc = unsafe { output.GetDesc() }.context("IDXGIOutput::GetDesc")?;
-                    if !odesc.AttachedToDesktop.as_bool() {
-                        continue;
-                    }
-                    let rc = odesc.DesktopCoordinates;
-                    let w = (rc.right - rc.left).max(0) as u32;
-                    let h = (rc.bottom - rc.top).max(0) as u32;
-                    if w == 0 || h == 0 {
-                        continue;
-                    }
-                    let is_primary = rc.left == 0 && rc.top == 0;
-                    let area = u64::from(w) * u64::from(h);
-                    let replace = match &best {
-                        None => true,
-                        Some(prev) => {
-                            (is_primary && !prev.is_primary)
-                                || (is_primary == prev.is_primary && area > prev.area)
-                        }
-                    };
-                    if replace {
-                        best = Some(Candidate {
-                            adapter: adapter.clone(),
-                            output,
-                            bounds: MonitorBounds {
-                                left: rc.left,
-                                top: rc.top,
-                                width: w,
-                                height: h,
-                            },
-                            is_primary,
-                            area,
-                            adapter_name: adapter_name.clone(),
-                        });
-                    }
-                }
-            }
-
-            let chosen = best.ok_or_else(|| {
-                anyhow!("no attached desktop monitor found via DXGI (check interactive Session 1)")
-            })?;
-
-            info!(
-                adapter = %chosen.adapter_name,
-                left = chosen.bounds.left,
-                top = chosen.bounds.top,
-                width = chosen.bounds.width,
-                height = chosen.bounds.height,
-                "selected DXGI desktop output"
-            );
-
-            let mut device: Option<ID3D11Device> = None;
-            let mut context: Option<ID3D11DeviceContext> = None;
-            unsafe {
-                D3D11CreateDevice(
-                    &chosen.adapter,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )
-            }
-            .context("D3D11CreateDevice on DXGI adapter failed")?;
-
-            let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
-            let context =
-                context.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
-            let output1: IDXGIOutput1 = chosen
-                .output
-                .cast()
-                .context("IDXGIOutput does not support IDXGIOutput1")?;
-
-            let duplication = unsafe { output1.DuplicateOutput(&device) }
-                .context("IDXGIOutput1::DuplicateOutput failed (Session 0 or protected desktop?)")?;
-
-            let staging_desc = D3D11_TEXTURE2D_DESC {
-                Width: chosen.bounds.width,
-                Height: chosen.bounds.height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut staging: Option<ID3D11Texture2D> = None;
-            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
-                .context("CreateTexture2D(staging) failed")?;
-            let staging = staging.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?;
+            let pipe = acquire_dxgi_pipeline()?;
 
             unsafe {
                 let _ = SetThreadExecutionState(
@@ -711,32 +752,20 @@ mod win_impl {
                 );
             }
 
-            let clean_bgra = match capture_gdi_desktop_bgra(chosen.bounds) {
-                Ok(buf) => {
-                    debug!(
-                        width = chosen.bounds.width,
-                        height = chosen.bounds.height,
-                        "captured initial GDI fallback desktop frame"
-                    );
-                    Some(buf)
-                }
-                Err(err) => {
-                    warn!(error = %err, "initial GDI fallback frame unavailable");
-                    None
-                }
-            };
-
+            let shared_bounds = Arc::new(Mutex::new(pipe.bounds));
             Ok(Self {
-                device,
-                context,
-                output1,
-                duplication,
-                staging,
-                bounds: chosen.bounds,
-                clean_bgra,
+                device: pipe.device,
+                context: pipe.context,
+                output1: pipe.output1,
+                duplication: Some(pipe.duplication),
+                staging: pipe.staging,
+                bounds: pipe.bounds,
+                shared_bounds,
+                clean_bgra: pipe.clean_bgra,
                 pointer: PointerState::default(),
                 pointer_buf: Vec::new(),
                 pending_initial_frame: true,
+                last_recreate_warn: None,
                 seq: 0,
             })
         }
@@ -745,17 +774,68 @@ mod win_impl {
             self.bounds
         }
 
-        fn recreate_duplication(&mut self) -> Result<()> {
-            self.duplication = unsafe { self.output1.DuplicateOutput(&self.device) }
-                .context("recreate DXGI DuplicateOutput after access lost")?;
-            self.pending_initial_frame = true;
-            Ok(())
+        pub fn shared_monitor_bounds(&self) -> Arc<Mutex<MonitorBounds>> {
+            Arc::clone(&self.shared_bounds)
+        }
+
+        fn recreate_duplication(&mut self, reason: &str) -> Result<()> {
+            let started = Instant::now();
+            let old_bounds = self.bounds;
+            self.duplication = None;
+
+            match acquire_dxgi_pipeline() {
+                Ok(pipe) => {
+                    self.device = pipe.device;
+                    self.context = pipe.context;
+                    self.output1 = pipe.output1;
+                    self.duplication = Some(pipe.duplication);
+                    self.staging = pipe.staging;
+                    self.bounds = pipe.bounds;
+                    self.clean_bgra = pipe.clean_bgra;
+                    self.pointer.shape = None;
+                    self.pending_initial_frame = true;
+                    self.last_recreate_warn = None;
+                    if let Ok(mut guard) = self.shared_bounds.lock() {
+                        *guard = pipe.bounds;
+                    }
+                    info!(
+                        reason,
+                        old_w = old_bounds.width,
+                        old_h = old_bounds.height,
+                        new_w = pipe.bounds.width,
+                        new_h = pipe.bounds.height,
+                        new_left = pipe.bounds.left,
+                        new_top = pipe.bounds.top,
+                        recovery_ms = started.elapsed().as_secs_f64() * 1000.0,
+                        "recreated DXGI desktop duplication pipeline"
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    self.duplication = None;
+                    let should_warn = self
+                        .last_recreate_warn
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                    if should_warn {
+                        self.last_recreate_warn = Some(Instant::now());
+                        warn!(
+                            reason,
+                            error = %err,
+                            "failed to recreate DXGI desktop duplication pipeline"
+                        );
+                    }
+                    Err(err)
+                }
+            }
         }
 
         fn update_pointer_from_info(&mut self, frame_info: &DXGI_OUTDUPL_FRAME_INFO) {
             if frame_info.LastMouseUpdateTime == 0 {
                 return;
             }
+            let Some(ref duplication) = self.duplication else {
+                return;
+            };
             self.pointer.visible = frame_info.PointerPosition.Visible.as_bool();
             self.pointer.x = frame_info.PointerPosition.Position.x;
             self.pointer.y = frame_info.PointerPosition.Position.y;
@@ -770,7 +850,7 @@ mod win_impl {
             let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
             let mut required: u32 = 0;
             let mut res = unsafe {
-                self.duplication.GetFramePointerShape(
+                duplication.GetFramePointerShape(
                     self.pointer_buf.len() as u32,
                     self.pointer_buf.as_mut_ptr() as *mut core::ffi::c_void,
                     &mut required,
@@ -781,7 +861,7 @@ mod win_impl {
                 if e.code() == DXGI_ERROR_MORE_DATA && required > 0 {
                     self.pointer_buf.resize(required as usize, 0);
                     res = unsafe {
-                        self.duplication.GetFramePointerShape(
+                        duplication.GetFramePointerShape(
                             required,
                             self.pointer_buf.as_mut_ptr() as *mut core::ffi::c_void,
                             &mut required,
@@ -848,13 +928,23 @@ mod win_impl {
         }
 
         fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+            if self.duplication.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = self.recreate_duplication("retry_after_loss");
+                return Ok(None);
+            }
+
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
 
-            match unsafe {
+            let acquire_res = unsafe {
                 self.duplication
+                    .as_ref()
+                    .unwrap()
                     .AcquireNextFrame(50, &mut frame_info, &mut resource)
-            } {
+            };
+
+            match acquire_res {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     if self.pending_initial_frame {
@@ -866,10 +956,12 @@ mod win_impl {
                     return Ok(None);
                 }
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    debug!("DXGI_ERROR_ACCESS_LOST; recreating output duplication");
-                    if let Err(err) = self.recreate_duplication() {
-                        warn!(error = %err, "failed to recreate DXGI duplication");
-                    }
+                    warn!(
+                        old_w = self.bounds.width,
+                        old_h = self.bounds.height,
+                        "DXGI_ERROR_ACCESS_LOST (mode/DPI/desktop switch); recreating DXGI pipeline"
+                    );
+                    let _ = self.recreate_duplication("access_lost");
                     return Ok(None);
                 }
                 Err(e) => return Err(e).context("AcquireNextFrame failed"),
@@ -882,10 +974,32 @@ mod win_impl {
                     let src_tex: ID3D11Texture2D = match res.cast() {
                         Ok(tex) => tex,
                         Err(err) => {
-                            let _ = unsafe { self.duplication.ReleaseFrame() };
+                            if let Some(ref dupl) = self.duplication {
+                                let _ = unsafe { dupl.ReleaseFrame() };
+                            }
                             return Err(err).context("cast IDXGIResource to ID3D11Texture2D");
                         }
                     };
+
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe {
+                        src_tex.GetDesc(&mut src_desc);
+                    }
+                    if src_desc.Width != self.bounds.width || src_desc.Height != self.bounds.height
+                    {
+                        if let Some(ref dupl) = self.duplication {
+                            let _ = unsafe { dupl.ReleaseFrame() };
+                        }
+                        warn!(
+                            old_w = self.bounds.width,
+                            old_h = self.bounds.height,
+                            tex_w = src_desc.Width,
+                            tex_h = src_desc.Height,
+                            "DXGI texture dimensions changed; recreating DXGI pipeline"
+                        );
+                        let _ = self.recreate_duplication("dimension_mismatch");
+                        return Ok(None);
+                    }
 
                     unsafe {
                         self.context.CopyResource(&self.staging, &src_tex);
@@ -896,7 +1010,9 @@ mod win_impl {
                             .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     };
                     if let Err(err) = map_res {
-                        let _ = unsafe { self.duplication.ReleaseFrame() };
+                        if let Some(ref dupl) = self.duplication {
+                            let _ = unsafe { dupl.ReleaseFrame() };
+                        }
                         return Err(err).context("ID3D11DeviceContext::Map(staging) failed");
                     }
 
@@ -929,7 +1045,9 @@ mod win_impl {
                 dirty = true;
             }
 
-            let _ = unsafe { self.duplication.ReleaseFrame() };
+            if let Some(ref dupl) = self.duplication {
+                let _ = unsafe { dupl.ReleaseFrame() };
+            }
 
             if dirty || self.pending_initial_frame {
                 if let Some(frame) = self.emit_composited_frame() {
@@ -1014,12 +1132,16 @@ mod win_impl {
 
     /// Windows `SendInput` keyboard/mouse/wheel injector bound to the captured monitor.
     pub struct WindowsInputInjector {
-        monitor: MonitorBounds,
+        monitor: Arc<Mutex<MonitorBounds>>,
         tracker: InputStateTracker,
     }
 
     impl WindowsInputInjector {
         pub fn new(monitor: MonitorBounds) -> Self {
+            Self::new_shared(Arc::new(Mutex::new(monitor)))
+        }
+
+        pub fn new_shared(monitor: Arc<Mutex<MonitorBounds>>) -> Self {
             enable_dpi_awareness();
             Self {
                 monitor,
@@ -1063,7 +1185,17 @@ mod win_impl {
                             GetSystemMetrics(SM_CYVIRTUALSCREEN),
                         )
                     };
-                    let (dx, dy) = monitor_norm_to_virtual_abs(*x, *y, self.monitor, vscreen);
+                    let monitor = self
+                        .monitor
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or(MonitorBounds {
+                            left: vscreen.0,
+                            top: vscreen.1,
+                            width: vscreen.2.max(1) as u32,
+                            height: vscreen.3.max(1) as u32,
+                        });
+                    let (dx, dy) = monitor_norm_to_virtual_abs(*x, *y, monitor, vscreen);
                     let input = INPUT {
                         r#type: INPUT_MOUSE,
                         Anonymous: INPUT_0 {
@@ -1945,5 +2077,37 @@ mod tests {
             s.handle_event(false, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
             HookKeyAction::PassThrough
         );
+    }
+
+    #[test]
+    fn shared_monitor_bounds_update_remaps_normalized_coordinates() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(MonitorBounds {
+            left: 0,
+            top: 0,
+            width: 2560,
+            height: 1440,
+        }));
+        let mon_before = *shared.lock().unwrap();
+        assert_eq!(
+            monitor_norm_to_virtual_abs(1.0, 1.0, mon_before, (0, 0, 2560, 1440)),
+            (65535, 65535)
+        );
+        *shared.lock().unwrap() = MonitorBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mon_after = *shared.lock().unwrap();
+        assert_eq!(
+            monitor_norm_to_virtual_abs(1.0, 1.0, mon_after, (0, 0, 1920, 1080)),
+            (65535, 65535)
+        );
+        // With an adjacent secondary monitor to the right (total width 3840), normalized 1.0
+        // maps strictly to the right edge of the resized 1920x1080 primary monitor, not x=2559.
+        let (dx, dy) = monitor_norm_to_virtual_abs(1.0, 0.5, mon_after, (0, 0, 3840, 1080));
+        let expected_x = ((1919.0_f64 / 3839.0_f64) * 65535.0_f64).round() as i32;
+        assert!((dx - expected_x).abs() <= 1);
+        assert!((dy - 32768).abs() <= 1);
     }
 }

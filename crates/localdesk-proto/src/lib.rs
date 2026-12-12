@@ -67,6 +67,7 @@ pub struct FrameTimestamps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoCodec {
     H264,
+    Hevc,
 }
 
 /// Chroma subsampling format negotiated or tagged per frame.
@@ -643,10 +644,39 @@ mod tests {
                 password: "very-secret-unlock-pw".to_string(),
             }
         );
-        assert!(
-            !unlock.contains("very-secret-unlock-pw"),
-            "leaked unlock password in {unlock}"
-        );
+        assert!(!unlock.contains("very-secret-unlock-pw"), "leaked unlock password in {unlock}");
         assert!(unlock.contains("<redacted>"));
+    }
+
+    #[test]
+    fn video_codec_hevc_header_and_host_info_roundtrip() {
+        let header = VideoFrameHeader {
+            seq: 42,
+            width: 2560,
+            height: 1440,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv444,
+            is_keyframe: true,
+            timestamps: FrameTimestamps::default(),
+            payload_len: 128,
+        };
+        let framed = encode_framed(&header, MAX_CONTROL_MSG_LEN).expect("encode VideoFrameHeader");
+        let decoded: VideoFrameHeader =
+            decode_framed(&framed, MAX_CONTROL_MSG_LEN).expect("decode VideoFrameHeader");
+        assert_eq!(decoded.codec, VideoCodec::Hevc);
+        assert_eq!(decoded, header);
+
+        let welcome = ControlMsg::Welcome {
+            host_name: "msi".to_string(),
+            width: 2560,
+            height: 1440,
+            codec: VideoCodec::Hevc,
+            encoder_name: "hevc_nvenc".to_string(),
+            chroma: ChromaFormat::Yuv444,
+        };
+        let wbytes = encode_framed(&welcome, MAX_CONTROL_MSG_LEN).expect("encode Welcome");
+        let wdec: ControlMsg =
+            decode_framed(&wbytes, MAX_CONTROL_MSG_LEN).expect("decode Welcome");
+        assert_eq!(wdec, welcome);
     }
 }

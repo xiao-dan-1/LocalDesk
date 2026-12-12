@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -666,7 +666,7 @@ impl ClientSession {
 pub struct QuicHost {
     endpoint: quinn::Endpoint,
     identity: HostIdentity,
-    host_info: HostInfo,
+    host_info: RwLock<HostInfo>,
 }
 
 impl QuicHost {
@@ -691,7 +691,7 @@ impl QuicHost {
         Ok(Self {
             endpoint,
             identity,
-            host_info,
+            host_info: RwLock::new(host_info),
         })
     }
 
@@ -703,8 +703,30 @@ impl QuicHost {
         &self.identity
     }
 
-    pub fn host_info(&self) -> &HostInfo {
-        &self.host_info
+    pub fn host_info(&self) -> HostInfo {
+        match self.host_info.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Updates advertised stream resolution/codec metadata so newly connecting Viewers
+    /// receive current dimensions in `ControlMsg::Welcome`.
+    pub fn update_stream_info(
+        &self,
+        width: u32,
+        height: u32,
+        codec: VideoCodec,
+        encoder_name: &str,
+    ) {
+        let mut guard = match self.host_info.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.width = width;
+        guard.height = height;
+        guard.codec = codec;
+        guard.encoder_name = encoder_name.to_string();
     }
 
     pub fn close(&self) {
@@ -744,14 +766,15 @@ impl QuicHost {
                         bail!("rejected client '{client_name}': invalid pairing token");
                     }
 
+                    let info = self.host_info();
                     control_tx
                         .send_control(&ControlMsg::Welcome {
-                            host_name: self.host_info.host_name.clone(),
-                            width: self.host_info.width,
-                            height: self.host_info.height,
-                            codec: self.host_info.codec,
-                            encoder_name: self.host_info.encoder_name.clone(),
-                            chroma: self.host_info.chroma,
+                            host_name: info.host_name,
+                            width: info.width,
+                            height: info.height,
+                            codec: info.codec,
+                            encoder_name: info.encoder_name,
+                            chroma: info.chroma,
                         })
                         .await
                         .context("send Welcome control message")?;

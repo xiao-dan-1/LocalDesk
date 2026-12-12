@@ -67,7 +67,7 @@ struct ViewerTelemetryMeta {
     height: u32,
     chroma: ChromaFormat,
     encoder: String,
-    decoder: String,
+    decoder: Arc<Mutex<String>>,
 }
 
 struct ViewerTelemetryCounters {
@@ -171,6 +171,11 @@ impl ViewerTelemetryRecorder {
         self.session_stats.push_timestamps_with_offset(ts, offset_us);
         self.win_presented += 1;
         self.tot_presented += 1;
+    }
+
+    fn update_resolution(&mut self, width: u32, height: u32) {
+        self.meta.width = width;
+        self.meta.height = height;
     }
 
     fn maybe_emit_interval(&mut self) {
@@ -286,6 +291,12 @@ impl ViewerTelemetryRecorder {
             us => Some(us as f64 / 1000.0),
         };
 
+        let decoder_name = self
+            .meta
+            .decoder
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
         TelemetrySummary {
             schema_version: 1,
             ts_utc: format_utc_rfc3339_ms(unix_now_ms()),
@@ -299,7 +310,7 @@ impl ViewerTelemetryRecorder {
             height: self.meta.height,
             chroma: chroma_tag(self.meta.chroma),
             encoder: self.meta.encoder.clone(),
-            decoder: Some(self.meta.decoder.clone()),
+            decoder: Some(decoder_name),
             elapsed_ms,
             window_ms,
             encode_ms,
@@ -590,12 +601,13 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     )
     .await?;
 
-    let (host_name, stream_w, stream_h, raw_encoder_name, stream_chroma, encoder_label) =
+    let (host_name, stream_w, stream_h, host_codec, raw_encoder_name, stream_chroma, encoder_label) =
         match welcome {
             ControlMsg::Welcome {
                 host_name,
                 width,
                 height,
+                codec,
                 encoder_name,
                 chroma,
                 ..
@@ -611,28 +623,47 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 } else {
                     encoder_name
                 };
-                (host_name, width, height, resolved_encoder, chroma, label)
+                (
+                    host_name,
+                    width,
+                    height,
+                    codec,
+                    resolved_encoder,
+                    chroma,
+                    label,
+                )
             }
             other => bail!("unexpected welcome message: {other:?}"),
         };
 
-    info!(%host_name, stream_w, stream_h, %encoder_label, "connected to host");
+    let decoder = FfmpegH264Decoder::new_for_codec(host_codec)
+        .with_context(|| format!("create {:?} decoder", host_codec))?;
+    let mut decoder_name = decoder.name().to_string();
+    info!(
+        %host_name,
+        stream_w,
+        stream_h,
+        ?host_codec,
+        %encoder_label,
+        decoder = %decoder_name,
+        "connected to host"
+    );
 
-    let decoder = FfmpegH264Decoder::new().context("create H.264 decoder")?;
-    let decoder_name = decoder.name().to_string();
     let conn_handle = session.handle();
+    let decoder_slot = Arc::new(Mutex::new(decoder_name.clone()));
     let telemetry_meta = ViewerTelemetryMeta {
         peer: opts.addr.to_string(),
         width: stream_w,
         height: stream_h,
         chroma: stream_chroma,
         encoder: raw_encoder_name,
-        decoder: decoder_name,
+        decoder: Arc::clone(&decoder_slot),
     };
     let telemetry_counters = Arc::new(ViewerTelemetryCounters::default());
 
     let latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)> =
         Arc::new((Mutex::new(None), Condvar::new()));
+    let recycle_pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::with_capacity(2)));
     let closed = Arc::new(AtomicBool::new(false));
     let host_locked = Arc::new(AtomicBool::new(false));
     let clock_offset_us = Arc::new(AtomicI64::new(0));
@@ -745,6 +776,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let closed_rx = Arc::clone(&closed);
     let ctrl_pli = ctrl_out_tx.clone();
     let counters_rx = Arc::clone(&telemetry_counters);
+    let recycle_rx = Arc::clone(&recycle_pool);
     let decode_task = tokio::spawn(async move {
         let mut decoder = decoder;
         let mut last_seq: Option<u64> = None;
@@ -774,15 +806,59 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 counters_rx.idr_frames.fetch_add(1, Ordering::Relaxed);
             }
 
+            if pkt.header.codec != decoder.codec() {
+                let from_codec = decoder.codec();
+                match FfmpegH264Decoder::new_for_codec(pkt.header.codec) {
+                    Ok(new_dec) => {
+                        info!(
+                            ?from_codec,
+                            to_codec = ?pkt.header.codec,
+                            active = new_dec.name(),
+                            "rebuilt video decoder for packet codec change"
+                        );
+                        decoder = new_dec;
+                        decoder_name = decoder.name().to_string();
+                        if let Ok(mut slot) = decoder_slot.lock() {
+                            *slot = decoder_name.clone();
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            ?from_codec,
+                            to_codec = ?pkt.header.codec,
+                            error = %err,
+                            "failed to switch video decoder codec"
+                        );
+                    }
+                }
+            }
+
+            if let Ok(mut pool) = recycle_rx.lock() {
+                while let Some(buf) = pool.pop() {
+                    decoder.recycle_buffer(buf);
+                }
+            }
+
             match decoder.decode_with_timestamps(&pkt) {
                 Ok((frame, ts)) => {
-                    let (lock, cvar) = &*latest_rx;
-                    if let Ok(mut guard) = lock.lock() {
-                        if guard.is_some() {
-                            counters_rx.present_overwritten.fetch_add(1, Ordering::Relaxed);
+                    let cur_name = decoder.name();
+                    if cur_name != decoder_name {
+                        decoder_name = cur_name.to_string();
+                        if let Ok(mut slot) = decoder_slot.lock() {
+                            *slot = decoder_name.clone();
                         }
-                        *guard = Some((frame, ts));
+                    }
+                    let (lock, cvar) = &*latest_rx;
+                    let overwritten = if let Ok(mut guard) = lock.lock() {
+                        let prev = guard.replace((frame, ts));
                         cvar.notify_one();
+                        prev
+                    } else {
+                        None
+                    };
+                    if let Some((old_frame, _)) = overwritten {
+                        counters_rx.present_overwritten.fetch_add(1, Ordering::Relaxed);
+                        push_recycled_frame_buf(&recycle_rx, old_frame.data);
                     }
                 }
                 Err(err) => {
@@ -808,6 +884,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             stream_h,
             encoder_label.clone(),
             Arc::clone(&latest),
+            Arc::clone(&recycle_pool),
             Arc::clone(&closed),
             Arc::clone(&clock_offset_us),
             conn_handle,
@@ -820,6 +897,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         let offset_sdl = Arc::clone(&clock_offset_us);
         let clip_sdl = Arc::clone(&incoming_clip);
         let locked_sdl = Arc::clone(&host_locked);
+        let recycle_sdl = Arc::clone(&recycle_pool);
         tokio::task::spawn_blocking(move || {
             run_sdl_loop(
                 &host_name,
@@ -828,6 +906,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 &encoder_label,
                 enable_input,
                 latest,
+                recycle_sdl,
                 closed,
                 locked_sdl,
                 ctrl_out_tx,
@@ -851,14 +930,27 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     ui_result
 }
 
+fn push_recycled_frame_buf(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() < 2 {
+            buf.clear();
+            guard.push(buf);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_headless_loop(
     target_frames: usize,
     host_name: String,
-    stream_w: u32,
-    stream_h: u32,
+    mut stream_w: u32,
+    mut stream_h: u32,
     encoder_label: String,
     latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
+    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     closed: Arc<AtomicBool>,
     clock_offset_us: Arc<AtomicI64>,
     conn_handle: SessionHandle,
@@ -884,18 +976,34 @@ async fn run_headless_loop(
                         "headless loopback timed out after receiving {count}/{target_frames} frames"
                     );
                 }
-                let (lock, cvar) = &*latest;
-                let mut guard = lock
-                    .lock()
-                    .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-                if guard.is_none() && !closed.load(Ordering::Acquire) {
-                    let (next_guard, _) = cvar
-                        .wait_timeout(guard, Duration::from_millis(50))
+                let popped = {
+                    let (lock, cvar) = &*latest;
+                    let mut guard = lock
+                        .lock()
                         .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-                    guard = next_guard;
-                }
-                if let Some((_frame, mut ts)) = guard.take() {
+                    if guard.is_none() && !closed.load(Ordering::Acquire) {
+                        let (next_guard, _) = cvar
+                            .wait_timeout(guard, Duration::from_millis(50))
+                            .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
+                        guard = next_guard;
+                    }
+                    guard.take()
+                };
+                if let Some((frame, mut ts)) = popped {
+                    if frame.width != stream_w || frame.height != stream_h {
+                        info!(
+                            old_w = stream_w,
+                            old_h = stream_h,
+                            new_w = frame.width,
+                            new_h = frame.height,
+                            "headless viewer stream resolution changed"
+                        );
+                        stream_w = frame.width;
+                        stream_h = frame.height;
+                        recorder.update_resolution(stream_w, stream_h);
+                    }
                     ts.present_us = unix_now_us();
+                    push_recycled_frame_buf(&recycle_pool, frame.data);
                     let offset = clock_offset_us.load(Ordering::Acquire);
                     stats.push_timestamps_with_offset(ts, offset);
                     recorder.record_presented(ts, offset);
@@ -943,6 +1051,7 @@ fn run_sdl_loop(
     encoder_label: &str,
     enable_input: bool,
     latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
+    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     closed: Arc<AtomicBool>,
     host_locked: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
@@ -966,6 +1075,7 @@ fn run_sdl_loop(
         encoder_label,
         enable_input,
         latest,
+        recycle_pool,
         closed,
         host_locked,
         ctrl_tx,
@@ -985,6 +1095,7 @@ fn run_sdl_inner(
     encoder_label: &str,
     enable_input: bool,
     latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
+    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     closed: Arc<AtomicBool>,
     host_locked: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
@@ -1387,9 +1498,27 @@ fn run_sdl_inner(
             guard.take()
         };
 
+        let mut resolution_changed = false;
         if let Some((frame, mut ts)) = maybe_frame {
+            let old_w = stream_w;
+            let old_h = stream_h;
+            let changed_started = if frame.width != stream_w || frame.height != stream_h {
+                Some(Instant::now())
+            } else {
+                None
+            };
             stream_w = frame.width;
             stream_h = frame.height;
+            if changed_started.is_some() {
+                resolution_changed = true;
+                recorder.update_resolution(stream_w, stream_h);
+                if enable_input {
+                    emit_release_all(&ctrl_tx, &mut tracker);
+                }
+                if one_to_one {
+                    let _ = canvas.window_mut().set_size(stream_w, stream_h);
+                }
+            }
             let uploaded = present_frame(
                 &mut canvas,
                 &texture_creator,
@@ -1399,7 +1528,20 @@ fn run_sdl_inner(
                 &mut tex_format,
                 &frame,
             )?;
-            last_frame = Some(frame);
+            if let Some(started) = changed_started {
+                info!(
+                    old_w,
+                    old_h,
+                    new_w = stream_w,
+                    new_h = stream_h,
+                    one_to_one,
+                    recovery_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    "stream resolution changed; rebuilt viewer texture and viewport"
+                );
+            }
+            if let Some(old) = last_frame.replace(frame) {
+                push_recycled_frame_buf(&recycle_pool, old.data);
+            }
             needs_redraw = false;
             if uploaded {
                 ts.present_us = unix_now_us();
@@ -1429,7 +1571,7 @@ fn run_sdl_inner(
         if locked_changed {
             last_host_locked = cur_host_locked;
         }
-        if locked_changed || last_hud.elapsed() >= Duration::from_millis(500) {
+        if locked_changed || resolution_changed || last_hud.elapsed() >= Duration::from_millis(500) {
             let report = stats.report();
             let title = format_viewer_title(
                 host_name,
