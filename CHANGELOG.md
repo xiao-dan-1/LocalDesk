@@ -2,6 +2,30 @@
 
 All notable changes to LocalDesk are documented in this file.
 
+## [1.3.0] - 2026-12-13
+
+### Added
+- **Anti-false-green verification & `check-telemetry` gate (`1e33373`, `afc35ee`)**: Added `--require-hw` (`is_hardware_encoder`/`is_hardware_decoder`), 180-frame Suite 2 latency + `Inter-Frame Jitter P95 < 10 ms`, dual `4:2:0`/`4:4:4` Suite 3 PLI checks, 36,000-sample `session_stats` with truncation tracking, zero-dependency `localdesk check-telemetry` JSONL audit gate, and Suite 8 (`8. Congestion & ABR`: `PLI Storm Throttling` + `Dynamic Bitrate Reconfig`), bringing `localdesk verify` to 8 suites / 31 checks.
+- **Out-of-band remote cursor & zero-video cursor motion (`101f6cc`)**: Added `ControlMsg::CursorShape` + `cursor_shape_hash()` (`localdesk-proto`), `ScreenCapturer::{take_cursor_update, current_cursor_state}` (`localdesk-core`), DXGI `GetFramePointerShape` + `PointerPosition` out-of-band extraction eliminating per-frame CPU cursor clone/compositing (`localdesk-capture-windows`), Wayland `CursorMode::Metadata` + `Meta::Cursor`/`Meta::VideoDamage` negotiation (`hdr..=hdr+512*512*4`, unpremultiplied alpha, `Embedded` fallback) (`localdesk-capture-linux`), and Suite 4 `Cursor-Only Out-of-Band`.
+- **Unified Viewer remote ground-truth cursor overlay (`101f6cc`)**: Replaced OS hardware cursor replacement with RAII `LocalCursorGuard` (`should_hide_local_cursor`) + unified GPU `ViewCursorOverlay` rendering at the remote host's ground-truth coordinates in both control and `--no-input` modes, restoring the local OS pointer immediately outside the active viewport and skipping video texture re-upload via `render_viewport_with_cursor()`.
+- **Closed-loop ABR, stale-frame shedding & PLI throttling (`afc35ee`)**: Added `AbrController` (`localdesk-core`, 500 ms fast-drop / slow-ramp with idle immunity), in-place `FfmpegH264Encoder::set_bitrate_kbps` (`localdesk-media`, updating `bit_rate` and VBV `rc_max_rate`/`rc_buffer_size` without rebuild), `HostAbrLoop`, 25 ms send-stall pre-encode non-IDR shedding (`STALE_SEND_STALL_US`), and 250 ms `PliThrottle` (bypassed for `"user "` requests) in `host.rs`.
+
+### Changed
+- **Pre-warmed HW decoder & early DXGI capture stamp (`1e33373`, `af6b551`)**: Pre-warm `AVHWDeviceContext` before QUIC handshake in `viewer.rs` (eliminating cold CUDA frame-1 `P99` spikes from `157.62 ms` to `14.37 ms` on loopback), and stamp `acquired_us` immediately on `AcquireNextFrame` return in DXGI so copy/map latency is visible in `encode`/`total` telemetry.
+
+### Fixed
+- **Append-only `ControlMsg` wire layout & control error logging (`101f6cc`)**: Moved `ControlMsg::CursorShape` to the end of `enum ControlMsg` (discriminant `12`, locked by unit test) and upgraded unexpected control-channel deserialization/close errors from silent exit to `warn!` logs.
+
+### Baseline Verification (v1.3.0 `--locked`)
+- **Unit & Integration Tests**: Linux `cargo test --locked --offline --workspace` passed `78/78` (0 warnings); `./target/release/localdesk --version` -> `localdesk 1.3.0`; Linux `--release` & `./scripts/build-win64.sh` (`--locked --offline`) built with 0 warnings; `sha256sum -c dist/SHA256SUMS.txt`: `OK` (`target/release/localdesk`: `bc373f08...fd3596`, `dist/localdesk-win64/localdesk.exe`: `c4241b11...6a5443`).
+- **`localdesk verify --require-hw` (`31/31 PASSED`)**:
+  - Linux (`RTX 2070`) `1080p`: `4:2:0 [h264_nvenc → h264-cuda]` `59.7 fps`, `dec=3.89/4.63 ms`, `enc=6.47/7.75 ms`, `total=10.59/12.21 ms`, `jitter=3.73 ms`; `4:4:4 [hevc_nvenc → hevc-cuda]` `59.6 fps`, `dec=4.96/5.68 ms`, `enc=5.93/7.29 ms`, `total=11.14/12.86 ms`, `jitter=3.78 ms`, `SSIM=0.9999`, `PSNR=48.53 dB`, `Stroke=100.0%`, Suite 4 `Idle=0` & `Cursor-Only Out-of-Band`, Suite 7 `max=310.44 ms`, Suite 8 `PLI=1/8 (16f)`, `84071→20278 B (-75.9%), rec_ssim=0.9999`.
+  - Win11 (`RTX 4070 Ti SUPER`, deployed `localdesk.exe` `1.3.0`) `1080p`: `4:2:0` `58.9 fps`, `total=5.75/6.66 ms`, `jitter=1.62 ms`; `4:4:4` `58.9 fps`, `dec=2.25/2.71 ms`, `enc=3.29/3.71 ms`, `total=5.67/6.54 ms`, `jitter=1.44 ms`, `SSIM=0.9999`, `PSNR=48.53 dB`, `Stroke=100.0%`, Suite 7 `max=174.05 ms`, Suite 8 `PLI=1/8 (18f)`, `84360→20212 B (-76.0%)`.
+  - Win11 (`RTX 4070 Ti SUPER`) `1440p`: `4:2:0` `58.8 fps`, `total=9.91/12.27 ms`, `jitter=4.18 ms`; `4:4:4` `58.9 fps`, `dec=3.88/4.53 ms`, `enc=5.59/6.17 ms`, `total=9.60/11.26 ms`, `jitter=2.49 ms`, `SSIM=0.9999`, `PSNR=48.19 dB`, `Stroke=100.0%`, Suite 7 `max=242.15 ms`, Suite 8 `PLI=1/8 (18f)`, `77928→35311 B (-54.7%)`.
+- **Weak-Network `tc netem` & Live Cross-Machine Check (`SECRET_SCAN` / `noqueue` clean)**:
+  - `tc netem` (`lo` UDP `19444`, `4Mbit 20±5ms 2% loss` 4.5s → cleared mid-session, `600f` `1080p 4:4:4`, `afc35ee`): ABR fast-dropped `12000→8400→5880→4116→2881 kbps` and recovered `2881→4400→5666→6721 kbps`, recovery-window `check-telemetry`: Viewer `13/13 PASS` (`total P95=14.90 ms`, `P99=38.04 ms`, `jitter=4.22 ms`, `loss=0.00%`), Host `9/9 PASS`.
+  - Live `Win11 1.3.0 → msi 1.3.0` (`PID 362032`, `pw-dump` `Meta: Cursor max=1048624`, `1920x1080 4:4:4`, `30f`): `HEADLESS_OK` (`39.2 fps`, `enc=7.40/9.50 ms`, `net=3.77/31.21 ms`, `dec=2.03/2.37 ms`, `total=13.35/44.63 ms`), Viewer logged `received remote cursor shape shape_hash=9275107550052590602 width=24 height=24 hotspot_x=4 hotspot_y=4 visible=true`, 0 errors.
+
 ## [1.2.0] - 2026-12-13
 
 ### Added
