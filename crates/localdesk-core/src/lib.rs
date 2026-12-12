@@ -29,10 +29,39 @@ pub struct EncodedPacket {
     pub payload: Bytes,
 }
 
+/// Normalized RGBA8888 cursor bitmap and hotspot metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorBitmap {
+    pub shape_hash: u64,
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: i32,
+    pub hotspot_y: i32,
+    pub rgba: Vec<u8>,
+}
+
+/// Incremental out-of-band cursor state produced by a `ScreenCapturer`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorUpdate {
+    pub pos: Option<(f32, f32)>,
+    pub visible: bool,
+    pub shape: Option<CursorBitmap>,
+}
+
 /// Platform screen capturer abstraction (PipeWire/X11 on Linux, DXGI on Windows).
 pub trait ScreenCapturer: Send {
     fn resolution(&self) -> (u32, u32);
     fn next_frame(&mut self) -> Result<Option<RawFrame>>;
+
+    /// Returns and clears any pending out-of-band cursor position/shape update.
+    fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
+        None
+    }
+
+    /// Returns a snapshot of the current cursor state for newly connected viewers.
+    fn current_cursor_state(&self) -> Option<CursorUpdate> {
+        None
+    }
 
     /// Returns `false` while the capture backend is temporarily unavailable (e.g.,
     /// Wayland Portal session invalidated by lock screen and awaiting recovery).

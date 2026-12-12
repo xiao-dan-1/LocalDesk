@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
-    evaluate_bgra_quality, ClipboardBackend, FineTextCapturer, InputInjector, LatencyStats,
-    QualityMetrics, RawFrame, ScreenCapturer, SyntheticCapturer, VideoDecoder,
+    evaluate_bgra_quality, ClipboardBackend, CursorBitmap, CursorUpdate, FineTextCapturer,
+    InputInjector, LatencyStats, QualityMetrics, RawFrame, ScreenCapturer, SyntheticCapturer,
+    VideoDecoder,
 };
 use localdesk_media::{raw_frame_to_bgra, EncoderPreference, FfmpegH264Decoder};
 use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
 use localdesk_proto::{
-    unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker, MouseButton, VideoCodec,
-    MAX_CLIPBOARD_TEXT_BYTES,
+    cursor_shape_hash, unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker,
+    MouseButton, VideoCodec, MAX_CLIPBOARD_TEXT_BYTES,
 };
 
 fn decoder_for_welcome(welcome: &ControlMsg) -> Result<FfmpegH264Decoder> {
@@ -135,6 +136,7 @@ struct CheckRow {
 struct RecordingCapturer {
     inner: FineTextCapturer,
     recorded: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
+    pending_cursors: Arc<Mutex<VecDeque<CursorUpdate>>>,
 }
 
 impl RecordingCapturer {
@@ -142,20 +144,30 @@ impl RecordingCapturer {
         let inner = FineTextCapturer::new(width, height);
         let static_flag = inner.static_flag();
         let recorded = Arc::new(Mutex::new(HashMap::new()));
+        let pending_cursors = Arc::new(Mutex::new(VecDeque::new()));
         (
             Self {
                 inner,
                 recorded: Arc::clone(&recorded),
+                pending_cursors,
             },
             recorded,
             static_flag,
         )
+    }
+
+    fn cursor_queue(&self) -> Arc<Mutex<VecDeque<CursorUpdate>>> {
+        Arc::clone(&self.pending_cursors)
     }
 }
 
 impl ScreenCapturer for RecordingCapturer {
     fn resolution(&self) -> (u32, u32) {
         self.inner.resolution()
+    }
+
+    fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
+        self.pending_cursors.lock().ok().and_then(|mut q| q.pop_front())
     }
 
     fn next_frame(&mut self) -> Result<Option<RawFrame>> {
@@ -322,16 +334,24 @@ pub async fn run_verify(
         });
     }
 
-    // Suite 4: Static idle zero-encode check
-    let idle_frames = measure_static_idle_frames(encoder, width, height)
-        .await
-        .context("Suite 4 (static idle)")?;
+    // Suite 4: Static idle zero-encode check + out-of-band cursor-only delivery
+    let (idle_frames, cursor_shapes, cursor_pos, cursor_hash_ok) =
+        measure_static_idle_frames(encoder, width, height)
+            .await
+            .context("Suite 4 (static idle)")?;
     rows.push(CheckRow {
         suite: "4. Static Idle",
         metric: "Frames Sent While Idle",
         measured: format!("{idle_frames}"),
         threshold: "== 0",
         passed: idle_frames == 0,
+    });
+    rows.push(CheckRow {
+        suite: "4. Static Idle",
+        metric: "Cursor-Only Out-of-Band",
+        measured: format!("shapes={cursor_shapes}, pos={cursor_pos}, hash={cursor_hash_ok}"),
+        threshold: ">=1, >=20, ok",
+        passed: idle_frames == 0 && cursor_shapes >= 1 && cursor_pos >= 20 && cursor_hash_ok,
     });
 
     // Suite 5: Input ordering/delivery, Control RTT, & hard-disconnect anti-stuck-key
@@ -580,8 +600,9 @@ async fn measure_static_idle_frames(
     encoder: EncoderPreference,
     width: u32,
     height: u32,
-) -> Result<usize> {
+) -> Result<(usize, usize, usize, bool)> {
     let (capturer, _recorded, static_flag) = RecordingCapturer::new(width, height);
+    let cursor_q = capturer.cursor_queue();
     let prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         Box::new(capturer),
@@ -599,7 +620,7 @@ async fn measure_static_idle_frames(
     let stop_host = Arc::clone(&stop);
     let host_task = tokio::spawn(async move { serve_single_session(prepared, stop_host).await });
 
-    let (client, _) = QuicClient::connect(addr, &fp, &token, "verify-idle").await?;
+    let (mut client, _) = QuicClient::connect(addr, &fp, &token, "verify-idle").await?;
 
     // Receive 3 active frames first, then switch capturer into static/idle mode.
     for _ in 0..3 {
@@ -609,8 +630,8 @@ async fn measure_static_idle_frames(
     }
     static_flag.store(true, Ordering::Release);
 
-    // Allow any 1 already-in-flight frame to drain over the first 200ms, then
-    // observe the next 400ms strict idle window.
+    // Allow any 1 already-in-flight frame to drain over the first 200ms, then push
+    // out-of-band cursor shape + 20 cursor moves across a 500ms strict video-idle window.
     let drain_deadline = Instant::now() + Duration::from_millis(200);
     while Instant::now() < drain_deadline {
         match tokio::time::timeout(Duration::from_millis(20), client.video.recv_video_frame()).await {
@@ -619,13 +640,64 @@ async fn measure_static_idle_frames(
         }
     }
 
+    let rgba = vec![0xffu8; 4 * 4 * 4];
+    let expected_hash = cursor_shape_hash(4, 4, 1, 1, &rgba);
+    if let Ok(mut q) = cursor_q.lock() {
+        q.push_back(CursorUpdate {
+            pos: Some((0.25, 0.25)),
+            visible: true,
+            shape: Some(CursorBitmap {
+                shape_hash: expected_hash,
+                width: 4,
+                height: 4,
+                hotspot_x: 1,
+                hotspot_y: 1,
+                rgba,
+            }),
+        });
+        for i in 0..20u32 {
+            q.push_back(CursorUpdate {
+                pos: Some((0.26 + (i as f32) * 0.01, 0.30)),
+                visible: true,
+                shape: None,
+            });
+        }
+    }
+
     let mut idle_count = 0usize;
-    let idle_deadline = Instant::now() + Duration::from_millis(400);
-    while Instant::now() < idle_deadline {
-        if let Ok(Ok(_)) =
-            tokio::time::timeout(Duration::from_millis(40), client.video.recv_video_frame()).await
-        {
-            idle_count += 1;
+    let mut cursor_shapes = 0usize;
+    let mut cursor_pos = 0usize;
+    let mut cursor_hash_ok = false;
+    let idle_deadline = Instant::now() + Duration::from_millis(550);
+    loop {
+        let now = Instant::now();
+        if now >= idle_deadline {
+            break;
+        }
+        let rem = idle_deadline - now;
+        tokio::select! {
+            _ = tokio::time::sleep(rem) => break,
+            v = client.video.recv_video_frame() => {
+                if v.is_ok() {
+                    idle_count += 1;
+                }
+            }
+            c = client.control_rx.recv_control() => {
+                if let Ok(msg) = c {
+                    match msg {
+                        ControlMsg::CursorShape { shape_hash, .. } => {
+                            cursor_shapes += 1;
+                            if shape_hash == expected_hash {
+                                cursor_hash_ok = true;
+                            }
+                        }
+                        ControlMsg::CursorPos { .. } => {
+                            cursor_pos += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
@@ -633,7 +705,7 @@ async fn measure_static_idle_frames(
     client.close("verify done");
     let _ = host_task.await;
 
-    Ok(idle_count)
+    Ok((idle_count, cursor_shapes, cursor_pos, cursor_hash_ok))
 }
 
 async fn measure_input_and_safety(

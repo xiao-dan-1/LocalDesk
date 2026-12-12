@@ -12,13 +12,13 @@ use localdesk_capture_linux::{
 #[cfg(target_os = "windows")]
 use localdesk_capture_windows::{DxgiCapturer, WindowsClipboard, WindowsInputInjector};
 use localdesk_core::{
-    ClipboardBackend, EncodedPacket, InputInjector, LatencyStats, RawFrame, ScreenCapturer,
-    StageSummary, SyntheticCapturer, VideoEncoder,
+    ClipboardBackend, CursorUpdate, EncodedPacket, InputInjector, LatencyStats, RawFrame,
+    ScreenCapturer, StageSummary, SyntheticCapturer, VideoEncoder,
 };
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, InputEvent, InputStateTracker,
-    UNLOCK_CLIENT_NAME,
+    MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
@@ -628,6 +628,56 @@ impl HostTelemetryRecorder {
     }
 }
 
+fn send_cursor_update(tx: &mpsc::UnboundedSender<ControlMsg>, upd: CursorUpdate) {
+    let mut sent_with_shape = false;
+    if let Some(shape) = upd.shape {
+        if shape.rgba.len() <= MAX_CURSOR_IMAGE_BYTES {
+            let _ = tx.send(ControlMsg::CursorShape {
+                shape_hash: shape.shape_hash,
+                width: shape.width,
+                height: shape.height,
+                hotspot_x: shape.hotspot_x,
+                hotspot_y: shape.hotspot_y,
+                rgba: shape.rgba,
+                visible: upd.visible,
+            });
+            sent_with_shape = true;
+        }
+    }
+    if let Some((x, y)) = upd.pos {
+        let _ = tx.send(ControlMsg::CursorPos {
+            x,
+            y,
+            visible: upd.visible,
+        });
+    } else if !sent_with_shape {
+        let _ = tx.send(ControlMsg::CursorPos {
+            x: 0.0,
+            y: 0.0,
+            visible: upd.visible,
+        });
+    }
+}
+
+fn flush_capturer_cursor(
+    capturer: &mut dyn ScreenCapturer,
+    tx_opt: Option<&mpsc::UnboundedSender<ControlMsg>>,
+    send_initial: &AtomicBool,
+) {
+    let Some(tx) = tx_opt else {
+        let _ = capturer.take_cursor_update();
+        return;
+    };
+    if send_initial.swap(false, Ordering::AcqRel) {
+        if let Some(cur) = capturer.current_cursor_state() {
+            send_cursor_update(tx, cur);
+        }
+    }
+    if let Some(upd) = capturer.take_cursor_update() {
+        send_cursor_update(tx, upd);
+    }
+}
+
 pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Result<()> {
     let PreparedHost {
         quic_host,
@@ -654,10 +704,25 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
 
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let session_stop = Arc::new(AtomicBool::new(false));
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
+
+    let stop_send = Arc::clone(&session_stop);
+    let ctrl_send_task = tokio::spawn(async move {
+        while let Some(msg) = ctrl_out_rx.recv().await {
+            if stop_send.load(Ordering::Relaxed) {
+                break;
+            }
+            if control_tx.send_control(&msg).await.is_err() {
+                stop_send.store(true, Ordering::Release);
+                break;
+            }
+        }
+    });
 
     let fk_ctrl = Arc::clone(&force_keyframe);
     let stop_ctrl = Arc::clone(&session_stop);
     let counters_ctrl = Arc::clone(&counters);
+    let pong_tx = ctrl_out_tx.clone();
     let mut ctrl_task = tokio::spawn(async move {
         let mut input_guard = InputGuard::new(injector);
         loop {
@@ -674,16 +739,14 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
                     input_guard.handle(&event);
                 }
                 Ok(ControlMsg::Ping { client_us }) => {
-                    let _ = control_tx
-                        .send_control(&ControlMsg::Pong {
-                            client_us,
-                            host_us: unix_now_us(),
-                        })
-                        .await;
+                    let _ = pong_tx.send(ControlMsg::Pong {
+                        client_us,
+                        host_us: unix_now_us(),
+                    });
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    debug!(error = %err, "host control channel closed");
+                    log_host_control_close(&err);
                     stop_ctrl.store(true, Ordering::Release);
                     break;
                 }
@@ -697,6 +760,8 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
     let stop_ext = Arc::clone(&stop);
     let fk_cap = Arc::clone(&force_keyframe);
     let counters_cap = Arc::clone(&counters);
+    let cursor_tx_cap = ctrl_out_tx;
+    let send_init_cursor = Arc::new(AtomicBool::new(true));
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
     let capture_thread = thread::Builder::new()
@@ -704,7 +769,9 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         .spawn(move || {
             while !stop_cap.load(Ordering::Relaxed) && !stop_ext.load(Ordering::Relaxed) {
                 let tick_start = Instant::now();
-                match capturer.next_frame() {
+                let cap_res = capturer.next_frame();
+                flush_capturer_cursor(&mut *capturer, Some(&cursor_tx_cap), &send_init_cursor);
+                match cap_res {
                     Ok(Some(raw)) => {
                         let key = fk_cap.swap(false, Ordering::AcqRel);
                         match encoder.encode(&raw, key) {
@@ -778,6 +845,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
     telemetry.emit_session_end(QuicStatsSnapshot::from_conn(&conn));
     session_stop.store(true, Ordering::Release);
     conn.close(0u32.into(), b"host session ended");
+    ctrl_send_task.abort();
     if tokio::time::timeout(Duration::from_millis(200), &mut ctrl_task)
         .await
         .is_err()
@@ -785,6 +853,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         ctrl_task.abort();
         let _ = ctrl_task.await;
     }
+    let _ = ctrl_send_task.await;
     let _ = tokio::task::spawn_blocking(move || {
         let _ = capture_thread.join();
     })
@@ -901,6 +970,22 @@ async fn compute_can_unlock() -> bool {
     }
 }
 
+fn log_host_control_close(err: &anyhow::Error) {
+    let is_proto_err = err
+        .chain()
+        .any(|cause| cause.is::<localdesk_proto::ProtoError>())
+        || err.to_string().contains("decode control message")
+        || err.to_string().contains("exceeds maximum");
+    if is_proto_err {
+        warn!(
+            error = %err,
+            "host control channel protocol error (possible client/host version mismatch)"
+        );
+    } else {
+        debug!(error = %err, "host control channel closed");
+    }
+}
+
 async fn handle_unlock_session(mut session: HostSession, unlock_coord: Arc<UnlockCoordinator>) {
     let _ = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -955,6 +1040,10 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
     let active_pkt_tx: Arc<
         std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>,
     > = Arc::new(std::sync::Mutex::new(None));
+    let active_ctrl_tx: Arc<
+        std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<ControlMsg>)>>,
+    > = Arc::new(std::sync::Mutex::new(None));
+    let send_initial_cursor = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let capture_dead = Arc::new(AtomicBool::new(false));
 
@@ -963,6 +1052,8 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
     let dead_cap = Arc::clone(&capture_dead);
     let avail_cap = Arc::clone(&capture_available);
     let tx_slot_cap = Arc::clone(&active_pkt_tx);
+    let ctrl_slot_cap = Arc::clone(&active_ctrl_tx);
+    let init_cursor_cap = Arc::clone(&send_initial_cursor);
     let input_guard_cap = Arc::clone(&input_guard);
     let quic_host_cap = Arc::clone(&quic_host);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
@@ -1034,6 +1125,11 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
 
                 let tick_start = Instant::now();
                 let cap_res = capturer.next_frame();
+                let ctrl_tx_opt = ctrl_slot_cap
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|(_, tx)| tx.clone()));
+                flush_capturer_cursor(&mut *capturer, ctrl_tx_opt.as_ref(), &init_cursor_cap);
                 // Re-read the active session AFTER `next_frame()` (which may block up
                 // to 50ms in DXGI) so an IDR keyframe is never consumed by an evicted
                 // session and dropped right across a Takeover boundary.
@@ -1212,6 +1308,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                         cur,
                         b"replaced by new viewer session",
                         &active_pkt_tx,
+                        &active_ctrl_tx,
                         &input_guard,
                     )
                     .await;
@@ -1223,6 +1320,8 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                     new_session,
                     live_meta,
                     &active_pkt_tx,
+                    &active_ctrl_tx,
+                    &send_initial_cursor,
                     &force_keyframe,
                     &input_guard,
                     &clipboard_backend,
@@ -1249,9 +1348,19 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
     }
 
     if let Some(cur) = active.take() {
-        teardown_active_session(cur, b"host shutting down", &active_pkt_tx, &input_guard).await;
+        teardown_active_session(
+            cur,
+            b"host shutting down",
+            &active_pkt_tx,
+            &active_ctrl_tx,
+            &input_guard,
+        )
+        .await;
     }
     if let Ok(mut slot) = active_pkt_tx.lock() {
+        *slot = None;
+    }
+    if let Ok(mut slot) = active_ctrl_tx.lock() {
         *slot = None;
     }
     quic_host.close();
@@ -1279,6 +1388,8 @@ fn spawn_session_task(
     active_pkt_tx: &Arc<
         std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>,
     >,
+    active_ctrl_tx: &Arc<std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<ControlMsg>)>>>,
+    send_initial_cursor: &Arc<AtomicBool>,
     force_keyframe: &Arc<AtomicBool>,
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
     clipboard_backend: &Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
@@ -1302,6 +1413,10 @@ fn spawn_session_task(
     info!(sid, "viewer authenticated and connected");
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    if let Ok(mut slot) = active_ctrl_tx.lock() {
+        *slot = Some((sid, ctrl_out_tx.clone()));
+    }
+    send_initial_cursor.store(true, Ordering::Release);
     let mut last_locked = !capture_available.load(Ordering::Acquire);
     let _ = ctrl_out_tx.send(ControlMsg::HostStatus {
         locked: last_locked,
@@ -1417,7 +1532,7 @@ fn spawn_session_task(
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    debug!(error = %err, "host control channel closed");
+                    log_host_control_close(&err);
                     stop_ctrl.store(true, Ordering::Release);
                     break;
                 }
@@ -1431,6 +1546,7 @@ fn spawn_session_task(
     let stop_video = Arc::clone(&session_stop);
     let conn_video = conn.clone();
     let slot_cleanup = Arc::clone(active_pkt_tx);
+    let ctrl_slot_cleanup = Arc::clone(active_ctrl_tx);
     let guard_cleanup = Arc::clone(input_guard);
 
     let handle = tokio::spawn(async move {
@@ -1480,6 +1596,11 @@ fn spawn_session_task(
                 *slot = None;
             }
         }
+        if let Ok(mut slot) = ctrl_slot_cleanup.lock() {
+            if slot.as_ref().is_some_and(|(id, _)| *id == sid) {
+                *slot = None;
+            }
+        }
         if !ctrl_done
             && tokio::time::timeout(Duration::from_millis(200), &mut ctrl_task)
                 .await
@@ -1509,12 +1630,18 @@ async fn teardown_active_session(
     active_pkt_tx: &Arc<
         std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>,
     >,
+    active_ctrl_tx: &Arc<std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<ControlMsg>)>>>,
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
 ) {
     cur.session_stop.store(true, Ordering::Release);
     cur.conn.close(3, close_reason);
     if let Ok(mut slot) = active_pkt_tx.lock() {
         if slot.as_ref().is_some_and(|(id, _, _)| *id == cur.id) {
+            *slot = None;
+        }
+    }
+    if let Ok(mut slot) = active_ctrl_tx.lock() {
+        if slot.as_ref().is_some_and(|(id, _)| *id == cur.id) {
             *slot = None;
         }
     }

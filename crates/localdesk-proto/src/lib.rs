@@ -17,6 +17,39 @@ pub const MAX_VIDEO_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 byte length accepted for clipboard text synchronization (256 KiB).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
 
+/// Maximum cursor bitmap width or height in pixels.
+pub const MAX_CURSOR_DIM: u32 = 256;
+
+/// Maximum RGBA8888 cursor bitmap byte size (256x256x4 = 256 KiB).
+pub const MAX_CURSOR_IMAGE_BYTES: usize = (MAX_CURSOR_DIM as usize) * (MAX_CURSOR_DIM as usize) * 4;
+
+/// Computes a deterministic 64-bit FNV-1a hash for a normalized RGBA8888 cursor shape.
+pub fn cursor_shape_hash(
+    width: u32,
+    height: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    rgba: &[u8],
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for bytes in [
+        width.to_le_bytes(),
+        height.to_le_bytes(),
+        hotspot_x.to_le_bytes(),
+        hotspot_y.to_le_bytes(),
+    ] {
+        for b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    for &b in rgba {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 /// Reserved `ControlMsg::Hello.client_name` used by `localdesk unlock` so the Host can
 /// process remote unlock over an isolated control session without evicting an active Viewer.
 pub const UNLOCK_CLIENT_NAME: &str = "__localdesk_unlock__";
@@ -157,6 +190,7 @@ impl std::fmt::Debug for InputEvent {
 }
 
 /// Control messages exchanged over the reliable bidirectional QUIC control stream.
+// IMPORTANT: Always append new variants at the end to preserve bincode wire discriminants.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMsg {
     Hello {
@@ -205,6 +239,16 @@ pub enum ControlMsg {
         ok: bool,
         message: String,
     },
+    /// Remote pointer bitmap (tightly packed RGBA8888) and hotspot pushed out-of-band.
+    CursorShape {
+        shape_hash: u64,
+        width: u32,
+        height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+        rgba: Vec<u8>,
+        visible: bool,
+    },
 }
 
 impl std::fmt::Debug for ControlMsg {
@@ -241,6 +285,24 @@ impl std::fmt::Debug for ControlMsg {
                 .debug_struct("CursorPos")
                 .field("x", x)
                 .field("y", y)
+                .field("visible", visible)
+                .finish(),
+            Self::CursorShape {
+                shape_hash,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+                visible,
+            } => f
+                .debug_struct("CursorShape")
+                .field("shape_hash", shape_hash)
+                .field("width", width)
+                .field("height", height)
+                .field("hotspot_x", hotspot_x)
+                .field("hotspot_y", hotspot_y)
+                .field("rgba_len", &rgba.len())
                 .field("visible", visible)
                 .finish(),
             Self::ClipboardText(text) => f
@@ -678,5 +740,93 @@ mod tests {
         let wdec: ControlMsg =
             decode_framed(&wbytes, MAX_CONTROL_MSG_LEN).expect("decode Welcome");
         assert_eq!(wdec, welcome);
+    }
+
+    #[test]
+    fn cursor_shape_hash_and_control_msg_roundtrip() {
+        let rgba = vec![0x11u8, 0x22, 0x33, 0xff, 0x00, 0x00, 0x00, 0x00];
+        let h1 = cursor_shape_hash(2, 1, 1, 0, &rgba);
+        let h2 = cursor_shape_hash(2, 1, 1, 0, &rgba);
+        let h3 = cursor_shape_hash(2, 1, 0, 0, &rgba);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+
+        let msg = ControlMsg::CursorShape {
+            shape_hash: h1,
+            width: 2,
+            height: 1,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba: rgba.clone(),
+            visible: true,
+        };
+        let bytes = encode_framed(&msg, MAX_CONTROL_MSG_LEN).expect("encode CursorShape");
+        let dec: ControlMsg = decode_framed(&bytes, MAX_CONTROL_MSG_LEN).expect("decode CursorShape");
+        assert_eq!(dec, msg);
+    }
+
+    #[test]
+    fn control_msg_wire_discriminants_are_append_only() {
+        let variants = vec![
+            ControlMsg::Hello {
+                pairing_token: "123456".to_string(),
+                client_name: "c".to_string(),
+            },
+            ControlMsg::Welcome {
+                host_name: "h".to_string(),
+                width: 1920,
+                height: 1080,
+                codec: VideoCodec::Hevc,
+                encoder_name: "hevc_nvenc".to_string(),
+                chroma: ChromaFormat::Yuv444,
+            },
+            ControlMsg::Reject {
+                reason: "r".to_string(),
+            },
+            ControlMsg::RequestKeyframe {
+                reason: "k".to_string(),
+            },
+            ControlMsg::Input(InputEvent::ReleaseAll),
+            ControlMsg::CursorPos {
+                x: 0.5,
+                y: 0.5,
+                visible: true,
+            },
+            ControlMsg::ClipboardText("clip".to_string()),
+            ControlMsg::Ping { client_us: 1 },
+            ControlMsg::Pong {
+                client_us: 1,
+                host_us: 2,
+            },
+            ControlMsg::HostStatus {
+                locked: false,
+                can_unlock: true,
+            },
+            ControlMsg::UnlockRequest {
+                password: "pw".to_string(),
+            },
+            ControlMsg::UnlockResult {
+                ok: true,
+                message: "ok".to_string(),
+            },
+            ControlMsg::CursorShape {
+                shape_hash: 42,
+                width: 1,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba: vec![0, 0, 0, 255],
+                visible: true,
+            },
+        ];
+
+        for (expected_idx, msg) in variants.iter().enumerate() {
+            let framed = encode_framed(msg, MAX_CONTROL_MSG_LEN).expect("encode variant");
+            let wire_idx = u32::from_le_bytes([framed[4], framed[5], framed[6], framed[7]]);
+            assert_eq!(
+                wire_idx, expected_idx as u32,
+                "wire discriminant drifted for {msg:?}"
+            );
+        }
     }
 }

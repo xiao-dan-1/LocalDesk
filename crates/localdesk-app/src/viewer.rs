@@ -5,13 +5,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
-    ClockOffsetEstimator, LatencyReport, LatencyStats, RawFrame, StageSummary, VideoDecoder,
+    ClockOffsetEstimator, CursorBitmap, LatencyReport, LatencyStats, RawFrame, StageSummary,
+    VideoDecoder,
 };
 use localdesk_media::FfmpegH264Decoder;
 use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, FrameTimestamps, InputEvent,
-    InputStateTracker, MouseButton, PixelFormat, UNLOCK_CLIENT_NAME,
+    InputStateTracker, MouseButton, PixelFormat, MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES,
+    UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     default_config_dir, ClientSession, KnownHostEntry, KnownHosts, QuicClient, QuicStatsSnapshot,
@@ -19,7 +21,7 @@ use localdesk_transport::{
 };
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
-use sdl2::mouse::{MouseButton as SdlMouseButton, MouseWheelDirection};
+use sdl2::mouse::{MouseButton as SdlMouseButton, MouseUtil, MouseWheelDirection};
 use sdl2::pixels::PixelFormatEnum;
 use sdl2::rect::Rect;
 use tokio::sync::mpsc;
@@ -685,6 +687,8 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let host_locked = Arc::new(AtomicBool::new(false));
     let clock_offset_us = Arc::new(AtomicI64::new(0));
     let incoming_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let remote_cursor: Arc<Mutex<RemoteCursorState>> =
+        Arc::new(Mutex::new(RemoteCursorState::default()));
 
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
@@ -713,10 +717,22 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let counters_ctrl_rx = Arc::clone(&telemetry_counters);
     let locked_ctrl_rx = Arc::clone(&host_locked);
     let latest_ctrl_rx = Arc::clone(&latest);
+    let cursor_ctrl_rx = Arc::clone(&remote_cursor);
     let peer_addr_rx = opts.addr;
     let ctrl_recv_task = tokio::spawn(async move {
         let mut estimator = ClockOffsetEstimator::new(16);
-        while let Ok(msg) = control_rx.recv_control().await {
+        loop {
+            let msg = match control_rx.recv_control().await {
+                Ok(msg) => msg,
+                Err(err) => {
+                    if !closed_ctrl_rx.load(Ordering::Acquire) {
+                        warn!(error = %err, "viewer control channel closed; ending session");
+                    } else {
+                        debug!(error = %err, "viewer control channel closed");
+                    }
+                    break;
+                }
+            };
             match msg {
                 ControlMsg::Pong { client_us, host_us } => {
                     let t3 = unix_now_us();
@@ -730,6 +746,65 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 ControlMsg::ClipboardText(text) => {
                     if let Ok(mut guard) = clip_ctrl_rx.lock() {
                         *guard = Some(text);
+                    }
+                }
+                ControlMsg::CursorShape {
+                    shape_hash,
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                    rgba,
+                    visible,
+                } => {
+                    let expected = (width as usize)
+                        .saturating_mul(height as usize)
+                        .saturating_mul(4);
+                    if width > 0
+                        && height > 0
+                        && width <= MAX_CURSOR_DIM
+                        && height <= MAX_CURSOR_DIM
+                        && expected <= MAX_CURSOR_IMAGE_BYTES
+                        && rgba.len() == expected
+                    {
+                        if let Ok(mut guard) = cursor_ctrl_rx.lock() {
+                            guard.active = true;
+                            guard.visible = visible;
+                            guard.shape = Some(CursorBitmap {
+                                shape_hash,
+                                width,
+                                height,
+                                hotspot_x: hotspot_x.clamp(0, width.saturating_sub(1) as i32),
+                                hotspot_y: hotspot_y.clamp(0, height.saturating_sub(1) as i32),
+                                rgba,
+                            });
+                            guard.shape_version = guard.shape_version.wrapping_add(1);
+                            guard.dirty = true;
+                        }
+                        debug!(
+                            shape_hash,
+                            width,
+                            height,
+                            hotspot_x,
+                            hotspot_y,
+                            visible,
+                            "received remote cursor shape"
+                        );
+                        latest_ctrl_rx.1.notify_one();
+                    }
+                }
+                ControlMsg::CursorPos { x, y, visible } => {
+                    let mut should_wake = false;
+                    if let Ok(mut guard) = cursor_ctrl_rx.lock() {
+                        guard.pos = Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+                        guard.visible = visible;
+                        if guard.active {
+                            guard.dirty = true;
+                            should_wake = true;
+                        }
+                    }
+                    if should_wake {
+                        latest_ctrl_rx.1.notify_one();
                     }
                 }
                 ControlMsg::HostStatus { locked, can_unlock } => {
@@ -751,6 +826,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             }
         }
         closed_ctrl_rx.store(true, Ordering::Release);
+        latest_ctrl_rx.1.notify_one();
     });
 
     let ping_ctrl_tx = ctrl_out_tx.clone();
@@ -915,6 +991,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         let clip_sdl = Arc::clone(&incoming_clip);
         let locked_sdl = Arc::clone(&host_locked);
         let recycle_sdl = Arc::clone(&recycle_pool);
+        let cursor_sdl = Arc::clone(&remote_cursor);
         tokio::task::spawn_blocking(move || {
             run_sdl_loop(
                 &host_name,
@@ -929,6 +1006,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 ctrl_out_tx,
                 offset_sdl,
                 clip_sdl,
+                cursor_sdl,
                 conn_handle,
                 telemetry_meta,
                 telemetry_counters,
@@ -1074,6 +1152,7 @@ fn run_sdl_loop(
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     clock_offset_us: Arc<AtomicI64>,
     incoming_clip: Arc<Mutex<Option<String>>>,
+    remote_cursor: Arc<Mutex<RemoteCursorState>>,
     conn_handle: SessionHandle,
     meta: ViewerTelemetryMeta,
     counters: Arc<ViewerTelemetryCounters>,
@@ -1098,10 +1177,82 @@ fn run_sdl_loop(
         ctrl_tx,
         clock_offset_us,
         incoming_clip,
+        remote_cursor,
         &mut recorder,
     );
     recorder.emit_session_end();
     res
+}
+
+#[derive(Default)]
+struct RemoteCursorState {
+    active: bool,
+    visible: bool,
+    pos: Option<(f32, f32)>,
+    shape: Option<CursorBitmap>,
+    shape_version: u64,
+    dirty: bool,
+}
+
+#[derive(Clone)]
+struct CursorSnapshot {
+    active: bool,
+    visible: bool,
+    pos: Option<(f32, f32)>,
+    shape: Option<CursorBitmap>,
+    shape_version: u64,
+}
+
+impl RemoteCursorState {
+    fn snapshot_and_clear_dirty(&mut self) -> (CursorSnapshot, bool) {
+        let was_dirty = self.dirty;
+        self.dirty = false;
+        let snap = CursorSnapshot {
+            active: self.active,
+            visible: self.visible,
+            pos: self.pos,
+            shape: self.shape.clone(),
+            shape_version: self.shape_version,
+        };
+        (snap, was_dirty)
+    }
+}
+
+pub(crate) fn should_hide_local_cursor(
+    enable_input: bool,
+    mouse_in_viewport: bool,
+    window_focused: bool,
+    host_locked: bool,
+    remote_cursor_active: bool,
+) -> bool {
+    enable_input && mouse_in_viewport && window_focused && !host_locked && remote_cursor_active
+}
+
+struct LocalCursorGuard<'a>(&'a MouseUtil);
+
+impl Drop for LocalCursorGuard<'_> {
+    fn drop(&mut self) {
+        self.0.show_cursor(true);
+    }
+}
+
+struct ViewCursorOverlay<'tex, 'r> {
+    tex: &'r sdl2::render::Texture<'tex>,
+    shape_w: u32,
+    shape_h: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    norm_x: f32,
+    norm_y: f32,
+}
+
+struct CachedOverlayCursor<'a> {
+    shape_version: u64,
+    width: u32,
+    height: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    texture: sdl2::render::Texture<'a>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1118,6 +1269,7 @@ fn run_sdl_inner(
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     clock_offset_us: Arc<AtomicI64>,
     incoming_clip: Arc<Mutex<Option<String>>>,
+    remote_cursor: Arc<Mutex<RemoteCursorState>>,
     recorder: &mut ViewerTelemetryRecorder,
 ) -> Result<()> {
     let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
@@ -1186,6 +1338,11 @@ fn run_sdl_inner(
     let mut last_local_clip: Option<String> = video.clipboard().clipboard_text().ok();
     let mut last_clip_poll = Instant::now();
     let mut window_focused = true;
+    let mut mouse_in_viewport = true;
+    let mouse_util = sdl.mouse();
+    let _local_cursor_guard = LocalCursorGuard(&mouse_util);
+    let mut local_cursor_hidden = false;
+    let mut overlay_cursor: Option<CachedOverlayCursor<'_>> = None;
 
     'main: loop {
         if closed.load(Ordering::Acquire) {
@@ -1217,8 +1374,12 @@ fn run_sdl_inner(
                     | WindowEvent::Exposed => {
                         needs_redraw = true;
                     }
+                    WindowEvent::Leave => {
+                        mouse_in_viewport = false;
+                    }
                     WindowEvent::FocusLost | WindowEvent::Minimized | WindowEvent::Hidden => {
                         window_focused = false;
+                        mouse_in_viewport = false;
                         last_rctrl_tap = None;
                         if grabbed {
                             grabbed = false;
@@ -1358,9 +1519,12 @@ fn run_sdl_inner(
                 }
                 Event::MouseMotion { x, y, .. } if enable_input => {
                     if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
+                        mouse_in_viewport = true;
                         if let Some(ev) = coalescer.push_move(nx, ny, now) {
                             emit_input(&ctrl_tx, &mut tracker, ev);
                         }
+                    } else {
+                        mouse_in_viewport = false;
                     }
                 }
                 Event::MouseButtonDown {
@@ -1368,6 +1532,7 @@ fn run_sdl_inner(
                 } if enable_input => {
                     if let Some(btn) = sdl_mouse_button(mouse_btn) {
                         if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
+                            mouse_in_viewport = true;
                             let _ = coalescer.flush_pending(now);
                             emit_input(
                                 &ctrl_tx,
@@ -1496,12 +1661,71 @@ fn run_sdl_inner(
             }
         }
 
+        let (cursor_snap, cursor_dirty) = remote_cursor
+            .lock()
+            .map(|mut g| g.snapshot_and_clear_dirty())
+            .unwrap_or_else(|_| {
+                (
+                    CursorSnapshot {
+                        active: false,
+                        visible: true,
+                        pos: None,
+                        shape: None,
+                        shape_version: 0,
+                    },
+                    false,
+                )
+            });
+        let cur_host_locked_for_cursor = host_locked.load(Ordering::Acquire);
+        let hide_local = should_hide_local_cursor(
+            enable_input,
+            mouse_in_viewport,
+            window_focused,
+            cur_host_locked_for_cursor,
+            cursor_snap.active,
+        );
+        if hide_local != local_cursor_hidden {
+            mouse_util.show_cursor(!hide_local);
+            local_cursor_hidden = hide_local;
+        }
+        if cursor_snap.active && cursor_dirty {
+            needs_redraw = true;
+        }
+        if cursor_snap.active && cursor_snap.visible && !cur_host_locked_for_cursor {
+            if let Some(ref bmp) = cursor_snap.shape {
+                let needs_tex = overlay_cursor
+                    .as_ref()
+                    .is_none_or(|c| c.shape_version != cursor_snap.shape_version);
+                if needs_tex {
+                    if let Ok(mut tex) = texture_creator.create_texture_streaming(
+                        PixelFormatEnum::RGBA32,
+                        bmp.width,
+                        bmp.height,
+                    ) {
+                        if tex.update(None, &bmp.rgba, (bmp.width as usize) * 4).is_ok() {
+                            tex.set_blend_mode(sdl2::render::BlendMode::Blend);
+                            overlay_cursor = Some(CachedOverlayCursor {
+                                shape_version: cursor_snap.shape_version,
+                                width: bmp.width,
+                                height: bmp.height,
+                                hotspot_x: bmp.hotspot_x,
+                                hotspot_y: bmp.hotspot_y,
+                                texture: tex,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            overlay_cursor = None;
+        }
+
         let maybe_frame = {
             let (lock, cvar) = &*latest;
             let mut guard = lock
                 .lock()
                 .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-            if guard.is_none() {
+            if guard.is_none() && !needs_redraw {
                 let wait_cap = if enable_input && grabbed {
                     Duration::from_millis(8)
                 } else {
@@ -1513,6 +1737,24 @@ fn run_sdl_inner(
                 guard = next_guard;
             }
             guard.take()
+        };
+
+        let overlay_ref = if cursor_snap.active && cursor_snap.visible && !cur_host_locked_for_cursor
+        {
+            match (overlay_cursor.as_ref(), cursor_snap.pos) {
+                (Some(c), Some((nx, ny))) => Some(ViewCursorOverlay {
+                    tex: &c.texture,
+                    shape_w: c.width,
+                    shape_h: c.height,
+                    hotspot_x: c.hotspot_x,
+                    hotspot_y: c.hotspot_y,
+                    norm_x: nx,
+                    norm_y: ny,
+                }),
+                _ => None,
+            }
+        } else {
+            None
         };
 
         let mut resolution_changed = false;
@@ -1544,6 +1786,7 @@ fn run_sdl_inner(
                 &mut tex_h,
                 &mut tex_format,
                 &frame,
+                overlay_ref.as_ref(),
             )?;
             if let Some(started) = changed_started {
                 info!(
@@ -1569,15 +1812,26 @@ fn run_sdl_inner(
         } else if needs_redraw {
             needs_redraw = false;
             if let Some(ref frame) = last_frame {
-                let _ = present_frame(
-                    &mut canvas,
-                    &texture_creator,
-                    &mut texture,
-                    &mut tex_w,
-                    &mut tex_h,
-                    &mut tex_format,
-                    frame,
-                )?;
+                if frame.width == tex_w && frame.height == tex_h && frame.format == tex_format {
+                    render_viewport_with_cursor(
+                        &mut canvas,
+                        &texture,
+                        frame.width,
+                        frame.height,
+                        overlay_ref.as_ref(),
+                    )?;
+                } else {
+                    let _ = present_frame(
+                        &mut canvas,
+                        &texture_creator,
+                        &mut texture,
+                        &mut tex_w,
+                        &mut tex_h,
+                        &mut tex_format,
+                        frame,
+                        overlay_ref.as_ref(),
+                    )?;
+                }
             }
         }
 
@@ -1811,7 +2065,8 @@ impl ViewerKeyGrab {
     }
 }
 
-fn present_frame<'a>(
+#[allow(clippy::too_many_arguments)]
+fn present_frame<'a, 'ov>(
     canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
     texture_creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
     texture: &mut sdl2::render::Texture<'a>,
@@ -1819,6 +2074,7 @@ fn present_frame<'a>(
     tex_h: &mut u32,
     tex_format: &mut PixelFormat,
     frame: &RawFrame,
+    cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
 ) -> Result<bool> {
     if frame.width != *tex_w || frame.height != *tex_h || frame.format != *tex_format {
         *tex_w = frame.width.max(1);
@@ -1873,17 +2129,41 @@ fn present_frame<'a>(
     };
 
     if uploaded {
-        let (out_w, out_h) = canvas
-            .output_size()
-            .unwrap_or_else(|_| canvas.window().size());
-        let (vx, vy, vw, vh) = compute_viewport_rect(out_w, out_h, frame.width, frame.height);
-        canvas.clear();
-        canvas
-            .copy(texture, None, Some(Rect::new(vx, vy, vw, vh)))
-            .map_err(|e| anyhow!("SDL2 canvas copy failed: {e}"))?;
-        canvas.present();
+        render_viewport_with_cursor(canvas, texture, frame.width, frame.height, cursor_overlay)?;
     }
     Ok(uploaded)
+}
+
+fn render_viewport_with_cursor<'a, 'ov>(
+    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+    texture: &sdl2::render::Texture<'a>,
+    frame_w: u32,
+    frame_h: u32,
+    cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
+) -> Result<()> {
+    let (out_w, out_h) = canvas
+        .output_size()
+        .unwrap_or_else(|_| canvas.window().size());
+    let (vx, vy, vw, vh) = compute_viewport_rect(out_w, out_h, frame_w, frame_h);
+    canvas.clear();
+    canvas
+        .copy(texture, None, Some(Rect::new(vx, vy, vw, vh)))
+        .map_err(|e| anyhow!("SDL2 canvas copy failed: {e}"))?;
+    if let Some(ov) = cursor_overlay {
+        let scale_x = vw as f32 / frame_w.max(1) as f32;
+        let scale_y = vh as f32 / frame_h.max(1) as f32;
+        let dst_w = ((ov.shape_w as f32 * scale_x).round() as i32).max(1) as u32;
+        let dst_h = ((ov.shape_h as f32 * scale_y).round() as i32).max(1) as u32;
+        let hx = (ov.hotspot_x as f32 * scale_x).round() as i32;
+        let hy = (ov.hotspot_y as f32 * scale_y).round() as i32;
+        let cx = vx + (ov.norm_x.clamp(0.0, 1.0) * (vw.saturating_sub(1) as f32)).round() as i32;
+        let cy = vy + (ov.norm_y.clamp(0.0, 1.0) * (vh.saturating_sub(1) as f32)).round() as i32;
+        canvas
+            .copy(ov.tex, None, Some(Rect::new(cx - hx, cy - hy, dst_w, dst_h)))
+            .map_err(|e| anyhow!("SDL2 cursor overlay copy failed: {e}"))?;
+    }
+    canvas.present();
+    Ok(())
 }
 
 fn toggle_one_to_one(
@@ -2173,5 +2453,22 @@ mod tests {
         assert!(grabbed_with_stats.starts_with("[GRABBED | 2xRCtrl=Release]"));
         assert!(grabbed_with_stats.contains("60.0 fps"));
         assert!(grabbed_with_stats.contains("[h264_nvenc 1:1]"));
+    }
+
+    #[test]
+    fn local_cursor_hide_policy_enforces_viewport_focus_lock_and_active_bounds() {
+        // Hide local OS cursor only when controlling, inside viewport, focused, unlocked,
+        // and out-of-band remote cursor state is active.
+        assert!(should_hide_local_cursor(true, true, true, false, true));
+        // View-only (--no-input): always keep local OS cursor visible.
+        assert!(!should_hide_local_cursor(false, true, true, false, true));
+        // Letterbox / outside window.
+        assert!(!should_hide_local_cursor(true, false, true, false, true));
+        // Unfocused window.
+        assert!(!should_hide_local_cursor(true, true, false, false, true));
+        // Host locked overlay.
+        assert!(!should_hide_local_cursor(true, true, true, true, true));
+        // Host does not have active out-of-band cursor (e.g., Embedded fallback).
+        assert!(!should_hide_local_cursor(true, true, true, false, false));
     }
 }
