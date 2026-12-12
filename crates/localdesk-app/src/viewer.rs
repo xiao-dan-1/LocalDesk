@@ -1,17 +1,21 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use localdesk_core::{ClockOffsetEstimator, LatencyStats, RawFrame};
+use localdesk_core::{
+    ClockOffsetEstimator, LatencyReport, LatencyStats, RawFrame, StageSummary, VideoDecoder,
+};
 use localdesk_media::FfmpegH264Decoder;
-use localdesk_proto::keymap::{hid_to_evdev, HID_KEY_RIGHT_CTRL};
+use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, FrameTimestamps, InputEvent,
     InputStateTracker, MouseButton, PixelFormat,
 };
-use localdesk_transport::{default_config_dir, KnownHostEntry, KnownHosts, QuicClient};
+use localdesk_transport::{
+    default_config_dir, KnownHostEntry, KnownHosts, QuicClient, QuicStatsSnapshot, SessionHandle,
+};
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
 use sdl2::mouse::{MouseButton as SdlMouseButton, MouseWheelDirection};
@@ -20,10 +24,15 @@ use sdl2::rect::Rect;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::observability::{
+    chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
+    BackpressureSummary, TelemetrySummary, TransportSummary, TELEMETRY_INTERVAL,
+};
+
 const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(8);
 const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(400);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ViewerOptions {
     pub addr: SocketAddr,
     pub fingerprint: Option<String>,
@@ -33,6 +42,280 @@ pub struct ViewerOptions {
     pub headless_frames: Option<usize>,
     pub encoder_label: String,
     pub enable_input: bool,
+}
+
+impl std::fmt::Debug for ViewerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewerOptions")
+            .field("addr", &self.addr)
+            .field("fingerprint", &self.fingerprint)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("tofu", &self.tofu)
+            .field("persist_known_host", &self.persist_known_host)
+            .field("headless_frames", &self.headless_frames)
+            .field("encoder_label", &self.encoder_label)
+            .field("enable_input", &self.enable_input)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+struct ViewerTelemetryMeta {
+    peer: String,
+    width: u32,
+    height: u32,
+    chroma: ChromaFormat,
+    encoder: String,
+    decoder: String,
+}
+
+struct ViewerTelemetryCounters {
+    video_bytes: AtomicU64,
+    frames_received: AtomicU64,
+    idr_frames: AtomicU64,
+    seq_gap_dropped: AtomicU64,
+    decode_errors: AtomicU64,
+    present_overwritten: AtomicU64,
+    pli_requests: AtomicU64,
+    ping_min_rtt_us: AtomicU64,
+}
+
+impl Default for ViewerTelemetryCounters {
+    fn default() -> Self {
+        Self {
+            video_bytes: AtomicU64::new(0),
+            frames_received: AtomicU64::new(0),
+            idr_frames: AtomicU64::new(0),
+            seq_gap_dropped: AtomicU64::new(0),
+            decode_errors: AtomicU64::new(0),
+            present_overwritten: AtomicU64::new(0),
+            pli_requests: AtomicU64::new(0),
+            ping_min_rtt_us: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct ViewerCounterSnapshot {
+    video_bytes: u64,
+    frames_received: u64,
+    idr_frames: u64,
+    seq_gap_dropped: u64,
+    decode_errors: u64,
+    present_overwritten: u64,
+    pli_requests: u64,
+}
+
+impl ViewerTelemetryCounters {
+    fn snapshot(&self) -> ViewerCounterSnapshot {
+        ViewerCounterSnapshot {
+            video_bytes: self.video_bytes.load(Ordering::Relaxed),
+            frames_received: self.frames_received.load(Ordering::Relaxed),
+            idr_frames: self.idr_frames.load(Ordering::Relaxed),
+            seq_gap_dropped: self.seq_gap_dropped.load(Ordering::Relaxed),
+            decode_errors: self.decode_errors.load(Ordering::Relaxed),
+            present_overwritten: self.present_overwritten.load(Ordering::Relaxed),
+            pli_requests: self.pli_requests.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct ViewerTelemetryRecorder {
+    mode: &'static str,
+    meta: ViewerTelemetryMeta,
+    conn_handle: SessionHandle,
+    counters: Arc<ViewerTelemetryCounters>,
+    clock_offset_us: Arc<AtomicI64>,
+    session_start: Instant,
+    window_start: Instant,
+    window_stats: LatencyStats,
+    session_stats: LatencyStats,
+    win_presented: u64,
+    tot_presented: u64,
+    prev_counters: ViewerCounterSnapshot,
+    prev_quic: QuicStatsSnapshot,
+    base_quic: QuicStatsSnapshot,
+}
+
+impl ViewerTelemetryRecorder {
+    fn new(
+        mode: &'static str,
+        meta: ViewerTelemetryMeta,
+        conn_handle: SessionHandle,
+        counters: Arc<ViewerTelemetryCounters>,
+        clock_offset_us: Arc<AtomicI64>,
+    ) -> Self {
+        let initial_quic = conn_handle.stats();
+        let now = Instant::now();
+        Self {
+            mode,
+            meta,
+            conn_handle,
+            counters,
+            clock_offset_us,
+            session_start: now,
+            window_start: now,
+            window_stats: LatencyStats::new(600),
+            session_stats: LatencyStats::new(4096),
+            win_presented: 0,
+            tot_presented: 0,
+            prev_counters: ViewerCounterSnapshot::default(),
+            prev_quic: initial_quic,
+            base_quic: initial_quic,
+        }
+    }
+
+    fn record_presented(&mut self, ts: FrameTimestamps, offset_us: i64) {
+        self.window_stats.push_timestamps_with_offset(ts, offset_us);
+        self.session_stats.push_timestamps_with_offset(ts, offset_us);
+        self.win_presented += 1;
+        self.tot_presented += 1;
+    }
+
+    fn maybe_emit_interval(&mut self) {
+        if self.window_start.elapsed() < TELEMETRY_INTERVAL {
+            return;
+        }
+        let window_ms = self.window_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let elapsed_ms = self.session_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let cur = self.counters.snapshot();
+        let cur_quic = self.conn_handle.stats();
+        let quic_delta = cur_quic.delta_since(&self.prev_quic);
+
+        let d_bytes = cur.video_bytes.saturating_sub(self.prev_counters.video_bytes);
+        let d_idr = cur.idr_frames.saturating_sub(self.prev_counters.idr_frames);
+        let d_pli = cur.pli_requests.saturating_sub(self.prev_counters.pli_requests);
+        let d_gap = cur
+            .seq_gap_dropped
+            .saturating_sub(self.prev_counters.seq_gap_dropped);
+        let d_over = cur
+            .present_overwritten
+            .saturating_sub(self.prev_counters.present_overwritten);
+        let d_dec_err = cur.decode_errors.saturating_sub(self.prev_counters.decode_errors);
+        let d_rx = cur
+            .frames_received
+            .saturating_sub(self.prev_counters.frames_received);
+        let frames = if self.win_presented > 0 {
+            self.win_presented
+        } else {
+            d_rx
+        };
+
+        let rep = self.window_stats.report();
+        let summary = self.build_summary(
+            "interval",
+            elapsed_ms,
+            window_ms,
+            rep.as_ref(),
+            frames,
+            BackpressureSummary {
+                frames_dropped: d_gap.saturating_add(d_over),
+                queue_overwrites: d_over,
+                queue_backpressure: 0,
+                seq_gap_dropped: d_gap,
+                codec_errors: d_dec_err,
+            },
+            TransportSummary::from_quic(&quic_delta, d_bytes, window_ms, d_idr, d_pli),
+        );
+        emit_telemetry(&summary);
+
+        self.window_stats.clear();
+        self.window_start = Instant::now();
+        self.win_presented = 0;
+        self.prev_counters = cur;
+        self.prev_quic = cur_quic;
+    }
+
+    fn emit_session_end(&self) {
+        let elapsed_ms = self.session_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let cur = self.counters.snapshot();
+        let cur_quic = self.conn_handle.stats();
+        let quic_tot = cur_quic.delta_since(&self.base_quic);
+        let frames = if self.tot_presented > 0 {
+            self.tot_presented
+        } else {
+            cur.frames_received
+        };
+
+        let rep = self.session_stats.report();
+        let summary = self.build_summary(
+            "session_end",
+            elapsed_ms,
+            elapsed_ms,
+            rep.as_ref(),
+            frames,
+            BackpressureSummary {
+                frames_dropped: cur.seq_gap_dropped.saturating_add(cur.present_overwritten),
+                queue_overwrites: cur.present_overwritten,
+                queue_backpressure: 0,
+                seq_gap_dropped: cur.seq_gap_dropped,
+                codec_errors: cur.decode_errors,
+            },
+            TransportSummary::from_quic(
+                &quic_tot,
+                cur.video_bytes,
+                elapsed_ms,
+                cur.idr_frames,
+                cur.pli_requests,
+            ),
+        );
+        emit_telemetry(&summary);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_summary(
+        &self,
+        event: &'static str,
+        elapsed_ms: u64,
+        window_ms: u64,
+        rep: Option<&localdesk_core::LatencyReport>,
+        frames: u64,
+        backpressure: BackpressureSummary,
+        transport: TransportSummary,
+    ) -> TelemetrySummary {
+        let encode_ms: StageSummary = rep.map(|r| r.encode).unwrap_or_default();
+        let net_ms = rep.map(|r| r.net);
+        let decode_ms = rep.map(|r| r.decode);
+        let present_ms = rep.map(|r| r.present);
+        let total_ms = rep.map(|r| r.total);
+        let fps = rep.map(|r| r.fps).unwrap_or(0.0);
+        let inter_frame_jitter_ms = rep.map(|r| r.jitter).unwrap_or_default();
+        let ping_min_rtt_ms = match self.counters.ping_min_rtt_us.load(Ordering::Acquire) {
+            u64::MAX => None,
+            us => Some(us as f64 / 1000.0),
+        };
+
+        TelemetrySummary {
+            schema_version: 1,
+            ts_utc: format_utc_rfc3339_ms(unix_now_ms()),
+            event,
+            session_id: 1,
+            version: env!("CARGO_PKG_VERSION"),
+            role: "viewer",
+            mode: self.mode,
+            peer: self.meta.peer.clone(),
+            width: self.meta.width,
+            height: self.meta.height,
+            chroma: chroma_tag(self.meta.chroma),
+            encoder: self.meta.encoder.clone(),
+            decoder: Some(self.meta.decoder.clone()),
+            elapsed_ms,
+            window_ms,
+            encode_ms,
+            net_ms,
+            decode_ms,
+            present_ms,
+            total_ms,
+            clock_offset_us: self.clock_offset_us.load(Ordering::Acquire),
+            ping_min_rtt_ms,
+            frames,
+            fps,
+            inter_frame_jitter_ms,
+            backpressure,
+            transport,
+            log_dropped_events: log_dropped_events(),
+        }
+    }
 }
 
 pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
@@ -134,30 +417,46 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         );
     };
 
-    let (host_name, stream_w, stream_h, encoder_label) = match welcome {
-        ControlMsg::Welcome {
-            host_name,
-            width,
-            height,
-            encoder_name,
-            chroma,
-            ..
-        } => {
-            let chroma_tag = match chroma {
-                ChromaFormat::Yuv420 => "4:2:0",
-                ChromaFormat::Yuv444 => "4:4:4",
-            };
-            let label = if encoder_name.is_empty() {
-                opts.encoder_label.clone()
-            } else {
-                format!("{encoder_name} {chroma_tag}")
-            };
-            (host_name, width, height, label)
-        }
-        other => bail!("unexpected welcome message: {other:?}"),
-    };
+    let (host_name, stream_w, stream_h, raw_encoder_name, stream_chroma, encoder_label) =
+        match welcome {
+            ControlMsg::Welcome {
+                host_name,
+                width,
+                height,
+                encoder_name,
+                chroma,
+                ..
+            } => {
+                let chroma_tag = chroma_tag(chroma);
+                let label = if encoder_name.is_empty() {
+                    opts.encoder_label.clone()
+                } else {
+                    format!("{encoder_name} {chroma_tag}")
+                };
+                let resolved_encoder = if encoder_name.is_empty() {
+                    opts.encoder_label.clone()
+                } else {
+                    encoder_name
+                };
+                (host_name, width, height, resolved_encoder, chroma, label)
+            }
+            other => bail!("unexpected welcome message: {other:?}"),
+        };
 
     info!(%host_name, stream_w, stream_h, %encoder_label, "connected to host");
+
+    let decoder = FfmpegH264Decoder::new().context("create H.264 decoder")?;
+    let decoder_name = decoder.name().to_string();
+    let conn_handle = session.handle();
+    let telemetry_meta = ViewerTelemetryMeta {
+        peer: opts.addr.to_string(),
+        width: stream_w,
+        height: stream_h,
+        chroma: stream_chroma,
+        encoder: raw_encoder_name,
+        decoder: decoder_name,
+    };
+    let telemetry_counters = Arc::new(ViewerTelemetryCounters::default());
 
     let latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)> =
         Arc::new((Mutex::new(None), Condvar::new()));
@@ -173,8 +472,12 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
 
     let closed_ctrl_tx = Arc::clone(&closed);
+    let counters_ctrl_tx = Arc::clone(&telemetry_counters);
     let ctrl_send_task = tokio::spawn(async move {
         while let Some(msg) = ctrl_out_rx.recv().await {
+            if matches!(msg, ControlMsg::RequestKeyframe { .. }) {
+                counters_ctrl_tx.pli_requests.fetch_add(1, Ordering::Relaxed);
+            }
             if control_tx.send_control(&msg).await.is_err() {
                 closed_ctrl_tx.store(true, Ordering::Release);
                 break;
@@ -185,6 +488,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let closed_ctrl_rx = Arc::clone(&closed);
     let offset_ctrl_rx = Arc::clone(&clock_offset_us);
     let clip_ctrl_rx = Arc::clone(&incoming_clip);
+    let counters_ctrl_rx = Arc::clone(&telemetry_counters);
     let ctrl_recv_task = tokio::spawn(async move {
         let mut estimator = ClockOffsetEstimator::new(16);
         while let Ok(msg) = control_rx.recv_control().await {
@@ -193,6 +497,9 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                     let t3 = unix_now_us();
                     let (best_offset, best_rtt) = estimator.record_pong(client_us, host_us, t3);
                     offset_ctrl_rx.store(best_offset, Ordering::Release);
+                    counters_ctrl_rx
+                        .ping_min_rtt_us
+                        .store(best_rtt, Ordering::Release);
                     debug!(best_offset_us = best_offset, best_rtt_us = best_rtt, "updated clock offset");
                 }
                 ControlMsg::ClipboardText(text) => {
@@ -245,15 +552,10 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let latest_rx = Arc::clone(&latest);
     let closed_rx = Arc::clone(&closed);
     let ctrl_pli = ctrl_out_tx.clone();
+    let counters_rx = Arc::clone(&telemetry_counters);
     let decode_task = tokio::spawn(async move {
-        let mut decoder = match FfmpegH264Decoder::new() {
-            Ok(d) => d,
-            Err(err) => {
-                warn!(error = %err, "failed to create H.264 decoder");
-                closed_rx.store(true, Ordering::Release);
-                return;
-            }
-        };
+        let mut decoder = decoder;
+        let mut last_seq: Option<u64> = None;
 
         loop {
             let pkt = match video_rx.recv_video_frame().await {
@@ -264,15 +566,35 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 }
             };
 
+            if let Some(prev) = last_seq {
+                if pkt.header.seq > prev + 1 {
+                    counters_rx
+                        .seq_gap_dropped
+                        .fetch_add(pkt.header.seq - prev - 1, Ordering::Relaxed);
+                }
+            }
+            last_seq = Some(pkt.header.seq);
+            counters_rx
+                .video_bytes
+                .fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
+            counters_rx.frames_received.fetch_add(1, Ordering::Relaxed);
+            if pkt.header.is_keyframe {
+                counters_rx.idr_frames.fetch_add(1, Ordering::Relaxed);
+            }
+
             match decoder.decode_with_timestamps(&pkt) {
                 Ok((frame, ts)) => {
                     let (lock, cvar) = &*latest_rx;
                     if let Ok(mut guard) = lock.lock() {
+                        if guard.is_some() {
+                            counters_rx.present_overwritten.fetch_add(1, Ordering::Relaxed);
+                        }
                         *guard = Some((frame, ts));
                         cvar.notify_one();
                     }
                 }
                 Err(err) => {
+                    counters_rx.decode_errors.fetch_add(1, Ordering::Relaxed);
                     warn!(seq = pkt.header.seq, error = %err, "H.264 decode failed; requesting keyframe");
                     let _ = ctrl_pli.send(ControlMsg::RequestKeyframe {
                         reason: "decoder error".to_string(),
@@ -296,6 +618,9 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             Arc::clone(&latest),
             Arc::clone(&closed),
             Arc::clone(&clock_offset_us),
+            conn_handle,
+            telemetry_meta,
+            telemetry_counters,
         )
         .await
     } else {
@@ -314,6 +639,9 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 ctrl_out_tx,
                 offset_sdl,
                 clip_sdl,
+                conn_handle,
+                telemetry_meta,
+                telemetry_counters,
             )
         })
         .await
@@ -329,6 +657,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     ui_result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_headless_loop(
     target_frames: usize,
     host_name: String,
@@ -338,62 +667,81 @@ async fn run_headless_loop(
     latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
     closed: Arc<AtomicBool>,
     clock_offset_us: Arc<AtomicI64>,
+    conn_handle: SessionHandle,
+    meta: ViewerTelemetryMeta,
+    counters: Arc<ViewerTelemetryCounters>,
 ) -> Result<()> {
     tokio::task::spawn_blocking(move || {
-        let mut stats = LatencyStats::new(target_frames.max(120));
-        let mut count = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(15);
-
-        while count < target_frames {
-            if Instant::now() > deadline {
-                bail!("headless loopback timed out after receiving {count}/{target_frames} frames");
-            }
-            let (lock, cvar) = &*latest;
-            let mut guard = lock
-                .lock()
-                .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-            if guard.is_none() && !closed.load(Ordering::Acquire) {
-                let (next_guard, _) = cvar
-                    .wait_timeout(guard, Duration::from_millis(50))
-                    .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-                guard = next_guard;
-            }
-            if let Some((_frame, mut ts)) = guard.take() {
-                ts.present_us = unix_now_us();
-                let offset = clock_offset_us.load(Ordering::Acquire);
-                stats.push_timestamps_with_offset(ts, offset);
-                count += 1;
-            } else if closed.load(Ordering::Acquire) {
-                break;
-            }
-        }
-
-        if count < target_frames {
-            bail!("stream closed early after {count}/{target_frames} frames");
-        }
-
-        let report = stats
-            .report()
-            .ok_or_else(|| anyhow!("no latency samples collected"))?;
-        println!(
-            "HEADLESS_OK host={host_name} encoder={encoder_label} res={stream_w}x{stream_h} frames={} fps={:.1} enc_p50={:.2}ms enc_p95={:.2}ms net_p50={:.2}ms net_p95={:.2}ms dec_p50={:.2}ms dec_p95={:.2}ms total_p50={:.2}ms total_p95={:.2}ms",
-            report.sample_count,
-            report.fps,
-            report.encode.p50_ms,
-            report.encode.p95_ms,
-            report.net.p50_ms,
-            report.net.p95_ms,
-            report.decode.p50_ms,
-            report.decode.p95_ms,
-            report.total.p50_ms,
-            report.total.p95_ms
+        let mut recorder = ViewerTelemetryRecorder::new(
+            "headless",
+            meta,
+            conn_handle,
+            counters,
+            Arc::clone(&clock_offset_us),
         );
-        Ok(())
+        let res = (|| -> Result<()> {
+            let mut stats = LatencyStats::new(target_frames.max(120));
+            let mut count = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(15);
+
+            while count < target_frames {
+                if Instant::now() > deadline {
+                    bail!(
+                        "headless loopback timed out after receiving {count}/{target_frames} frames"
+                    );
+                }
+                let (lock, cvar) = &*latest;
+                let mut guard = lock
+                    .lock()
+                    .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
+                if guard.is_none() && !closed.load(Ordering::Acquire) {
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, Duration::from_millis(50))
+                        .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
+                    guard = next_guard;
+                }
+                if let Some((_frame, mut ts)) = guard.take() {
+                    ts.present_us = unix_now_us();
+                    let offset = clock_offset_us.load(Ordering::Acquire);
+                    stats.push_timestamps_with_offset(ts, offset);
+                    recorder.record_presented(ts, offset);
+                    count += 1;
+                } else if closed.load(Ordering::Acquire) {
+                    break;
+                }
+                recorder.maybe_emit_interval();
+            }
+
+            if count < target_frames {
+                bail!("stream closed early after {count}/{target_frames} frames");
+            }
+
+            let report = stats
+                .report()
+                .ok_or_else(|| anyhow!("no latency samples collected"))?;
+            println!(
+                "HEADLESS_OK host={host_name} encoder={encoder_label} res={stream_w}x{stream_h} frames={} fps={:.1} enc_p50={:.2}ms enc_p95={:.2}ms net_p50={:.2}ms net_p95={:.2}ms dec_p50={:.2}ms dec_p95={:.2}ms total_p50={:.2}ms total_p95={:.2}ms",
+                report.sample_count,
+                report.fps,
+                report.encode.p50_ms,
+                report.encode.p95_ms,
+                report.net.p50_ms,
+                report.net.p95_ms,
+                report.decode.p50_ms,
+                report.decode.p95_ms,
+                report.total.p50_ms,
+                report.total.p95_ms
+            );
+            Ok(())
+        })();
+        recorder.emit_session_end();
+        res
     })
     .await
     .context("join headless verification task")?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_sdl_loop(
     host_name: &str,
     initial_w: u32,
@@ -405,10 +753,53 @@ fn run_sdl_loop(
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     clock_offset_us: Arc<AtomicI64>,
     incoming_clip: Arc<Mutex<Option<String>>>,
+    conn_handle: SessionHandle,
+    meta: ViewerTelemetryMeta,
+    counters: Arc<ViewerTelemetryCounters>,
+) -> Result<()> {
+    let mut recorder = ViewerTelemetryRecorder::new(
+        "sdl",
+        meta,
+        conn_handle,
+        counters,
+        Arc::clone(&clock_offset_us),
+    );
+    let res = run_sdl_inner(
+        host_name,
+        initial_w,
+        initial_h,
+        encoder_label,
+        enable_input,
+        latest,
+        closed,
+        ctrl_tx,
+        clock_offset_us,
+        incoming_clip,
+        &mut recorder,
+    );
+    recorder.emit_session_end();
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sdl_inner(
+    host_name: &str,
+    initial_w: u32,
+    initial_h: u32,
+    encoder_label: &str,
+    enable_input: bool,
+    latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
+    closed: Arc<AtomicBool>,
+    ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
+    clock_offset_us: Arc<AtomicI64>,
+    incoming_clip: Arc<Mutex<Option<String>>>,
+    recorder: &mut ViewerTelemetryRecorder,
 ) -> Result<()> {
     let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
     let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "2");
     let _ = sdl2::hint::set("SDL_IME_SHOW_UI", "0");
+    let _ = sdl2::hint::set("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0");
+    let _ = sdl2::hint::set("SDL_GRAB_KEYBOARD", "1");
     #[cfg(target_os = "windows")]
     let _ = sdl2::hint::set("SDL_RENDER_DRIVER", "direct3d11");
     let video = sdl.video().map_err(|e| anyhow!("sdl2 video: {e}"))?;
@@ -416,14 +807,29 @@ fn run_sdl_loop(
         video.text_input().stop();
     }
 
+    let mut stream_w = initial_w.max(16);
+    let mut stream_h = initial_h.max(16);
     let (win_w, win_h) = fit_window_size(initial_w, initial_h, 1280, 720);
+    let initial_title = format_viewer_title(
+        host_name,
+        stream_w,
+        stream_h,
+        encoder_label,
+        false,
+        enable_input,
+        false,
+        None,
+    );
     let window = video
-        .window(&format!("LocalDesk | {host_name} ({initial_w}x{initial_h})"), win_w, win_h)
+        .window(&initial_title, win_w, win_h)
         .position_centered()
         .resizable()
         .allow_highdpi()
         .build()
         .context("create SDL2 window")?;
+
+    let mut key_grab = ViewerKeyGrab::new(&window, Arc::clone(&latest));
+    let mut hook_events: Vec<(u32, bool)> = Vec::with_capacity(32);
 
     let mut canvas = window
         .into_canvas()
@@ -432,8 +838,6 @@ fn run_sdl_loop(
         .context("create SDL2 accelerated canvas")?;
     let texture_creator = canvas.texture_creator();
 
-    let mut stream_w = initial_w.max(16);
-    let mut stream_h = initial_h.max(16);
     let mut tex_w = stream_w;
     let mut tex_h = stream_h;
     let mut tex_format = PixelFormat::I420;
@@ -491,7 +895,21 @@ fn run_sdl_loop(
                         last_rctrl_tap = None;
                         if grabbed {
                             grabbed = false;
-                            canvas.window_mut().set_keyboard_grab(false);
+                            key_grab.set_grabbed(canvas.window_mut(), false);
+                            info!("viewer keyboard grab released on focus loss");
+                            let report = stats.report();
+                            let title = format_viewer_title(
+                                host_name,
+                                stream_w,
+                                stream_h,
+                                encoder_label,
+                                one_to_one,
+                                enable_input,
+                                grabbed,
+                                report.as_ref(),
+                            );
+                            let _ = canvas.window_mut().set_title(&title);
+                            last_hud = Instant::now();
                         }
                         if enable_input {
                             emit_release_all(&ctrl_tx, &mut tracker);
@@ -553,8 +971,22 @@ fn run_sdl_loop(
                             if last_rctrl_tap.is_some_and(|t| t.elapsed() <= DOUBLE_TAP_WINDOW) {
                                 last_rctrl_tap = None;
                                 grabbed = !grabbed;
-                                canvas.window_mut().set_keyboard_grab(grabbed);
+                                key_grab.set_grabbed(canvas.window_mut(), grabbed);
                                 emit_release_all(&ctrl_tx, &mut tracker);
+                                info!(grabbed, "viewer keyboard grab state changed");
+                                let report = stats.report();
+                                let title = format_viewer_title(
+                                    host_name,
+                                    stream_w,
+                                    stream_h,
+                                    encoder_label,
+                                    one_to_one,
+                                    enable_input,
+                                    grabbed,
+                                    report.as_ref(),
+                                );
+                                let _ = canvas.window_mut().set_title(&title);
+                                last_hud = Instant::now();
                                 continue;
                             }
                             last_rctrl_tap = Some(now);
@@ -562,7 +994,9 @@ fn run_sdl_loop(
                             last_rctrl_tap = None;
                         }
 
-                        if hid_to_evdev(hid).is_some() {
+                        if should_forward_sdl_key(grabbed, key_grab.is_hook_active(), hid)
+                            && hid_to_evdev(hid).is_some()
+                        {
                             emit_input(
                                 &ctrl_tx,
                                 &mut tracker,
@@ -580,7 +1014,9 @@ fn run_sdl_loop(
                     }
                     let Some(sc) = scancode else { continue };
                     let hid = sc as i32 as u32;
-                    if hid_to_evdev(hid).is_some() {
+                    if should_forward_sdl_key(grabbed, key_grab.is_hook_active(), hid)
+                        && hid_to_evdev(hid).is_some()
+                    {
                         emit_input(
                             &ctrl_tx,
                             &mut tracker,
@@ -669,6 +1105,46 @@ fn run_sdl_loop(
         }
 
         if enable_input {
+            hook_events.clear();
+            let release_needed = key_grab.drain_events(&mut hook_events);
+            if grabbed && window_focused && !release_needed {
+                for &(hid, pressed) in &hook_events {
+                    if hid_to_evdev(hid).is_some() {
+                        emit_input(
+                            &ctrl_tx,
+                            &mut tracker,
+                            InputEvent::Key {
+                                scancode: hid,
+                                pressed,
+                            },
+                        );
+                    }
+                }
+            }
+            if release_needed {
+                window_focused = false;
+                last_rctrl_tap = None;
+                if grabbed {
+                    grabbed = false;
+                    key_grab.set_grabbed(canvas.window_mut(), false);
+                    info!("viewer keyboard grab released on foreground change");
+                    let report = stats.report();
+                    let title = format_viewer_title(
+                        host_name,
+                        stream_w,
+                        stream_h,
+                        encoder_label,
+                        one_to_one,
+                        enable_input,
+                        grabbed,
+                        report.as_ref(),
+                    );
+                    let _ = canvas.window_mut().set_title(&title);
+                    last_hud = Instant::now();
+                }
+                emit_release_all(&ctrl_tx, &mut tracker);
+            }
+
             if let Some(ev) = coalescer.poll_due(Instant::now()) {
                 emit_input(&ctrl_tx, &mut tracker, ev);
             }
@@ -696,8 +1172,13 @@ fn run_sdl_loop(
                 .lock()
                 .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
             if guard.is_none() {
+                let wait_cap = if enable_input && grabbed {
+                    Duration::from_millis(8)
+                } else {
+                    Duration::from_millis(16)
+                };
                 let (next_guard, _) = cvar
-                    .wait_timeout(guard, Duration::from_millis(16))
+                    .wait_timeout(guard, wait_cap)
                     .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
                 guard = next_guard;
             }
@@ -722,6 +1203,7 @@ fn run_sdl_loop(
                 ts.present_us = unix_now_us();
                 let offset = clock_offset_us.load(Ordering::Acquire);
                 stats.push_timestamps_with_offset(ts, offset);
+                recorder.record_presented(ts, offset);
             }
         } else if needs_redraw {
             needs_redraw = false;
@@ -738,40 +1220,222 @@ fn run_sdl_loop(
             }
         }
 
+        recorder.maybe_emit_interval();
+
         if last_hud.elapsed() >= Duration::from_millis(500) {
-            if let Some(r) = stats.report() {
-                let scale_mode = if one_to_one { "1:1" } else { "Fit" };
-                let input_hint = match (enable_input, grabbed) {
-                    (false, _) => "1=1:1 K=Keyframe",
-                    (true, false) => "2xRCtrl=Grab C+S+1=1:1",
-                    (true, true) => "GRABBED (2xRCtrl=Release)",
-                };
-                let title = format!(
-                    "LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}] | {:.1} fps | enc {:.1}/{:.1}ms net {:.1}/{:.1}ms dec {:.1}/{:.1}ms tot {:.1}/{:.1}ms [{input_hint}]",
-                    r.fps,
-                    r.encode.p50_ms,
-                    r.encode.p95_ms,
-                    r.net.p50_ms,
-                    r.net.p95_ms,
-                    r.decode.p50_ms,
-                    r.decode.p95_ms,
-                    r.total.p50_ms,
-                    r.total.p95_ms
-                );
-                let _ = canvas.window_mut().set_title(&title);
-            }
+            let report = stats.report();
+            let title = format_viewer_title(
+                host_name,
+                stream_w,
+                stream_h,
+                encoder_label,
+                one_to_one,
+                enable_input,
+                grabbed,
+                report.as_ref(),
+            );
+            let _ = canvas.window_mut().set_title(&title);
             last_hud = Instant::now();
         }
     }
 
     if enable_input {
         if grabbed {
-            canvas.window_mut().set_keyboard_grab(false);
+            key_grab.set_grabbed(canvas.window_mut(), false);
         }
         emit_release_all(&ctrl_tx, &mut tracker);
     }
 
     Ok(())
+}
+
+/// Filters SDL2 keyboard events for mode isolation and Windows hook deduplication.
+///
+/// - In Non-Grab mode (`!grabbed`), GUI (`Win`/`Super`) keys belong to the local OS and must never
+///   leak to the remote host.
+/// - When the foreground-scoped Windows `WH_KEYBOARD_LL` hook is active (`hook_active`), GUI keys
+///   are forwarded strictly by the hook channel so SDL2 cannot deliver duplicates.
+pub(crate) fn should_forward_sdl_key(grabbed: bool, hook_active: bool, hid: u32) -> bool {
+    if is_gui_key(hid) {
+        grabbed && !hook_active
+    } else {
+        true
+    }
+}
+
+/// Formats the Viewer window title, placing `GRABBED` and escape hints at the front while
+/// grabbed so narrow windows never truncate active grab status.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_viewer_title(
+    host_name: &str,
+    stream_w: u32,
+    stream_h: u32,
+    encoder_label: &str,
+    one_to_one: bool,
+    enable_input: bool,
+    grabbed: bool,
+    report: Option<&LatencyReport>,
+) -> String {
+    let scale_mode = if one_to_one { "1:1" } else { "Fit" };
+    let metrics = match report {
+        Some(r) => format!(
+            " | {:.1} fps | enc {:.1}/{:.1}ms net {:.1}/{:.1}ms dec {:.1}/{:.1}ms tot {:.1}/{:.1}ms",
+            r.fps,
+            r.encode.p50_ms,
+            r.encode.p95_ms,
+            r.net.p50_ms,
+            r.net.p95_ms,
+            r.decode.p50_ms,
+            r.decode.p95_ms,
+            r.total.p50_ms,
+            r.total.p95_ms
+        ),
+        None => String::new(),
+    };
+    match (enable_input, grabbed) {
+        (false, _) => format!(
+            "LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics} [1=1:1 K=Keyframe]"
+        ),
+        (true, false) => format!(
+            "LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics} [2xRCtrl=Grab | Win=Local | C+S+1=1:1]"
+        ),
+        (true, true) => format!(
+            "[GRABBED | 2xRCtrl=Release] LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics}"
+        ),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sdl_window_hwnd(window: &sdl2::video::Window) -> Option<isize> {
+    #[repr(C)]
+    struct WinWmInfoUnion {
+        window: *mut std::ffi::c_void,
+        hdc: *mut std::ffi::c_void,
+        hinstance: *mut std::ffi::c_void,
+        _pad: [u64; 5],
+    }
+
+    #[repr(C)]
+    struct SdlWinSysWmInfo {
+        version: sdl2::sys::SDL_version,
+        subsystem: u32,
+        info: WinWmInfoUnion,
+    }
+
+    extern "C" {
+        fn SDL_GetWindowWMInfo(window: *mut sdl2::sys::SDL_Window, info: *mut SdlWinSysWmInfo) -> i32;
+    }
+
+    const SDL_SYSWM_WINDOWS: u32 = 1;
+    let mut info: SdlWinSysWmInfo = unsafe { std::mem::zeroed() };
+    unsafe {
+        sdl2::sys::SDL_GetVersion(&mut info.version);
+        if SDL_GetWindowWMInfo(window.raw(), &mut info) == 0 {
+            return None;
+        }
+    }
+    if info.subsystem != SDL_SYSWM_WINDOWS || info.info.window.is_null() {
+        return None;
+    }
+    Some(info.info.window as isize)
+}
+
+#[cfg(target_os = "windows")]
+struct ViewerKeyGrab {
+    viewer_hwnd: Option<isize>,
+    wake_notify: Arc<dyn Fn() + Send + Sync>,
+    hook: Option<localdesk_capture_windows::WindowsKeyGrabHook>,
+    scratch: Vec<localdesk_capture_windows::GrabbedKeyEvent>,
+}
+
+#[cfg(target_os = "windows")]
+impl ViewerKeyGrab {
+    fn new(
+        window: &sdl2::video::Window,
+        latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
+    ) -> Self {
+        let viewer_hwnd = sdl_window_hwnd(window);
+        if viewer_hwnd.is_none() {
+            warn!("SDL_GetWindowWMInfo did not return a Win32 HWND; Windows key-grab will fall back to SDL2 grab");
+        }
+        let wake_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            latest.1.notify_one();
+        });
+        Self {
+            viewer_hwnd,
+            wake_notify,
+            hook: None,
+            scratch: Vec::with_capacity(32),
+        }
+    }
+
+    fn set_grabbed(&mut self, window: &mut sdl2::video::Window, enable: bool) {
+        if !enable {
+            self.hook.take();
+            window.set_keyboard_grab(false);
+            return;
+        }
+        if let Some(hwnd) = self.viewer_hwnd {
+            if self.hook.is_none() {
+                match localdesk_capture_windows::WindowsKeyGrabHook::start(
+                    hwnd,
+                    Arc::clone(&self.wake_notify),
+                ) {
+                    Ok(hook) => {
+                        self.hook = Some(hook);
+                        window.set_keyboard_grab(false);
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Windows key-grab hook failed; falling back to SDL2 grab");
+                        window.set_keyboard_grab(true);
+                    }
+                }
+            }
+        } else {
+            window.set_keyboard_grab(true);
+        }
+    }
+
+    fn is_hook_active(&self) -> bool {
+        self.hook.is_some()
+    }
+
+    fn drain_events(&mut self, out: &mut Vec<(u32, bool)>) -> bool {
+        let Some(ref hook) = self.hook else {
+            return false;
+        };
+        self.scratch.clear();
+        let release_needed = hook.drain_events(&mut self.scratch);
+        for ev in self.scratch.drain(..) {
+            out.push((ev.hid, ev.pressed));
+        }
+        release_needed
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct ViewerKeyGrab;
+
+#[cfg(not(target_os = "windows"))]
+impl ViewerKeyGrab {
+    fn new(
+        _window: &sdl2::video::Window,
+        _latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
+    ) -> Self {
+        Self
+    }
+
+    fn set_grabbed(&mut self, window: &mut sdl2::video::Window, enable: bool) {
+        window.set_keyboard_grab(enable);
+    }
+
+    fn is_hook_active(&self) -> bool {
+        false
+    }
+
+    fn drain_events(&mut self, _out: &mut Vec<(u32, bool)>) -> bool {
+        false
+    }
 }
 
 fn present_frame<'a>(
@@ -1065,9 +1729,68 @@ mod tests {
 
     #[test]
     fn scancode_discriminants_match_usb_hid() {
+        use localdesk_proto::keymap::{HID_KEY_LEFT_GUI, HID_KEY_RIGHT_GUI};
         use sdl2::keyboard::Scancode;
         assert_eq!(Scancode::A as i32 as u32, 0x04);
         assert_eq!(Scancode::LCtrl as i32 as u32, 0xE0);
         assert_eq!(Scancode::RCtrl as i32 as u32, HID_KEY_RIGHT_CTRL);
+        assert_eq!(Scancode::LGui as i32 as u32, HID_KEY_LEFT_GUI);
+        assert_eq!(Scancode::RGui as i32 as u32, HID_KEY_RIGHT_GUI);
+    }
+
+    #[test]
+    fn sdl_key_forwarding_enforces_mode_isolation_and_hook_dedup() {
+        use localdesk_proto::keymap::{HID_KEY_L, HID_KEY_LEFT_GUI, HID_KEY_RIGHT_GUI};
+
+        // Non-Grab mode: Win/Super must stay local and never leak to remote; regular keys pass.
+        assert!(!should_forward_sdl_key(false, false, HID_KEY_LEFT_GUI));
+        assert!(!should_forward_sdl_key(false, false, HID_KEY_RIGHT_GUI));
+        assert!(should_forward_sdl_key(false, false, HID_KEY_L));
+
+        // Grab mode without Windows native hook (e.g. Linux): SDL forwards Super.
+        assert!(should_forward_sdl_key(true, false, HID_KEY_LEFT_GUI));
+        assert!(should_forward_sdl_key(true, false, HID_KEY_RIGHT_GUI));
+        assert!(should_forward_sdl_key(true, false, HID_KEY_L));
+
+        // Grab mode with active Windows WH_KEYBOARD_LL hook: hook forwards Super, SDL deduplicates.
+        assert!(!should_forward_sdl_key(true, true, HID_KEY_LEFT_GUI));
+        assert!(!should_forward_sdl_key(true, true, HID_KEY_RIGHT_GUI));
+        assert!(should_forward_sdl_key(true, true, HID_KEY_L));
+    }
+
+    #[test]
+    fn viewer_title_highlights_grab_state_immediately_even_without_stats() {
+        let non_grab = format_viewer_title("msi", 1920, 1080, "h264_nvenc", false, true, false, None);
+        assert!(non_grab.contains("2xRCtrl=Grab"));
+        assert!(non_grab.contains("Win=Local"));
+        assert!(!non_grab.starts_with("[GRABBED"));
+
+        let grabbed = format_viewer_title("msi", 1920, 1080, "h264_nvenc", false, true, true, None);
+        assert!(grabbed.starts_with("[GRABBED | 2xRCtrl=Release]"));
+        assert!(grabbed.contains("msi (1920x1080)"));
+
+        let stats = LatencyReport {
+            sample_count: 30,
+            fps: 60.0,
+            encode: StageSummary { p50_ms: 4.1, p95_ms: 6.2, p99_ms: 7.0 },
+            net: StageSummary { p50_ms: 0.4, p95_ms: 0.8, p99_ms: 1.0 },
+            decode: StageSummary { p50_ms: 2.0, p95_ms: 3.1, p99_ms: 3.5 },
+            present: StageSummary { p50_ms: 0.2, p95_ms: 0.4, p99_ms: 0.5 },
+            total: StageSummary { p50_ms: 7.0, p95_ms: 10.5, p99_ms: 11.2 },
+            jitter: StageSummary { p50_ms: 0.5, p95_ms: 1.2, p99_ms: 1.5 },
+        };
+        let grabbed_with_stats = format_viewer_title(
+            "msi",
+            1920,
+            1080,
+            "h264_nvenc",
+            true,
+            true,
+            true,
+            Some(&stats),
+        );
+        assert!(grabbed_with_stats.starts_with("[GRABBED | 2xRCtrl=Release]"));
+        assert!(grabbed_with_stats.contains("60.0 fps"));
+        assert!(grabbed_with_stats.contains("[h264_nvenc 1:1]"));
     }
 }

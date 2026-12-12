@@ -224,22 +224,264 @@ pub fn composite_pointer_bgra(
     }
 }
 
+/// Win32 virtual-key codes inspected by the keyboard-grab hook state machine.
+pub const WIN_VK_TAB: u32 = 0x09;
+pub const WIN_VK_ESCAPE: u32 = 0x1B;
+pub const WIN_VK_LWIN: u32 = 0x5B;
+pub const WIN_VK_RWIN: u32 = 0x5C;
+pub const WIN_VK_LCONTROL: u32 = 0xA2;
+pub const WIN_VK_RCONTROL: u32 = 0xA3;
+pub const WIN_VK_LMENU: u32 = 0xA4;
+pub const WIN_VK_RMENU: u32 = 0xA5;
+
+/// USB HID keycodes synthesized by the Windows keyboard-grab hook.
+pub const WIN_HID_ESCAPE: u32 = 0x29;
+pub const WIN_HID_TAB: u32 = 0x2B;
+pub const WIN_HID_LEFT_GUI: u32 = 0xE3;
+pub const WIN_HID_RIGHT_GUI: u32 = 0xE7;
+
+/// Windows AltGr synthesizes an LCtrl event with `scanCode == 0x21D` before RAlt.
+pub const WIN_ALTGR_FAKE_LCTRL_SCAN: u16 = 0x21D;
+
+/// Normalized event payload fed into [`WinKeyGrabState::handle_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawWinKeyEvent {
+    pub vk_code: u32,
+    pub scan_code: u16,
+    pub alt_down: bool,
+    pub pressed: bool,
+    pub hid: Option<u32>,
+}
+
+/// Decision returned by [`WinKeyGrabState::handle_event`] for a `WH_KEYBOARD_LL` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookKeyAction {
+    /// Let Windows process the key normally (and let SDL2 see it).
+    PassThrough,
+    /// Swallow the key from the local OS and forward `(hid, pressed)` to the remote host.
+    SwallowAndForward { hid: u32, pressed: bool },
+    /// Swallow the key silently (e.g. OS key-repeat while a grabbed system key is held).
+    SwallowSilent,
+    /// Foreground focus no longer matches the Viewer while grabbed keys were active;
+    /// pass the event through and trigger remote `ReleaseAll`.
+    PassThroughAndRelease,
+}
+
+/// Zero-allocation state machine deciding which keys a foreground-scoped Windows
+/// `WH_KEYBOARD_LL` hook intercepts vs passes through while Keyboard Grab is active.
+#[derive(Debug, Default)]
+pub struct WinKeyGrabState {
+    held_gui: u8,
+    held_alt: u8,
+    held_ctrl: u8,
+    swallowed_non_gui: [u32; 16],
+    swallowed_len: usize,
+}
+
+impl WinKeyGrabState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.held_gui = 0;
+        self.held_alt = 0;
+        self.held_ctrl = 0;
+        self.swallowed_non_gui = [0; 16];
+        self.swallowed_len = 0;
+    }
+
+    fn has_swallowed(&self) -> bool {
+        self.held_gui != 0 || self.swallowed_len > 0
+    }
+
+    fn contains_swallowed(&self, hid: u32) -> bool {
+        self.swallowed_non_gui[..self.swallowed_len].contains(&hid)
+    }
+
+    fn insert_swallowed(&mut self, hid: u32) {
+        if self.contains_swallowed(hid) || self.swallowed_len >= self.swallowed_non_gui.len() {
+            return;
+        }
+        self.swallowed_non_gui[self.swallowed_len] = hid;
+        self.swallowed_len += 1;
+    }
+
+    fn remove_swallowed(&mut self, hid: u32) -> bool {
+        let slice = &self.swallowed_non_gui[..self.swallowed_len];
+        let Some(idx) = slice.iter().position(|&x| x == hid) else {
+            return false;
+        };
+        let last = self.swallowed_len - 1;
+        self.swallowed_non_gui[idx] = self.swallowed_non_gui[last];
+        self.swallowed_non_gui[last] = 0;
+        self.swallowed_len = last;
+        true
+    }
+
+    fn swallow_non_gui_press(&mut self, hid: u32) -> HookKeyAction {
+        if self.contains_swallowed(hid) {
+            return HookKeyAction::SwallowSilent;
+        }
+        self.insert_swallowed(hid);
+        HookKeyAction::SwallowAndForward { hid, pressed: true }
+    }
+
+    fn update_modifier_pass_through(&mut self, vk_code: u32, pressed: bool) {
+        match vk_code {
+            WIN_VK_LCONTROL => {
+                if pressed {
+                    self.held_ctrl |= 1;
+                } else {
+                    self.held_ctrl &= !1;
+                }
+            }
+            WIN_VK_RCONTROL => {
+                if pressed {
+                    self.held_ctrl |= 2;
+                } else {
+                    self.held_ctrl &= !2;
+                }
+            }
+            WIN_VK_LMENU => {
+                if pressed {
+                    self.held_alt |= 1;
+                } else {
+                    self.held_alt &= !1;
+                }
+            }
+            WIN_VK_RMENU => {
+                if pressed {
+                    self.held_alt |= 2;
+                } else {
+                    self.held_alt &= !2;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Evaluates one keyboard hook event.
+    ///
+    /// Guarantees:
+    /// - When `foreground_matches == false`, never intercepts keys and emits `PassThroughAndRelease`
+    ///   if any swallowed keys were active so remote never stays stuck.
+    /// - Always passes `WIN_VK_RCONTROL` through so the `2xRCtrl` escape hotkey reaches SDL2.
+    /// - Swallows `Win`/`Super` and `Win+<Key>` chords strictly in press/release pairs while focused.
+    pub fn handle_event(&mut self, foreground_matches: bool, ev: RawWinKeyEvent) -> HookKeyAction {
+        if !foreground_matches {
+            let had_swallowed = self.has_swallowed();
+            self.reset();
+            return if had_swallowed {
+                HookKeyAction::PassThroughAndRelease
+            } else {
+                HookKeyAction::PassThrough
+            };
+        }
+
+        if ev.vk_code == WIN_VK_LCONTROL && ev.scan_code == WIN_ALTGR_FAKE_LCTRL_SCAN {
+            return HookKeyAction::PassThrough;
+        }
+
+        if ev.vk_code == WIN_VK_RCONTROL {
+            self.update_modifier_pass_through(ev.vk_code, ev.pressed);
+            return HookKeyAction::PassThrough;
+        }
+
+        if let Some((bit, gui_hid)) = match ev.vk_code {
+            WIN_VK_LWIN => Some((1u8, WIN_HID_LEFT_GUI)),
+            WIN_VK_RWIN => Some((2u8, WIN_HID_RIGHT_GUI)),
+            _ => None,
+        } {
+            if ev.pressed {
+                if (self.held_gui & bit) != 0 {
+                    return HookKeyAction::SwallowSilent;
+                }
+                self.held_gui |= bit;
+                return HookKeyAction::SwallowAndForward {
+                    hid: gui_hid,
+                    pressed: true,
+                };
+            }
+            if (self.held_gui & bit) != 0 {
+                self.held_gui &= !bit;
+                return HookKeyAction::SwallowAndForward {
+                    hid: gui_hid,
+                    pressed: false,
+                };
+            }
+            // GUI key was already pressed before Grab became active; let local OS release it.
+            return HookKeyAction::PassThrough;
+        }
+
+        if self.held_gui != 0 {
+            if let Some(hid) = ev.hid {
+                if ev.pressed {
+                    return self.swallow_non_gui_press(hid);
+                }
+                if self.remove_swallowed(hid) {
+                    return HookKeyAction::SwallowAndForward {
+                        hid,
+                        pressed: false,
+                    };
+                }
+            }
+            self.update_modifier_pass_through(ev.vk_code, ev.pressed);
+            return HookKeyAction::PassThrough;
+        }
+
+        if !ev.pressed {
+            if let Some(hid) = ev.hid {
+                if self.remove_swallowed(hid) {
+                    return HookKeyAction::SwallowAndForward {
+                        hid,
+                        pressed: false,
+                    };
+                }
+            }
+            self.update_modifier_pass_through(ev.vk_code, false);
+            return HookKeyAction::PassThrough;
+        }
+
+        let is_alt = self.held_alt != 0 || ev.alt_down;
+        let is_ctrl = self.held_ctrl != 0;
+        if is_alt && ev.vk_code == WIN_VK_TAB {
+            return self.swallow_non_gui_press(WIN_HID_TAB);
+        }
+        if is_alt && ev.vk_code == WIN_VK_ESCAPE {
+            return self.swallow_non_gui_press(WIN_HID_ESCAPE);
+        }
+        if is_ctrl && ev.vk_code == WIN_VK_ESCAPE {
+            return self.swallow_non_gui_press(WIN_HID_ESCAPE);
+        }
+
+        self.update_modifier_pass_through(ev.vk_code, true);
+        HookKeyAction::PassThrough
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
+    use std::cell::RefCell;
     use std::mem::size_of;
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
     use anyhow::{anyhow, Context, Result};
     use localdesk_core::{ClipboardBackend, InputInjector, RawFrame, ScreenCapturer};
-    use localdesk_proto::keymap::hid_to_win_scancode;
+    use localdesk_proto::keymap::{hid_to_win_scancode, win_kbdll_to_hid};
     use localdesk_proto::{
         unix_now_us, InputEvent, InputStateTracker, MouseButton, PixelFormat,
         MAX_CLIPBOARD_TEXT_BYTES,
     };
     use tracing::{debug, info, warn};
     use windows::core::Interface;
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::Foundation::{
+        GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    };
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -281,13 +523,16 @@ mod win_impl {
         MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+        PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED, MSG, PM_NOREMOVE,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
     };
 
     use super::{
-        composite_pointer_bgra, monitor_norm_to_virtual_abs, MonitorBounds, PointerShape,
-        PointerShapeKind, PointerState,
+        composite_pointer_bgra, monitor_norm_to_virtual_abs, HookKeyAction, MonitorBounds,
+        PointerShape, PointerShapeKind, PointerState, RawWinKeyEvent, WinKeyGrabState,
     };
 
     /// Marks the Windows process as Per-Monitor DPI Aware v2 so DXGI and `SendInput`
@@ -1065,10 +1310,229 @@ mod win_impl {
         let _ = GlobalUnlock(hmem);
         decoded
     }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    /// Swallowed key event produced by [`WindowsKeyGrabHook`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct GrabbedKeyEvent {
+        pub hid: u32,
+        pub pressed: bool,
+    }
+
+    struct HookThreadCtx {
+        viewer_hwnd: isize,
+        active: Arc<AtomicBool>,
+        release_needed: Arc<AtomicBool>,
+        tx: mpsc::SyncSender<GrabbedKeyEvent>,
+        wake_notify: Arc<dyn Fn() + Send + Sync>,
+        state: WinKeyGrabState,
+    }
+
+    thread_local! {
+        static HOOK_CTX: RefCell<Option<HookThreadCtx>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn ll_keyboard_hook_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code != HC_ACTION as i32 {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+
+        let pressed = match wparam.0 as u32 {
+            WM_KEYDOWN | WM_SYSKEYDOWN => true,
+            WM_KEYUP | WM_SYSKEYUP => false,
+            _ => return CallNextHookEx(None, code, wparam, lparam),
+        };
+
+        let kb_ptr = lparam.0 as *const KBDLLHOOKSTRUCT;
+        if kb_ptr.is_null() {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+        let kb = *kb_ptr;
+
+        let action = HOOK_CTX.with(|cell| {
+            let Ok(mut slot) = cell.try_borrow_mut() else {
+                return HookKeyAction::PassThrough;
+            };
+            let Some(ctx) = slot.as_mut() else {
+                return HookKeyAction::PassThrough;
+            };
+            if !ctx.active.load(Ordering::Acquire) {
+                return HookKeyAction::PassThrough;
+            }
+
+            let fg_ok = GetForegroundWindow().0 as isize == ctx.viewer_hwnd;
+            let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
+            let alt_down = (kb.flags.0 & LLKHF_ALTDOWN.0) != 0;
+            let scan = kb.scanCode as u16;
+            let hid = win_kbdll_to_hid(kb.vkCode, scan, extended);
+
+            let decision = ctx.state.handle_event(
+                fg_ok,
+                RawWinKeyEvent {
+                    vk_code: kb.vkCode,
+                    scan_code: scan,
+                    alt_down,
+                    pressed,
+                    hid,
+                },
+            );
+
+            match decision {
+                HookKeyAction::SwallowAndForward { hid, pressed } => {
+                    let _ = ctx.tx.try_send(GrabbedKeyEvent { hid, pressed });
+                    (ctx.wake_notify)();
+                }
+                HookKeyAction::PassThroughAndRelease => {
+                    ctx.release_needed.store(true, Ordering::Release);
+                    (ctx.wake_notify)();
+                }
+                HookKeyAction::PassThrough | HookKeyAction::SwallowSilent => {}
+            }
+            decision
+        });
+
+        match action {
+            HookKeyAction::SwallowAndForward { .. } | HookKeyAction::SwallowSilent => LRESULT(1),
+            HookKeyAction::PassThrough | HookKeyAction::PassThroughAndRelease => {
+                CallNextHookEx(None, code, wparam, lparam)
+            }
+        }
+    }
+
+    /// Foreground-scoped `WH_KEYBOARD_LL` hook running on a dedicated Win32 message-pump
+    /// thread so Windows `Win`/`Super` and shell shortcuts can be intercepted cleanly while
+    /// Viewer Keyboard Grab is active.
+    pub struct WindowsKeyGrabHook {
+        active: Arc<AtomicBool>,
+        release_needed: Arc<AtomicBool>,
+        rx: mpsc::Receiver<GrabbedKeyEvent>,
+        thread_id: u32,
+        join_handle: Option<JoinHandle<()>>,
+    }
+
+    impl WindowsKeyGrabHook {
+        pub fn start(
+            viewer_hwnd: isize,
+            wake_notify: Arc<dyn Fn() + Send + Sync>,
+        ) -> Result<Self> {
+            let active = Arc::new(AtomicBool::new(true));
+            let release_needed = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::sync_channel::<GrabbedKeyEvent>(256);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32>>(1);
+
+            let active_t = Arc::clone(&active);
+            let rel_t = Arc::clone(&release_needed);
+            let handle = thread::Builder::new()
+                .name("localdesk-win-keygrab".to_string())
+                .spawn(move || {
+                    let mut msg = MSG::default();
+                    unsafe {
+                        // Ensure the Win32 thread message queue exists before publishing thread_id
+                        // so an immediate PostThreadMessageW(WM_QUIT) never fails with ERROR_INVALID_THREAD_ID.
+                        let _ = PeekMessageW(&mut msg, HWND::default(), WM_USER, WM_USER, PM_NOREMOVE);
+                    }
+
+                    HOOK_CTX.with(|cell| {
+                        *cell.borrow_mut() = Some(HookThreadCtx {
+                            viewer_hwnd,
+                            active: active_t,
+                            release_needed: rel_t,
+                            tx,
+                            wake_notify,
+                            state: WinKeyGrabState::new(),
+                        });
+                    });
+
+                    let hhook = match unsafe {
+                        SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            Some(ll_keyboard_hook_proc),
+                            HINSTANCE::default(),
+                            0,
+                        )
+                    } {
+                        Ok(h) => h,
+                        Err(err) => {
+                            HOOK_CTX.with(|cell| {
+                                *cell.borrow_mut() = None;
+                            });
+                            let _ = ready_tx.send(Err(anyhow!("SetWindowsHookExW failed: {err}")));
+                            return;
+                        }
+                    };
+
+                    let tid = unsafe { GetCurrentThreadId() };
+                    let _ = ready_tx.send(Ok(tid));
+
+                    unsafe {
+                        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        let _ = UnhookWindowsHookEx(hhook);
+                    }
+
+                    HOOK_CTX.with(|cell| {
+                        *cell.borrow_mut() = None;
+                    });
+                })
+                .context("spawn Windows key-grab thread")?;
+
+            match ready_rx.recv() {
+                Ok(Ok(thread_id)) => Ok(Self {
+                    active,
+                    release_needed,
+                    rx,
+                    thread_id,
+                    join_handle: Some(handle),
+                }),
+                Ok(Err(err)) => {
+                    let _ = handle.join();
+                    Err(err)
+                }
+                Err(_) => {
+                    let _ = handle.join();
+                    Err(anyhow!("Windows key-grab thread exited before hook setup"))
+                }
+            }
+        }
+
+        /// Drains pending swallowed key events and returns `true` if foreground focus left the
+        /// Viewer while grabbed keys were active (requiring remote `ReleaseAll`).
+        pub fn drain_events(&self, out: &mut Vec<GrabbedKeyEvent>) -> bool {
+            for ev in self.rx.try_iter() {
+                out.push(ev);
+            }
+            self.release_needed.swap(false, Ordering::AcqRel)
+        }
+    }
+
+    impl Drop for WindowsKeyGrabHook {
+        fn drop(&mut self) {
+            self.active.store(false, Ordering::Release);
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use win_impl::{enable_dpi_awareness, DxgiCapturer, WindowsClipboard, WindowsInputInjector};
+pub use win_impl::{
+    enable_dpi_awareness, DxgiCapturer, GrabbedKeyEvent, WindowsClipboard, WindowsInputInjector,
+    WindowsKeyGrabHook,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1195,5 +1659,291 @@ mod tests {
         assert_eq!(&frame[4..7], &[255, 255, 255]);
         assert_eq!(&frame[8..11], &[40, 40, 40]);
         assert_eq!(&frame[12..15], &[40 ^ 0xFF, 40 ^ 0xFF, 40 ^ 0xFF]);
+    }
+
+    fn mk_ev(vk_code: u32, pressed: bool, hid: Option<u32>) -> RawWinKeyEvent {
+        RawWinKeyEvent {
+            vk_code,
+            scan_code: 0,
+            alt_down: false,
+            pressed,
+            hid,
+        }
+    }
+
+    #[test]
+    fn win_key_grab_solo_super_and_repeat_suppression() {
+        let mut s = WinKeyGrabState::new();
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: true
+            }
+        );
+        // Auto-repeat while held is swallowed silently without spamming remote.
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowSilent
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, false, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: false
+            }
+        );
+        // Right Win behaves identically.
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_RWIN, true, Some(WIN_HID_RIGHT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_RIGHT_GUI,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_RWIN, false, Some(WIN_HID_RIGHT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_RIGHT_GUI,
+                pressed: false
+            }
+        );
+    }
+
+    #[test]
+    fn win_key_grab_chord_fifo_both_release_orders() {
+        let mut s = WinKeyGrabState::new();
+        const HID_D: u32 = 0x07;
+        const VK_D: u32 = b'D' as u32;
+
+        // Order 1: Win Down -> D Down -> D Up -> Win Up
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(VK_D, true, Some(HID_D))),
+            HookKeyAction::SwallowAndForward {
+                hid: HID_D,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(VK_D, false, Some(HID_D))),
+            HookKeyAction::SwallowAndForward {
+                hid: HID_D,
+                pressed: false
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, false, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: false
+            }
+        );
+
+        // Order 2: Win Down -> D Down -> Win Up -> D Up (must not leave orphan SDL KeyUp or stuck D)
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(VK_D, true, Some(HID_D))),
+            HookKeyAction::SwallowAndForward {
+                hid: HID_D,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, false, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: false
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(VK_D, false, Some(HID_D))),
+            HookKeyAction::SwallowAndForward {
+                hid: HID_D,
+                pressed: false
+            }
+        );
+    }
+
+    #[test]
+    fn win_key_grab_win_shift_arrow_chord() {
+        let mut s = WinKeyGrabState::new();
+        const VK_LSHIFT: u32 = 0xA0;
+        const HID_LSHIFT: u32 = 0xE1;
+        const VK_RIGHT: u32 = 0x27;
+        const HID_RIGHT: u32 = 0x4F;
+
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(VK_LSHIFT, true, Some(HID_LSHIFT))),
+            HookKeyAction::SwallowAndForward {
+                hid: HID_LSHIFT,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(VK_RIGHT, true, Some(HID_RIGHT))),
+            HookKeyAction::SwallowAndForward {
+                hid: HID_RIGHT,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, false, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: false
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(VK_RIGHT, false, Some(HID_RIGHT))),
+            HookKeyAction::SwallowAndForward {
+                hid: HID_RIGHT,
+                pressed: false
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(VK_LSHIFT, false, Some(HID_LSHIFT))),
+            HookKeyAction::SwallowAndForward {
+                hid: HID_LSHIFT,
+                pressed: false
+            }
+        );
+    }
+
+    #[test]
+    fn win_key_grab_preserves_rctrl_escape_and_pregrab_release() {
+        let mut s = WinKeyGrabState::new();
+        // Releasing LWin that was pressed before grab started passes through cleanly.
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, false, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::PassThrough
+        );
+
+        // RCtrl ALWAYS passes through even while LWin is held so 2xRCtrl can escape.
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_RCONTROL, true, Some(0xE4))),
+            HookKeyAction::PassThrough
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_RCONTROL, false, Some(0xE4))),
+            HookKeyAction::PassThrough
+        );
+
+        // AltGr synthetic LCtrl (scanCode 0x21D) also always passes through.
+        assert_eq!(
+            s.handle_event(
+                true,
+                RawWinKeyEvent {
+                    vk_code: WIN_VK_LCONTROL,
+                    scan_code: WIN_ALTGR_FAKE_LCTRL_SCAN,
+                    alt_down: false,
+                    pressed: true,
+                    hid: Some(0xE0),
+                }
+            ),
+            HookKeyAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn win_key_grab_shell_shortcuts_and_foreground_loss() {
+        let mut s = WinKeyGrabState::new();
+
+        // Alt+Tab swallowed & forwarded.
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LMENU, true, Some(0xE2))),
+            HookKeyAction::PassThrough
+        );
+        assert_eq!(
+            s.handle_event(
+                true,
+                RawWinKeyEvent {
+                    vk_code: WIN_VK_TAB,
+                    scan_code: 0x0F,
+                    alt_down: true,
+                    pressed: true,
+                    hid: Some(WIN_HID_TAB),
+                }
+            ),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_TAB,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_TAB, false, Some(WIN_HID_TAB))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_TAB,
+                pressed: false
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LMENU, false, Some(0xE2))),
+            HookKeyAction::PassThrough
+        );
+
+        // Ctrl+Esc swallowed & forwarded.
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LCONTROL, true, Some(0xE0))),
+            HookKeyAction::PassThrough
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_ESCAPE, true, Some(WIN_HID_ESCAPE))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_ESCAPE,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_ESCAPE, false, Some(WIN_HID_ESCAPE))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_ESCAPE,
+                pressed: false
+            }
+        );
+
+        // Foreground loss while Win is held triggers PassThroughAndRelease and resets state.
+        assert_eq!(
+            s.handle_event(true, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: true
+            }
+        );
+        assert_eq!(
+            s.handle_event(false, mk_ev(b'L' as u32, true, Some(0x0F))),
+            HookKeyAction::PassThroughAndRelease
+        );
+        // Subsequent non-foreground event sees clean reset state.
+        assert_eq!(
+            s.handle_event(false, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::PassThrough
+        );
     }
 }

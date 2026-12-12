@@ -1,8 +1,10 @@
 mod host;
+mod observability;
 mod verify;
 mod viewer;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -11,7 +13,6 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::{prepare_host, run_host, serve_single_session, CaptureSource, HostOptions};
 use localdesk_media::EncoderPreference;
 use localdesk_proto::ChromaFormat;
-use tracing_subscriber::EnvFilter;
 use viewer::{run_viewer, ViewerOptions};
 
 #[derive(Parser)]
@@ -21,6 +22,12 @@ use viewer::{run_viewer, ViewerOptions};
     about = "Low-latency LAN remote desktop for Linux and Windows"
 )]
 struct Cli {
+    /// Minimum log level or filter directive (e.g. error, warn, info, debug, trace).
+    #[arg(long, global = true)]
+    log_level: Option<String>,
+    /// Directory for rotating log files and telemetry JSONL output.
+    #[arg(long, global = true)]
+    log_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -171,10 +178,9 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     localdesk_capture_windows::enable_dpi_awareness();
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-
     let cli = Cli::parse();
+    let _obs_guard =
+        observability::init_observability(cli.log_level.as_deref(), cli.log_dir.clone())?;
 
     match cli.command {
         Commands::Host(args) => {

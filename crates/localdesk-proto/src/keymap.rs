@@ -7,12 +7,28 @@
 
 use crate::MouseButton;
 
+/// USB HID usage code for letter L.
+pub const HID_KEY_L: u32 = 0x0F;
+/// USB HID usage code for Escape.
+pub const HID_KEY_ESCAPE: u32 = 0x29;
+/// USB HID usage code for Tab.
+pub const HID_KEY_TAB: u32 = 0x2B;
 /// USB HID usage code for Left Control.
 pub const HID_KEY_LEFT_CTRL: u32 = 0xE0;
 /// USB HID usage code for Left Shift.
 pub const HID_KEY_LEFT_SHIFT: u32 = 0xE1;
+/// USB HID usage code for Left Alt.
+pub const HID_KEY_LEFT_ALT: u32 = 0xE2;
+/// USB HID usage code for Left GUI (Windows / Super).
+pub const HID_KEY_LEFT_GUI: u32 = 0xE3;
 /// USB HID usage code for Right Control.
 pub const HID_KEY_RIGHT_CTRL: u32 = 0xE4;
+/// USB HID usage code for Right Shift.
+pub const HID_KEY_RIGHT_SHIFT: u32 = 0xE5;
+/// USB HID usage code for Right Alt.
+pub const HID_KEY_RIGHT_ALT: u32 = 0xE6;
+/// USB HID usage code for Right GUI (Windows / Super).
+pub const HID_KEY_RIGHT_GUI: u32 = 0xE7;
 
 /// Windows PS/2 Set 1 hardware scancode (`KEYBDINPUT::wScan` + `KEYEVENTF_EXTENDEDKEY`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,7 +58,7 @@ const KEY_TABLE: &[KeyEntry] = &[
     KeyEntry { hid: 0x0C, evdev: 23, win_scan: 0x17, win_ext: false }, // I
     KeyEntry { hid: 0x0D, evdev: 36, win_scan: 0x24, win_ext: false }, // J
     KeyEntry { hid: 0x0E, evdev: 37, win_scan: 0x25, win_ext: false }, // K
-    KeyEntry { hid: 0x0F, evdev: 38, win_scan: 0x26, win_ext: false }, // L
+    KeyEntry { hid: HID_KEY_L, evdev: 38, win_scan: 0x26, win_ext: false }, // L
     KeyEntry { hid: 0x10, evdev: 50, win_scan: 0x32, win_ext: false }, // M
     KeyEntry { hid: 0x11, evdev: 49, win_scan: 0x31, win_ext: false }, // N
     KeyEntry { hid: 0x12, evdev: 24, win_scan: 0x18, win_ext: false }, // O
@@ -70,9 +86,9 @@ const KEY_TABLE: &[KeyEntry] = &[
     KeyEntry { hid: 0x27, evdev: 11, win_scan: 0x0B, win_ext: false }, // 0
     // Control & punctuation (USB HID 0x28..=0x39)
     KeyEntry { hid: 0x28, evdev: 28, win_scan: 0x1C, win_ext: false }, // Return
-    KeyEntry { hid: 0x29, evdev: 1, win_scan: 0x01, win_ext: false },  // Escape
+    KeyEntry { hid: HID_KEY_ESCAPE, evdev: 1, win_scan: 0x01, win_ext: false },  // Escape
     KeyEntry { hid: 0x2A, evdev: 14, win_scan: 0x0E, win_ext: false }, // Backspace
-    KeyEntry { hid: 0x2B, evdev: 15, win_scan: 0x0F, win_ext: false }, // Tab
+    KeyEntry { hid: HID_KEY_TAB, evdev: 15, win_scan: 0x0F, win_ext: false }, // Tab
     KeyEntry { hid: 0x2C, evdev: 57, win_scan: 0x39, win_ext: false }, // Space
     KeyEntry { hid: 0x2D, evdev: 12, win_scan: 0x0C, win_ext: false }, // Minus
     KeyEntry { hid: 0x2E, evdev: 13, win_scan: 0x0D, win_ext: false }, // Equals
@@ -138,12 +154,12 @@ const KEY_TABLE: &[KeyEntry] = &[
     // Modifiers (USB HID 0xE0..=0xE7)
     KeyEntry { hid: HID_KEY_LEFT_CTRL, evdev: 29, win_scan: 0x1D, win_ext: false },  // LCtrl
     KeyEntry { hid: HID_KEY_LEFT_SHIFT, evdev: 42, win_scan: 0x2A, win_ext: false }, // LShift
-    KeyEntry { hid: 0xE2, evdev: 56, win_scan: 0x38, win_ext: false },               // LAlt
-    KeyEntry { hid: 0xE3, evdev: 125, win_scan: 0x5B, win_ext: true },               // LGui
-    KeyEntry { hid: HID_KEY_RIGHT_CTRL, evdev: 97, win_scan: 0x1D, win_ext: true },  // RCtrl
-    KeyEntry { hid: 0xE5, evdev: 54, win_scan: 0x36, win_ext: false },               // RShift
-    KeyEntry { hid: 0xE6, evdev: 100, win_scan: 0x38, win_ext: true },               // RAlt
-    KeyEntry { hid: 0xE7, evdev: 126, win_scan: 0x5C, win_ext: true },               // RGui
+    KeyEntry { hid: HID_KEY_LEFT_ALT, evdev: 56, win_scan: 0x38, win_ext: false },    // LAlt
+    KeyEntry { hid: HID_KEY_LEFT_GUI, evdev: 125, win_scan: 0x5B, win_ext: true },    // LGui
+    KeyEntry { hid: HID_KEY_RIGHT_CTRL, evdev: 97, win_scan: 0x1D, win_ext: true },   // RCtrl
+    KeyEntry { hid: HID_KEY_RIGHT_SHIFT, evdev: 54, win_scan: 0x36, win_ext: false }, // RShift
+    KeyEntry { hid: HID_KEY_RIGHT_ALT, evdev: 100, win_scan: 0x38, win_ext: true },   // RAlt
+    KeyEntry { hid: HID_KEY_RIGHT_GUI, evdev: 126, win_scan: 0x5C, win_ext: true },   // RGui
 ];
 
 /// Converts a USB HID Usage Page `0x07` keycode to a Linux evdev keycode (`KEY_*`).
@@ -163,6 +179,43 @@ pub fn hid_to_win_scancode(hid: u32) -> Option<WinScanCode> {
             code: entry.win_scan,
             extended: entry.win_ext,
         })
+}
+
+/// Returns `true` for USB HID Left/Right GUI keys (Windows / Super).
+pub fn is_gui_key(hid: u32) -> bool {
+    matches!(hid, HID_KEY_LEFT_GUI | HID_KEY_RIGHT_GUI)
+}
+
+/// Converts a Windows Set 1 hardware scancode (`wScan` + `LLKHF_EXTENDED`) to a USB HID keycode.
+pub fn win_scancode_to_hid(scan_code: u16, extended: bool) -> Option<u32> {
+    KEY_TABLE
+        .iter()
+        .find(|entry| entry.win_scan == scan_code && entry.win_ext == extended)
+        .map(|entry| entry.hid)
+}
+
+/// Converts a Windows `KBDLLHOOKSTRUCT` (`vkCode`, `scanCode`, `LLKHF_EXTENDED`) to a USB HID keycode.
+///
+/// Explicit virtual-key fast paths handle system and modifier keys reliably even when a keyboard
+/// driver or layout reports non-standard Set 1 scancodes, then fall back to Set 1 scancode lookup.
+pub fn win_kbdll_to_hid(vk_code: u32, scan_code: u16, extended: bool) -> Option<u32> {
+    let hid = match vk_code {
+        0x5B => HID_KEY_LEFT_GUI,    // VK_LWIN
+        0x5C => HID_KEY_RIGHT_GUI,   // VK_RWIN
+        0xA2 => HID_KEY_LEFT_CTRL,   // VK_LCONTROL
+        0xA3 => HID_KEY_RIGHT_CTRL,  // VK_RCONTROL
+        0xA0 => HID_KEY_LEFT_SHIFT,  // VK_LSHIFT
+        0xA1 => HID_KEY_RIGHT_SHIFT, // VK_RSHIFT
+        0xA4 => HID_KEY_LEFT_ALT,    // VK_LMENU
+        0xA5 => HID_KEY_RIGHT_ALT,   // VK_RMENU
+        0x09 => HID_KEY_TAB,         // VK_TAB
+        0x1B => HID_KEY_ESCAPE,      // VK_ESCAPE
+        0x5D => 0x65,                // VK_APPS (Menu)
+        0x2C => 0x46,                // VK_SNAPSHOT (PrintScreen)
+        0x13 => 0x48,                // VK_PAUSE
+        _ => return win_scancode_to_hid(scan_code & 0x7F, extended),
+    };
+    Some(hid)
 }
 
 /// Converts a `MouseButton` to its Linux evdev button code (`BTN_LEFT..BTN_EXTRA`).
@@ -273,5 +326,60 @@ mod tests {
                 extended: true
             })
         );
+    }
+
+    #[test]
+    fn gui_key_classification_and_evdev_mapping() {
+        assert!(is_gui_key(HID_KEY_LEFT_GUI));
+        assert!(is_gui_key(HID_KEY_RIGHT_GUI));
+        assert!(!is_gui_key(HID_KEY_LEFT_CTRL));
+        assert!(!is_gui_key(HID_KEY_RIGHT_CTRL));
+        assert!(!is_gui_key(HID_KEY_L));
+        assert_eq!(hid_to_evdev(HID_KEY_LEFT_GUI), Some(125));
+        assert_eq!(hid_to_evdev(HID_KEY_RIGHT_GUI), Some(126));
+    }
+
+    #[test]
+    fn win_scancode_reverse_lookup_roundtrips_key_table() {
+        for entry in KEY_TABLE {
+            if entry.hid == 0x32 {
+                // NonUsHash shares Set 1 scancode 0x2B with ANSI Backslash (0x31).
+                continue;
+            }
+            assert_eq!(
+                win_scancode_to_hid(entry.win_scan, entry.win_ext),
+                Some(entry.hid),
+                "reverse lookup mismatch for hid 0x{:02X} scan=0x{:02X} ext={}",
+                entry.hid,
+                entry.win_scan,
+                entry.win_ext
+            );
+        }
+    }
+
+    #[test]
+    fn win_kbdll_to_hid_handles_system_modifiers_and_extended_keys() {
+        // Explicit VK fast paths (even with unusual/zero scancodes)
+        assert_eq!(win_kbdll_to_hid(0x5B, 0x5B, true), Some(HID_KEY_LEFT_GUI));
+        assert_eq!(win_kbdll_to_hid(0x5C, 0x5C, true), Some(HID_KEY_RIGHT_GUI));
+        assert_eq!(win_kbdll_to_hid(0x5B, 0, false), Some(HID_KEY_LEFT_GUI));
+        assert_eq!(win_kbdll_to_hid(0xA2, 0x1D, false), Some(HID_KEY_LEFT_CTRL));
+        assert_eq!(win_kbdll_to_hid(0xA3, 0x1D, true), Some(HID_KEY_RIGHT_CTRL));
+        assert_eq!(win_kbdll_to_hid(0xA0, 0x2A, false), Some(HID_KEY_LEFT_SHIFT));
+        assert_eq!(win_kbdll_to_hid(0xA1, 0x36, false), Some(HID_KEY_RIGHT_SHIFT));
+        assert_eq!(win_kbdll_to_hid(0xA4, 0x38, false), Some(HID_KEY_LEFT_ALT));
+        assert_eq!(win_kbdll_to_hid(0xA5, 0x38, true), Some(HID_KEY_RIGHT_ALT));
+        assert_eq!(win_kbdll_to_hid(0x09, 0x0F, false), Some(HID_KEY_TAB));
+        assert_eq!(win_kbdll_to_hid(0x1B, 0x01, false), Some(HID_KEY_ESCAPE));
+
+        // Scancode fallback for letters, digits, and extended arrows
+        assert_eq!(win_kbdll_to_hid(b'A' as u32, 0x1E, false), Some(0x04));
+        assert_eq!(win_kbdll_to_hid(b'D' as u32, 0x20, false), Some(0x07));
+        assert_eq!(win_kbdll_to_hid(b'L' as u32, 0x26, false), Some(HID_KEY_L));
+        assert_eq!(win_kbdll_to_hid(b'1' as u32, 0x02, false), Some(0x1E));
+        assert_eq!(win_kbdll_to_hid(0x25, 0x4B, true), Some(0x50)); // Left
+        assert_eq!(win_kbdll_to_hid(0x27, 0x4D, true), Some(0x4F)); // Right
+        assert_eq!(win_kbdll_to_hid(0x26, 0x48, true), Some(0x52)); // Up
+        assert_eq!(win_kbdll_to_hid(0x28, 0x50, true), Some(0x51)); // Down
     }
 }

@@ -33,6 +33,12 @@ pub struct EncodedPacket {
 pub trait ScreenCapturer: Send {
     fn resolution(&self) -> (u32, u32);
     fn next_frame(&mut self) -> Result<Option<RawFrame>>;
+
+    /// Returns `false` while the capture backend is temporarily unavailable (e.g.,
+    /// Wayland Portal session invalidated by lock screen and awaiting recovery).
+    fn is_available(&self) -> bool {
+        true
+    }
 }
 
 /// Low-latency video encoder abstraction (NVENC / VA-API / QSV / x264).
@@ -122,6 +128,7 @@ pub struct LatencySample {
     pub encode_us: u64,
     pub net_us: u64,
     pub decode_us: u64,
+    pub present_stage_us: u64,
     pub total_us: u64,
     pub present_us: u64,
 }
@@ -137,6 +144,7 @@ impl LatencySample {
     pub fn from_timestamps_with_offset(ts: FrameTimestamps, host_minus_client_us: i64) -> Self {
         let encode_us = ts.encode_done_us.saturating_sub(ts.capture_us);
         let decode_us = ts.decode_done_us.saturating_sub(ts.recv_us);
+        let present_stage_us = ts.present_us.saturating_sub(ts.decode_done_us);
         let send_in_client = shift_host_to_client_us(ts.send_us, host_minus_client_us);
         let capture_in_client = shift_host_to_client_us(ts.capture_us, host_minus_client_us);
         let net_us = ts.recv_us.saturating_sub(send_in_client);
@@ -145,6 +153,7 @@ impl LatencySample {
             encode_us,
             net_us,
             decode_us,
+            present_stage_us,
             total_us,
             present_us: ts.present_us,
         }
@@ -163,10 +172,11 @@ fn shift_host_to_client_us(host_us: u64, host_minus_client_us: i64) -> u64 {
 }
 
 /// Percentile summary in milliseconds for a single pipeline stage.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StageSummary {
     pub p50_ms: f64,
     pub p95_ms: f64,
+    pub p99_ms: f64,
 }
 
 /// Aggregated pipeline latency and FPS metrics over a sliding window.
@@ -177,7 +187,9 @@ pub struct LatencyReport {
     pub encode: StageSummary,
     pub net: StageSummary,
     pub decode: StageSummary,
+    pub present: StageSummary,
     pub total: StageSummary,
+    pub jitter: StageSummary,
 }
 
 /// Sliding-window latency statistics recorder (default capacity: 120 frames).
@@ -231,7 +243,11 @@ impl LatencyStats {
         self.samples.is_empty()
     }
 
-    /// Computes P50/P95 latencies (in ms) for each stage and effective FPS across the window.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// Computes P50/P95/P99 latencies (in ms) for each stage, inter-frame jitter, and effective FPS across the window.
     pub fn report(&self) -> Option<LatencyReport> {
         if self.samples.is_empty() {
             return None;
@@ -240,7 +256,26 @@ impl LatencyStats {
         let encode = summarize_stage(self.samples.iter().map(|s| s.encode_us));
         let net = summarize_stage(self.samples.iter().map(|s| s.net_us));
         let decode = summarize_stage(self.samples.iter().map(|s| s.decode_us));
+        let present = summarize_stage(self.samples.iter().map(|s| s.present_stage_us));
         let total = summarize_stage(self.samples.iter().map(|s| s.total_us));
+
+        let jitter = if self.samples.len() >= 3 {
+            let mut jitters = Vec::with_capacity(self.samples.len() - 2);
+            let mut iter = self.samples.iter();
+            let mut prev_ts = iter.next().unwrap().present_us;
+            let second_ts = iter.next().unwrap().present_us;
+            let mut prev_dt = second_ts.saturating_sub(prev_ts);
+            prev_ts = second_ts;
+            for s in iter {
+                let dt = s.present_us.saturating_sub(prev_ts);
+                jitters.push(dt.abs_diff(prev_dt));
+                prev_dt = dt;
+                prev_ts = s.present_us;
+            }
+            summarize_stage(jitters.into_iter())
+        } else {
+            StageSummary::default()
+        };
 
         let fps = if self.samples.len() >= 2 {
             let first = self.samples.front().unwrap().present_us;
@@ -261,7 +296,9 @@ impl LatencyStats {
             encode,
             net,
             decode,
+            present,
             total,
+            jitter,
         })
     }
 }
@@ -272,6 +309,7 @@ fn summarize_stage(values: impl Iterator<Item = u64>) -> StageSummary {
     StageSummary {
         p50_ms: percentile_ms(&sorted, 0.50),
         p95_ms: percentile_ms(&sorted, 0.95),
+        p99_ms: percentile_ms(&sorted, 0.99),
     }
 }
 
@@ -448,7 +486,42 @@ mod tests {
             assert_eq!(sample.encode_us, 6_000);
             assert_eq!(sample.net_us, 1_500);
             assert_eq!(sample.decode_us, 2_500);
+            assert_eq!(sample.present_stage_us, 200);
             assert_eq!(sample.total_us, 10_300);
         }
+    }
+
+    #[test]
+    fn latency_stats_computes_present_p99_and_inter_frame_jitter() {
+        let mut stats = LatencyStats::new(16);
+        // Presentation timestamps: 0, 16ms, 34ms (+2ms jitter), 50ms (+2ms jitter), 70ms (+4ms jitter)
+        let present_offsets_us = [0u64, 16_000, 34_000, 50_000, 70_000];
+        for (i, &p_off) in present_offsets_us.iter().enumerate() {
+            let present_us = 1_000_000 + p_off;
+            let decode_done_us = present_us - ((i as u64 + 1) * 500); // 0.5ms .. 2.5ms
+            let recv_us = decode_done_us - 1_000;
+            let send_us = recv_us - 500;
+            let encode_done_us = send_us;
+            let capture_us = encode_done_us - 2_000;
+            stats.push_timestamps(FrameTimestamps {
+                capture_us,
+                encode_done_us,
+                send_us,
+                recv_us,
+                decode_done_us,
+                present_us,
+            });
+        }
+
+        let report = stats.report().expect("report");
+        assert!((report.present.p50_ms - 1.5).abs() < 1e-6);
+        assert!((report.present.p99_ms - 2.5).abs() < 1e-6);
+        // Intervals: [16, 18, 16, 20] ms -> jitter deltas: [2.0, 2.0, 4.0] ms
+        assert!((report.jitter.p50_ms - 2.0).abs() < 1e-6);
+        assert!((report.jitter.p99_ms - 4.0).abs() < 1e-6);
+
+        stats.clear();
+        assert!(stats.is_empty());
+        assert!(stats.report().is_none());
     }
 }

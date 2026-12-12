@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,17 +10,24 @@ use localdesk_capture_linux::WaylandPipeWireCapturer;
 #[cfg(target_os = "windows")]
 use localdesk_capture_windows::{DxgiCapturer, WindowsClipboard, WindowsInputInjector};
 use localdesk_core::{
-    ClipboardBackend, EncodedPacket, InputInjector, RawFrame, ScreenCapturer, SyntheticCapturer,
-    VideoEncoder,
+    ClipboardBackend, EncodedPacket, InputInjector, LatencyStats, RawFrame, ScreenCapturer,
+    StageSummary, SyntheticCapturer, VideoEncoder,
 };
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, InputEvent, InputStateTracker,
     VideoCodec,
 };
-use localdesk_transport::{HostIdentity, HostInfo, HostSession, QuicHost, SessionHandle};
+use localdesk_transport::{
+    HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
+};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+use crate::observability::{
+    chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
+    BackpressureSummary, TelemetrySummary, TransportSummary, TELEMETRY_INTERVAL,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureSource {
@@ -30,7 +37,7 @@ pub enum CaptureSource {
     Synthetic,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HostOptions {
     pub bind: SocketAddr,
     pub source: CaptureSource,
@@ -43,6 +50,27 @@ pub struct HostOptions {
     pub enable_input: bool,
     pub token_override: Option<String>,
     pub ephemeral: bool,
+}
+
+impl std::fmt::Debug for HostOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostOptions")
+            .field("bind", &self.bind)
+            .field("source", &self.source)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("encoder", &self.encoder)
+            .field("chroma", &self.chroma)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("fps", &self.fps)
+            .field("enable_input", &self.enable_input)
+            .field(
+                "token_override",
+                &self.token_override.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ephemeral", &self.ephemeral)
+            .finish()
+    }
 }
 
 pub struct PreparedHost {
@@ -340,6 +368,248 @@ impl Drop for InputGuard {
     }
 }
 
+#[derive(Clone)]
+struct HostTelemetryMeta {
+    width: u32,
+    height: u32,
+    chroma: ChromaFormat,
+    encoder: String,
+}
+
+impl HostTelemetryMeta {
+    fn from_host_info(info: &HostInfo) -> Self {
+        Self {
+            width: info.width,
+            height: info.height,
+            chroma: info.chroma,
+            encoder: info.encoder_name.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct HostSessionCounters {
+    encode_errors: AtomicU64,
+    queue_backpressure: AtomicU64,
+    send_dropped: AtomicU64,
+    pli_requests: AtomicU64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct HostCounterSnapshot {
+    encode_errors: u64,
+    queue_backpressure: u64,
+    send_dropped: u64,
+    pli_requests: u64,
+}
+
+impl HostSessionCounters {
+    fn snapshot(&self) -> HostCounterSnapshot {
+        HostCounterSnapshot {
+            encode_errors: self.encode_errors.load(Ordering::Relaxed),
+            queue_backpressure: self.queue_backpressure.load(Ordering::Relaxed),
+            send_dropped: self.send_dropped.load(Ordering::Relaxed),
+            pli_requests: self.pli_requests.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct HostTelemetryRecorder {
+    session_id: u64,
+    mode: &'static str,
+    peer: String,
+    meta: HostTelemetryMeta,
+    counters: Arc<HostSessionCounters>,
+    session_start: Instant,
+    window_start: Instant,
+    window_stats: LatencyStats,
+    session_stats: LatencyStats,
+    win_frames: u64,
+    win_bytes: u64,
+    win_idr: u64,
+    tot_frames: u64,
+    tot_bytes: u64,
+    tot_idr: u64,
+    prev_counters: HostCounterSnapshot,
+    prev_quic: QuicStatsSnapshot,
+    base_quic: QuicStatsSnapshot,
+}
+
+impl HostTelemetryRecorder {
+    fn new(
+        session_id: u64,
+        mode: &'static str,
+        peer: String,
+        meta: HostTelemetryMeta,
+        counters: Arc<HostSessionCounters>,
+        initial_quic: QuicStatsSnapshot,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            session_id,
+            mode,
+            peer,
+            meta,
+            counters,
+            session_start: now,
+            window_start: now,
+            window_stats: LatencyStats::new(600),
+            session_stats: LatencyStats::new(4096),
+            win_frames: 0,
+            win_bytes: 0,
+            win_idr: 0,
+            tot_frames: 0,
+            tot_bytes: 0,
+            tot_idr: 0,
+            prev_counters: HostCounterSnapshot::default(),
+            prev_quic: initial_quic,
+            base_quic: initial_quic,
+        }
+    }
+
+    fn record_sent_packet(&mut self, pkt: &EncodedPacket) {
+        let mut ts = pkt.header.timestamps;
+        ts.present_us = unix_now_us();
+        self.window_stats.push_timestamps(ts);
+        self.session_stats.push_timestamps(ts);
+
+        let bytes = pkt.payload.len() as u64;
+        self.win_frames += 1;
+        self.win_bytes += bytes;
+        self.tot_frames += 1;
+        self.tot_bytes += bytes;
+        if pkt.header.is_keyframe {
+            self.win_idr += 1;
+            self.tot_idr += 1;
+        }
+    }
+
+    fn emit_interval(&mut self, cur_quic: QuicStatsSnapshot) {
+        let window_ms = self.window_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let elapsed_ms = self.session_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let cur_counters = self.counters.snapshot();
+        let d_enc_err = cur_counters.encode_errors.saturating_sub(self.prev_counters.encode_errors);
+        let d_qbp = cur_counters
+            .queue_backpressure
+            .saturating_sub(self.prev_counters.queue_backpressure);
+        let d_drop = cur_counters.send_dropped.saturating_sub(self.prev_counters.send_dropped);
+        let d_pli = cur_counters.pli_requests.saturating_sub(self.prev_counters.pli_requests);
+        let quic_delta = cur_quic.delta_since(&self.prev_quic);
+
+        let rep = self.window_stats.report();
+        let encode_ms = rep.as_ref().map(|r| r.encode).unwrap_or_default();
+        let jitter_ms = rep.as_ref().map(|r| r.jitter).unwrap_or_default();
+        let fps = rep.as_ref().map(|r| r.fps).unwrap_or(0.0);
+
+        let summary = TelemetrySummary {
+            schema_version: 1,
+            ts_utc: format_utc_rfc3339_ms(unix_now_ms()),
+            event: "interval",
+            session_id: self.session_id,
+            version: env!("CARGO_PKG_VERSION"),
+            role: "host",
+            mode: self.mode,
+            peer: self.peer.clone(),
+            width: self.meta.width,
+            height: self.meta.height,
+            chroma: chroma_tag(self.meta.chroma),
+            encoder: self.meta.encoder.clone(),
+            decoder: None,
+            elapsed_ms,
+            window_ms,
+            encode_ms,
+            net_ms: None,
+            decode_ms: None,
+            present_ms: None,
+            total_ms: None,
+            clock_offset_us: 0,
+            ping_min_rtt_ms: None,
+            frames: self.win_frames,
+            fps,
+            inter_frame_jitter_ms: jitter_ms,
+            backpressure: BackpressureSummary {
+                frames_dropped: d_drop,
+                queue_overwrites: 0,
+                queue_backpressure: d_qbp,
+                seq_gap_dropped: 0,
+                codec_errors: d_enc_err,
+            },
+            transport: TransportSummary::from_quic(
+                &quic_delta,
+                self.win_bytes,
+                window_ms,
+                self.win_idr,
+                d_pli,
+            ),
+            log_dropped_events: log_dropped_events(),
+        };
+        emit_telemetry(&summary);
+
+        self.window_stats.clear();
+        self.window_start = Instant::now();
+        self.win_frames = 0;
+        self.win_bytes = 0;
+        self.win_idr = 0;
+        self.prev_counters = cur_counters;
+        self.prev_quic = cur_quic;
+    }
+
+    fn emit_session_end(&self, cur_quic: QuicStatsSnapshot) {
+        let elapsed_ms = self.session_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let c = self.counters.snapshot();
+        let quic_tot = cur_quic.delta_since(&self.base_quic);
+
+        let rep = self.session_stats.report();
+        let encode_ms: StageSummary = rep.as_ref().map(|r| r.encode).unwrap_or_default();
+        let jitter_ms: StageSummary = rep.as_ref().map(|r| r.jitter).unwrap_or_default();
+        let fps = rep.as_ref().map(|r| r.fps).unwrap_or(0.0);
+
+        let summary = TelemetrySummary {
+            schema_version: 1,
+            ts_utc: format_utc_rfc3339_ms(unix_now_ms()),
+            event: "session_end",
+            session_id: self.session_id,
+            version: env!("CARGO_PKG_VERSION"),
+            role: "host",
+            mode: self.mode,
+            peer: self.peer.clone(),
+            width: self.meta.width,
+            height: self.meta.height,
+            chroma: chroma_tag(self.meta.chroma),
+            encoder: self.meta.encoder.clone(),
+            decoder: None,
+            elapsed_ms,
+            window_ms: elapsed_ms,
+            encode_ms,
+            net_ms: None,
+            decode_ms: None,
+            present_ms: None,
+            total_ms: None,
+            clock_offset_us: 0,
+            ping_min_rtt_ms: None,
+            frames: self.tot_frames,
+            fps,
+            inter_frame_jitter_ms: jitter_ms,
+            backpressure: BackpressureSummary {
+                frames_dropped: c.send_dropped,
+                queue_overwrites: 0,
+                queue_backpressure: c.queue_backpressure,
+                seq_gap_dropped: 0,
+                codec_errors: c.encode_errors,
+            },
+            transport: TransportSummary::from_quic(
+                &quic_tot,
+                self.tot_bytes,
+                elapsed_ms,
+                self.tot_idr,
+                c.pli_requests,
+            ),
+            log_dropped_events: log_dropped_events(),
+        };
+        emit_telemetry(&summary);
+    }
+}
+
 pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Result<()> {
     let PreparedHost {
         quic_host,
@@ -351,6 +621,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         pace_to_fps,
     } = prepared;
 
+    let meta = HostTelemetryMeta::from_host_info(quic_host.host_info());
     info!(addr = %quic_host.local_addr()?, "waiting for viewer connection");
     let session = quic_host.accept().await?;
     info!("viewer authenticated and connected");
@@ -359,12 +630,15 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
     let mut control_rx = session.control_rx;
     let video_tx = session.video;
     let conn = session.conn;
+    let peer = conn.remote_address().to_string();
+    let counters = Arc::new(HostSessionCounters::default());
 
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let session_stop = Arc::new(AtomicBool::new(false));
 
     let fk_ctrl = Arc::clone(&force_keyframe);
     let stop_ctrl = Arc::clone(&session_stop);
+    let counters_ctrl = Arc::clone(&counters);
     let mut ctrl_task = tokio::spawn(async move {
         let mut input_guard = InputGuard::new(injector);
         loop {
@@ -374,6 +648,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
             match control_rx.recv_control().await {
                 Ok(ControlMsg::RequestKeyframe { reason }) => {
                     debug!(%reason, "viewer requested keyframe");
+                    counters_ctrl.pli_requests.fetch_add(1, Ordering::Relaxed);
                     fk_ctrl.store(true, Ordering::Release);
                 }
                 Ok(ControlMsg::Input(event)) => {
@@ -402,6 +677,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
     let stop_cap = Arc::clone(&session_stop);
     let stop_ext = Arc::clone(&stop);
     let fk_cap = Arc::clone(&force_keyframe);
+    let counters_cap = Arc::clone(&counters);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
     let capture_thread = thread::Builder::new()
@@ -414,11 +690,18 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
                         let key = fk_cap.swap(false, Ordering::AcqRel);
                         match encoder.encode(&raw, key) {
                             Ok(pkt) => {
+                                if pkt_tx.capacity() == 0 {
+                                    counters_cap
+                                        .queue_backpressure
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
                                 if pkt_tx.blocking_send(pkt).is_err() {
+                                    counters_cap.send_dropped.fetch_add(1, Ordering::Relaxed);
                                     break;
                                 }
                             }
                             Err(err) => {
+                                counters_cap.encode_errors.fetch_add(1, Ordering::Relaxed);
                                 warn!(error = %err, "frame encode failed");
                             }
                         }
@@ -442,16 +725,38 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         })
         .context("spawn host capture/encode thread")?;
 
-    while let Some(pkt) = pkt_rx.recv().await {
+    let mut telemetry = HostTelemetryRecorder::new(
+        0,
+        "single",
+        peer,
+        meta,
+        Arc::clone(&counters),
+        QuicStatsSnapshot::from_conn(&conn),
+    );
+    let mut telemetry_tick = tokio::time::interval(TELEMETRY_INTERVAL);
+    telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    telemetry_tick.tick().await;
+
+    loop {
         if stop.load(Ordering::Relaxed) || session_stop.load(Ordering::Relaxed) {
             break;
         }
-        if let Err(err) = video_tx.send_video_frame(&pkt).await {
-            debug!(error = %err, "video send ended");
-            break;
+        tokio::select! {
+            maybe_pkt = pkt_rx.recv() => {
+                let Some(pkt) = maybe_pkt else { break; };
+                if let Err(err) = video_tx.send_video_frame(&pkt).await {
+                    debug!(error = %err, "video send ended");
+                    break;
+                }
+                telemetry.record_sent_packet(&pkt);
+            }
+            _ = telemetry_tick.tick() => {
+                telemetry.emit_interval(QuicStatsSnapshot::from_conn(&conn));
+            }
         }
     }
 
+    telemetry.emit_session_end(QuicStatsSnapshot::from_conn(&conn));
     session_stop.store(true, Ordering::Release);
     conn.close(0u32.into(), b"host session ended");
     if tokio::time::timeout(Duration::from_millis(200), &mut ctrl_task)
@@ -491,11 +796,13 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
         pace_to_fps,
     } = prepared;
 
+    let meta = HostTelemetryMeta::from_host_info(quic_host.host_info());
     let quic_host = Arc::new(quic_host);
     let input_guard = Arc::new(std::sync::Mutex::new(InputGuard::new(injector)));
     let clipboard_backend = Arc::new(std::sync::Mutex::new(clipboard));
-    let active_pkt_tx: Arc<std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>)>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let active_pkt_tx: Arc<
+        std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>,
+    > = Arc::new(std::sync::Mutex::new(None));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let capture_dead = Arc::new(AtomicBool::new(false));
 
@@ -503,13 +810,36 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
     let fk_cap = Arc::clone(&force_keyframe);
     let dead_cap = Arc::clone(&capture_dead);
     let tx_slot_cap = Arc::clone(&active_pkt_tx);
+    let input_guard_cap = Arc::clone(&input_guard);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
     let capture_thread = thread::Builder::new()
         .name("localdesk-host-encode".to_string())
         .spawn(move || {
             let mut last_raw: Option<RawFrame> = None;
+            let mut was_available = true;
             while !stop_cap.load(Ordering::Acquire) {
+                let avail = capturer.is_available();
+                if !avail {
+                    if was_available {
+                        was_available = false;
+                        last_raw = None;
+                        fk_cap.store(true, Ordering::Release);
+                        if let Ok(mut guard) = input_guard_cap.lock() {
+                            guard.release_all();
+                        }
+                        warn!(
+                            "capture backend unavailable; quarantined cached frame and released held inputs"
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                } else if !was_available {
+                    was_available = true;
+                    fk_cap.store(true, Ordering::Release);
+                    info!("capture backend recovered; requesting fresh IDR keyframe");
+                }
+
                 let has_active = tx_slot_cap
                     .lock()
                     .ok()
@@ -537,23 +867,30 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                 // Re-read the active session AFTER `next_frame()` (which may block up
                 // to 50ms in DXGI) so an IDR keyframe is never consumed by an evicted
                 // session and dropped right across a Takeover boundary.
-                let tx_opt = tx_slot_cap
+                let slot_opt = tx_slot_cap
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|(_, tx)| tx.clone()));
+                    .and_then(|g| g.as_ref().map(|(_, tx, c)| (tx.clone(), Arc::clone(c))));
 
                 match cap_res {
                     Ok(Some(raw)) => {
                         last_raw = Some(raw.clone());
-                        if let Some(tx) = tx_opt {
+                        if let Some((tx, counters)) = slot_opt {
                             let key = fk_cap.swap(false, Ordering::AcqRel);
                             match encoder.encode(&raw, key) {
                                 Ok(pkt) => {
-                                    if tx.blocking_send(pkt).is_err() && key {
-                                        fk_cap.store(true, Ordering::Release);
+                                    if tx.capacity() == 0 {
+                                        counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if tx.blocking_send(pkt).is_err() {
+                                        counters.send_dropped.fetch_add(1, Ordering::Relaxed);
+                                        if key {
+                                            fk_cap.store(true, Ordering::Release);
+                                        }
                                     }
                                 }
                                 Err(err) => {
+                                    counters.encode_errors.fetch_add(1, Ordering::Relaxed);
                                     if key {
                                         fk_cap.store(true, Ordering::Release);
                                     }
@@ -563,17 +900,24 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                         }
                     }
                     Ok(None) => {
-                        if let Some(tx) = tx_opt {
+                        if let Some((tx, counters)) = slot_opt {
                             if fk_cap.swap(false, Ordering::AcqRel) {
                                 if let Some(mut cached) = last_raw.clone() {
                                     cached.capture_us = unix_now_us();
                                     match encoder.encode(&cached, true) {
                                         Ok(pkt) => {
+                                            if tx.capacity() == 0 {
+                                                counters
+                                                    .queue_backpressure
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
                                             if tx.blocking_send(pkt).is_err() {
+                                                counters.send_dropped.fetch_add(1, Ordering::Relaxed);
                                                 fk_cap.store(true, Ordering::Release);
                                             }
                                         }
                                         Err(err) => {
+                                            counters.encode_errors.fetch_add(1, Ordering::Relaxed);
                                             fk_cap.store(true, Ordering::Release);
                                             warn!(error = %err, "cached keyframe encode failed");
                                         }
@@ -651,6 +995,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                 active = Some(spawn_session_task(
                     next_sid,
                     new_session,
+                    meta.clone(),
                     &active_pkt_tx,
                     &force_keyframe,
                     &input_guard,
@@ -700,13 +1045,18 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
 fn spawn_session_task(
     sid: u64,
     session: HostSession,
-    active_pkt_tx: &Arc<std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>)>>>,
+    meta: HostTelemetryMeta,
+    active_pkt_tx: &Arc<
+        std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>,
+    >,
     force_keyframe: &Arc<AtomicBool>,
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
     clipboard_backend: &Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
 ) -> ActiveSession {
     let session_stop = Arc::new(AtomicBool::new(false));
     let conn = session.handle();
+    let peer = conn.remote_address().to_string();
+    let counters = Arc::new(HostSessionCounters::default());
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
     let video_tx = session.video;
@@ -714,7 +1064,7 @@ fn spawn_session_task(
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<EncodedPacket>(1);
     force_keyframe.store(true, Ordering::Release);
     if let Ok(mut slot) = active_pkt_tx.lock() {
-        *slot = Some((sid, pkt_tx));
+        *slot = Some((sid, pkt_tx, Arc::clone(&counters)));
     }
     info!(sid, "viewer authenticated and connected");
 
@@ -765,6 +1115,7 @@ fn spawn_session_task(
     let guard_ctrl = Arc::clone(input_guard);
     let clip_backend_rx = Arc::clone(clipboard_backend);
     let clip_guard_rx = Arc::clone(&clip_guard);
+    let counters_ctrl = Arc::clone(&counters);
     let pong_tx = ctrl_out_tx;
     let mut ctrl_task = tokio::spawn(async move {
         loop {
@@ -774,6 +1125,7 @@ fn spawn_session_task(
             match control_rx.recv_control().await {
                 Ok(ControlMsg::RequestKeyframe { reason }) => {
                     debug!(%reason, "viewer requested keyframe");
+                    counters_ctrl.pli_requests.fetch_add(1, Ordering::Relaxed);
                     fk_ctrl.store(true, Ordering::Release);
                 }
                 Ok(ControlMsg::Input(event)) => {
@@ -821,6 +1173,18 @@ fn spawn_session_task(
     let guard_cleanup = Arc::clone(input_guard);
 
     let handle = tokio::spawn(async move {
+        let mut telemetry = HostTelemetryRecorder::new(
+            sid,
+            "persistent",
+            peer,
+            meta,
+            counters,
+            conn_video.stats(),
+        );
+        let mut telemetry_tick = tokio::time::interval(TELEMETRY_INTERVAL);
+        telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        telemetry_tick.tick().await;
+
         let mut ctrl_done = false;
         loop {
             tokio::select! {
@@ -833,6 +1197,10 @@ fn spawn_session_task(
                         debug!(error = %err, "video send ended");
                         break;
                     }
+                    telemetry.record_sent_packet(&pkt);
+                }
+                _ = telemetry_tick.tick() => {
+                    telemetry.emit_interval(conn_video.stats());
                 }
                 _ = &mut ctrl_task => {
                     ctrl_done = true;
@@ -840,13 +1208,14 @@ fn spawn_session_task(
                 }
             }
         }
+        telemetry.emit_session_end(conn_video.stats());
         drop(pkt_rx);
         stop_video.store(true, Ordering::Release);
         conn_video.close(0, b"host session ended");
         clip_poll_task.abort();
         ctrl_send_task.abort();
         if let Ok(mut slot) = slot_cleanup.lock() {
-            if slot.as_ref().is_some_and(|(id, _)| *id == sid) {
+            if slot.as_ref().is_some_and(|(id, _, _)| *id == sid) {
                 *slot = None;
             }
         }
@@ -876,13 +1245,15 @@ fn spawn_session_task(
 async fn teardown_active_session(
     mut cur: ActiveSession,
     close_reason: &[u8],
-    active_pkt_tx: &Arc<std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>)>>>,
+    active_pkt_tx: &Arc<
+        std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>,
+    >,
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
 ) {
     cur.session_stop.store(true, Ordering::Release);
     cur.conn.close(3, close_reason);
     if let Ok(mut slot) = active_pkt_tx.lock() {
-        if slot.as_ref().is_some_and(|(id, _)| *id == cur.id) {
+        if slot.as_ref().is_some_and(|(id, _, _)| *id == cur.id) {
             *slot = None;
         }
     }
@@ -910,4 +1281,183 @@ fn hostname_string() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "localdesk-host".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Mutex;
+    use localdesk_proto::PixelFormat;
+    use localdesk_transport::QuicClient;
+
+    struct ToggleCapturer {
+        width: u32,
+        height: u32,
+        available: Arc<AtomicBool>,
+        seq: Arc<AtomicU64>,
+        emitted_while_available: Arc<AtomicU64>,
+    }
+
+    impl ScreenCapturer for ToggleCapturer {
+        fn resolution(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn is_available(&self) -> bool {
+            self.available.load(Ordering::Acquire)
+        }
+
+        fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+            if !self.is_available() {
+                return Ok(None);
+            }
+            let seq = self.seq.fetch_add(1, Ordering::AcqRel);
+            self.emitted_while_available.fetch_add(1, Ordering::Relaxed);
+            // Emit one frame immediately per new availability phase, then idle `None` until forced or bumped.
+            let val = ((seq % 200) + 20) as u8;
+            let len = (self.width * self.height * 4) as usize;
+            Ok(Some(RawFrame {
+                seq,
+                width: self.width,
+                height: self.height,
+                stride: self.width * 4,
+                format: PixelFormat::Bgra,
+                data: vec![val; len],
+                dirty_rects: Vec::new(),
+                capture_us: unix_now_us(),
+            }))
+        }
+    }
+
+    struct MockInjectorState {
+        tracker: InputStateTracker,
+        release_all_calls: usize,
+    }
+
+    struct MockInjector {
+        state: Arc<Mutex<MockInjectorState>>,
+    }
+
+    impl InputInjector for MockInjector {
+        fn inject(&mut self, event: &InputEvent) -> Result<()> {
+            let mut g = self.state.lock().unwrap();
+            g.tracker.apply(event);
+            Ok(())
+        }
+
+        fn release_all(&mut self) -> Result<()> {
+            let mut g = self.state.lock().unwrap();
+            g.release_all_calls += 1;
+            let _ = g.tracker.release_all();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_sessions_quarantines_stale_frame_and_releases_keys_on_capture_unavailability() {
+        let available = Arc::new(AtomicBool::new(true));
+        let seq = Arc::new(AtomicU64::new(0));
+        let emitted = Arc::new(AtomicU64::new(0));
+        let capturer = Box::new(ToggleCapturer {
+            width: 128,
+            height: 64,
+            available: Arc::clone(&available),
+            seq: Arc::clone(&seq),
+            emitted_while_available: Arc::clone(&emitted),
+        });
+        let inj_state = Arc::new(Mutex::new(MockInjectorState {
+            tracker: InputStateTracker::new(),
+            release_all_calls: 0,
+        }));
+        let injector = Box::new(MockInjector {
+            state: Arc::clone(&inj_state),
+        });
+
+        let prepared = prepare_host_with_capturer(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            capturer,
+            EncoderPreference::X264,
+            ChromaFormat::Yuv420,
+            2000,
+            30,
+            true,
+        )
+        .expect("prepare host")
+        .with_injector(Some(injector));
+
+        let addr = prepared.local_addr().expect("addr");
+        let fp = prepared.fingerprint().to_string();
+        let tok = prepared.pairing_token().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_host = Arc::clone(&stop);
+        let host_task = tokio::spawn(async move { serve_sessions(prepared, stop_host).await });
+
+        // 1. Viewer 1 connects while available, receives frames, and holds a key.
+        let (mut s1, _) = QuicClient::connect(addr, &fp, &tok, "v1")
+            .await
+            .expect("v1 connect");
+        let pkt1 = tokio::time::timeout(Duration::from_secs(3), s1.video.recv_video_frame())
+            .await
+            .expect("v1 first frame timeout")
+            .expect("v1 first frame");
+        assert!(pkt1.header.is_keyframe);
+        let max_s1_seq = pkt1.header.seq;
+        s1.control_tx
+            .send_control(&ControlMsg::Input(InputEvent::Key {
+                scancode: 0x04,
+                pressed: true,
+            }))
+            .await
+            .expect("send held key");
+
+        // Wait until Host injector sees the held key.
+        for _ in 0..40 {
+            if inj_state.lock().unwrap().tracker.active_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(inj_state.lock().unwrap().tracker.active_count(), 1);
+
+        // 2. Flip capture unavailable -> held inputs must be released and last_raw quarantined.
+        available.store(false, Ordering::Release);
+        for _ in 0..40 {
+            if inj_state.lock().unwrap().tracker.active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        {
+            let g = inj_state.lock().unwrap();
+            assert_eq!(g.tracker.active_count(), 0);
+            assert!(g.release_all_calls >= 1);
+        }
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 3. Viewer 2 connects while unavailable -> must receive ZERO stale frames.
+        let (s2, _) = QuicClient::connect(addr, &fp, &tok, "v2")
+            .await
+            .expect("v2 connect");
+        let stale_attempt =
+            tokio::time::timeout(Duration::from_millis(200), s2.video.recv_video_frame()).await;
+        assert!(
+            stale_attempt.is_err(),
+            "Viewer 2 unexpectedly received a stale frame while capture was unavailable"
+        );
+
+        // 4. Flip capture available again -> Viewer 2 immediately receives a fresh IDR keyframe.
+        available.store(true, Ordering::Release);
+        let pkt2 = tokio::time::timeout(Duration::from_secs(3), s2.video.recv_video_frame())
+            .await
+            .expect("v2 recovered frame timeout")
+            .expect("v2 recovered frame");
+        assert!(pkt2.header.is_keyframe);
+        assert!(pkt2.header.seq > max_s1_seq);
+
+        drop(s2);
+        stop.store(true, Ordering::Release);
+        let _ = host_task.await;
+    }
 }

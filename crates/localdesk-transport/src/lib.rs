@@ -41,7 +41,7 @@ impl std::fmt::Debug for HostIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostIdentity")
             .field("fingerprint_sha256", &self.fingerprint_sha256)
-            .field("pairing_token", &self.pairing_token)
+            .field("pairing_token", &"<redacted>")
             .finish_non_exhaustive()
     }
 }
@@ -161,10 +161,19 @@ pub fn default_config_dir() -> Option<PathBuf> {
 }
 
 /// Saved Viewer trust-on-first-use record for a remote Host endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KnownHostEntry {
     pub fingerprint: String,
     pub token: String,
+}
+
+impl std::fmt::Debug for KnownHostEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KnownHostEntry")
+            .field("fingerprint", &self.fingerprint)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Persistent `known_hosts` store (`<addr> <sha256_hex> <token>` per line).
@@ -542,7 +551,49 @@ impl ControlReceiver {
     }
 }
 
-/// Lightweight handle for terminating a QUIC session from outside its I/O task.
+/// Point-in-time or interval-delta QUIC transport path and UDP byte counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QuicStatsSnapshot {
+    pub rtt_us: u64,
+    pub min_rtt_us: u64,
+    pub lost_packets: u64,
+    pub lost_bytes: u64,
+    pub sent_packets: u64,
+    pub congestion_events: u64,
+    pub udp_tx_bytes: u64,
+    pub udp_rx_bytes: u64,
+}
+
+impl QuicStatsSnapshot {
+    pub fn from_conn(conn: &quinn::Connection) -> Self {
+        let s = conn.stats();
+        Self {
+            rtt_us: s.path.rtt.as_micros().min(u128::from(u64::MAX)) as u64,
+            min_rtt_us: s.path.min_rtt.as_micros().min(u128::from(u64::MAX)) as u64,
+            lost_packets: s.path.lost_packets,
+            lost_bytes: s.path.lost_bytes,
+            sent_packets: s.path.sent_packets,
+            congestion_events: s.path.congestion_events,
+            udp_tx_bytes: s.udp_tx.bytes,
+            udp_rx_bytes: s.udp_rx.bytes,
+        }
+    }
+
+    pub fn delta_since(&self, prev: &Self) -> Self {
+        Self {
+            rtt_us: self.rtt_us,
+            min_rtt_us: self.min_rtt_us,
+            lost_packets: self.lost_packets.saturating_sub(prev.lost_packets),
+            lost_bytes: self.lost_bytes.saturating_sub(prev.lost_bytes),
+            sent_packets: self.sent_packets.saturating_sub(prev.sent_packets),
+            congestion_events: self.congestion_events.saturating_sub(prev.congestion_events),
+            udp_tx_bytes: self.udp_tx_bytes.saturating_sub(prev.udp_tx_bytes),
+            udp_rx_bytes: self.udp_rx_bytes.saturating_sub(prev.udp_rx_bytes),
+        }
+    }
+}
+
+/// Lightweight handle for terminating or inspecting a QUIC session from outside its I/O task.
 #[derive(Clone)]
 pub struct SessionHandle {
     conn: quinn::Connection,
@@ -551,6 +602,14 @@ pub struct SessionHandle {
 impl SessionHandle {
     pub fn close(&self, code: u32, reason: &[u8]) {
         self.conn.close(code.into(), reason);
+    }
+
+    pub fn stats(&self) -> QuicStatsSnapshot {
+        QuicStatsSnapshot::from_conn(&self.conn)
+    }
+
+    pub fn remote_address(&self) -> SocketAddr {
+        self.conn.remote_address()
     }
 }
 
@@ -569,6 +628,10 @@ impl HostSession {
         }
     }
 
+    pub fn stats(&self) -> QuicStatsSnapshot {
+        QuicStatsSnapshot::from_conn(&self.conn)
+    }
+
     pub fn close(&self, reason: &str) {
         self.conn.close(0u32.into(), reason.as_bytes());
     }
@@ -583,6 +646,16 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
+    pub fn handle(&self) -> SessionHandle {
+        SessionHandle {
+            conn: self.conn.clone(),
+        }
+    }
+
+    pub fn stats(&self) -> QuicStatsSnapshot {
+        QuicStatsSnapshot::from_conn(&self.conn)
+    }
+
     pub fn close(&self, reason: &str) {
         self.conn.close(0u32.into(), reason.as_bytes());
     }
@@ -627,6 +700,10 @@ impl QuicHost {
 
     pub fn identity(&self) -> &HostIdentity {
         &self.identity
+    }
+
+    pub fn host_info(&self) -> &HostInfo {
+        &self.host_info
     }
 
     pub fn close(&self) {
@@ -920,5 +997,23 @@ mod tests {
         assert_eq!(entry.token, "123456");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_redacts_host_identity_and_known_host_token() {
+        let id = HostIdentity::generate()
+            .expect("generate identity")
+            .with_token("741852".to_string());
+        let id_dbg = format!("{id:?}");
+        assert!(!id_dbg.contains("741852"), "leaked pairing_token in {id_dbg}");
+        assert!(id_dbg.contains("<redacted>"));
+
+        let kh = KnownHostEntry {
+            fingerprint: "ab".repeat(32),
+            token: "963852".to_string(),
+        };
+        let kh_dbg = format!("{kh:?}");
+        assert!(!kh_dbg.contains("963852"), "leaked known_hosts token in {kh_dbg}");
+        assert!(kh_dbg.contains("<redacted>"));
     }
 }

@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -15,6 +16,7 @@ use ashpd::desktop::remote_desktop::{
 };
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
+use ashpd::zbus;
 use futures_util::StreamExt;
 use localdesk_core::{ClipboardBackend, InputInjector, RawFrame, ScreenCapturer};
 use localdesk_proto::keymap::{hid_to_evdev, mouse_button_to_evdev};
@@ -26,177 +28,454 @@ use pw::properties::properties;
 use pw::spa;
 use spa::param::video::{VideoFormat, VideoInfoRaw};
 use spa::pod::Pod;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tracing::{debug, info, warn};
 
+const GNOME_INHIBIT_SUSPEND_AND_IDLE: u32 = 4 | 8;
+
 enum PortalSessionGuard {
-    #[allow(dead_code)]
     ScreenCast(Session<Screencast>),
     RemoteDesktop(Session<RemoteDesktop>),
 }
 
-/// Wayland desktop screen capturer backed by `xdg-desktop-portal` ScreenCast + PipeWire.
-pub struct WaylandPipeWireCapturer {
-    width: u32,
-    height: u32,
-    latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+struct ActivePipeWireSession {
     quit_tx: pw::channel::Sender<()>,
     thread: Option<JoinHandle<()>>,
-    // Keeping the Portal session alive keeps the PipeWire ScreenCast node active.
-    _portal_session: Arc<PortalSessionGuard>,
+    watcher_cancel: Option<oneshot::Sender<()>>,
 }
 
-/// Wayland input injector backed by an active `org.freedesktop.portal.RemoteDesktop`
+impl ActivePipeWireSession {
+    fn trigger_stop(&mut self) {
+        if let Some(cancel) = self.watcher_cancel.take() {
+            let _ = cancel.send(());
+        }
+        let _ = self.quit_tx.send(());
+    }
+
+    fn take_thread(&mut self) -> Option<JoinHandle<()>> {
+        self.thread.take()
+    }
+}
+
+/// Host-lifetime D-Bus lease preventing GNOME automatic idle blanking/suspend
+/// without mutating user `gsettings`. Automatically released on drop or process exit.
+struct WaylandIdleInhibitor {
+    stop_tx: Option<oneshot::Sender<()>>,
+}
+
+impl WaylandIdleInhibitor {
+    async fn acquire() -> Option<Self> {
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(&'static str, u32)>>();
+
+        tokio::spawn(async move {
+            let conn = match zbus::Connection::session().await {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(anyhow!("connect D-Bus for idle inhibit: {err}")));
+                    return;
+                }
+            };
+
+            let acquired = match try_gnome_inhibit(&conn).await {
+                Ok(cookie) => Ok(("gnome-session", cookie)),
+                Err(gnome_err) => match try_screensaver_inhibit(&conn).await {
+                    Ok(cookie) => Ok(("freedesktop-screensaver", cookie)),
+                    Err(ss_err) => Err(anyhow!(
+                        "SessionManager.Inhibit failed ({gnome_err}); ScreenSaver.Inhibit failed ({ss_err})"
+                    )),
+                },
+            };
+
+            match acquired {
+                Ok((backend, cookie)) => {
+                    let _ = ready_tx.send(Ok((backend, cookie)));
+                    let _ = stop_rx.await;
+                    release_inhibit_cookie(&conn, backend, cookie).await;
+                    info!(backend, cookie, "released Wayland idle/suspend inhibit lease");
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                }
+            }
+        });
+
+        match tokio::time::timeout(Duration::from_secs(2), ready_rx).await {
+            Ok(Ok(Ok((backend, cookie)))) => {
+                info!(backend, cookie, "acquired Wayland idle/suspend inhibit lease");
+                Some(Self {
+                    stop_tx: Some(stop_tx),
+                })
+            }
+            Ok(Ok(Err(err))) => {
+                warn!(error = %err, "unable to acquire Wayland idle/suspend inhibit lease");
+                None
+            }
+            Ok(Err(_)) | Err(_) => {
+                warn!("timed out acquiring Wayland idle/suspend inhibit lease");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for WaylandIdleInhibitor {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn build_uncached_proxy<'a>(
+    conn: &zbus::Connection,
+    dest: &'a str,
+    path: &'a str,
+    iface: &'a str,
+) -> Result<zbus::Proxy<'a>> {
+    let proxy: zbus::Proxy<'a> = zbus::proxy::Builder::new(conn)
+        .destination(dest)?
+        .path(path)?
+        .interface(iface)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    Ok(proxy)
+}
+
+async fn try_gnome_inhibit(conn: &zbus::Connection) -> Result<u32> {
+    let proxy = build_uncached_proxy(
+        conn,
+        "org.gnome.SessionManager",
+        "/org/gnome/SessionManager",
+        "org.gnome.SessionManager",
+    )
+    .await?;
+    let cookie: u32 = proxy
+        .call(
+            "Inhibit",
+            &(
+                "localdesk",
+                0u32,
+                "LocalDesk remote desktop host active",
+                GNOME_INHIBIT_SUSPEND_AND_IDLE,
+            ),
+        )
+        .await?;
+    Ok(cookie)
+}
+
+async fn try_screensaver_inhibit(conn: &zbus::Connection) -> Result<u32> {
+    let proxy = build_uncached_proxy(
+        conn,
+        "org.freedesktop.ScreenSaver",
+        "/org/freedesktop/ScreenSaver",
+        "org.freedesktop.ScreenSaver",
+    )
+    .await?;
+    let cookie: u32 = proxy
+        .call("Inhibit", &("localdesk", "LocalDesk remote desktop host active"))
+        .await?;
+    Ok(cookie)
+}
+
+async fn release_inhibit_cookie(conn: &zbus::Connection, backend: &str, cookie: u32) {
+    let (dest, path, iface, method) = if backend == "gnome-session" {
+        (
+            "org.gnome.SessionManager",
+            "/org/gnome/SessionManager",
+            "org.gnome.SessionManager",
+            "Uninhibit",
+        )
+    } else {
+        (
+            "org.freedesktop.ScreenSaver",
+            "/org/freedesktop/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "UnInhibit",
+        )
+    };
+    if let Ok(proxy) = build_uncached_proxy(conn, dest, path, iface).await {
+        let _ = proxy.call::<_, _, ()>(method, &(cookie,)).await;
+    }
+}
+
+struct WaylandRuntime {
+    width: AtomicU32,
+    height: AtomicU32,
+    enable_input: bool,
+    available: AtomicBool,
+    shutdown: AtomicBool,
+    generation: AtomicU64,
+    latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    active_input_tx: Mutex<Option<mpsc::UnboundedSender<InputEvent>>>,
+    clip_remote_text: Arc<Mutex<Option<String>>>,
+    clip_local_tx: mpsc::UnboundedSender<String>,
+    active_clip_set_tx: Mutex<Option<mpsc::UnboundedSender<()>>>,
+    active_pw: Mutex<Option<ActivePipeWireSession>>,
+    idle_inhibitor: Mutex<Option<WaylandIdleInhibitor>>,
+    recovery_notify: Arc<Notify>,
+}
+
+impl WaylandRuntime {
+    fn new(
+        enable_input: bool,
+        inhibitor: Option<WaylandIdleInhibitor>,
+        clip_local_tx: mpsc::UnboundedSender<String>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            enable_input,
+            available: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+            latest: Arc::new((Mutex::new(None), Condvar::new())),
+            active_input_tx: Mutex::new(None),
+            clip_remote_text: Arc::new(Mutex::new(None)),
+            clip_local_tx,
+            active_clip_set_tx: Mutex::new(None),
+            active_pw: Mutex::new(None),
+            idle_inhibitor: Mutex::new(inhibitor),
+            recovery_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    #[cfg(test)]
+    fn new_for_test(initial_gen: u64, available: bool) -> Arc<Self> {
+        let (clip_local_tx, _clip_local_rx) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            width: AtomicU32::new(1920),
+            height: AtomicU32::new(1080),
+            enable_input: true,
+            available: AtomicBool::new(available),
+            shutdown: AtomicBool::new(false),
+            generation: AtomicU64::new(initial_gen),
+            latest: Arc::new((Mutex::new(None), Condvar::new())),
+            active_input_tx: Mutex::new(None),
+            clip_remote_text: Arc::new(Mutex::new(None)),
+            clip_local_tx,
+            active_clip_set_tx: Mutex::new(None),
+            active_pw: Mutex::new(None),
+            idle_inhibitor: Mutex::new(None),
+            recovery_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    fn invalidate(&self, gen: u64, reason: &str) -> bool {
+        if self.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.generation.load(Ordering::Acquire) != gen {
+            return false;
+        }
+        if !self.available.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+
+        warn!(
+            generation = gen,
+            reason,
+            "Wayland session invalidated; quarantining capture and scheduling recovery"
+        );
+
+        let (lock, cvar) = &*self.latest;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+            cvar.notify_all();
+        }
+        if let Ok(mut tx) = self.active_input_tx.lock() {
+            *tx = None;
+        }
+        if let Ok(mut tx) = self.active_clip_set_tx.lock() {
+            *tx = None;
+        }
+        if let Ok(mut pw_slot) = self.active_pw.lock() {
+            if let Some(pw) = pw_slot.as_mut() {
+                pw.trigger_stop();
+            }
+        }
+        self.recovery_notify.notify_one();
+        true
+    }
+
+    fn install_bundle(&self, gen: u64, bundle: PortalBundle) {
+        self.width.store(bundle.width, Ordering::Release);
+        self.height.store(bundle.height, Ordering::Release);
+        if let Ok(mut pw_slot) = self.active_pw.lock() {
+            *pw_slot = Some(bundle.pw);
+        }
+        if let Ok(mut tx_slot) = self.active_input_tx.lock() {
+            *tx_slot = bundle.input_tx;
+        }
+        if let Ok(mut clip_slot) = self.active_clip_set_tx.lock() {
+            *clip_slot = bundle.clip_set_tx;
+        }
+        self.available.store(true, Ordering::Release);
+        let (_, cvar) = &*self.latest;
+        cvar.notify_all();
+        debug!(generation = gen, "installed rebuilt Wayland session bundle");
+    }
+}
+
+struct PortalBundle {
+    width: u32,
+    height: u32,
+    node_id: u32,
+    pw: ActivePipeWireSession,
+    input_tx: Option<mpsc::UnboundedSender<InputEvent>>,
+    clip_set_tx: Option<mpsc::UnboundedSender<()>>,
+}
+
+/// Wayland desktop screen capturer backed by `xdg-desktop-portal` + PipeWire
+/// with host-lifetime idle inhibition and event-driven lock-screen self-healing.
+pub struct WaylandPipeWireCapturer {
+    runtime: Arc<WaylandRuntime>,
+    recovery_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Wayland input injector backed by the active `org.freedesktop.portal.RemoteDesktop`
 /// session shared with [`WaylandPipeWireCapturer`].
 pub struct WaylandInputInjector {
-    cmd_tx: mpsc::UnboundedSender<InputEvent>,
+    runtime: Arc<WaylandRuntime>,
     tracker: InputStateTracker,
-    _portal_session: Arc<PortalSessionGuard>,
 }
 
 /// Wayland text clipboard backend backed by `org.freedesktop.portal.Clipboard`
 /// bound to the active `RemoteDesktop` session.
 pub struct WaylandClipboard {
-    set_tx: mpsc::UnboundedSender<()>,
-    remote_text: Arc<Mutex<Option<String>>>,
+    runtime: Arc<WaylandRuntime>,
     local_rx: mpsc::UnboundedReceiver<String>,
-    _portal_session: Arc<PortalSessionGuard>,
 }
 
-impl WaylandClipboard {
-    async fn spawn_worker(
-        clipboard: Clipboard,
-        session: Arc<PortalSessionGuard>,
-    ) -> Result<Self> {
-        let rd_session = match &*session {
-            PortalSessionGuard::RemoteDesktop(s) => s,
-            PortalSessionGuard::ScreenCast(_) => {
-                return Err(anyhow!("clipboard requires a RemoteDesktop session"));
+async fn spawn_clipboard_worker(
+    clipboard: Clipboard,
+    session: Arc<PortalSessionGuard>,
+    remote_text: Arc<Mutex<Option<String>>>,
+    local_tx: mpsc::UnboundedSender<String>,
+) -> Result<mpsc::UnboundedSender<()>> {
+    let rd_session = match &*session {
+        PortalSessionGuard::RemoteDesktop(s) => s,
+        PortalSessionGuard::ScreenCast(_) => {
+            return Err(anyhow!("clipboard requires a RemoteDesktop session"));
+        }
+    };
+    let session_tag = format!("{rd_session:?}");
+    let signal_cb = Clipboard::with_connection(clipboard.connection().clone())
+        .await
+        .context("create clipboard signal proxy")?;
+
+    let (set_tx, mut set_rx) = mpsc::unbounded_channel::<()>();
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+    let worker_session = Arc::clone(&session);
+
+    tokio::spawn(async move {
+        let owner_res = signal_cb
+            .receive_selection_owner_changed::<RemoteDesktop>()
+            .await
+            .context("subscribe SelectionOwnerChanged");
+        let transfer_res = signal_cb
+            .receive_selection_transfer::<RemoteDesktop>()
+            .await
+            .context("subscribe SelectionTransfer");
+
+        let (owner_stream, transfer_stream) = match (owner_res, transfer_res) {
+            (Ok(o), Ok(t)) => {
+                let _ = ready_tx.send(Ok(()));
+                (o, t)
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                let _ = ready_tx.send(Err(e));
+                return;
             }
         };
-        let session_tag = format!("{rd_session:?}");
-        let signal_cb = Clipboard::with_connection(clipboard.connection().clone())
-            .await
-            .context("create clipboard signal proxy")?;
 
-        let (set_tx, mut set_rx) = mpsc::unbounded_channel::<()>();
-        let (local_tx, local_rx) = mpsc::unbounded_channel::<String>();
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
-        let remote_text: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let remote_worker = Arc::clone(&remote_text);
-        let worker_session = Arc::clone(&session);
+        let mut owner_stream = std::pin::pin!(owner_stream);
+        let mut transfer_stream = std::pin::pin!(transfer_stream);
+        let rd_sess = match &*worker_session {
+            PortalSessionGuard::RemoteDesktop(s) => s,
+            PortalSessionGuard::ScreenCast(_) => return,
+        };
 
-        tokio::spawn(async move {
-            let owner_res = signal_cb
-                .receive_selection_owner_changed::<RemoteDesktop>()
-                .await
-                .context("subscribe SelectionOwnerChanged");
-            let transfer_res = signal_cb
-                .receive_selection_transfer::<RemoteDesktop>()
-                .await
-                .context("subscribe SelectionTransfer");
-
-            let (owner_stream, transfer_stream) = match (owner_res, transfer_res) {
-                (Ok(o), Ok(t)) => {
-                    let _ = ready_tx.send(Ok(()));
-                    (o, t)
+        loop {
+            tokio::select! {
+                maybe_set = set_rx.recv() => {
+                    let Some(()) = maybe_set else { break; };
+                    let mimes = ["text/plain;charset=utf-8", "text/plain"];
+                    if let Err(err) = clipboard
+                        .set_selection(rd_sess, SetSelectionOptions::default().set_mime_types(&mimes))
+                        .await
+                    {
+                        debug!(error = %err, "Wayland clipboard set_selection failed");
+                    }
                 }
-                (Err(e), _) | (_, Err(e)) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
-
-            let mut owner_stream = std::pin::pin!(owner_stream);
-            let mut transfer_stream = std::pin::pin!(transfer_stream);
-            let rd_sess = match &*worker_session {
-                PortalSessionGuard::RemoteDesktop(s) => s,
-                PortalSessionGuard::ScreenCast(_) => return,
-            };
-
-            loop {
-                tokio::select! {
-                    Some(()) = set_rx.recv() => {
-                        let mimes = ["text/plain;charset=utf-8", "text/plain"];
-                        if let Err(err) = clipboard
-                            .set_selection(rd_sess, SetSelectionOptions::default().set_mime_types(&mimes))
-                            .await
-                        {
-                            debug!(error = %err, "Wayland clipboard set_selection failed");
+                maybe_owner = owner_stream.next() => {
+                    let Some((sig_sess, changed)) = maybe_owner else { break; };
+                    if format!("{sig_sess:?}") != session_tag {
+                        continue;
+                    }
+                    if changed.session_is_owner() == Some(true) {
+                        continue;
+                    }
+                    let mime = changed
+                        .mime_types()
+                        .iter()
+                        .find(|m| m.eq_ignore_ascii_case("text/plain;charset=utf-8"))
+                        .or_else(|| changed.mime_types().iter().find(|m| m.starts_with("text/plain")))
+                        .cloned();
+                    let Some(mime) = mime else { continue };
+                    match clipboard.selection_read(rd_sess, &mime).await {
+                        Ok(fd) => {
+                            let std_fd: OwnedFd = fd.into();
+                            if let Ok(Ok(Some(text))) = tokio::task::spawn_blocking(move || read_fd_limited(std_fd)).await {
+                                let _ = local_tx.send(text);
+                            }
+                        }
+                        Err(err) => {
+                            debug!(error = %err, "Wayland clipboard selection_read failed");
                         }
                     }
-                    Some((sig_sess, changed)) = owner_stream.next() => {
-                        if format!("{sig_sess:?}") != session_tag {
-                            continue;
-                        }
-                        if changed.session_is_owner() == Some(true) {
-                            continue;
-                        }
-                        let mime = changed
-                            .mime_types()
-                            .iter()
-                            .find(|m| m.eq_ignore_ascii_case("text/plain;charset=utf-8"))
-                            .or_else(|| changed.mime_types().iter().find(|m| m.starts_with("text/plain")))
-                            .cloned();
-                        let Some(mime) = mime else { continue };
-                        match clipboard.selection_read(rd_sess, &mime).await {
-                            Ok(fd) => {
-                                let std_fd: OwnedFd = fd.into();
-                                if let Ok(Ok(Some(text))) = tokio::task::spawn_blocking(move || read_fd_limited(std_fd)).await {
-                                    let _ = local_tx.send(text);
+                }
+                maybe_transfer = transfer_stream.next() => {
+                    let Some((sig_sess, mime_type, serial)) = maybe_transfer else { break; };
+                    if format!("{sig_sess:?}") != session_tag {
+                        continue;
+                    }
+                    let payload = remote_text.lock().ok().and_then(|g| g.clone());
+                    let valid_mime = mime_type.starts_with("text/plain");
+                    let mut wrote_ok = false;
+                    if valid_mime {
+                        if let Some(text) = payload {
+                            match clipboard.selection_write(rd_sess, serial).await {
+                                Ok(fd) => {
+                                    let bytes = text.into_bytes();
+                                    let std_fd: OwnedFd = fd.into();
+                                    wrote_ok = tokio::task::spawn_blocking(move || {
+                                        let mut f = fs::File::from(std_fd);
+                                        f.write_all(&bytes).is_ok()
+                                    })
+                                    .await
+                                    .unwrap_or(false);
                                 }
-                            }
-                            Err(err) => {
-                                debug!(error = %err, "Wayland clipboard selection_read failed");
-                            }
-                        }
-                    }
-                    Some((sig_sess, mime_type, serial)) = transfer_stream.next() => {
-                        if format!("{sig_sess:?}") != session_tag {
-                            continue;
-                        }
-                        let payload = remote_worker.lock().ok().and_then(|g| g.clone());
-                        let valid_mime = mime_type.starts_with("text/plain");
-                        let mut wrote_ok = false;
-                        if valid_mime {
-                            if let Some(text) = payload {
-                                match clipboard.selection_write(rd_sess, serial).await {
-                                    Ok(fd) => {
-                                        let bytes = text.into_bytes();
-                                        let std_fd: OwnedFd = fd.into();
-                                        wrote_ok = tokio::task::spawn_blocking(move || {
-                                            let mut f = fs::File::from(std_fd);
-                                            f.write_all(&bytes).is_ok()
-                                        })
-                                        .await
-                                        .unwrap_or(false);
-                                    }
-                                    Err(err) => {
-                                        debug!(error = %err, "Wayland clipboard selection_write failed");
-                                    }
+                                Err(err) => {
+                                    debug!(error = %err, "Wayland clipboard selection_write failed");
                                 }
                             }
                         }
-                        if let Err(err) = clipboard.selection_write_done(rd_sess, serial, wrote_ok).await {
-                            debug!(error = %err, "Wayland clipboard selection_write_done failed");
-                        }
                     }
-                    else => break,
+                    if let Err(err) = clipboard.selection_write_done(rd_sess, serial, wrote_ok).await {
+                        debug!(error = %err, "Wayland clipboard selection_write_done failed");
+                    }
                 }
             }
-        });
+        }
+    });
 
-        ready_rx
-            .await
-            .context("Wayland clipboard worker exited during startup")??;
+    ready_rx
+        .await
+        .context("Wayland clipboard worker exited during startup")??;
 
-        Ok(Self {
-            set_tx,
-            remote_text,
-            local_rx,
-            _portal_session: session,
-        })
-    }
+    Ok(set_tx)
 }
 
 impl ClipboardBackend for WaylandClipboard {
@@ -204,12 +483,19 @@ impl ClipboardBackend for WaylandClipboard {
         if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Ok(());
         }
-        if let Ok(mut guard) = self.remote_text.lock() {
+        if let Ok(mut guard) = self.runtime.clip_remote_text.lock() {
             *guard = Some(text.to_string());
         }
-        self.set_tx
-            .send(())
-            .map_err(|_| anyhow!("Wayland clipboard worker stopped"))
+        let tx_opt = self
+            .runtime
+            .active_clip_set_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(());
+        }
+        Ok(())
     }
 
     fn poll_local_change(&mut self) -> Option<String> {
@@ -243,43 +529,49 @@ fn read_fd_limited(fd: OwnedFd) -> Result<Option<String>> {
     Ok(String::from_utf8(buf).ok())
 }
 
-impl WaylandInputInjector {
-    fn spawn_worker(
-        remote_desktop: RemoteDesktop,
-        session: Arc<PortalSessionGuard>,
-        stream_node_id: u32,
-        stream_width: u32,
-        stream_height: u32,
-    ) -> Self {
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InputEvent>();
-        let worker_session = Arc::clone(&session);
-        tokio::spawn(async move {
-            let rd_session = match &*worker_session {
-                PortalSessionGuard::RemoteDesktop(s) => s,
-                PortalSessionGuard::ScreenCast(_) => return,
-            };
-            while let Some(ev) = cmd_rx.recv().await {
-                if let Err(err) = dispatch_portal_input(
-                    &remote_desktop,
-                    rd_session,
-                    stream_node_id,
-                    stream_width,
-                    stream_height,
-                    &ev,
-                )
-                .await
-                {
-                    warn!(error = %err, "Wayland RemoteDesktop input injection failed");
-                }
+fn spawn_input_worker(
+    remote_desktop: RemoteDesktop,
+    session: Arc<PortalSessionGuard>,
+    runtime: Arc<WaylandRuntime>,
+    gen: u64,
+    stream_node_id: u32,
+    stream_width: u32,
+    stream_height: u32,
+) -> mpsc::UnboundedSender<InputEvent> {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InputEvent>();
+    let worker_session = Arc::clone(&session);
+    tokio::spawn(async move {
+        let rd_session = match &*worker_session {
+            PortalSessionGuard::RemoteDesktop(s) => s,
+            PortalSessionGuard::ScreenCast(_) => return,
+        };
+        while let Some(ev) = cmd_rx.recv().await {
+            if runtime.generation.load(Ordering::Acquire) != gen
+                || !runtime.available.load(Ordering::Acquire)
+            {
+                break;
             }
-        });
-
-        Self {
-            cmd_tx,
-            tracker: InputStateTracker::new(),
-            _portal_session: session,
+            if let Err(err) = dispatch_portal_input(
+                &remote_desktop,
+                rd_session,
+                stream_node_id,
+                stream_width,
+                stream_height,
+                &ev,
+            )
+            .await
+            {
+                warn!(
+                    generation = gen,
+                    error = %err,
+                    "Wayland RemoteDesktop input injection failed"
+                );
+                runtime.invalidate(gen, &format!("RemoteDesktop input failed: {err}"));
+                break;
+            }
         }
-    }
+    });
+    cmd_tx
 }
 
 async fn dispatch_portal_input(
@@ -298,7 +590,6 @@ async fn dispatch_portal_input(
                 } else {
                     KeyState::Released
                 };
-                debug!(hid = *scancode, evdev, pressed, "Wayland notify_keyboard_keycode");
                 remote_desktop
                     .notify_keyboard_keycode(session, evdev as i32, state, Default::default())
                     .await
@@ -365,14 +656,30 @@ impl InputInjector for WaylandInputInjector {
             return self.release_all();
         }
         self.tracker.apply(event);
-        self.cmd_tx
-            .send(event.clone())
-            .map_err(|_| anyhow!("Wayland RemoteDesktop input worker stopped"))
+        let tx_opt = self
+            .runtime
+            .active_input_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(event.clone());
+        }
+        Ok(())
     }
 
     fn release_all(&mut self) -> Result<()> {
-        for ev in self.tracker.release_all() {
-            let _ = self.cmd_tx.send(ev);
+        let released = self.tracker.release_all();
+        let tx_opt = self
+            .runtime
+            .active_input_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(tx) = tx_opt {
+            for ev in released {
+                let _ = tx.send(ev);
+            }
         }
         Ok(())
     }
@@ -386,9 +693,185 @@ impl Drop for WaylandInputInjector {
     }
 }
 
-impl WaylandPipeWireCapturer {
-    /// Connects a screen-only Wayland ScreenCast + PipeWire session (no input injection).
-    pub async fn connect_async() -> Result<Self> {
+fn is_transient_inhibit_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("inhibited") || msg.contains("session creation inhibited")
+    })
+}
+
+fn recovery_backoff_secs(attempt: u32) -> u64 {
+    (1u64 << attempt.min(4)).min(15)
+}
+
+fn spawn_portal_session_watcher(
+    session: Arc<PortalSessionGuard>,
+    runtime: Arc<WaylandRuntime>,
+    gen: u64,
+) -> oneshot::Sender<()> {
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let mut closed_stream = match &*session {
+            PortalSessionGuard::ScreenCast(s) => match s.receive_closed().await {
+                Ok(st) => st.map(|_| ()).boxed(),
+                Err(err) => {
+                    debug!(generation = gen, error = %err, "failed to subscribe ScreenCast Session::Closed");
+                    let _ = cancel_rx.await;
+                    return;
+                }
+            },
+            PortalSessionGuard::RemoteDesktop(s) => match s.receive_closed().await {
+                Ok(st) => st.map(|_| ()).boxed(),
+                Err(err) => {
+                    debug!(generation = gen, error = %err, "failed to subscribe RemoteDesktop Session::Closed");
+                    let _ = cancel_rx.await;
+                    return;
+                }
+            },
+        };
+
+        tokio::select! {
+            _ = closed_stream.next() => {
+                runtime.invalidate(gen, "portal Session::Closed signal");
+            }
+            _ = &mut cancel_rx => {}
+        }
+    });
+    cancel_tx
+}
+
+async fn wait_until_screen_unlocked(shutdown: &AtomicBool) -> Result<()> {
+    if shutdown.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let Ok(conn) = zbus::Connection::session().await else {
+        return Ok(());
+    };
+    let Ok(proxy) = build_uncached_proxy(
+        &conn,
+        "org.gnome.ScreenSaver",
+        "/org/gnome/ScreenSaver",
+        "org.gnome.ScreenSaver",
+    )
+    .await
+    else {
+        return Ok(());
+    };
+
+    let mut is_locked: bool = proxy.call("GetActive", &()).await.unwrap_or(false);
+    if !is_locked {
+        return Ok(());
+    }
+
+    info!("GNOME screen is locked; waiting for unlock signal before rebuilding Wayland session");
+    let mut signals = proxy.receive_signal("ActiveChanged").await.ok();
+    let mut poll_tick = tokio::time::interval(Duration::from_secs(5));
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    poll_tick.tick().await;
+    let mut shutdown_tick = tokio::time::interval(Duration::from_millis(200));
+    shutdown_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    while is_locked && !shutdown.load(Ordering::Acquire) {
+        tokio::select! {
+            maybe_msg = async {
+                match signals.as_mut() {
+                    Some(s) => s.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(msg) = maybe_msg {
+                    if let Ok(active) = msg.body().deserialize::<bool>() {
+                        is_locked = active;
+                    }
+                } else {
+                    signals = None;
+                }
+            }
+            _ = poll_tick.tick() => {
+                if let Ok(active) = proxy.call::<_, _, bool>("GetActive", &()).await {
+                    is_locked = active;
+                }
+            }
+            _ = shutdown_tick.tick() => {}
+        }
+    }
+
+    if !shutdown.load(Ordering::Acquire) {
+        info!("GNOME screen unlocked; settling before Wayland session rebuild");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    Ok(())
+}
+
+async fn run_recovery_loop(runtime: Arc<WaylandRuntime>) {
+    while !runtime.shutdown.load(Ordering::Acquire) {
+        runtime.recovery_notify.notified().await;
+        let mut attempt = 0u32;
+
+        while !runtime.available.load(Ordering::Acquire)
+            && !runtime.shutdown.load(Ordering::Acquire)
+        {
+            let old_thread = runtime
+                .active_pw
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().and_then(|pw| pw.take_thread()));
+            if let Some(handle) = old_thread {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = handle.join();
+                })
+                .await;
+            }
+
+            let _ = wait_until_screen_unlocked(&runtime.shutdown).await;
+            if runtime.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+
+            let next_gen = runtime.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            match connect_portal_bundle(runtime.enable_input, next_gen, &runtime, false).await {
+                Ok(bundle) => {
+                    let node_id = bundle.node_id;
+                    let width = bundle.width;
+                    let height = bundle.height;
+                    runtime.install_bundle(next_gen, bundle);
+                    info!(
+                        generation = next_gen,
+                        node_id,
+                        width,
+                        height,
+                        "Wayland session self-healed; capture/input/clipboard restored"
+                    );
+                    break;
+                }
+                Err(err) => {
+                    let backoff_secs = recovery_backoff_secs(attempt);
+                    attempt = attempt.saturating_add(1);
+                    warn!(
+                        generation = next_gen,
+                        error = %err,
+                        backoff_secs,
+                        "Wayland session recovery failed; backing off"
+                    );
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(backoff_secs);
+                    while tokio::time::Instant::now() < deadline
+                        && !runtime.shutdown.load(Ordering::Acquire)
+                    {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn connect_portal_bundle(
+    enable_input: bool,
+    gen: u64,
+    runtime: &Arc<WaylandRuntime>,
+    allow_clear_token: bool,
+) -> Result<PortalBundle> {
+    if !enable_input {
         let screencast = Screencast::new()
             .await
             .context("connect to org.freedesktop.portal.ScreenCast")?;
@@ -406,7 +889,7 @@ impl WaylandPipeWireCapturer {
             .set_multiple(false)
             .set_persist_mode(PersistMode::ExplicitlyRevoked);
         if let Some(ref tok) = saved_token {
-            info!("reusing saved Wayland ScreenCast restore_token");
+            info!(generation = gen, "reusing saved Wayland ScreenCast restore_token");
             select_opts = select_opts.set_restore_token(tok.as_str());
         }
 
@@ -423,7 +906,7 @@ impl WaylandPipeWireCapturer {
         {
             Ok(resp) => resp,
             Err(err) => {
-                if saved_token.is_some() {
+                if allow_clear_token && saved_token.is_some() && !is_transient_inhibit_error(&err) {
                     if let Some(ref path) = token_path {
                         warn!(path = %path.display(), "clearing stale Wayland restore_token after failed start");
                         clear_restore_token(path);
@@ -457,13 +940,236 @@ impl WaylandPipeWireCapturer {
             .await
             .context("open PipeWire remote fd from ScreenCast portal")?;
 
-        Self::start_pipewire(
-            fd,
+        let guard = Arc::new(PortalSessionGuard::ScreenCast(session));
+        let watcher_cancel = spawn_portal_session_watcher(guard, Arc::clone(runtime), gen);
+        let (width, height, pw) =
+            start_pipewire(fd, node_id, portal_size, watcher_cancel, Arc::clone(runtime), gen)
+                .await?;
+        return Ok(PortalBundle {
+            width,
+            height,
             node_id,
-            portal_size,
-            Arc::new(PortalSessionGuard::ScreenCast(session)),
+            pw,
+            input_tx: None,
+            clip_set_tx: None,
+        });
+    }
+
+    let remote_desktop = RemoteDesktop::new()
+        .await
+        .context("connect to org.freedesktop.portal.RemoteDesktop")?;
+    let screencast = Screencast::new()
+        .await
+        .context("connect to org.freedesktop.portal.ScreenCast")?;
+    let session = remote_desktop
+        .create_session(Default::default())
+        .await
+        .context("create RemoteDesktop portal session")?;
+
+    let token_path = token_path_for("wayland_rd_restore_token");
+    let saved_token = token_path.as_deref().and_then(load_restore_token);
+
+    let mut dev_opts = SelectDevicesOptions::default()
+        .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
+        .set_persist_mode(PersistMode::ExplicitlyRevoked);
+    if let Some(ref tok) = saved_token {
+        info!(generation = gen, "reusing saved Wayland RemoteDesktop restore_token");
+        dev_opts = dev_opts.set_restore_token(tok.as_str());
+    }
+
+    remote_desktop
+        .select_devices(&session, dev_opts)
+        .await
+        .context("select RemoteDesktop devices")?;
+
+    screencast
+        .select_sources(
+            &session,
+            SelectSourcesOptions::default()
+                .set_cursor_mode(CursorMode::Embedded)
+                .set_sources(SourceType::Monitor | SourceType::Window)
+                .set_multiple(false)
+                .set_persist_mode(PersistMode::DoNot),
         )
         .await
+        .context("select ScreenCast sources on RemoteDesktop session")?;
+
+    let clipboard_portal = match Clipboard::new().await {
+        Ok(cb) => match cb.request(&session, Default::default()).await {
+            Ok(()) => Some(cb),
+            Err(err) => {
+                warn!(error = %err, "org.freedesktop.portal.Clipboard request failed; clipboard sync disabled");
+                None
+            }
+        },
+        Err(err) => {
+            warn!(error = %err, "org.freedesktop.portal.Clipboard unavailable; clipboard sync disabled");
+            None
+        }
+    };
+
+    let response = match remote_desktop
+        .start(&session, None, Default::default())
+        .await
+        .context("start RemoteDesktop portal prompt")
+        .and_then(|req| req.response().context("read RemoteDesktop start response"))
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            if allow_clear_token && saved_token.is_some() && !is_transient_inhibit_error(&err) {
+                if let Some(ref path) = token_path {
+                    warn!(path = %path.display(), "clearing stale Wayland RemoteDesktop restore_token after failed start");
+                    clear_restore_token(path);
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some(new_token) = response.restore_token() {
+        if let Some(ref path) = token_path {
+            if let Err(err) = save_restore_token(path, new_token) {
+                warn!(error = %err, path = %path.display(), "failed to save Wayland RemoteDesktop restore_token");
+            } else {
+                info!(path = %path.display(), "saved Wayland RemoteDesktop restore_token for silent reconnect");
+            }
+        }
+    }
+
+    let granted_devices = response.devices();
+    let stream_info = response
+        .streams()
+        .first()
+        .ok_or_else(|| anyhow!("RemoteDesktop portal returned no streams"))?;
+    let node_id = stream_info.pipe_wire_node_id();
+    let portal_size = stream_info
+        .size()
+        .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
+
+    let fd = screencast
+        .open_pipe_wire_remote(&session, Default::default())
+        .await
+        .context("open PipeWire remote fd from RemoteDesktop session")?;
+
+    let guard = Arc::new(PortalSessionGuard::RemoteDesktop(session));
+    let watcher_cancel = spawn_portal_session_watcher(Arc::clone(&guard), Arc::clone(runtime), gen);
+    let (width, height, pw) =
+        start_pipewire(fd, node_id, portal_size, watcher_cancel, Arc::clone(runtime), gen)
+            .await?;
+
+    info!(
+        generation = gen,
+        ?granted_devices,
+        node_id,
+        width,
+        height,
+        "Wayland RemoteDesktop input active"
+    );
+    if !granted_devices.contains(DeviceType::Keyboard) {
+        warn!("GNOME RemoteDesktop portal did not grant Keyboard device; remote typing will be ignored");
+    }
+
+    let input_tx = spawn_input_worker(
+        remote_desktop,
+        Arc::clone(&guard),
+        Arc::clone(runtime),
+        gen,
+        node_id,
+        width,
+        height,
+    );
+    let clip_set_tx = match clipboard_portal {
+        Some(cb) => match spawn_clipboard_worker(
+            cb,
+            guard,
+            Arc::clone(&runtime.clip_remote_text),
+            runtime.clip_local_tx.clone(),
+        )
+        .await
+        {
+            Ok(tx) => {
+                info!(generation = gen, "Wayland portal clipboard sync active");
+                Some(tx)
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to start Wayland clipboard worker");
+                None
+            }
+        },
+        None => None,
+    };
+
+    Ok(PortalBundle {
+        width,
+        height,
+        node_id,
+        pw,
+        input_tx: Some(input_tx),
+        clip_set_tx,
+    })
+}
+
+async fn start_pipewire(
+    fd: OwnedFd,
+    node_id: u32,
+    portal_size: Option<(u32, u32)>,
+    watcher_cancel: oneshot::Sender<()>,
+    runtime: Arc<WaylandRuntime>,
+    gen: u64,
+) -> Result<(u32, u32, ActivePipeWireSession)> {
+    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(u32, u32)>>();
+
+    let latest_bg = Arc::clone(&runtime.latest);
+    let runtime_bg = Arc::clone(&runtime);
+    let thread = thread::Builder::new()
+        .name("localdesk-pw-capture".to_string())
+        .spawn(move || {
+            run_pipewire_loop(
+                fd,
+                node_id,
+                portal_size,
+                latest_bg,
+                quit_rx,
+                ready_tx,
+                runtime_bg,
+                gen,
+            );
+        })
+        .context("spawn PipeWire capture thread")?;
+
+    let (width, height) = tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .context("timed out waiting for PipeWire stream format negotiation")?
+        .context("PipeWire thread exited before negotiating format")??;
+
+    info!(generation = gen, node_id, width, height, "Wayland PipeWire capture active");
+
+    Ok((
+        width,
+        height,
+        ActivePipeWireSession {
+            quit_tx,
+            thread: Some(thread),
+            watcher_cancel: Some(watcher_cancel),
+        },
+    ))
+}
+
+impl WaylandPipeWireCapturer {
+    /// Connects a screen-only Wayland ScreenCast + PipeWire session (no input injection).
+    pub async fn connect_async() -> Result<Self> {
+        let inhibitor = WaylandIdleInhibitor::acquire().await;
+        let (clip_local_tx, _clip_local_rx) = mpsc::unbounded_channel();
+        let runtime = WaylandRuntime::new(false, inhibitor, clip_local_tx);
+
+        let bundle = connect_portal_bundle(false, 1, &runtime, true).await?;
+        runtime.install_bundle(1, bundle);
+        let recovery_task = tokio::spawn(run_recovery_loop(Arc::clone(&runtime)));
+        Ok(Self {
+            runtime,
+            recovery_task: Some(recovery_task),
+        })
     }
 
     /// Connects a merged `RemoteDesktop + ScreenCast` portal session returning both the
@@ -477,175 +1183,49 @@ impl WaylandPipeWireCapturer {
     /// returning the capturer, input injector, and optional clipboard backend.
     pub async fn connect_remote_desktop_with_clipboard_async(
     ) -> Result<(Self, WaylandInputInjector, Option<WaylandClipboard>)> {
-        let remote_desktop = RemoteDesktop::new()
-            .await
-            .context("connect to org.freedesktop.portal.RemoteDesktop")?;
-        let screencast = Screencast::new()
-            .await
-            .context("connect to org.freedesktop.portal.ScreenCast")?;
-        let session = remote_desktop
-            .create_session(Default::default())
-            .await
-            .context("create RemoteDesktop portal session")?;
+        let inhibitor = WaylandIdleInhibitor::acquire().await;
+        let (clip_local_tx, clip_local_rx) = mpsc::unbounded_channel();
+        let runtime = WaylandRuntime::new(true, inhibitor, clip_local_tx);
 
-        let token_path = token_path_for("wayland_rd_restore_token");
-        let saved_token = token_path.as_deref().and_then(load_restore_token);
+        let bundle = connect_portal_bundle(true, 1, &runtime, true).await?;
+        let has_clip = bundle.clip_set_tx.is_some();
+        runtime.install_bundle(1, bundle);
 
-        let mut dev_opts = SelectDevicesOptions::default()
-            .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
-            .set_persist_mode(PersistMode::ExplicitlyRevoked);
-        if let Some(ref tok) = saved_token {
-            info!("reusing saved Wayland RemoteDesktop restore_token");
-            dev_opts = dev_opts.set_restore_token(tok.as_str());
-        }
-
-        remote_desktop
-            .select_devices(&session, dev_opts)
-            .await
-            .context("select RemoteDesktop devices")?;
-
-        screencast
-            .select_sources(
-                &session,
-                SelectSourcesOptions::default()
-                    .set_cursor_mode(CursorMode::Embedded)
-                    .set_sources(SourceType::Monitor | SourceType::Window)
-                    .set_multiple(false)
-                    .set_persist_mode(PersistMode::DoNot),
-            )
-            .await
-            .context("select ScreenCast sources on RemoteDesktop session")?;
-
-        let clipboard_portal = match Clipboard::new().await {
-            Ok(cb) => match cb.request(&session, Default::default()).await {
-                Ok(()) => Some(cb),
-                Err(err) => {
-                    warn!(error = %err, "org.freedesktop.portal.Clipboard request failed; clipboard sync disabled");
-                    None
-                }
-            },
-            Err(err) => {
-                warn!(error = %err, "org.freedesktop.portal.Clipboard unavailable; clipboard sync disabled");
-                None
-            }
+        let recovery_task = tokio::spawn(run_recovery_loop(Arc::clone(&runtime)));
+        let capturer = Self {
+            runtime: Arc::clone(&runtime),
+            recovery_task: Some(recovery_task),
         };
-
-        let response = match remote_desktop
-            .start(&session, None, Default::default())
-            .await
-            .context("start RemoteDesktop portal prompt")
-            .and_then(|req| req.response().context("read RemoteDesktop start response"))
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if saved_token.is_some() {
-                    if let Some(ref path) = token_path {
-                        warn!(path = %path.display(), "clearing stale Wayland RemoteDesktop restore_token after failed start");
-                        clear_restore_token(path);
-                    }
-                }
-                return Err(err);
-            }
+        let injector = WaylandInputInjector {
+            runtime: Arc::clone(&runtime),
+            tracker: InputStateTracker::new(),
         };
-
-        if let Some(new_token) = response.restore_token() {
-            if let Some(ref path) = token_path {
-                if let Err(err) = save_restore_token(path, new_token) {
-                    warn!(error = %err, path = %path.display(), "failed to save Wayland RemoteDesktop restore_token");
-                } else {
-                    info!(path = %path.display(), "saved Wayland RemoteDesktop restore_token for silent reconnect");
-                }
-            }
-        }
-
-        let granted_devices = response.devices();
-        let stream_info = response
-            .streams()
-            .first()
-            .ok_or_else(|| anyhow!("RemoteDesktop portal returned no streams"))?;
-        let node_id = stream_info.pipe_wire_node_id();
-        let portal_size = stream_info
-            .size()
-            .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
-
-        let fd = screencast
-            .open_pipe_wire_remote(&session, Default::default())
-            .await
-            .context("open PipeWire remote fd from RemoteDesktop session")?;
-
-        let guard = Arc::new(PortalSessionGuard::RemoteDesktop(session));
-        let capturer = Self::start_pipewire(fd, node_id, portal_size, Arc::clone(&guard)).await?;
-        info!(?granted_devices, node_id, width = capturer.width, height = capturer.height, "Wayland RemoteDesktop input active");
-        if !granted_devices.contains(DeviceType::Keyboard) {
-            warn!("GNOME RemoteDesktop portal did not grant Keyboard device; remote typing will be ignored");
-        }
-
-        let injector = WaylandInputInjector::spawn_worker(
-            remote_desktop,
-            Arc::clone(&guard),
-            node_id,
-            capturer.width,
-            capturer.height,
-        );
-        let clipboard = match clipboard_portal {
-            Some(cb) => match WaylandClipboard::spawn_worker(cb, guard).await {
-                Ok(w) => {
-                    info!("Wayland portal clipboard sync active");
-                    Some(w)
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to start Wayland clipboard worker");
-                    None
-                }
-            },
-            None => None,
+        let clipboard = if has_clip {
+            Some(WaylandClipboard { runtime, local_rx: clip_local_rx })
+        } else {
+            None
         };
         Ok((capturer, injector, clipboard))
-    }
-
-    async fn start_pipewire(
-        fd: OwnedFd,
-        node_id: u32,
-        portal_size: Option<(u32, u32)>,
-        portal_session: Arc<PortalSessionGuard>,
-    ) -> Result<Self> {
-        let latest = Arc::new((Mutex::new(None), Condvar::new()));
-        let (quit_tx, quit_rx) = pw::channel::channel::<()>();
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<(u32, u32)>>();
-
-        let latest_bg = Arc::clone(&latest);
-        let thread = thread::Builder::new()
-            .name("localdesk-pw-capture".to_string())
-            .spawn(move || {
-                run_pipewire_loop(fd, node_id, portal_size, latest_bg, quit_rx, ready_tx);
-            })
-            .context("spawn PipeWire capture thread")?;
-
-        let (width, height) = tokio::time::timeout(Duration::from_secs(10), ready_rx)
-            .await
-            .context("timed out waiting for PipeWire stream format negotiation")?
-            .context("PipeWire thread exited before negotiating format")??;
-
-        info!(node_id, width, height, "Wayland PipeWire capture active");
-
-        Ok(Self {
-            width,
-            height,
-            latest,
-            quit_tx,
-            thread: Some(thread),
-            _portal_session: portal_session,
-        })
     }
 }
 
 impl ScreenCapturer for WaylandPipeWireCapturer {
     fn resolution(&self) -> (u32, u32) {
-        (self.width, self.height)
+        (
+            self.runtime.width.load(Ordering::Acquire),
+            self.runtime.height.load(Ordering::Acquire),
+        )
+    }
+
+    fn is_available(&self) -> bool {
+        self.runtime.available.load(Ordering::Acquire)
     }
 
     fn next_frame(&mut self) -> Result<Option<RawFrame>> {
-        let (lock, cvar) = &*self.latest;
+        if !self.is_available() {
+            return Ok(None);
+        }
+        let (lock, cvar) = &*self.runtime.latest;
         let mut guard = lock
             .lock()
             .map_err(|_| anyhow!("PipeWire frame mutex poisoned"))?;
@@ -656,14 +1236,41 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
         let (mut guard, _) = cvar
             .wait_timeout(guard, Duration::from_millis(50))
             .map_err(|_| anyhow!("PipeWire frame mutex poisoned"))?;
+        if !self.is_available() {
+            *guard = None;
+            return Ok(None);
+        }
         Ok(guard.take())
     }
 }
 
 impl Drop for WaylandPipeWireCapturer {
     fn drop(&mut self) {
-        let _ = self.quit_tx.send(());
-        if let Some(handle) = self.thread.take() {
+        self.runtime.shutdown.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.runtime.idle_inhibitor.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.runtime.active_input_tx.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.runtime.active_clip_set_tx.lock() {
+            *guard = None;
+        }
+        if let Some(task) = self.recovery_task.take() {
+            task.abort();
+        }
+        self.runtime.recovery_notify.notify_one();
+        let (_, cvar) = &*self.runtime.latest;
+        cvar.notify_all();
+        let thread = self.runtime.active_pw.lock().ok().and_then(|mut g| {
+            if let Some(pw) = g.as_mut() {
+                pw.trigger_stop();
+                pw.take_thread()
+            } else {
+                None
+            }
+        });
+        if let Some(handle) = thread {
             let _ = handle.join();
         }
     }
@@ -672,11 +1279,13 @@ impl Drop for WaylandPipeWireCapturer {
 struct StreamState {
     format: VideoInfoRaw,
     negotiated: bool,
+    was_active: bool,
     seq: u64,
     ready_tx: Option<oneshot::Sender<Result<(u32, u32)>>>,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pipewire_loop(
     fd: std::os::fd::OwnedFd,
     node_id: u32,
@@ -684,6 +1293,8 @@ fn run_pipewire_loop(
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
     quit_rx: pw::channel::Receiver<()>,
     ready_tx: oneshot::Sender<Result<(u32, u32)>>,
+    runtime: Arc<WaylandRuntime>,
+    gen: u64,
 ) {
     pw::init();
 
@@ -708,6 +1319,7 @@ fn run_pipewire_loop(
                 *pw::keys::MEDIA_TYPE => "Video",
                 *pw::keys::MEDIA_CATEGORY => "Capture",
                 *pw::keys::MEDIA_ROLE => "Screen",
+                *pw::keys::NODE_DONT_RECONNECT => "true",
             },
         )
         .context("create PipeWire video stream")?;
@@ -715,15 +1327,31 @@ fn run_pipewire_loop(
         let state = StreamState {
             format: Default::default(),
             negotiated: false,
+            was_active: false,
             seq: 0,
             ready_tx: Some(ready_tx),
             latest,
         };
 
+        let rt_state = Arc::clone(&runtime);
+        let mainloop_state = mainloop.clone();
         let _listener = stream
             .add_local_listener_with_user_data(state)
-            .state_changed(|_, _, old, new| {
-                debug!(?old, ?new, "PipeWire stream state changed");
+            .state_changed(move |_, user_data, old, new| {
+                debug!(generation = gen, ?old, ?new, "PipeWire stream state changed");
+                if matches!(
+                    new,
+                    pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming
+                ) {
+                    user_data.was_active = true;
+                }
+                let failed = matches!(new, pw::stream::StreamState::Error(_))
+                    || (user_data.was_active
+                        && matches!(new, pw::stream::StreamState::Unconnected));
+                if failed {
+                    rt_state.invalidate(gen, &format!("PipeWire stream state {old:?} -> {new:?}"));
+                    mainloop_state.quit();
+                }
             })
             .param_changed(move |_, user_data, id, param| {
                 let Some(param) = param else {
@@ -875,7 +1503,10 @@ fn run_pipewire_loop(
     })();
 
     if let Err(err) = res {
-        warn!(error = %err, "PipeWire capture loop failed");
+        warn!(generation = gen, error = %err, "PipeWire capture loop failed");
+    }
+    if !runtime.shutdown.load(Ordering::Acquire) {
+        runtime.invalidate(gen, "PipeWire mainloop exited");
     }
 }
 
@@ -1022,5 +1653,47 @@ mod tests {
         clear_restore_token(&path);
         assert_eq!(load_restore_token(&path), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_inhibit_error_preserves_restore_token() {
+        let dir = std::env::temp_dir().join(format!("localdesk-test-inhibit-{}", std::process::id()));
+        let path = dir.join("token.txt");
+        save_restore_token(&path, "valid_tok_xyz").expect("save token");
+
+        let inhibit_err = anyhow!(
+            "Failed to create remote desktop session: GDBus.Error:org.freedesktop.DBus.Error.Failed: Session creation inhibited"
+        )
+        .context("start RemoteDesktop portal prompt");
+        assert!(is_transient_inhibit_error(&inhibit_err));
+        if !is_transient_inhibit_error(&inhibit_err) {
+            clear_restore_token(&path);
+        }
+        assert_eq!(load_restore_token(&path).as_deref(), Some("valid_tok_xyz"));
+
+        let cancelled_err = anyhow!("Portal request was cancelled");
+        assert!(!is_transient_inhibit_error(&cancelled_err));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_backoff_doubles_and_caps_at_15s() {
+        assert_eq!(recovery_backoff_secs(0), 1);
+        assert_eq!(recovery_backoff_secs(1), 2);
+        assert_eq!(recovery_backoff_secs(2), 4);
+        assert_eq!(recovery_backoff_secs(3), 8);
+        assert_eq!(recovery_backoff_secs(4), 15);
+        assert_eq!(recovery_backoff_secs(10), 15);
+    }
+
+    #[test]
+    fn invalidation_deduplicates_and_ignores_stale_generation() {
+        let rt = WaylandRuntime::new_for_test(2, true);
+        assert!(!rt.invalidate(1, "stale old gen"));
+        assert!(rt.available.load(Ordering::Acquire));
+
+        assert!(rt.invalidate(2, "Session::Closed"));
+        assert!(!rt.available.load(Ordering::Acquire));
+        assert!(!rt.invalidate(2, "duplicate input failure"));
     }
 }

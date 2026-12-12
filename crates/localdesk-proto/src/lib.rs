@@ -114,7 +114,7 @@ pub enum MouseButton {
 }
 
 /// Input event sent from Viewer to Host.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
     Key { scancode: u32, pressed: bool },
     MouseMoveAbs { x: f32, y: f32 },
@@ -123,8 +123,36 @@ pub enum InputEvent {
     ReleaseAll,
 }
 
+impl std::fmt::Debug for InputEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Key { pressed, .. } => f
+                .debug_struct("Key")
+                .field("scancode", &"<redacted>")
+                .field("pressed", pressed)
+                .finish(),
+            Self::MouseMoveAbs { x, y } => f
+                .debug_struct("MouseMoveAbs")
+                .field("x", x)
+                .field("y", y)
+                .finish(),
+            Self::MouseButton { button, pressed } => f
+                .debug_struct("MouseButton")
+                .field("button", button)
+                .field("pressed", pressed)
+                .finish(),
+            Self::MouseWheel { dx, dy } => f
+                .debug_struct("MouseWheel")
+                .field("dx", dx)
+                .field("dy", dy)
+                .finish(),
+            Self::ReleaseAll => f.write_str("ReleaseAll"),
+        }
+    }
+}
+
 /// Control messages exchanged over the reliable bidirectional QUIC control stream.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMsg {
     Hello {
         pairing_token: String,
@@ -158,6 +186,60 @@ pub enum ControlMsg {
         client_us: u64,
         host_us: u64,
     },
+}
+
+impl std::fmt::Debug for ControlMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello { client_name, .. } => f
+                .debug_struct("Hello")
+                .field("pairing_token", &"<redacted>")
+                .field("client_name", client_name)
+                .finish(),
+            Self::Welcome {
+                host_name,
+                width,
+                height,
+                codec,
+                encoder_name,
+                chroma,
+            } => f
+                .debug_struct("Welcome")
+                .field("host_name", host_name)
+                .field("width", width)
+                .field("height", height)
+                .field("codec", codec)
+                .field("encoder_name", encoder_name)
+                .field("chroma", chroma)
+                .finish(),
+            Self::Reject { reason } => f.debug_struct("Reject").field("reason", reason).finish(),
+            Self::RequestKeyframe { reason } => f
+                .debug_struct("RequestKeyframe")
+                .field("reason", reason)
+                .finish(),
+            Self::Input(ev) => f.debug_tuple("Input").field(ev).finish(),
+            Self::CursorPos { x, y, visible } => f
+                .debug_struct("CursorPos")
+                .field("x", x)
+                .field("y", y)
+                .field("visible", visible)
+                .finish(),
+            Self::ClipboardText(text) => f
+                .debug_struct("ClipboardText")
+                .field("len", &text.len())
+                .field("text", &"<redacted>")
+                .finish(),
+            Self::Ping { client_us } => f
+                .debug_struct("Ping")
+                .field("client_us", client_us)
+                .finish(),
+            Self::Pong { client_us, host_us } => f
+                .debug_struct("Pong")
+                .field("client_us", client_us)
+                .field("host_us", host_us)
+                .finish(),
+        }
+    }
 }
 
 /// Tracks currently pressed keys and mouse buttons to guarantee clean release on
@@ -478,5 +560,38 @@ mod tests {
         let oversized = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
         assert!(viewer_guard.should_send_local(&oversized).is_none());
         assert!(host_guard.accept_remote(&oversized).is_none());
+    }
+
+    #[test]
+    fn debug_redacts_token_clipboard_and_key_scancode() {
+        let hello = format!(
+            "{:?}",
+            ControlMsg::Hello {
+                pairing_token: "918273".to_string(),
+                client_name: "viewer-box".to_string(),
+            }
+        );
+        assert!(!hello.contains("918273"), "leaked token in {hello}");
+        assert!(hello.contains("<redacted>"));
+        assert!(hello.contains("viewer-box"));
+
+        let clip = format!(
+            "{:?}",
+            ControlMsg::ClipboardText("super-secret-clipboard-body".to_string())
+        );
+        assert!(!clip.contains("super-secret-clipboard-body"), "leaked clipboard in {clip}");
+        assert!(clip.contains("<redacted>"));
+        assert!(clip.contains("27"));
+
+        let key = format!(
+            "{:?}",
+            ControlMsg::Input(InputEvent::Key {
+                scancode: 0x1e,
+                pressed: true,
+            })
+        );
+        assert!(!key.contains("30"), "leaked scancode in {key}");
+        assert!(!key.contains("0x1e"), "leaked scancode hex in {key}");
+        assert!(key.contains("<redacted>"));
     }
 }
