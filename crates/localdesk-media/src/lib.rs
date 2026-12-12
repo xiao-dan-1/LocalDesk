@@ -2,6 +2,7 @@ use std::ffi::{c_void, CStr, CString};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::{Bytes, BytesMut};
@@ -15,7 +16,7 @@ use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use rsmpeg::swscale::SwsContext;
 use rsmpeg::UnsafeDerefMut;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Preferred video encoder backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,6 +719,24 @@ fn shared_hw_device_ctx(
     };
     guard.push((hw_name, created));
     ret
+}
+
+/// Pre-warms the first available shared hardware decode device (`CUDA`/`D3D11VA`/`VA-API`)
+/// before network handshake so first-frame decode never stalls the live receive queue.
+pub fn prewarm_hw_decoder() -> Option<&'static str> {
+    let started = Instant::now();
+    for &(hw_name, hw_type, _target_hw_fmt) in hw_decode_candidates() {
+        if shared_hw_device_ctx(hw_name, hw_type).is_ok() {
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            debug!(
+                hw_backend = hw_name,
+                elapsed_ms,
+                "pre-warmed shared hardware decode device"
+            );
+            return Some(hw_name);
+        }
+    }
+    None
 }
 
 impl FfmpegH264Decoder {
@@ -2034,5 +2053,10 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prewarm_hw_decoder_is_idempotent() {
+        assert_eq!(prewarm_hw_decoder(), prewarm_hw_decoder());
     }
 }

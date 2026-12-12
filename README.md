@@ -11,7 +11,7 @@ Low-latency LAN remote desktop for **Linux (Wayland)** and **Windows 10/11**, wr
 - **In-Session Dynamic Resolution & DPI Adaptation**: Handles mid-session capture resolution/DPI transitions seamlessly without restarting Host or disconnecting Viewer: releases held modifiers via `InputGuard`/`ReleaseAll`, rebuilds Host encoder and live `QuicHost` `Welcome` metadata, rebuilds the decoder context (`shared_hw_device_ctx` + `recycled_bufs` preserved), resizes SDL texture/viewport/`1:1` window, and logs recovery latency + live `width`/`height` in `telemetry-*.jsonl`.
 - **Encrypted Transport & Persistent TOFU**: QUIC (`quinn` + `rustls-ring`) with persisted Host TLS identity (`host_cert.der`/`host_key.der`/`host_token`, `0700`/`0600` on Unix) and Viewer Trust-On-First-Use (`--tofu`) pinning into `known_hosts`.
 - **Persistent Multi-Session Host & Anti-Stuck-Key**: Survives disconnects and invalid pairing tokens, supports authenticated session **Takeover**, emits cached IDR keyframes on static-desktop reconnects, and guarantees full key/button release via `InputGuard` on disconnect/focus loss.
-- **Observability & Loop-Safe Clipboard**: Zero-dependency local rotating logs (`localdesk-*.log`) and 5s + `session_end` JSONL telemetry (`telemetry-*.jsonl`) with `--log-level` / `--log-dir` (default `<config_dir>/logs`, `0700`/`0600` on Unix) and sensitive-field redaction (including live active encoder/decoder backend updates on fallback and live `width`/`height` on resize), NTP-style min-RTT `Ping`/`Pong` clock-offset calibration, `Welcome` capability negotiation, and 256 KiB-bounded bidirectional plain-text clipboard sync with echo-loop suppression.
+- **Observability & Loop-Safe Clipboard**: Zero-dependency local rotating logs (`localdesk-*.log`) and 5s + `session_end` JSONL telemetry (`telemetry-*.jsonl`, 36,000-sample `session_stats` with truncation flags) with `--log-level` / `--log-dir` (default `<config_dir>/logs`, `0700`/`0600` on Unix) and sensitive-field redaction (including live active encoder/decoder backend updates on fallback and live `width`/`height` on resize), `check-telemetry` CLI acceptance gate, NTP-style min-RTT `Ping`/`Pong` clock-offset calibration, `Welcome` capability negotiation, hardware decoder context pre-warming, and 256 KiB-bounded bidirectional plain-text clipboard sync with echo-loop suppression.
 
 ## Usage
 
@@ -67,14 +67,16 @@ Supports `--tofu`, `--fingerprint <SHA256_HEX>`, and `--token <PAIRING_TOKEN>` (
 - **`Ctrl+Shift+1`** (ungrabbed): Toggle `1:1` native pixel size vs aspect-preserving fit.
 - **`Ctrl+Shift+K`** (ungrabbed): Force IDR keyframe request.
 
-### 5. Automated Verification Suite
+### 5. Automated Verification & Telemetry Gates
 
 ```bash
-cargo run --release --offline -p localdesk-app -- verify
-cargo run --release --offline -p localdesk-app -- verify --width 2560 --height 1440
+cargo run --release --offline -p localdesk-app -- verify --require-hw
+cargo run --release --offline -p localdesk-app -- verify --require-hw --width 2560 --height 1440
+localdesk check-telemetry --role viewer
 ```
 
-Runs 7 suites (22 checks): `4:4:4` text/stroke quality, `4:2:0`/`4:4:4` latency (`1080p` / `1440p`), packet-loss PLI recovery, static idle zero-encode, input ordering + RTT + disconnect anti-stuck-key, multi-session lifecycle + Takeover + static TTFF + clipboard anti-loop, and mid-session dynamic resolution adaptation (`<= 500 ms`, IDR, `SSIM >= 0.96`, anti-stuck-key, `Welcome` sync).
+- `verify` runs 7 suites (26 checks; 28 with `--require-hw`): `4:4:4` text/stroke quality, 180-frame `4:2:0`/`4:4:4` latency & inter-frame jitter P95 (`1080p` / `1440p`), `4:2:0` + `4:4:4` packet-loss PLI recovery, static idle zero-encode, input ordering + RTT + disconnect anti-stuck-key, multi-session lifecycle + Takeover + static TTFF + clipboard anti-loop, and mid-session dynamic resolution adaptation (`<= 500 ms`, IDR, `SSIM >= 0.96`, anti-stuck-key, `Welcome` sync).
+- `check-telemetry` audits real-session `telemetry-*.jsonl` logs offline against HW acceleration, latency `P95`/`P99`, SDL `present`, jitter `P95`, dropped frames, codec errors, and QUIC loss thresholds (supporting `--file`, `--role`, `--last-intervals`, and `--allow-sw`).
 
 ## Platform & Distribution Notes
 

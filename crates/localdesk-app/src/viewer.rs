@@ -604,6 +604,10 @@ fn read_password_masked(host_name: &str) -> Result<String> {
 }
 
 pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
+    // Pre-initialize shared HW decode device (e.g. CUDA/D3D11VA) before handshake
+    // so cold device startup never stalls early frames in the QUIC receive buffer.
+    let _ = tokio::task::spawn_blocking(localdesk_media::prewarm_hw_decoder).await;
+
     let (session, welcome) = connect_client_session(
         opts.addr,
         opts.fingerprint.as_deref(),
