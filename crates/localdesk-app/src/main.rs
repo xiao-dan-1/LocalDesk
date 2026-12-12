@@ -1,5 +1,6 @@
 mod host;
 mod observability;
+mod telemetry_check;
 mod verify;
 mod viewer;
 
@@ -99,6 +100,57 @@ enum Commands {
     GdmUnlockHelper,
     Loopback(LoopbackArgs),
     Verify(VerifyArgs),
+    /// Check real-session telemetry-*.jsonl against latency, HW codec, jitter, and loss gates.
+    CheckTelemetry(CheckTelemetryArgs),
+}
+
+#[derive(Args)]
+struct CheckTelemetryArgs {
+    /// Path to telemetry-*.jsonl (defaults to newest non-empty file in --log-dir or default log dir).
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// Filter sessions by role (viewer or host).
+    #[arg(long)]
+    role: Option<String>,
+    /// Filter sessions by session_id.
+    #[arg(long)]
+    session_id: Option<u64>,
+    /// Filter sessions whose peer string contains this substring.
+    #[arg(long)]
+    peer: Option<String>,
+    /// Evaluate the last N 5s interval windows instead of session_end summary.
+    #[arg(long)]
+    last_intervals: Option<usize>,
+    /// Allow software encoder/decoder without failing HW acceleration checks.
+    #[arg(long, default_value_t = false)]
+    allow_sw: bool,
+    /// Minimum active frames required for a valid check.
+    #[arg(long, default_value_t = 30)]
+    min_frames: u64,
+    /// Minimum evaluated session/window duration in seconds.
+    #[arg(long, default_value_t = 0)]
+    min_duration_secs: u64,
+    /// Maximum allowed encode latency P95 in ms.
+    #[arg(long, default_value_t = 12.0)]
+    max_encode_p95_ms: f64,
+    /// Maximum allowed total latency P95 in ms (viewer only).
+    #[arg(long, default_value_t = 25.0)]
+    max_total_p95_ms: f64,
+    /// Maximum allowed total latency P99 in ms (viewer only).
+    #[arg(long, default_value_t = 40.0)]
+    max_total_p99_ms: f64,
+    /// Maximum allowed SDL present latency P95 in ms (viewer sdl mode only).
+    #[arg(long, default_value_t = 8.0)]
+    max_present_p95_ms: f64,
+    /// Maximum allowed inter-frame jitter P95 in ms.
+    #[arg(long, default_value_t = 15.0)]
+    max_jitter_p95_ms: f64,
+    /// Maximum allowed dropped frames.
+    #[arg(long, default_value_t = 0)]
+    max_dropped_frames: u64,
+    /// Maximum allowed QUIC packet loss rate percentage.
+    #[arg(long, default_value_t = 0.5)]
+    max_loss_rate_pct: f64,
 }
 
 #[derive(Args)]
@@ -109,6 +161,9 @@ struct VerifyArgs {
     width: u32,
     #[arg(long, default_value_t = 1080)]
     height: u32,
+    /// Fail verification if encoder or decoder falls back to software.
+    #[arg(long, default_value_t = false)]
+    require_hw: bool,
 }
 
 #[derive(Args)]
@@ -200,6 +255,26 @@ async fn main() -> Result<()> {
     localdesk_capture_windows::enable_dpi_awareness();
 
     let cli = Cli::parse();
+    if let Commands::CheckTelemetry(args) = cli.command {
+        return telemetry_check::run_check_telemetry(telemetry_check::CheckTelemetryOptions {
+            file: args.file,
+            log_dir: cli.log_dir,
+            role: args.role,
+            session_id: args.session_id,
+            peer: args.peer,
+            last_intervals: args.last_intervals,
+            allow_sw: args.allow_sw,
+            min_frames: args.min_frames,
+            min_duration_secs: args.min_duration_secs,
+            max_encode_p95_ms: args.max_encode_p95_ms,
+            max_total_p95_ms: args.max_total_p95_ms,
+            max_total_p99_ms: args.max_total_p99_ms,
+            max_present_p95_ms: args.max_present_p95_ms,
+            max_jitter_p95_ms: args.max_jitter_p95_ms,
+            max_dropped_frames: args.max_dropped_frames,
+            max_loss_rate_pct: args.max_loss_rate_pct,
+        });
+    }
     if matches!(cli.command, Commands::GdmUnlockHelper) {
         #[cfg(target_os = "linux")]
         {
@@ -333,7 +408,10 @@ async fn main() -> Result<()> {
             viewer_res
         }
         Commands::Verify(args) => {
-            verify::run_verify(args.encoder.into(), args.width, args.height).await
+            verify::run_verify(args.encoder.into(), args.width, args.height, args.require_hw).await
+        }
+        Commands::CheckTelemetry(_) => {
+            unreachable!("CheckTelemetry is handled before observability initialization")
         }
         Commands::GdmUnlockHelper => {
             unreachable!("GdmUnlockHelper is handled before observability initialization")

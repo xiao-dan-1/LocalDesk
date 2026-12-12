@@ -33,6 +33,7 @@ fn welcome_encoder_name(welcome: &ControlMsg) -> String {
 use localdesk_transport::QuicClient;
 
 use crate::host::{prepare_host_with_capturer, serve_sessions, serve_single_session};
+use crate::observability::{is_hardware_decoder, is_hardware_encoder};
 
 struct RecordingInputState {
     events: Vec<InputEvent>,
@@ -174,7 +175,12 @@ impl ScreenCapturer for RecordingCapturer {
     }
 }
 
-pub async fn run_verify(encoder: EncoderPreference, width: u32, height: u32) -> Result<()> {
+pub async fn run_verify(
+    encoder: EncoderPreference,
+    width: u32,
+    height: u32,
+    require_hw: bool,
+) -> Result<()> {
     if cfg!(debug_assertions) {
         eprintln!(
             "WARNING: localdesk verify is running in debug mode; run with --release for accurate latency numbers."
@@ -224,7 +230,7 @@ pub async fn run_verify(encoder: EncoderPreference, width: u32, height: u32) -> 
         passed: chroma_gain > 3.0,
     });
 
-    // Suite 2: 1080p60/1440p60 steady-state latency & FPS
+    // Suite 2: 1080p60/1440p60 steady-state latency, jitter, & FPS (180 frames / ~3s)
     let mut codec_notes = Vec::new();
     for (label, chroma_tag, chroma) in [
         ("2. Latency (4:2:0)", "4:2:0", ChromaFormat::Yuv420),
@@ -233,10 +239,35 @@ pub async fn run_verify(encoder: EncoderPreference, width: u32, height: u32) -> 
         let (rep, enc_name, dec_name) = measure_latency_60fps(encoder, chroma, width, height)
             .await
             .with_context(|| format!("{label} benchmark"))?;
+        let enc_hw = is_hardware_encoder(&enc_name);
+        let dec_hw = is_hardware_decoder(dec_name);
+        let hw_ok = enc_hw && dec_hw;
+        if !hw_ok {
+            tracing::warn!(
+                chroma = chroma_tag,
+                encoder = %enc_name,
+                decoder = dec_name,
+                "verify Suite 2 detected software codec fallback"
+            );
+        }
+        let hw_tag = if hw_ok { "[HW]" } else { "[WARN: SW fallback]" };
         codec_notes.push(format!(
-            "{chroma_tag} [{enc_name} -> {dec_name}]: dec P50/P95={:.2}/{:.2}ms, enc P50/P95={:.2}/{:.2}ms",
-            rep.decode.p50_ms, rep.decode.p95_ms, rep.encode.p50_ms, rep.encode.p95_ms
+            "{chroma_tag} [{enc_name} -> {dec_name}] {hw_tag}: dec P50/P95={:.2}/{:.2}ms, enc P50/P95={:.2}/{:.2}ms, jitter P95={:.2}ms",
+            rep.decode.p50_ms,
+            rep.decode.p95_ms,
+            rep.encode.p50_ms,
+            rep.encode.p95_ms,
+            rep.jitter.p95_ms,
         ));
+        if require_hw {
+            rows.push(CheckRow {
+                suite: label,
+                metric: "Codec HW Accel",
+                measured: format!("{enc_name} -> {dec_name}"),
+                threshold: "HW enc & dec",
+                passed: hw_ok,
+            });
+        }
         rows.push(CheckRow {
             suite: label,
             metric: "Throughput FPS",
@@ -258,26 +289,38 @@ pub async fn run_verify(encoder: EncoderPreference, width: u32, height: u32) -> 
             threshold: "< 40.00 ms",
             passed: rep.total.p95_ms < 40.0,
         });
+        rows.push(CheckRow {
+            suite: label,
+            metric: "Inter-Frame Jitter P95",
+            measured: format!("{:.2} ms", rep.jitter.p95_ms),
+            threshold: "< 10.00 ms",
+            passed: rep.jitter.p95_ms < 10.0,
+        });
     }
 
-    // Suite 3: Simulated packet loss + PLI keyframe recovery
-    let (pli_ms, recovered_ssim) = measure_pli_recovery(encoder, width, height)
-        .await
-        .context("Suite 3 (PLI recovery)")?;
-    rows.push(CheckRow {
-        suite: "3. Loss & PLI",
-        metric: "Keyframe Recovery Time",
-        measured: format!("{pli_ms:.2} ms"),
-        threshold: "<= 200.00 ms",
-        passed: pli_ms <= 200.0,
-    });
-    rows.push(CheckRow {
-        suite: "3. Loss & PLI",
-        metric: "Recovered Frame SSIM",
-        measured: format!("{recovered_ssim:.4}"),
-        threshold: ">= 0.9500",
-        passed: recovered_ssim >= 0.95,
-    });
+    // Suite 3: Simulated packet loss + PLI keyframe recovery (4:2:0 and 4:4:4)
+    for (suite_label, chroma) in [
+        ("3. Loss & PLI (4:2:0)", ChromaFormat::Yuv420),
+        ("3. Loss & PLI (4:4:4)", ChromaFormat::Yuv444),
+    ] {
+        let (pli_ms, recovered_ssim) = measure_pli_recovery(encoder, chroma, width, height)
+            .await
+            .with_context(|| format!("{suite_label} recovery"))?;
+        rows.push(CheckRow {
+            suite: suite_label,
+            metric: "Keyframe Recovery Time",
+            measured: format!("{pli_ms:.2} ms"),
+            threshold: "<= 200.00 ms",
+            passed: pli_ms <= 200.0,
+        });
+        rows.push(CheckRow {
+            suite: suite_label,
+            metric: "Recovered Frame SSIM",
+            measured: format!("{recovered_ssim:.4}"),
+            threshold: ">= 0.9500",
+            passed: recovered_ssim >= 0.95,
+        });
+    }
 
     // Suite 4: Static idle zero-encode check
     let idle_frames = measure_static_idle_frames(encoder, width, height)
@@ -404,10 +447,14 @@ async fn measure_latency_60fps(
 
     let (client, welcome) = QuicClient::connect(addr, &fp, &token, "verify-latency").await?;
     let enc_name = welcome_encoder_name(&welcome);
+    const WARMUP_FRAMES: usize = 5;
+    const SAMPLE_FRAMES: usize = 180;
+    const TOTAL_FRAMES: usize = WARMUP_FRAMES + SAMPLE_FRAMES;
+
     let video_rx = client.video.clone();
     let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel(4);
     let recv_task = tokio::spawn(async move {
-        for _ in 0..65 {
+        for _ in 0..TOTAL_FRAMES {
             match tokio::time::timeout(Duration::from_secs(5), video_rx.recv_video_frame()).await {
                 Ok(Ok(pkt)) => {
                     if pkt_tx.send(pkt).await.is_err() {
@@ -420,17 +467,17 @@ async fn measure_latency_60fps(
     });
 
     let mut decoder = decoder_for_welcome(&welcome)?;
-    let mut stats = LatencyStats::new(60);
+    let mut stats = LatencyStats::new(SAMPLE_FRAMES);
 
-    for idx in 0..65 {
+    for idx in 0..TOTAL_FRAMES {
         let pkt = pkt_rx
             .recv()
             .await
-            .ok_or_else(|| anyhow!("video channel closed at frame {idx}/65 in Suite 2"))?;
+            .ok_or_else(|| anyhow!("video channel closed at frame {idx}/{TOTAL_FRAMES} in Suite 2"))?;
         let (raw, mut ts) = decoder.decode_with_timestamps(&pkt)?;
         ts.present_us = unix_now_us();
         decoder.recycle_buffer(raw.data);
-        if idx >= 5 {
+        if idx >= WARMUP_FRAMES {
             stats.push_timestamps(ts);
         }
     }
@@ -449,6 +496,7 @@ async fn measure_latency_60fps(
 
 async fn measure_pli_recovery(
     encoder: EncoderPreference,
+    chroma: ChromaFormat,
     width: u32,
     height: u32,
 ) -> Result<(f64, f64)> {
@@ -457,7 +505,7 @@ async fn measure_pli_recovery(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         Box::new(capturer),
         encoder,
-        ChromaFormat::Yuv420,
+        chroma,
         12000,
         60,
         true,
@@ -717,7 +765,7 @@ async fn measure_input_and_safety(
     let _ = host_task_a.await;
 
     rtts_ms.sort_by(|a, b| a.total_cmp(b));
-    let p95_idx = ((rtts_ms.len() * 95) / 100).min(rtts_ms.len().saturating_sub(1));
+    let p95_idx = (((rtts_ms.len().saturating_sub(1)) as f64) * 0.95).round() as usize;
     let rtt_p95_ms = rtts_ms[p95_idx];
 
     // Phase B: Hard disconnect while Ctrl + A + MouseLeft are held; verify InputGuard releases all.
@@ -1386,13 +1434,13 @@ fn print_summary_table(width: u32, height: u32, rows: &[CheckRow], codec_notes: 
         println!("{note}");
     }
     println!(
-        "{:<24} | {:<23} | {:<32} | {:<12} | {}",
+        "{:<24} | {:<24} | {:<36} | {:<12} | {}",
         "Suite", "Metric", "Measured", "Threshold", "Status"
     );
-    println!("{}", "-".repeat(108));
+    println!("{}", "-".repeat(113));
     for r in rows {
         println!(
-            "{:<24} | {:<23} | {:<32} | {:<12} | {}",
+            "{:<24} | {:<24} | {:<36} | {:<12} | {}",
             r.suite,
             r.metric,
             r.measured,
@@ -1400,7 +1448,7 @@ fn print_summary_table(width: u32, height: u32, rows: &[CheckRow], codec_notes: 
             if r.passed { "PASS" } else { "FAIL" }
         );
     }
-    println!("{}", "-".repeat(108));
+    println!("{}", "-".repeat(113));
     let total = rows.len();
     let passed = rows.iter().filter(|r| r.passed).count();
     println!("SUMMARY: {passed}/{total} checks PASSED");

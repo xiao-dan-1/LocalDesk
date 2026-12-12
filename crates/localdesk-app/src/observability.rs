@@ -18,6 +18,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 pub const TELEMETRY_INTERVAL: Duration = Duration::from_secs(5);
+pub const SESSION_STATS_CAPACITY: usize = 36_000;
 const WRITER_CHANNEL_CAPACITY: usize = 2048;
 const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_MAX_FILES: usize = 7;
@@ -575,6 +576,8 @@ pub struct TelemetrySummary {
     pub clock_offset_us: i64,
     pub ping_min_rtt_ms: Option<f64>,
     pub frames: u64,
+    pub stats_samples: u64,
+    pub stats_truncated: bool,
     pub fps: f64,
     pub inter_frame_jitter_ms: StageSummary,
     pub backpressure: BackpressureSummary,
@@ -631,7 +634,11 @@ impl TelemetrySummary {
             Some(v) => push_f64_2(&mut out, v),
             None => out.push_str("null"),
         }
-        let _ = write!(out, ",\"frames\":{},\"fps\":", self.frames);
+        let _ = write!(
+            out,
+            ",\"frames\":{},\"stats_samples\":{},\"stats_truncated\":{},\"fps\":",
+            self.frames, self.stats_samples, self.stats_truncated
+        );
         push_f64_2(&mut out, self.fps);
         out.push_str(",\"inter_frame_jitter_ms\":");
         push_stage_summary(&mut out, &self.inter_frame_jitter_ms);
@@ -683,6 +690,24 @@ pub fn chroma_tag(chroma: ChromaFormat) -> &'static str {
         ChromaFormat::Yuv420 => "4:2:0",
         ChromaFormat::Yuv444 => "4:4:4",
     }
+}
+
+/// Returns `true` if `name` identifies a hardware-accelerated video encoder backend.
+pub fn is_hardware_encoder(name: &str) -> bool {
+    name.ends_with("_nvenc")
+        || name.ends_with("_vaapi")
+        || name.ends_with("_amf")
+        || name.ends_with("_qsv")
+        || name.ends_with("_videotoolbox")
+}
+
+/// Returns `true` if `name` identifies a hardware-accelerated video decoder backend.
+pub fn is_hardware_decoder(name: &str) -> bool {
+    name.ends_with("-cuda")
+        || name.ends_with("-d3d11va")
+        || name.ends_with("-vaapi")
+        || name.ends_with("-videotoolbox")
+        || name.ends_with("-qsv")
 }
 
 fn push_opt_str(out: &mut String, opt: Option<&str>) {
@@ -905,6 +930,8 @@ mod tests {
             clock_offset_us: -770_000,
             ping_min_rtt_ms: Some(f64::NAN),
             frames: 300,
+            stats_samples: 300,
+            stats_truncated: false,
             fps: 60.0,
             inter_frame_jitter_ms: StageSummary {
                 p50_ms: 0.5,
@@ -933,7 +960,29 @@ mod tests {
         assert!(line.contains("\"peer\":\"host\\\"win\\\\1\\nctrl\\u0007\""));
         assert!(line.contains("\"ping_min_rtt_ms\":0.00"));
         assert!(line.contains("\"bitrate_kbps\":0.00"));
+        assert!(line.contains("\"stats_samples\":300"));
+        assert!(line.contains("\"stats_truncated\":false"));
         assert!(!line.contains("NaN"));
         assert!(!line.contains("inf"));
+    }
+
+    #[test]
+    fn hardware_codec_classification_identifies_hw_and_sw_backends() {
+        assert!(is_hardware_encoder("hevc_nvenc"));
+        assert!(is_hardware_encoder("h264_nvenc"));
+        assert!(is_hardware_encoder("h264_vaapi"));
+        assert!(!is_hardware_encoder("libx264"));
+        assert!(!is_hardware_encoder("libx265"));
+        assert!(!is_hardware_encoder("unknown"));
+        assert!(!is_hardware_encoder(""));
+
+        assert!(is_hardware_decoder("hevc-cuda"));
+        assert!(is_hardware_decoder("h264-cuda"));
+        assert!(is_hardware_decoder("hevc-d3d11va"));
+        assert!(is_hardware_decoder("hevc-vaapi"));
+        assert!(!is_hardware_decoder("h264-sw"));
+        assert!(!is_hardware_decoder("hevc-sw"));
+        assert!(!is_hardware_decoder("unknown"));
+        assert!(!is_hardware_decoder(""));
     }
 }

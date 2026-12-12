@@ -27,7 +27,8 @@ use tracing::{debug, info, warn};
 
 use crate::observability::{
     chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
-    BackpressureSummary, TelemetrySummary, TransportSummary, TELEMETRY_INTERVAL,
+    BackpressureSummary, TelemetrySummary, TransportSummary, SESSION_STATS_CAPACITY,
+    TELEMETRY_INTERVAL,
 };
 
 const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(8);
@@ -157,7 +158,7 @@ impl ViewerTelemetryRecorder {
             session_start: now,
             window_start: now,
             window_stats: LatencyStats::new(600),
-            session_stats: LatencyStats::new(4096),
+            session_stats: LatencyStats::new(SESSION_STATS_CAPACITY),
             win_presented: 0,
             tot_presented: 0,
             prev_counters: ViewerCounterSnapshot::default(),
@@ -208,12 +209,16 @@ impl ViewerTelemetryRecorder {
         };
 
         let rep = self.window_stats.report();
+        let stats_samples = self.window_stats.len() as u64;
+        let stats_truncated = self.win_presented > stats_samples;
         let summary = self.build_summary(
             "interval",
             elapsed_ms,
             window_ms,
             rep.as_ref(),
             frames,
+            stats_samples,
+            stats_truncated,
             BackpressureSummary {
                 frames_dropped: d_gap.saturating_add(d_over),
                 queue_overwrites: d_over,
@@ -244,12 +249,16 @@ impl ViewerTelemetryRecorder {
         };
 
         let rep = self.session_stats.report();
+        let stats_samples = self.session_stats.len() as u64;
+        let stats_truncated = self.tot_presented > stats_samples;
         let summary = self.build_summary(
             "session_end",
             elapsed_ms,
             elapsed_ms,
             rep.as_ref(),
             frames,
+            stats_samples,
+            stats_truncated,
             BackpressureSummary {
                 frames_dropped: cur.seq_gap_dropped.saturating_add(cur.present_overwritten),
                 queue_overwrites: cur.present_overwritten,
@@ -276,6 +285,8 @@ impl ViewerTelemetryRecorder {
         window_ms: u64,
         rep: Option<&localdesk_core::LatencyReport>,
         frames: u64,
+        stats_samples: u64,
+        stats_truncated: bool,
         backpressure: BackpressureSummary,
         transport: TransportSummary,
     ) -> TelemetrySummary {
@@ -321,6 +332,8 @@ impl ViewerTelemetryRecorder {
             clock_offset_us: self.clock_offset_us.load(Ordering::Acquire),
             ping_min_rtt_ms,
             frames,
+            stats_samples,
+            stats_truncated,
             fps,
             inter_frame_jitter_ms,
             backpressure,

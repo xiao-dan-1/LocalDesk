@@ -900,7 +900,7 @@ mod win_impl {
             });
         }
 
-        fn emit_composited_frame(&mut self) -> Option<RawFrame> {
+        fn emit_composited_frame(&mut self, capture_us: u64) -> Option<RawFrame> {
             let clean = self.clean_bgra.as_ref()?;
             let w = self.bounds.width;
             let h = self.bounds.height;
@@ -917,7 +917,7 @@ mod win_impl {
                 format: PixelFormat::Bgra,
                 data,
                 dirty_rects: Vec::new(),
-                capture_us: unix_now_us(),
+                capture_us,
             })
         }
     }
@@ -948,7 +948,8 @@ mod win_impl {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     if self.pending_initial_frame {
-                        if let Some(frame) = self.emit_composited_frame() {
+                        let capture_us = unix_now_us();
+                        if let Some(frame) = self.emit_composited_frame(capture_us) {
                             self.pending_initial_frame = false;
                             return Ok(Some(frame));
                         }
@@ -967,6 +968,9 @@ mod win_impl {
                 Err(e) => return Err(e).context("AcquireNextFrame failed"),
             }
 
+            // Stamp immediately on AcquireNextFrame return so staging CopyResource,
+            // Map/memcpy, ReleaseFrame, and CPU pointer compositing are observable in telemetry.
+            let acquired_us = unix_now_us();
             let mut dirty = false;
 
             if frame_info.LastPresentTime != 0 {
@@ -1050,7 +1054,7 @@ mod win_impl {
             }
 
             if dirty || self.pending_initial_frame {
-                if let Some(frame) = self.emit_composited_frame() {
+                if let Some(frame) = self.emit_composited_frame(acquired_us) {
                     self.pending_initial_frame = false;
                     return Ok(Some(frame));
                 }

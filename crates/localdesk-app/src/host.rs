@@ -28,7 +28,8 @@ use tracing::{debug, info, warn};
 
 use crate::observability::{
     chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
-    BackpressureSummary, TelemetrySummary, TransportSummary, TELEMETRY_INTERVAL,
+    BackpressureSummary, TelemetrySummary, TransportSummary, SESSION_STATS_CAPACITY,
+    TELEMETRY_INTERVAL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,7 +462,7 @@ impl HostTelemetryRecorder {
             session_start: now,
             window_start: now,
             window_stats: LatencyStats::new(600),
-            session_stats: LatencyStats::new(4096),
+            session_stats: LatencyStats::new(SESSION_STATS_CAPACITY),
             win_frames: 0,
             win_bytes: 0,
             win_idr: 0,
@@ -509,6 +510,8 @@ impl HostTelemetryRecorder {
         let encode_ms = rep.as_ref().map(|r| r.encode).unwrap_or_default();
         let jitter_ms = rep.as_ref().map(|r| r.jitter).unwrap_or_default();
         let fps = rep.as_ref().map(|r| r.fps).unwrap_or(0.0);
+        let stats_samples = self.window_stats.len() as u64;
+        let stats_truncated = self.win_frames > stats_samples;
 
         let summary = TelemetrySummary {
             schema_version: 1,
@@ -534,6 +537,8 @@ impl HostTelemetryRecorder {
             clock_offset_us: 0,
             ping_min_rtt_ms: None,
             frames: self.win_frames,
+            stats_samples,
+            stats_truncated,
             fps,
             inter_frame_jitter_ms: jitter_ms,
             backpressure: BackpressureSummary {
@@ -572,6 +577,8 @@ impl HostTelemetryRecorder {
         let encode_ms: StageSummary = rep.as_ref().map(|r| r.encode).unwrap_or_default();
         let jitter_ms: StageSummary = rep.as_ref().map(|r| r.jitter).unwrap_or_default();
         let fps = rep.as_ref().map(|r| r.fps).unwrap_or(0.0);
+        let stats_samples = self.session_stats.len() as u64;
+        let stats_truncated = self.tot_frames > stats_samples;
 
         let summary = TelemetrySummary {
             schema_version: 1,
@@ -597,6 +604,8 @@ impl HostTelemetryRecorder {
             clock_offset_us: 0,
             ping_min_rtt_ms: None,
             frames: self.tot_frames,
+            stats_samples,
+            stats_truncated,
             fps,
             inter_frame_jitter_ms: jitter_ms,
             backpressure: BackpressureSummary {
