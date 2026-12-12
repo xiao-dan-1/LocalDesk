@@ -8,13 +8,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
     evaluate_bgra_quality, ClipboardBackend, CursorBitmap, CursorUpdate, FineTextCapturer,
     InputInjector, LatencyStats, QualityMetrics, RawFrame, ScreenCapturer, SyntheticCapturer,
-    VideoDecoder,
+    VideoDecoder, VideoEncoder,
 };
-use localdesk_media::{raw_frame_to_bgra, EncoderPreference, FfmpegH264Decoder};
+use localdesk_media::{
+    raw_frame_to_bgra, EncoderConfig, EncoderPreference, FfmpegH264Decoder, FfmpegH264Encoder,
+};
 use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
 use localdesk_proto::{
     cursor_shape_hash, unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker,
-    MouseButton, VideoCodec, MAX_CLIPBOARD_TEXT_BYTES,
+    MouseButton, PixelFormat, VideoCodec, MAX_CLIPBOARD_TEXT_BYTES,
 };
 
 fn decoder_for_welcome(welcome: &ControlMsg) -> Result<FfmpegH264Decoder> {
@@ -371,6 +373,12 @@ pub async fn run_verify(
         .await
         .context("Suite 7 (dynamic resolution)")?;
     rows.append(&mut dynamic_res_rows);
+
+    // Suite 8: PLI burst throttling & in-place dynamic bitrate reconfiguration
+    let mut abr_rows = measure_congestion_and_abr(encoder, width, height)
+        .await
+        .context("Suite 8 (congestion & ABR)")?;
+    rows.append(&mut abr_rows);
 
     print_summary_table(width, height, &rows, &codec_notes);
 
@@ -1495,6 +1503,179 @@ async fn measure_dynamic_resolution(
                 && held_after_resize == 0
                 && release_calls >= 1
                 && welcome_sync,
+        },
+    ])
+}
+
+async fn measure_congestion_and_abr(
+    encoder: EncoderPreference,
+    width: u32,
+    height: u32,
+) -> Result<Vec<CheckRow>> {
+    // 1. PLI Storm Throttling over a live serve_sessions host.
+    let prepared = prepare_host_with_capturer(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Box::new(SyntheticCapturer::new(width, height)),
+        encoder,
+        ChromaFormat::Yuv444,
+        12_000,
+        60,
+        true,
+    )?;
+    let addr = prepared.local_addr()?;
+    let fp = prepared.fingerprint().to_string();
+    let tok = prepared.pairing_token().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_host = Arc::clone(&stop);
+    let host_task = tokio::spawn(async move { serve_sessions(prepared, stop_host).await });
+
+    let (mut client, _) = QuicClient::connect(addr, &fp, &tok, "verify-pli-throttle").await?;
+    // Drain the initial session IDR before issuing the burst.
+    let init_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < init_deadline {
+        let pkt = tokio::time::timeout(Duration::from_secs(1), client.video.recv_video_frame())
+            .await
+            .context("Suite 8 initial IDR timeout")??;
+        if pkt.header.is_keyframe {
+            break;
+        }
+    }
+
+    for i in 0..8usize {
+        client
+            .control_tx
+            .send_control(&ControlMsg::RequestKeyframe {
+                reason: "decode error".to_string(),
+            })
+            .await?;
+        if i + 1 < 8 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    let mut burst_idrs = 0usize;
+    let mut burst_frames = 0usize;
+    let observe_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < observe_deadline {
+        let rem = observe_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, client.video.recv_video_frame()).await {
+            Ok(Ok(pkt)) => {
+                burst_frames += 1;
+                if pkt.header.is_keyframe {
+                    burst_idrs += 1;
+                }
+            }
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+
+    client.close("verify suite 8 done");
+    stop.store(true, Ordering::Release);
+    let _ = tokio::time::timeout(Duration::from_secs(5), host_task).await;
+
+    // 2. In-place dynamic bitrate reconfiguration + post-recovery SSIM check.
+    let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        width,
+        height,
+        fps: 60,
+        bitrate_kbps: 12_000,
+        preference: encoder,
+        chroma: ChromaFormat::Yuv444,
+    })?;
+    let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec())?;
+    let stride = width * 4;
+    let make_textured = |seq: u64| {
+        let mut data = vec![0u8; (stride * height) as usize];
+        for y in 0..height as usize {
+            let sy = y.wrapping_add((seq as usize) * 7);
+            let by = sy >> 4;
+            for x in 0..width as usize {
+                let idx = y * (stride as usize) + x * 4;
+                let sx = x.wrapping_add((seq as usize) * 11);
+                let bx = sx >> 4;
+                let tile = ((bx.wrapping_mul(37) ^ by.wrapping_mul(73))
+                    .wrapping_add((seq as usize) * 3))
+                    & 0xff;
+                let r = (tile.wrapping_add((sx & 15) * 6)) as u8;
+                let g = ((tile ^ 0x5a).wrapping_add((sy & 15) * 6)) as u8;
+                let b = (((bx.wrapping_add(by)) * 29).wrapping_add((sx ^ sy) & 31)) as u8;
+                data[idx] = b;
+                data[idx + 1] = g;
+                data[idx + 2] = r;
+                data[idx + 3] = 255;
+            }
+        }
+        RawFrame {
+            seq,
+            width,
+            height,
+            stride,
+            format: PixelFormat::Bgra,
+            data,
+            dirty_rects: Vec::new(),
+            capture_us: unix_now_us(),
+        }
+    };
+
+    let mut high_bytes = 0usize;
+    for seq in 0..25u64 {
+        let pkt = enc.encode(&make_textured(seq), false)?;
+        if seq > 0 {
+            high_bytes += pkt.payload.len();
+        }
+        let d = dec.decode(&pkt)?;
+        dec.recycle_buffer(d.data);
+    }
+    let high_avg = (high_bytes / 24).max(1);
+
+    enc.set_bitrate_kbps(1_500);
+    let mut low_bytes = 0usize;
+    for i in 0..35u64 {
+        let pkt = enc.encode(&make_textured(25 + i), false)?;
+        if i >= 10 {
+            low_bytes += pkt.payload.len();
+        }
+        let d = dec.decode(&pkt)?;
+        dec.recycle_buffer(d.data);
+    }
+    let low_avg = low_bytes / 25;
+    let reduction_pct = (1.0 - (low_avg as f64 / high_avg as f64)) * 100.0;
+
+    enc.set_bitrate_kbps(12_000);
+    let mut fine = FineTextCapturer::new(width, height);
+    let mut rec_ssim = 0.0;
+    for i in 0..6u64 {
+        let raw = fine
+            .next_frame()?
+            .ok_or_else(|| anyhow!("FineTextCapturer returned None"))?;
+        let pkt = enc.encode(&raw, i == 0)?;
+        let decoded = dec.decode(&pkt)?;
+        if i == 5 {
+            let bgra = raw_frame_to_bgra(&decoded)?;
+            rec_ssim = evaluate_bgra_quality(&raw.data, &bgra, width, height).ssim_luma;
+        }
+        dec.recycle_buffer(decoded.data);
+    }
+
+    Ok(vec![
+        CheckRow {
+            suite: "8. Congestion & ABR",
+            metric: "PLI Storm Throttling",
+            measured: format!("idrs={burst_idrs}/8 bursts ({burst_frames}f)"),
+            threshold: "1..=3 IDRs",
+            passed: (1..=3).contains(&burst_idrs) && burst_frames >= 4,
+        },
+        CheckRow {
+            suite: "8. Congestion & ABR",
+            metric: "Dynamic Bitrate Reconfig",
+            measured: format!(
+                "{high_avg}->{low_avg} B (-{reduction_pct:.1}%), rec_ssim={rec_ssim:.4}"
+            ),
+            threshold: ">=30% & >=0.96",
+            passed: low_avg * 100 <= high_avg * 70 && rec_ssim >= 0.96,
         },
     ])
 }

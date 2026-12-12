@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,8 +12,8 @@ use localdesk_capture_linux::{
 #[cfg(target_os = "windows")]
 use localdesk_capture_windows::{DxgiCapturer, WindowsClipboard, WindowsInputInjector};
 use localdesk_core::{
-    ClipboardBackend, CursorUpdate, EncodedPacket, InputInjector, LatencyStats, RawFrame,
-    ScreenCapturer, StageSummary, SyntheticCapturer, VideoEncoder,
+    AbrController, AbrSample, ClipboardBackend, CursorUpdate, EncodedPacket, InputInjector,
+    LatencyStats, RawFrame, ScreenCapturer, StageSummary, SyntheticCapturer, VideoEncoder,
 };
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
@@ -395,12 +395,137 @@ impl HostTelemetryMeta {
     }
 }
 
+const PLI_MIN_INTERVAL: Duration = Duration::from_millis(250);
+const STALE_SEND_STALL_US: u64 = 25_000;
+const ABR_TICK_INTERVAL: Duration = Duration::from_millis(500);
+
+struct PliThrottle {
+    last_accepted: Option<Instant>,
+    min_interval: Duration,
+}
+
+impl PliThrottle {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            last_accepted: None,
+            min_interval,
+        }
+    }
+
+    fn allow(&mut self, reason: &str, now: Instant) -> bool {
+        if reason.starts_with("user ")
+            || self
+                .last_accepted
+                .is_none_or(|prev| now.duration_since(prev) >= self.min_interval)
+        {
+            self.last_accepted = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct HostAbrLoop {
+    abr: AbrController,
+    max_bitrate_kbps: u32,
+    target_bitrate: Arc<AtomicU32>,
+    prev_quic: QuicStatsSnapshot,
+    prev_frames: u64,
+    prev_qbp: u64,
+    prev_drop: u64,
+}
+
+impl HostAbrLoop {
+    fn new(
+        max_bitrate_kbps: u32,
+        target_bitrate: Arc<AtomicU32>,
+        initial_quic: QuicStatsSnapshot,
+    ) -> Self {
+        target_bitrate.store(max_bitrate_kbps.max(500), Ordering::Release);
+        Self {
+            abr: AbrController::new(max_bitrate_kbps),
+            max_bitrate_kbps: max_bitrate_kbps.max(500),
+            target_bitrate,
+            prev_quic: initial_quic,
+            prev_frames: 0,
+            prev_qbp: 0,
+            prev_drop: 0,
+        }
+    }
+
+    fn step(&mut self, cur_quic: QuicStatsSnapshot, counters: &HostSessionCounters) {
+        let qd = cur_quic.delta_since(&self.prev_quic);
+        self.prev_quic = cur_quic;
+
+        let cur_frames = counters.frames_sent.load(Ordering::Relaxed);
+        let cur_qbp = counters.queue_backpressure.load(Ordering::Relaxed);
+        let cur_drop = counters.send_dropped.load(Ordering::Relaxed);
+        let d_frames = cur_frames.saturating_sub(self.prev_frames);
+        let d_qbp = cur_qbp.saturating_sub(self.prev_qbp);
+        let d_drop = cur_drop.saturating_sub(self.prev_drop);
+        self.prev_frames = cur_frames;
+        self.prev_qbp = cur_qbp;
+        self.prev_drop = cur_drop;
+
+        let sample = AbrSample {
+            rtt_us: qd.rtt_us,
+            min_rtt_us: qd.min_rtt_us,
+            sent_packets: qd.sent_packets,
+            lost_packets: qd.lost_packets,
+            congestion_events: qd.congestion_events,
+            queue_backpressure: d_qbp,
+            send_dropped: d_drop,
+            active_frames: d_frames,
+        };
+        if let Some(dec) = self.abr.update(sample) {
+            self.target_bitrate
+                .store(dec.new_bitrate_kbps, Ordering::Release);
+            let loss_pct = if qd.sent_packets > 0 {
+                (qd.lost_packets as f64 * 100.0) / qd.sent_packets as f64
+            } else {
+                0.0
+            };
+            info!(
+                old_kbps = dec.old_bitrate_kbps,
+                new_kbps = dec.new_bitrate_kbps,
+                max_kbps = self.max_bitrate_kbps,
+                reason = dec.reason,
+                rtt_ms = qd.rtt_us as f64 / 1000.0,
+                min_rtt_ms = qd.min_rtt_us as f64 / 1000.0,
+                loss_pct = format!("{loss_pct:.2}"),
+                congestion_events = qd.congestion_events,
+                backpressure = d_qbp,
+                "ABR adjusted target encoder bitrate"
+            );
+        }
+    }
+}
+
+async fn send_video_tracked(
+    video_tx: &localdesk_transport::VideoSender,
+    pkt: &EncodedPacket,
+    counters: &HostSessionCounters,
+) -> Result<()> {
+    counters
+        .send_started_us
+        .store(unix_now_us(), Ordering::Release);
+    let res = video_tx.send_video_frame(pkt).await;
+    counters.send_started_us.store(0, Ordering::Release);
+    if res.is_ok() {
+        counters.frames_sent.fetch_add(1, Ordering::Relaxed);
+    }
+    res
+}
+
 #[derive(Default)]
 struct HostSessionCounters {
     encode_errors: AtomicU64,
     queue_backpressure: AtomicU64,
     send_dropped: AtomicU64,
     pli_requests: AtomicU64,
+    send_started_us: AtomicU64,
+    frames_sent: AtomicU64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -683,7 +808,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         quic_host,
         mut capturer,
         mut encoder,
-        encoder_cfg: _encoder_cfg,
+        encoder_cfg,
         injector,
         clipboard: _single_clip,
         fps,
@@ -701,6 +826,8 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
     let conn = session.conn;
     let peer = conn.remote_address().to_string();
     let counters = Arc::new(HostSessionCounters::default());
+    let max_bitrate_kbps = encoder_cfg.bitrate_kbps;
+    let target_bitrate = Arc::new(AtomicU32::new(max_bitrate_kbps));
 
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let session_stop = Arc::new(AtomicBool::new(false));
@@ -725,15 +852,20 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
     let pong_tx = ctrl_out_tx.clone();
     let mut ctrl_task = tokio::spawn(async move {
         let mut input_guard = InputGuard::new(injector);
+        let mut pli_throttle = PliThrottle::new(PLI_MIN_INTERVAL);
         loop {
             if stop_ctrl.load(Ordering::Relaxed) {
                 break;
             }
             match control_rx.recv_control().await {
                 Ok(ControlMsg::RequestKeyframe { reason }) => {
-                    debug!(%reason, "viewer requested keyframe");
-                    counters_ctrl.pli_requests.fetch_add(1, Ordering::Relaxed);
-                    fk_ctrl.store(true, Ordering::Release);
+                    if pli_throttle.allow(&reason, Instant::now()) {
+                        debug!(%reason, "viewer requested keyframe");
+                        counters_ctrl.pli_requests.fetch_add(1, Ordering::Relaxed);
+                        fk_ctrl.store(true, Ordering::Release);
+                    } else {
+                        debug!(%reason, "throttled burst keyframe request (PLI)");
+                    }
                 }
                 Ok(ControlMsg::Input(event)) => {
                     input_guard.handle(&event);
@@ -762,11 +894,13 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
     let counters_cap = Arc::clone(&counters);
     let cursor_tx_cap = ctrl_out_tx;
     let send_init_cursor = Arc::new(AtomicBool::new(true));
+    let target_bitrate_cap = Arc::clone(&target_bitrate);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
     let capture_thread = thread::Builder::new()
         .name("localdesk-host-encode".to_string())
         .spawn(move || {
+            let mut active_bitrate_kbps = max_bitrate_kbps;
             while !stop_cap.load(Ordering::Relaxed) && !stop_ext.load(Ordering::Relaxed) {
                 let tick_start = Instant::now();
                 let cap_res = capturer.next_frame();
@@ -774,21 +908,36 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
                 match cap_res {
                     Ok(Some(raw)) => {
                         let key = fk_cap.swap(false, Ordering::AcqRel);
-                        match encoder.encode(&raw, key) {
-                            Ok(pkt) => {
-                                if pkt_tx.capacity() == 0 {
-                                    counters_cap
-                                        .queue_backpressure
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                                if pkt_tx.blocking_send(pkt).is_err() {
-                                    counters_cap.send_dropped.fetch_add(1, Ordering::Relaxed);
-                                    break;
-                                }
+                        let send_stalled = !key
+                            && pkt_tx.capacity() == 0
+                            && matches!(
+                                counters_cap.send_started_us.load(Ordering::Acquire),
+                                started if started != 0 && unix_now_us().saturating_sub(started) >= STALE_SEND_STALL_US
+                            );
+                        if send_stalled {
+                            counters_cap.queue_backpressure.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            let desired_kbps = target_bitrate_cap.load(Ordering::Acquire);
+                            if desired_kbps != active_bitrate_kbps {
+                                encoder.set_bitrate_kbps(desired_kbps);
+                                active_bitrate_kbps = desired_kbps;
                             }
-                            Err(err) => {
-                                counters_cap.encode_errors.fetch_add(1, Ordering::Relaxed);
-                                warn!(error = %err, "frame encode failed");
+                            match encoder.encode(&raw, key) {
+                                Ok(pkt) => {
+                                    if pkt_tx.capacity() == 0 {
+                                        counters_cap
+                                            .queue_backpressure
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if pkt_tx.blocking_send(pkt).is_err() {
+                                        counters_cap.send_dropped.fetch_add(1, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    counters_cap.encode_errors.fetch_add(1, Ordering::Relaxed);
+                                    warn!(error = %err, "frame encode failed");
+                                }
                             }
                         }
                     }
@@ -819,6 +968,14 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         Arc::clone(&counters),
         QuicStatsSnapshot::from_conn(&conn),
     );
+    let mut abr_loop = HostAbrLoop::new(
+        max_bitrate_kbps,
+        target_bitrate,
+        QuicStatsSnapshot::from_conn(&conn),
+    );
+    let mut abr_tick = tokio::time::interval(ABR_TICK_INTERVAL);
+    abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    abr_tick.tick().await;
     let mut telemetry_tick = tokio::time::interval(TELEMETRY_INTERVAL);
     telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     telemetry_tick.tick().await;
@@ -830,11 +987,14 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         tokio::select! {
             maybe_pkt = pkt_rx.recv() => {
                 let Some(pkt) = maybe_pkt else { break; };
-                if let Err(err) = video_tx.send_video_frame(&pkt).await {
+                if let Err(err) = send_video_tracked(&video_tx, &pkt, &counters).await {
                     debug!(error = %err, "video send ended");
                     break;
                 }
                 telemetry.record_sent_packet(&pkt);
+            }
+            _ = abr_tick.tick() => {
+                abr_loop.step(QuicStatsSnapshot::from_conn(&conn), &counters);
             }
             _ = telemetry_tick.tick() => {
                 telemetry.emit_interval(QuicStatsSnapshot::from_conn(&conn));
@@ -1046,6 +1206,8 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
     let send_initial_cursor = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let capture_dead = Arc::new(AtomicBool::new(false));
+    let max_bitrate_kbps = encoder_cfg.bitrate_kbps;
+    let target_bitrate = Arc::new(AtomicU32::new(max_bitrate_kbps));
 
     let stop_cap = Arc::clone(&stop);
     let fk_cap = Arc::clone(&force_keyframe);
@@ -1054,6 +1216,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
     let tx_slot_cap = Arc::clone(&active_pkt_tx);
     let ctrl_slot_cap = Arc::clone(&active_ctrl_tx);
     let init_cursor_cap = Arc::clone(&send_initial_cursor);
+    let target_bitrate_cap = Arc::clone(&target_bitrate);
     let input_guard_cap = Arc::clone(&input_guard);
     let quic_host_cap = Arc::clone(&quic_host);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
@@ -1064,6 +1227,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
             let mut last_raw: Option<RawFrame> = None;
             let mut was_available = init_available;
             let mut last_encoded_at: Option<Instant> = None;
+            let mut active_bitrate_kbps = max_bitrate_kbps;
             while !stop_cap.load(Ordering::Acquire) {
                 let avail = capturer.is_available();
                 avail_cap.store(avail, Ordering::Release);
@@ -1152,10 +1316,12 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                             let mut next_cfg = encoder_cfg.clone();
                             next_cfg.width = target_w;
                             next_cfg.height = target_h;
+                            next_cfg.bitrate_kbps = max_bitrate_kbps;
                             match FfmpegH264Encoder::new(next_cfg.clone()) {
                                 Ok(new_enc) => {
                                     encoder = new_enc;
                                     encoder_cfg = next_cfg;
+                                    active_bitrate_kbps = max_bitrate_kbps;
                                     let (enc_w, enc_h) = encoder.output_resolution();
                                     quic_host_cap.update_stream_info(
                                         enc_w,
@@ -1190,26 +1356,43 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                         last_raw = Some(raw.clone());
                         if let Some((tx, counters)) = slot_opt {
                             let key = fk_cap.swap(false, Ordering::AcqRel);
-                            let encode_start = Instant::now();
-                            match encoder.encode(&raw, key) {
-                                Ok(pkt) => {
-                                    last_encoded_at = Some(encode_start);
-                                    if tx.capacity() == 0 {
-                                        counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
+                            let send_stalled = !key
+                                && tx.capacity() == 0
+                                && matches!(
+                                    counters.send_started_us.load(Ordering::Acquire),
+                                    started if started != 0 && unix_now_us().saturating_sub(started) >= STALE_SEND_STALL_US
+                                );
+                            if send_stalled {
+                                counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                let desired_kbps = target_bitrate_cap.load(Ordering::Acquire);
+                                if desired_kbps != active_bitrate_kbps {
+                                    encoder.set_bitrate_kbps(desired_kbps);
+                                    active_bitrate_kbps = desired_kbps;
+                                }
+                                let encode_start = Instant::now();
+                                match encoder.encode(&raw, key) {
+                                    Ok(pkt) => {
+                                        last_encoded_at = Some(encode_start);
+                                        if tx.capacity() == 0 {
+                                            counters
+                                                .queue_backpressure
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        if tx.blocking_send(pkt).is_err() {
+                                            counters.send_dropped.fetch_add(1, Ordering::Relaxed);
+                                            if key {
+                                                fk_cap.store(true, Ordering::Release);
+                                            }
+                                        }
                                     }
-                                    if tx.blocking_send(pkt).is_err() {
-                                        counters.send_dropped.fetch_add(1, Ordering::Relaxed);
+                                    Err(err) => {
+                                        counters.encode_errors.fetch_add(1, Ordering::Relaxed);
                                         if key {
                                             fk_cap.store(true, Ordering::Release);
                                         }
+                                        warn!(error = %err, "frame encode failed");
                                     }
-                                }
-                                Err(err) => {
-                                    counters.encode_errors.fetch_add(1, Ordering::Relaxed);
-                                    if key {
-                                        fk_cap.store(true, Ordering::Release);
-                                    }
-                                    warn!(error = %err, "frame encode failed");
                                 }
                             }
                         }
@@ -1319,6 +1502,8 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                     next_sid,
                     new_session,
                     live_meta,
+                    max_bitrate_kbps,
+                    &target_bitrate,
                     &active_pkt_tx,
                     &active_ctrl_tx,
                     &send_initial_cursor,
@@ -1385,6 +1570,8 @@ fn spawn_session_task(
     sid: u64,
     session: HostSession,
     meta: HostTelemetryMeta,
+    max_bitrate_kbps: u32,
+    target_bitrate: &Arc<AtomicU32>,
     active_pkt_tx: &Arc<
         std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>,
     >,
@@ -1404,6 +1591,13 @@ fn spawn_session_task(
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
     let video_tx = session.video;
+
+    let mut abr_loop = HostAbrLoop::new(
+        max_bitrate_kbps,
+        Arc::clone(target_bitrate),
+        conn.stats(),
+    );
+    let target_bitrate_reset = Arc::clone(target_bitrate);
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<EncodedPacket>(1);
     force_keyframe.store(true, Ordering::Release);
@@ -1486,15 +1680,20 @@ fn spawn_session_task(
     let pong_tx = ctrl_out_tx;
     let uc_ctrl = Arc::clone(unlock_coord);
     let mut ctrl_task = tokio::spawn(async move {
+        let mut pli_throttle = PliThrottle::new(PLI_MIN_INTERVAL);
         loop {
             if stop_ctrl.load(Ordering::Relaxed) {
                 break;
             }
             match control_rx.recv_control().await {
                 Ok(ControlMsg::RequestKeyframe { reason }) => {
-                    debug!(%reason, "viewer requested keyframe");
-                    counters_ctrl.pli_requests.fetch_add(1, Ordering::Relaxed);
-                    fk_ctrl.store(true, Ordering::Release);
+                    if pli_throttle.allow(&reason, Instant::now()) {
+                        debug!(%reason, "viewer requested keyframe");
+                        counters_ctrl.pli_requests.fetch_add(1, Ordering::Relaxed);
+                        fk_ctrl.store(true, Ordering::Release);
+                    } else {
+                        debug!(%reason, "throttled burst keyframe request (PLI)");
+                    }
                 }
                 Ok(ControlMsg::Input(event)) => {
                     if let Ok(mut guard) = guard_ctrl.lock() {
@@ -1555,9 +1754,12 @@ fn spawn_session_task(
             "persistent",
             peer,
             meta,
-            counters,
+            Arc::clone(&counters),
             conn_video.stats(),
         );
+        let mut abr_tick = tokio::time::interval(ABR_TICK_INTERVAL);
+        abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        abr_tick.tick().await;
         let mut telemetry_tick = tokio::time::interval(TELEMETRY_INTERVAL);
         telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         telemetry_tick.tick().await;
@@ -1570,11 +1772,14 @@ fn spawn_session_task(
                     if stop_video.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Err(err) = video_tx.send_video_frame(&pkt).await {
+                    if let Err(err) = send_video_tracked(&video_tx, &pkt, &counters).await {
                         debug!(error = %err, "video send ended");
                         break;
                     }
                     telemetry.record_sent_packet(&pkt);
+                }
+                _ = abr_tick.tick() => {
+                    abr_loop.step(conn_video.stats(), &counters);
                 }
                 _ = telemetry_tick.tick() => {
                     telemetry.emit_interval(conn_video.stats());
@@ -1587,6 +1792,7 @@ fn spawn_session_task(
         }
         telemetry.emit_session_end(conn_video.stats());
         drop(pkt_rx);
+        target_bitrate_reset.store(max_bitrate_kbps, Ordering::Release);
         stop_video.store(true, Ordering::Release);
         conn_video.close(0, b"host session ended");
         clip_poll_task.abort();
@@ -1915,5 +2121,19 @@ mod tests {
         drop(v1);
         stop.store(true, Ordering::Release);
         let _ = host_task.await;
+    }
+
+    #[test]
+    fn pli_throttle_limits_bursts_and_allows_user_override() {
+        let mut throttle = PliThrottle::new(Duration::from_millis(250));
+        let t0 = Instant::now();
+        assert!(throttle.allow("decode error", t0));
+        assert!(!throttle.allow("decode error", t0 + Duration::from_millis(50)));
+        assert!(!throttle.allow("decode error", t0 + Duration::from_millis(200)));
+        // Manual user request (`user ...`) always bypasses throttle.
+        assert!(throttle.allow("user key K", t0 + Duration::from_millis(210)));
+        // Cooldown window restarts from the accepted user request.
+        assert!(!throttle.allow("decode error", t0 + Duration::from_millis(300)));
+        assert!(throttle.allow("decode error", t0 + Duration::from_millis(470)));
     }
 }

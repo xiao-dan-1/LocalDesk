@@ -74,6 +74,154 @@ pub trait ScreenCapturer: Send {
 pub trait VideoEncoder: Send {
     fn name(&self) -> &'static str;
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket>;
+    fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
+}
+
+/// One 500ms interval snapshot fed into [`AbrController`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AbrSample {
+    pub rtt_us: u64,
+    pub min_rtt_us: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub congestion_events: u64,
+    pub queue_backpressure: u64,
+    pub send_dropped: u64,
+    pub active_frames: u64,
+}
+
+/// Bitrate adjustment emitted by [`AbrController`] when hysteresis threshold is met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbrDecision {
+    pub old_bitrate_kbps: u32,
+    pub new_bitrate_kbps: u32,
+    pub reason: &'static str,
+}
+
+/// Fast-drop / slow-ramp congestion controller driven by QUIC path stats & queue backpressure.
+#[derive(Debug, Clone)]
+pub struct AbrController {
+    max_bitrate_kbps: u32,
+    min_bitrate_kbps: u32,
+    current_bitrate_kbps: u32,
+    clean_ticks: u32,
+    cooldown_ticks: u32,
+}
+
+impl AbrController {
+    pub fn new(max_bitrate_kbps: u32) -> Self {
+        let max = max_bitrate_kbps.max(500);
+        let min = (max / 8).clamp(800, 2000).min(max);
+        Self {
+            max_bitrate_kbps: max,
+            min_bitrate_kbps: min,
+            current_bitrate_kbps: max,
+            clean_ticks: 0,
+            cooldown_ticks: 0,
+        }
+    }
+
+    pub fn current_bitrate_kbps(&self) -> u32 {
+        self.current_bitrate_kbps
+    }
+
+    pub fn max_bitrate_kbps(&self) -> u32 {
+        self.max_bitrate_kbps
+    }
+
+    pub fn min_bitrate_kbps(&self) -> u32 {
+        self.min_bitrate_kbps
+    }
+
+    pub fn reset(&mut self) {
+        self.current_bitrate_kbps = self.max_bitrate_kbps;
+        self.clean_ticks = 0;
+        self.cooldown_ticks = 0;
+    }
+
+    pub fn update(&mut self, sample: AbrSample) -> Option<AbrDecision> {
+        let loss_rate = if sample.sent_packets >= 10 {
+            sample.lost_packets as f64 / sample.sent_packets as f64
+        } else {
+            0.0
+        };
+        let rtt_inflation_us = if sample.min_rtt_us > 0 {
+            sample.rtt_us.saturating_sub(sample.min_rtt_us)
+        } else {
+            0
+        };
+
+        // Ignore idle keepalive RTT noise (e.g. Wi-Fi 802.11 power-save wakeups).
+        if sample.active_frames == 0
+            && sample.lost_packets == 0
+            && sample.congestion_events == 0
+            && sample.queue_backpressure == 0
+            && sample.send_dropped == 0
+        {
+            return None;
+        }
+
+        let current = self.current_bitrate_kbps;
+        let (target, reason) = if loss_rate >= 0.02
+            || sample.congestion_events >= 2
+            || sample.send_dropped > 0
+            || (sample.active_frames >= 3 && rtt_inflation_us >= 45_000)
+            || (sample.queue_backpressure >= 2 && rtt_inflation_us >= 25_000)
+        {
+            self.clean_ticks = 0;
+            self.cooldown_ticks = 2;
+            let next = ((f64::from(current) * 0.70).round() as u32).max(self.min_bitrate_kbps);
+            (next, "severe_congestion")
+        } else if loss_rate >= 0.005
+            || sample.congestion_events >= 1
+            || sample.queue_backpressure >= 1
+            || (sample.active_frames >= 3 && rtt_inflation_us >= 20_000)
+        {
+            self.clean_ticks = 0;
+            self.cooldown_ticks = 1;
+            let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
+            (next, "mild_congestion")
+        } else if sample.active_frames >= 3
+            && sample.lost_packets == 0
+            && sample.congestion_events == 0
+            && sample.queue_backpressure == 0
+            && sample.send_dropped == 0
+            && rtt_inflation_us < 15_000
+        {
+            if self.cooldown_ticks > 0 {
+                self.cooldown_ticks -= 1;
+                return None;
+            }
+            self.clean_ticks = self.clean_ticks.saturating_add(1);
+            if self.clean_ticks >= 4
+                && (self.clean_ticks - 4) % 2 == 0
+                && current < self.max_bitrate_kbps
+            {
+                let step = 500u32.max((self.max_bitrate_kbps - current) / 6);
+                let next = current.saturating_add(step).min(self.max_bitrate_kbps);
+                (next, "recovery")
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+
+        if target != current
+            && (target == self.min_bitrate_kbps
+                || target == self.max_bitrate_kbps
+                || current.abs_diff(target) >= 250)
+        {
+            self.current_bitrate_kbps = target;
+            Some(AbrDecision {
+                old_bitrate_kbps: current,
+                new_bitrate_kbps: target,
+                reason,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 /// Low-latency video decoder abstraction.
@@ -552,5 +700,100 @@ mod tests {
         stats.clear();
         assert!(stats.is_empty());
         assert!(stats.report().is_none());
+    }
+
+    #[test]
+    fn abr_controller_fast_drop_slow_ramp_and_idle_immunity() {
+        let mut abr = AbrController::new(12_000);
+        assert_eq!(abr.max_bitrate_kbps(), 12_000);
+        assert_eq!(abr.min_bitrate_kbps(), 1_500);
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
+
+        // Idle high-RTT wakeup noise must not trigger a drop.
+        assert_eq!(
+            abr.update(AbrSample {
+                rtt_us: 140_000,
+                min_rtt_us: 3_000,
+                sent_packets: 1,
+                active_frames: 0,
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
+
+        // Severe loss (>= 2%) triggers immediate 0.70 fast drop.
+        let d1 = abr
+            .update(AbrSample {
+                rtt_us: 5_000,
+                min_rtt_us: 3_000,
+                sent_packets: 100,
+                lost_packets: 3,
+                active_frames: 30,
+                ..Default::default()
+            })
+            .expect("severe drop");
+        assert_eq!(d1.old_bitrate_kbps, 12_000);
+        assert_eq!(d1.new_bitrate_kbps, 8_400);
+        assert_eq!(d1.reason, "severe_congestion");
+
+        // Mild congestion event triggers 0.85 drop.
+        let d2 = abr
+            .update(AbrSample {
+                rtt_us: 8_000,
+                min_rtt_us: 3_000,
+                sent_packets: 80,
+                congestion_events: 1,
+                active_frames: 25,
+                ..Default::default()
+            })
+            .expect("mild drop");
+        assert_eq!(d2.old_bitrate_kbps, 8_400);
+        assert_eq!(d2.new_bitrate_kbps, 7_140);
+        assert_eq!(d2.reason, "mild_congestion");
+
+        // Repeated severe congestion clamps cleanly at floor 1500.
+        for _ in 0..10 {
+            abr.update(AbrSample {
+                rtt_us: 80_000,
+                min_rtt_us: 3_000,
+                sent_packets: 50,
+                lost_packets: 5,
+                active_frames: 20,
+                ..Default::default()
+            });
+        }
+        assert_eq!(abr.current_bitrate_kbps(), 1_500);
+
+        // Clean recovery requires cooldown (2 ticks) + 4 clean ticks (total 6 ticks) before first ramp.
+        let clean = AbrSample {
+            rtt_us: 4_000,
+            min_rtt_us: 3_000,
+            sent_packets: 50,
+            active_frames: 30,
+            ..Default::default()
+        };
+        for tick in 0..5 {
+            assert_eq!(abr.update(clean), None, "unexpected early ramp at tick {tick}");
+        }
+        let rec1 = abr.update(clean).expect("first recovery step at tick 5");
+        assert_eq!(rec1.reason, "recovery");
+        assert!(rec1.new_bitrate_kbps > 1_500);
+
+        // Continue clean ticks until reaching ceiling 12000.
+        for _ in 0..30 {
+            abr.update(clean);
+        }
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
+
+        // Drop then verify reset().
+        abr.update(AbrSample {
+            send_dropped: 1,
+            active_frames: 5,
+            ..Default::default()
+        });
+        assert!(abr.current_bitrate_kbps() < 12_000);
+        abr.reset();
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
     }
 }

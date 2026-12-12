@@ -45,6 +45,8 @@ pub struct FfmpegH264Encoder {
     width: u32,
     height: u32,
     chroma: ChromaFormat,
+    bitrate_kbps: u32,
+    max_bitrate_kbps: u32,
     input_pix_fmt: ffi::AVPixelFormat,
     codec_ctx: AVCodecContext,
     input_frame: AVFrame,
@@ -181,6 +183,8 @@ impl FfmpegH264Encoder {
             width,
             height,
             chroma,
+            bitrate_kbps,
+            max_bitrate_kbps: bitrate_kbps,
             input_pix_fmt,
             codec_ctx,
             input_frame,
@@ -198,6 +202,30 @@ impl FfmpegH264Encoder {
 
     pub fn output_resolution(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Updates target bitrate and VBV burst caps in place without rebuilding the encoder.
+    pub fn set_bitrate_kbps(&mut self, target_kbps: u32) {
+        let clamped = target_kbps.clamp(250, self.max_bitrate_kbps.max(250));
+        if clamped == self.bitrate_kbps {
+            return;
+        }
+        self.codec_ctx.set_bit_rate(i64::from(clamped) * 1000);
+        // SAFETY: updating VBV `rc_max_rate` and `rc_buffer_size` in place between
+        // synchronous `encode()` calls on this exclusively owned `AVCodecContext`.
+        unsafe {
+            if clamped >= self.max_bitrate_kbps {
+                self.codec_ctx.deref_mut().rc_max_rate = i64::from(clamped) * 2000;
+                self.codec_ctx.deref_mut().rc_buffer_size =
+                    (clamped as i32).saturating_mul(1000);
+            } else {
+                self.codec_ctx.deref_mut().rc_max_rate = (i64::from(clamped) * 1250)
+                    .min(i64::from(self.max_bitrate_kbps) * 2000);
+                self.codec_ctx.deref_mut().rc_buffer_size =
+                    (clamped as i32).saturating_mul(500).max(125_000);
+            }
+        }
+        self.bitrate_kbps = clamped;
     }
 
     fn prepare_input_frame(&mut self, frame: &RawFrame) -> Result<()> {
@@ -319,6 +347,10 @@ impl FfmpegH264Encoder {
 impl VideoEncoder for FfmpegH264Encoder {
     fn name(&self) -> &'static str {
         self.backend_name
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+        FfmpegH264Encoder::set_bitrate_kbps(self, bitrate_kbps);
     }
 
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket> {
@@ -2058,5 +2090,112 @@ mod tests {
     #[test]
     fn prewarm_hw_decoder_is_idempotent() {
         assert_eq!(prewarm_hw_decoder(), prewarm_hw_decoder());
+    }
+
+    #[test]
+    fn encoder_dynamic_bitrate_reconfig_reduces_output_size() {
+        let mut prefs = vec![EncoderPreference::X264];
+        if available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
+            prefs.insert(0, EncoderPreference::Auto);
+        }
+
+        let w = 1280u32;
+        let h = 720u32;
+        let stride = w * 4;
+        let make_frame = |seq: u64| {
+            let mut data = vec![0u8; (stride * h) as usize];
+            for y in 0..h as usize {
+                let sy = y.wrapping_add((seq as usize) * 7);
+                let by = sy >> 4;
+                for x in 0..w as usize {
+                    let idx = y * (stride as usize) + x * 4;
+                    let sx = x.wrapping_add((seq as usize) * 11);
+                    let bx = sx >> 4;
+                    let tile = ((bx.wrapping_mul(37) ^ by.wrapping_mul(73))
+                        .wrapping_add((seq as usize) * 3))
+                        & 0xff;
+                    let r = (tile.wrapping_add((sx & 15) * 6)) as u8;
+                    let g = ((tile ^ 0x5a).wrapping_add((sy & 15) * 6)) as u8;
+                    let b = (((bx.wrapping_add(by)) * 29).wrapping_add((sx ^ sy) & 31)) as u8;
+                    data[idx] = b;
+                    data[idx + 1] = g;
+                    data[idx + 2] = r;
+                    data[idx + 3] = 255;
+                }
+            }
+            RawFrame {
+                seq,
+                width: w,
+                height: h,
+                stride,
+                format: PixelFormat::Bgra,
+                data,
+                dirty_rects: Vec::new(),
+                capture_us: seq * 16_667,
+            }
+        };
+
+        for pref in prefs {
+            let Ok(mut enc) = FfmpegH264Encoder::new(EncoderConfig {
+                width: w,
+                height: h,
+                fps: 60,
+                bitrate_kbps: 12_000,
+                preference: pref,
+                chroma: ChromaFormat::Yuv444,
+            }) else {
+                continue;
+            };
+            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).expect("init decoder");
+
+            let mut high_bytes = 0usize;
+            for seq in 0..30u64 {
+                let pkt = enc.encode(&make_frame(seq), false).expect("encode high bitrate");
+                if seq > 0 {
+                    high_bytes += pkt.payload.len();
+                }
+                let d = dec.decode(&pkt).expect("decode high");
+                dec.recycle_buffer(d.data);
+            }
+            let high_avg = high_bytes / 29;
+
+            enc.set_bitrate_kbps(1_500);
+            let mut low_bytes = 0usize;
+            for i in 0..40u64 {
+                let pkt = enc
+                    .encode(&make_frame(30 + i), false)
+                    .expect("encode throttled bitrate");
+                if i >= 10 {
+                    low_bytes += pkt.payload.len();
+                }
+                let d = dec.decode(&pkt).expect("decode throttled");
+                dec.recycle_buffer(d.data);
+            }
+            let low_avg = low_bytes / 30;
+
+            eprintln!(
+                "ABR_RECONFIG_TEST backend={} high_avg_bytes={} low_avg_bytes={}",
+                enc.name(),
+                high_avg,
+                low_avg
+            );
+            assert!(
+                low_avg * 100 < high_avg * 70,
+                "expected >=30% bitrate reduction on {} (high_avg={}, low_avg={})",
+                enc.name(),
+                high_avg,
+                low_avg
+            );
+
+            enc.set_bitrate_kbps(12_000);
+            for i in 0..20u64 {
+                let pkt = enc
+                    .encode(&make_frame(70 + i), false)
+                    .expect("encode recovered bitrate");
+                let d = dec.decode(&pkt).expect("decode recovered");
+                assert_eq!((d.width, d.height), (w, h));
+                dec.recycle_buffer(d.data);
+            }
+        }
     }
 }
