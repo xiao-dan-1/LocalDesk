@@ -615,6 +615,7 @@ impl SessionHandle {
 
 /// Authenticated QUIC session on the Host (screen-sharing) side.
 pub struct HostSession {
+    pub client_name: String,
     pub video: VideoSender,
     pub control_tx: ControlSender,
     pub control_rx: ControlReceiver,
@@ -756,6 +757,7 @@ impl QuicHost {
                         .context("send Welcome control message")?;
 
                     Ok(HostSession {
+                        client_name,
                         video: VideoSender { conn: conn.clone() },
                         control_tx,
                         control_rx,

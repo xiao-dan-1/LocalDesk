@@ -13,7 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::{prepare_host, run_host, serve_single_session, CaptureSource, HostOptions};
 use localdesk_media::EncoderPreference;
 use localdesk_proto::ChromaFormat;
-use viewer::{run_viewer, ViewerOptions};
+use viewer::{run_unlock, run_viewer, UnlockOptions, ViewerOptions};
 
 #[derive(Parser)]
 #[command(
@@ -89,6 +89,11 @@ impl From<ChromaArg> for ChromaFormat {
 enum Commands {
     Host(HostArgs),
     Viewer(ViewerArgs),
+    /// Unlock a locked Linux GNOME Wayland host via GDM out-of-band reauthentication.
+    Unlock(UnlockArgs),
+    /// Internal helper invoked via `systemd-run --user` for GDM reauthentication.
+    #[command(name = "__gdm-unlock-helper", hide = true)]
+    GdmUnlockHelper,
     Loopback(LoopbackArgs),
     Verify(VerifyArgs),
 }
@@ -151,6 +156,19 @@ struct ViewerArgs {
 }
 
 #[derive(Args)]
+struct UnlockArgs {
+    #[arg(long)]
+    addr: SocketAddr,
+    #[arg(long)]
+    fingerprint: Option<String>,
+    #[arg(long)]
+    token: Option<String>,
+    /// Trust On First Use: pin and save the host certificate on first connection.
+    #[arg(long, default_value_t = false)]
+    tofu: bool,
+}
+
+#[derive(Args)]
 struct LoopbackArgs {
     #[arg(long, value_enum, default_value = "auto")]
     source: SourceArg,
@@ -179,6 +197,44 @@ async fn main() -> Result<()> {
     localdesk_capture_windows::enable_dpi_awareness();
 
     let cli = Cli::parse();
+    if matches!(cli.command, Commands::GdmUnlockHelper) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::BufRead;
+            struct HelperSecret(String);
+            impl Drop for HelperSecret {
+                fn drop(&mut self) {
+                    // Safety: filling UTF-8 string storage with 0x00 keeps valid ASCII bytes before dropping.
+                    unsafe {
+                        self.0.as_bytes_mut().fill(0);
+                    }
+                    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+                }
+            }
+            let mut buf = String::new();
+            if let Err(err) = std::io::stdin().lock().read_line(&mut buf) {
+                eprintln!("failed to read password from stdin: {err}");
+                std::process::exit(1);
+            }
+            while buf.ends_with(['\n', '\r']) {
+                buf.pop();
+            }
+            let secret = HelperSecret(buf);
+            match localdesk_capture_linux::unlock_via_gdm_direct(&secret.0).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("GDM unlock helper is only supported on Linux");
+            std::process::exit(1);
+        }
+    }
+
     let _obs_guard =
         observability::init_observability(cli.log_level.as_deref(), cli.log_dir.clone())?;
 
@@ -209,6 +265,16 @@ async fn main() -> Result<()> {
                 headless_frames: args.headless_frames,
                 encoder_label: "h264".to_string(),
                 enable_input: !args.no_input,
+            })
+            .await
+        }
+        Commands::Unlock(args) => {
+            run_unlock(UnlockOptions {
+                addr: args.addr,
+                fingerprint: args.fingerprint,
+                token: args.token,
+                tofu: args.tofu,
+                persist_known_host: true,
             })
             .await
         }
@@ -265,6 +331,9 @@ async fn main() -> Result<()> {
         }
         Commands::Verify(args) => {
             verify::run_verify(args.encoder.into(), args.width, args.height).await
+        }
+        Commands::GdmUnlockHelper => {
+            unreachable!("GdmUnlockHelper is handled before observability initialization")
         }
     }
 }

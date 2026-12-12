@@ -11,10 +11,11 @@ use localdesk_media::FfmpegH264Decoder;
 use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, FrameTimestamps, InputEvent,
-    InputStateTracker, MouseButton, PixelFormat,
+    InputStateTracker, MouseButton, PixelFormat, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
-    default_config_dir, KnownHostEntry, KnownHosts, QuicClient, QuicStatsSnapshot, SessionHandle,
+    default_config_dir, ClientSession, KnownHostEntry, KnownHosts, QuicClient, QuicStatsSnapshot,
+    SessionHandle,
 };
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
@@ -318,8 +319,24 @@ impl ViewerTelemetryRecorder {
     }
 }
 
-pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
-    let mut known_hosts = if opts.persist_known_host {
+#[derive(Clone, Debug)]
+pub struct UnlockOptions {
+    pub addr: SocketAddr,
+    pub fingerprint: Option<String>,
+    pub token: Option<String>,
+    pub tofu: bool,
+    pub persist_known_host: bool,
+}
+
+async fn connect_client_session(
+    addr: SocketAddr,
+    fingerprint: Option<&str>,
+    token_opt: Option<&str>,
+    tofu: bool,
+    persist_known_host: bool,
+    client_name: &str,
+) -> Result<(ClientSession, ControlMsg)> {
+    let mut known_hosts = if persist_known_host {
         default_config_dir()
             .map(|dir| KnownHosts::load(dir.join("known_hosts")))
             .transpose()?
@@ -329,10 +346,10 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
 
     let saved_entry = known_hosts
         .as_ref()
-        .and_then(|kh| kh.get(&opts.addr))
+        .and_then(|kh| kh.get(&addr))
         .cloned();
 
-    let (session, welcome) = if let Some(ref explicit_fp) = opts.fingerprint {
+    if let Some(explicit_fp) = fingerprint {
         let normalized_fp = explicit_fp.replace(':', "").to_ascii_lowercase();
         if let Some(ref saved) = saved_entry {
             if saved.fingerprint != normalized_fp {
@@ -342,24 +359,23 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                     .unwrap_or_else(|| "known_hosts".to_string());
                 bail!(
                     "fingerprint mismatch for {} (saved {}, provided {}); remove stale entry from {} if the host identity intentionally changed",
-                    opts.addr,
+                    addr,
                     saved.fingerprint,
                     normalized_fp,
                     kh_path
                 );
             }
         }
-        let token = opts
-            .token
-            .clone()
+        let token = token_opt
+            .map(ToString::to_string)
             .or_else(|| saved_entry.as_ref().map(|e| e.token.clone()))
-            .ok_or_else(|| anyhow!("missing --token for {}", opts.addr))?;
-        let res = QuicClient::connect(opts.addr, &normalized_fp, &token, "localdesk-viewer")
+            .ok_or_else(|| anyhow!("missing --token for {}", addr))?;
+        let res = QuicClient::connect(addr, &normalized_fp, &token, client_name)
             .await
             .context("connect to LocalDesk host")?;
         if let Some(ref mut kh) = known_hosts {
             kh.upsert(
-                opts.addr,
+                addr,
                 KnownHostEntry {
                     fingerprint: normalized_fp,
                     token,
@@ -367,18 +383,19 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             );
             kh.save()?;
         }
-        res
+        Ok(res)
     } else if let Some(saved) = saved_entry {
-        let token = opts.token.clone().unwrap_or_else(|| saved.token.clone());
-        info!(addr = %opts.addr, fingerprint = %saved.fingerprint, "reusing pinned known_hosts identity");
-        let res =
-            QuicClient::connect(opts.addr, &saved.fingerprint, &token, "localdesk-viewer")
-                .await
-                .context("connect to known LocalDesk host")?;
-        if opts.token.is_some() && token != saved.token {
+        let token = token_opt
+            .map(ToString::to_string)
+            .unwrap_or_else(|| saved.token.clone());
+        info!(%addr, fingerprint = %saved.fingerprint, "reusing pinned known_hosts identity");
+        let res = QuicClient::connect(addr, &saved.fingerprint, &token, client_name)
+            .await
+            .context("connect to known LocalDesk host")?;
+        if token_opt.is_some() && token != saved.token {
             if let Some(ref mut kh) = known_hosts {
                 kh.upsert(
-                    opts.addr,
+                    addr,
                     KnownHostEntry {
                         fingerprint: saved.fingerprint,
                         token,
@@ -387,20 +404,18 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 kh.save()?;
             }
         }
-        res
-    } else if opts.tofu {
-        let token = opts
-            .token
-            .clone()
+        Ok(res)
+    } else if tofu {
+        let token = token_opt
+            .map(ToString::to_string)
             .ok_or_else(|| anyhow!("--tofu requires --token <PAIRING_TOKEN> on first connect"))?;
-        let (sess, welcome, pinned_fp) =
-            QuicClient::connect_tofu(opts.addr, &token, "localdesk-viewer")
-                .await
-                .context("TOFU connect to LocalDesk host")?;
-        info!(addr = %opts.addr, fingerprint = %pinned_fp, "TOFU pinned new host certificate");
+        let (sess, welcome, pinned_fp) = QuicClient::connect_tofu(addr, &token, client_name)
+            .await
+            .context("TOFU connect to LocalDesk host")?;
+        info!(%addr, fingerprint = %pinned_fp, "TOFU pinned new host certificate");
         if let Some(ref mut kh) = known_hosts {
             kh.upsert(
-                opts.addr,
+                addr,
                 KnownHostEntry {
                     fingerprint: pinned_fp,
                     token,
@@ -409,13 +424,171 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             kh.save()?;
             info!(path = %kh.path().display(), "saved host to known_hosts");
         }
-        (sess, welcome)
+        Ok((sess, welcome))
     } else {
         bail!(
             "unknown host {}: pass --tofu --token <TOKEN> for first connect, or --fingerprint <SHA256> --token <TOKEN>",
-            opts.addr
+            addr
         );
+    }
+}
+
+pub async fn run_unlock(opts: UnlockOptions) -> Result<()> {
+    let (mut session, welcome) = connect_client_session(
+        opts.addr,
+        opts.fingerprint.as_deref(),
+        opts.token.as_deref(),
+        opts.tofu,
+        opts.persist_known_host,
+        UNLOCK_CLIENT_NAME,
+    )
+    .await?;
+
+    let host_name = match welcome {
+        ControlMsg::Welcome { host_name, .. } => host_name,
+        other => bail!("unexpected welcome message: {other:?}"),
     };
+
+    let password = tokio::task::spawn_blocking(move || read_password_masked(&host_name))
+        .await
+        .context("join password prompt task")??;
+    if password.is_empty() {
+        session.close("empty password");
+        bail!("unlock password must not be empty");
+    }
+
+    session
+        .control_tx
+        .send_control(&ControlMsg::UnlockRequest { password })
+        .await
+        .context("send unlock request")?;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match session.control_rx.recv_control().await {
+                Ok(ControlMsg::UnlockResult { ok, message }) => return Ok((ok, message)),
+                Ok(_) => continue,
+                Err(err) => return Err(err).context("wait for unlock response"),
+            }
+        }
+    })
+    .await;
+
+    session.close("unlock complete");
+
+    match outcome {
+        Ok(Ok((true, message))) => {
+            println!("Unlock succeeded: {message}");
+            Ok(())
+        }
+        Ok(Ok((false, message))) => bail!("{message}"),
+        Ok(Err(err)) => Err(err),
+        Err(_) => bail!("timed out waiting for unlock response from {}", opts.addr),
+    }
+}
+
+fn read_password_masked(host_name: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+
+    let mut line = String::new();
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        stdin
+            .lock()
+            .read_line(&mut line)
+            .context("read unlock password from stdin")?;
+        return Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string());
+    }
+
+    eprint!("Password for remote host '{host_name}': ");
+    let _ = std::io::stderr().flush();
+
+    #[cfg(unix)]
+    struct EchoGuard;
+    #[cfg(unix)]
+    impl EchoGuard {
+        fn disable() -> Result<Self> {
+            let status = std::process::Command::new("stty")
+                .arg("-echo")
+                .status()
+                .context("disable terminal echo via stty")?;
+            if !status.success() {
+                bail!("stty -echo failed with status {status}");
+            }
+            Ok(Self)
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("stty").arg("echo").status();
+        }
+    }
+
+    #[cfg(windows)]
+    struct EchoGuard {
+        handle: isize,
+        orig_mode: u32,
+    }
+    #[cfg(windows)]
+    impl EchoGuard {
+        fn disable() -> Result<Self> {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetStdHandle(n_std_handle: u32) -> isize;
+                fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
+                fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
+            }
+            const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+            const INVALID_HANDLE_VALUE: isize = -1;
+            const ENABLE_ECHO_INPUT: u32 = 0x0004;
+
+            let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if handle == 0 || handle == INVALID_HANDLE_VALUE {
+                bail!("failed to acquire Windows console stdin handle");
+            }
+            let mut orig_mode = 0u32;
+            if unsafe { GetConsoleMode(handle, &mut orig_mode) } == 0 {
+                bail!("GetConsoleMode failed on stdin");
+            }
+            if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } == 0 {
+                bail!("SetConsoleMode failed to mask console echo");
+            }
+            Ok(Self { handle, orig_mode })
+        }
+    }
+    #[cfg(windows)]
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
+            }
+            unsafe {
+                let _ = SetConsoleMode(self.handle, self.orig_mode);
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    let _echo_guard = EchoGuard::disable()?;
+
+    let read_res = stdin.lock().read_line(&mut line);
+    eprintln!();
+    read_res.context("read unlock password")?;
+    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
+    let (session, welcome) = connect_client_session(
+        opts.addr,
+        opts.fingerprint.as_deref(),
+        opts.token.as_deref(),
+        opts.tofu,
+        opts.persist_known_host,
+        "localdesk-viewer",
+    )
+    .await?;
 
     let (host_name, stream_w, stream_h, raw_encoder_name, stream_chroma, encoder_label) =
         match welcome {
@@ -461,6 +634,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)> =
         Arc::new((Mutex::new(None), Condvar::new()));
     let closed = Arc::new(AtomicBool::new(false));
+    let host_locked = Arc::new(AtomicBool::new(false));
     let clock_offset_us = Arc::new(AtomicI64::new(0));
     let incoming_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -489,6 +663,9 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let offset_ctrl_rx = Arc::clone(&clock_offset_us);
     let clip_ctrl_rx = Arc::clone(&incoming_clip);
     let counters_ctrl_rx = Arc::clone(&telemetry_counters);
+    let locked_ctrl_rx = Arc::clone(&host_locked);
+    let latest_ctrl_rx = Arc::clone(&latest);
+    let peer_addr_rx = opts.addr;
     let ctrl_recv_task = tokio::spawn(async move {
         let mut estimator = ClockOffsetEstimator::new(16);
         while let Ok(msg) = control_rx.recv_control().await {
@@ -505,6 +682,21 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 ControlMsg::ClipboardText(text) => {
                     if let Ok(mut guard) = clip_ctrl_rx.lock() {
                         *guard = Some(text);
+                    }
+                }
+                ControlMsg::HostStatus { locked, can_unlock } => {
+                    let prev = locked_ctrl_rx.swap(locked, Ordering::AcqRel);
+                    if locked != prev {
+                        if locked {
+                            warn!(
+                                addr = %peer_addr_rx,
+                                can_unlock,
+                                "remote host screen is locked; run: localdesk unlock --addr {peer_addr_rx}"
+                            );
+                        } else {
+                            info!("remote host screen unlocked; resuming stream");
+                        }
+                        latest_ctrl_rx.1.notify_one();
                     }
                 }
                 _ => {}
@@ -627,6 +819,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         let enable_input = opts.enable_input;
         let offset_sdl = Arc::clone(&clock_offset_us);
         let clip_sdl = Arc::clone(&incoming_clip);
+        let locked_sdl = Arc::clone(&host_locked);
         tokio::task::spawn_blocking(move || {
             run_sdl_loop(
                 &host_name,
@@ -636,6 +829,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 enable_input,
                 latest,
                 closed,
+                locked_sdl,
                 ctrl_out_tx,
                 offset_sdl,
                 clip_sdl,
@@ -750,6 +944,7 @@ fn run_sdl_loop(
     enable_input: bool,
     latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
     closed: Arc<AtomicBool>,
+    host_locked: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     clock_offset_us: Arc<AtomicI64>,
     incoming_clip: Arc<Mutex<Option<String>>>,
@@ -772,6 +967,7 @@ fn run_sdl_loop(
         enable_input,
         latest,
         closed,
+        host_locked,
         ctrl_tx,
         clock_offset_us,
         incoming_clip,
@@ -790,6 +986,7 @@ fn run_sdl_inner(
     enable_input: bool,
     latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
     closed: Arc<AtomicBool>,
+    host_locked: Arc<AtomicBool>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     clock_offset_us: Arc<AtomicI64>,
     incoming_clip: Arc<Mutex<Option<String>>>,
@@ -809,6 +1006,7 @@ fn run_sdl_inner(
 
     let mut stream_w = initial_w.max(16);
     let mut stream_h = initial_h.max(16);
+    let mut last_host_locked = host_locked.load(Ordering::Acquire);
     let (win_w, win_h) = fit_window_size(initial_w, initial_h, 1280, 720);
     let initial_title = format_viewer_title(
         host_name,
@@ -818,6 +1016,7 @@ fn run_sdl_inner(
         false,
         enable_input,
         false,
+        last_host_locked,
         None,
     );
     let window = video
@@ -906,6 +1105,7 @@ fn run_sdl_inner(
                                 one_to_one,
                                 enable_input,
                                 grabbed,
+                                last_host_locked,
                                 report.as_ref(),
                             );
                             let _ = canvas.window_mut().set_title(&title);
@@ -983,6 +1183,7 @@ fn run_sdl_inner(
                                     one_to_one,
                                     enable_input,
                                     grabbed,
+                                    last_host_locked,
                                     report.as_ref(),
                                 );
                                 let _ = canvas.window_mut().set_title(&title);
@@ -1137,6 +1338,7 @@ fn run_sdl_inner(
                         one_to_one,
                         enable_input,
                         grabbed,
+                        last_host_locked,
                         report.as_ref(),
                     );
                     let _ = canvas.window_mut().set_title(&title);
@@ -1222,7 +1424,12 @@ fn run_sdl_inner(
 
         recorder.maybe_emit_interval();
 
-        if last_hud.elapsed() >= Duration::from_millis(500) {
+        let cur_host_locked = host_locked.load(Ordering::Acquire);
+        let locked_changed = cur_host_locked != last_host_locked;
+        if locked_changed {
+            last_host_locked = cur_host_locked;
+        }
+        if locked_changed || last_hud.elapsed() >= Duration::from_millis(500) {
             let report = stats.report();
             let title = format_viewer_title(
                 host_name,
@@ -1232,6 +1439,7 @@ fn run_sdl_inner(
                 one_to_one,
                 enable_input,
                 grabbed,
+                last_host_locked,
                 report.as_ref(),
             );
             let _ = canvas.window_mut().set_title(&title);
@@ -1263,8 +1471,8 @@ pub(crate) fn should_forward_sdl_key(grabbed: bool, hook_active: bool, hid: u32)
     }
 }
 
-/// Formats the Viewer window title, placing `GRABBED` and escape hints at the front while
-/// grabbed so narrow windows never truncate active grab status.
+/// Formats the Viewer window title, placing `HOST LOCKED` or `GRABBED` and escape hints at the
+/// front so narrow windows never truncate active lock/grab status.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn format_viewer_title(
     host_name: &str,
@@ -1274,6 +1482,7 @@ pub(crate) fn format_viewer_title(
     one_to_one: bool,
     enable_input: bool,
     grabbed: bool,
+    host_locked: bool,
     report: Option<&LatencyReport>,
 ) -> String {
     let scale_mode = if one_to_one { "1:1" } else { "Fit" };
@@ -1292,6 +1501,11 @@ pub(crate) fn format_viewer_title(
         ),
         None => String::new(),
     };
+    if host_locked {
+        return format!(
+            "[HOST LOCKED | run: localdesk unlock] LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics}"
+        );
+    }
     match (enable_input, grabbed) {
         (false, _) => format!(
             "LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics} [1=1:1 K=Keyframe]"
@@ -1760,14 +1974,21 @@ mod tests {
 
     #[test]
     fn viewer_title_highlights_grab_state_immediately_even_without_stats() {
-        let non_grab = format_viewer_title("msi", 1920, 1080, "h264_nvenc", false, true, false, None);
+        let non_grab =
+            format_viewer_title("msi", 1920, 1080, "h264_nvenc", false, true, false, false, None);
         assert!(non_grab.contains("2xRCtrl=Grab"));
         assert!(non_grab.contains("Win=Local"));
         assert!(!non_grab.starts_with("[GRABBED"));
 
-        let grabbed = format_viewer_title("msi", 1920, 1080, "h264_nvenc", false, true, true, None);
+        let grabbed =
+            format_viewer_title("msi", 1920, 1080, "h264_nvenc", false, true, true, false, None);
         assert!(grabbed.starts_with("[GRABBED | 2xRCtrl=Release]"));
         assert!(grabbed.contains("msi (1920x1080)"));
+
+        let locked =
+            format_viewer_title("msi", 1920, 1080, "h264_nvenc", false, true, false, true, None);
+        assert!(locked.starts_with("[HOST LOCKED | run: localdesk unlock]"));
+        assert!(locked.contains("msi (1920x1080)"));
 
         let stats = LatencyReport {
             sample_count: 30,
@@ -1787,6 +2008,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             Some(&stats),
         );
         assert!(grabbed_with_stats.starts_with("[GRABBED | 2xRCtrl=Release]"));

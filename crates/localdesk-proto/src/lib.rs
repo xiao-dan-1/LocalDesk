@@ -17,6 +17,10 @@ pub const MAX_VIDEO_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 byte length accepted for clipboard text synchronization (256 KiB).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
 
+/// Reserved `ControlMsg::Hello.client_name` used by `localdesk unlock` so the Host can
+/// process remote unlock over an isolated control session without evicting an active Viewer.
+pub const UNLOCK_CLIENT_NAME: &str = "__localdesk_unlock__";
+
 /// Errors produced when serializing or deserializing protocol messages.
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -186,6 +190,20 @@ pub enum ControlMsg {
         client_us: u64,
         host_us: u64,
     },
+    /// Host availability/lock state transition pushed to the connected Viewer.
+    HostStatus {
+        locked: bool,
+        can_unlock: bool,
+    },
+    /// One-shot desktop unlock credential sent over the authenticated TLS/QUIC channel.
+    UnlockRequest {
+        password: String,
+    },
+    /// Result of an out-of-band Host unlock attempt.
+    UnlockResult {
+        ok: bool,
+        message: String,
+    },
 }
 
 impl std::fmt::Debug for ControlMsg {
@@ -237,6 +255,20 @@ impl std::fmt::Debug for ControlMsg {
                 .debug_struct("Pong")
                 .field("client_us", client_us)
                 .field("host_us", host_us)
+                .finish(),
+            Self::HostStatus { locked, can_unlock } => f
+                .debug_struct("HostStatus")
+                .field("locked", locked)
+                .field("can_unlock", can_unlock)
+                .finish(),
+            Self::UnlockRequest { .. } => f
+                .debug_struct("UnlockRequest")
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::UnlockResult { ok, message } => f
+                .debug_struct("UnlockResult")
+                .field("ok", ok)
+                .field("message", message)
                 .finish(),
         }
     }
@@ -443,6 +475,17 @@ mod tests {
                 client_us: 1000,
                 host_us: 1005,
             },
+            ControlMsg::HostStatus {
+                locked: true,
+                can_unlock: true,
+            },
+            ControlMsg::UnlockRequest {
+                password: "secret".to_string(),
+            },
+            ControlMsg::UnlockResult {
+                ok: true,
+                message: "unlocked".to_string(),
+            },
         ];
 
         for msg in &msgs {
@@ -593,5 +636,17 @@ mod tests {
         assert!(!key.contains("30"), "leaked scancode in {key}");
         assert!(!key.contains("0x1e"), "leaked scancode hex in {key}");
         assert!(key.contains("<redacted>"));
+
+        let unlock = format!(
+            "{:?}",
+            ControlMsg::UnlockRequest {
+                password: "very-secret-unlock-pw".to_string(),
+            }
+        );
+        assert!(
+            !unlock.contains("very-secret-unlock-pw"),
+            "leaked unlock password in {unlock}"
+        );
+        assert!(unlock.contains("<redacted>"));
     }
 }

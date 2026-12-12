@@ -4,19 +4,19 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::process::Stdio;
+use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
 use ashpd::desktop::remote_desktop::{
     Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions,
 };
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
-use ashpd::zbus;
 use futures_util::StreamExt;
 use localdesk_core::{ClipboardBackend, InputInjector, RawFrame, ScreenCapturer};
 use localdesk_proto::keymap::{hid_to_evdev, mouse_button_to_evdev};
@@ -1156,6 +1156,465 @@ async fn start_pipewire(
     ))
 }
 
+const GDM_PASSWORD_SERVICE: &str = "gdm-password";
+const GDM_REAUTH_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GdmSignal<'a> {
+    SecretInfoQuery(&'a str),
+    VerificationComplete(&'a str),
+    VerificationFailed(&'a str),
+    Problem(&'a str, &'a str),
+    ServiceUnavailable(&'a str, &'a str),
+    ConversationStopped(&'a str),
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GdmStep {
+    WaitMore,
+    AnswerPassword,
+    Complete,
+    Fail(String),
+    CancelAndFail(String),
+}
+
+#[derive(Debug, Default)]
+struct GdmVerifierState {
+    answered: bool,
+    last_problem: Option<String>,
+}
+
+impl GdmVerifierState {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn handle_signal(&mut self, sig: GdmSignal<'_>) -> GdmStep {
+        match sig {
+            GdmSignal::SecretInfoQuery(svc) if svc == GDM_PASSWORD_SERVICE => {
+                if !self.answered {
+                    self.answered = true;
+                    GdmStep::AnswerPassword
+                } else {
+                    let msg = self
+                        .last_problem
+                        .clone()
+                        .unwrap_or_else(|| "authentication failed (invalid password)".to_string());
+                    GdmStep::CancelAndFail(msg)
+                }
+            }
+            GdmSignal::Problem(svc, msg) if svc == GDM_PASSWORD_SERVICE => {
+                let cleaned = msg.trim();
+                if !cleaned.is_empty() {
+                    self.last_problem = Some(cleaned.to_string());
+                }
+                GdmStep::WaitMore
+            }
+            GdmSignal::VerificationComplete(svc) if svc == GDM_PASSWORD_SERVICE => GdmStep::Complete,
+            GdmSignal::VerificationFailed(svc) if svc == GDM_PASSWORD_SERVICE => {
+                let msg = self
+                    .last_problem
+                    .clone()
+                    .unwrap_or_else(|| "authentication failed (invalid password)".to_string());
+                GdmStep::Fail(msg)
+            }
+            GdmSignal::ServiceUnavailable(svc, msg) if svc == GDM_PASSWORD_SERVICE => {
+                let cleaned = msg.trim();
+                let err = if cleaned.is_empty() {
+                    "GDM password verification service is unavailable".to_string()
+                } else {
+                    cleaned.to_string()
+                };
+                GdmStep::Fail(err)
+            }
+            GdmSignal::ConversationStopped(svc) if svc == GDM_PASSWORD_SERVICE => {
+                let msg = self
+                    .last_problem
+                    .clone()
+                    .unwrap_or_else(|| "GDM verification conversation stopped".to_string());
+                GdmStep::Fail(msg)
+            }
+            _ => GdmStep::WaitMore,
+        }
+    }
+}
+
+async fn query_gnome_screen_locked() -> Result<bool> {
+    let conn = zbus::Connection::session()
+        .await
+        .context("connect to session D-Bus for ScreenSaver.GetActive")?;
+    let proxy = build_uncached_proxy(
+        &conn,
+        "org.gnome.ScreenSaver",
+        "/org/gnome/ScreenSaver",
+        "org.gnome.ScreenSaver",
+    )
+    .await
+    .context("connect to org.gnome.ScreenSaver")?;
+    proxy
+        .call::<_, _, bool>("GetActive", &())
+        .await
+        .context("call org.gnome.ScreenSaver.GetActive")
+}
+
+/// Returns `true` when GNOME ScreenSaver reports an active lock screen.
+pub async fn is_gnome_screen_locked() -> bool {
+    query_gnome_screen_locked().await.unwrap_or(false)
+}
+
+/// Returns `true` when `org.gnome.DisplayManager` is reachable on the system bus.
+pub async fn can_unlock_via_gdm() -> bool {
+    let Ok(conn) = zbus::Connection::system().await else {
+        return false;
+    };
+    conn.call_method(
+        Some("org.gnome.DisplayManager"),
+        "/org/gnome/DisplayManager/Manager",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.gnome.DisplayManager.Manager", "Version"),
+    )
+    .await
+    .is_ok()
+}
+
+fn parse_cgroup_session_id(cgroup_contents: &str) -> Option<String> {
+    for line in cgroup_contents.lines() {
+        let Some((_, path)) = line.rsplit_once(':') else {
+            continue;
+        };
+        if path.contains("user@") {
+            return None;
+        }
+        for segment in path.split('/') {
+            if let Some(rest) = segment
+                .strip_prefix("session-")
+                .and_then(|s| s.strip_suffix(".scope"))
+            {
+                if !rest.is_empty() {
+                    return Some(rest.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn should_hop_to_user_manager(current_session: Option<&str>, display_session: Option<&str>) -> bool {
+    match (current_session, display_session) {
+        (None, _) => false,
+        (Some(cur), Some(disp)) => cur != disp,
+        (Some(_), None) => true,
+    }
+}
+
+async fn query_login1_display_session_id() -> Option<String> {
+    let conn = zbus::Connection::system().await.ok()?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1/user/self",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.User", "Display"),
+        )
+        .await
+        .ok()?;
+    let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+    let (session_id, _path) =
+        <(String, zbus::zvariant::OwnedObjectPath)>::try_from(val).ok()?;
+    if session_id.is_empty() {
+        None
+    } else {
+        Some(session_id)
+    }
+}
+
+/// Returns `true` when this process is bound to a non-graphical logind session
+/// (e.g. an SSH `session-*.scope`), so GDM `OpenReauthenticationChannel` must
+/// be invoked from `systemd --user` to target the user's graphical session.
+pub async fn needs_user_manager_hop() -> bool {
+    if std::env::var_os("LOCALDESK_FORCE_GDM_HOP").is_some() {
+        return true;
+    }
+    let Ok(cgroup) = fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    let Some(current) = parse_cgroup_session_id(&cgroup) else {
+        return false;
+    };
+    let display = query_login1_display_session_id().await;
+    should_hop_to_user_manager(Some(&current), display.as_deref())
+}
+
+/// Unlocks the active GNOME user session via GDM's unprivileged P2P D-Bus
+/// reauthentication channel (`OpenReauthenticationChannel` -> `gdm-password`),
+/// routing through `systemd-run --user` when the Host runs in a non-graphical
+/// logind session scope (such as an SSH PTY).
+pub async fn unlock_via_gdm(password: &str) -> Result<()> {
+    if needs_user_manager_hop().await {
+        info!(
+            "host is running in a non-graphical logind session; delegating GDM unlock to systemd --user manager"
+        );
+        match unlock_via_gdm_via_systemd_run(password).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let not_found = err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                });
+                if not_found {
+                    warn!(
+                        error = %err,
+                        "systemd-run unavailable; falling back to direct GDM reauthentication"
+                    );
+                    return unlock_via_gdm_direct(password).await;
+                }
+                return Err(err);
+            }
+        }
+    }
+    unlock_via_gdm_direct(password).await
+}
+
+async fn unlock_via_gdm_via_systemd_run(password: &str) -> Result<()> {
+    let exe = std::env::current_exe()
+        .context("resolve current executable for systemd-run GDM unlock helper")?;
+    let mut payload = Vec::with_capacity(password.len() + 1);
+    payload.extend_from_slice(password.as_bytes());
+    payload.push(b'\n');
+
+    tokio::task::spawn_blocking(move || {
+        let mut child = std::process::Command::new("systemd-run")
+            .args(["--user", "--quiet", "--wait", "--pipe", "--collect", "--"])
+            .arg(&exe)
+            .arg("__gdm-unlock-helper")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn systemd-run --user for GDM unlock helper")?;
+
+        let write_res = if let Some(mut stdin) = child.stdin.take() {
+            let res = stdin.write_all(&payload).and_then(|_| stdin.flush());
+            drop(stdin);
+            res
+        } else {
+            Ok(())
+        };
+        payload.fill(0);
+        compiler_fence(Ordering::SeqCst);
+
+        if let Err(err) = write_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("write password to systemd-run GDM unlock helper");
+        }
+
+        let start = std::time::Instant::now();
+        let timeout = Duration::from_secs(22);
+        let status = loop {
+            match child
+                .try_wait()
+                .context("poll systemd-run GDM unlock helper")?
+            {
+                Some(status) => break status,
+                None if start.elapsed() >= timeout => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("systemd-run GDM unlock helper timed out");
+                }
+                None => thread::sleep(Duration::from_millis(50)),
+            }
+        };
+
+        if status.success() {
+            return Ok(());
+        }
+
+        let mut stderr_buf = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut stderr_buf);
+        }
+        let msg = stderr_buf.trim();
+        if msg.is_empty() {
+            bail!("GDM unlock helper failed with status {status}");
+        }
+        bail!("{msg}")
+    })
+    .await
+    .context("join systemd-run GDM unlock helper task")?
+}
+
+/// Directly performs GDM P2P D-Bus reauthentication from the current process
+/// and verifies that GNOME ScreenSaver actually transitions to unlocked.
+pub async fn unlock_via_gdm_direct(password: &str) -> Result<()> {
+    let username = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if username.is_empty() {
+        bail!("cannot determine current Linux username for GDM reauthentication");
+    }
+
+    let sys_conn = zbus::Connection::system()
+        .await
+        .context("connect to system D-Bus for GDM unlock")?;
+    let mgr_proxy = build_uncached_proxy(
+        &sys_conn,
+        "org.gnome.DisplayManager",
+        "/org/gnome/DisplayManager/Manager",
+        "org.gnome.DisplayManager.Manager",
+    )
+    .await
+    .context("connect to org.gnome.DisplayManager.Manager")?;
+
+    let address: String = mgr_proxy
+        .call("OpenReauthenticationChannel", &(username.as_str(),))
+        .await
+        .context("call GDM OpenReauthenticationChannel")?;
+
+    let p2p_conn = zbus::connection::Builder::address(address.as_str())
+        .context("parse GDM reauthentication socket address")?
+        .p2p()
+        .build()
+        .await
+        .context("connect to GDM P2P reauthentication channel")?;
+
+    // Subscribe to all P2P messages BEFORE calling BeginVerificationForUser so
+    // an immediate SecretInfoQuery / VerificationFailed signal cannot be missed.
+    let mut stream = zbus::MessageStream::from(&p2p_conn);
+    p2p_conn
+        .call_method(
+            None::<&str>,
+            "/org/gnome/DisplayManager/Session",
+            Some("org.gnome.DisplayManager.UserVerifier"),
+            "BeginVerificationForUser",
+            &(GDM_PASSWORD_SERVICE, username.as_str()),
+        )
+        .await
+        .context("call GDM UserVerifier.BeginVerificationForUser")?;
+
+    let outcome = tokio::time::timeout(GDM_REAUTH_TIMEOUT, async {
+        let mut state = GdmVerifierState::new();
+        while let Some(item) = stream.next().await {
+            let msg = item.context("read GDM P2P D-Bus message")?;
+            let header = msg.header();
+            if header.message_type() != zbus::message::Type::Signal {
+                continue;
+            }
+            if header.interface().map(|i| i.as_str())
+                != Some("org.gnome.DisplayManager.UserVerifier")
+            {
+                continue;
+            }
+            let member = header.member().map(|m| m.as_str());
+            let step = match member {
+                Some("SecretInfoQuery") => {
+                    let (svc, _query): (String, String) = msg
+                        .body()
+                        .deserialize()
+                        .context("decode SecretInfoQuery")?;
+                    state.handle_signal(GdmSignal::SecretInfoQuery(&svc))
+                }
+                Some("VerificationComplete") => {
+                    let (svc,): (String,) = msg
+                        .body()
+                        .deserialize()
+                        .context("decode VerificationComplete")?;
+                    state.handle_signal(GdmSignal::VerificationComplete(&svc))
+                }
+                Some("VerificationFailed") => {
+                    let (svc,): (String,) = msg
+                        .body()
+                        .deserialize()
+                        .context("decode VerificationFailed")?;
+                    state.handle_signal(GdmSignal::VerificationFailed(&svc))
+                }
+                Some("Problem") => {
+                    let (svc, text): (String, String) =
+                        msg.body().deserialize().context("decode Problem")?;
+                    state.handle_signal(GdmSignal::Problem(&svc, &text))
+                }
+                Some("ServiceUnavailable") => {
+                    let (svc, text): (String, String) = msg
+                        .body()
+                        .deserialize()
+                        .context("decode ServiceUnavailable")?;
+                    state.handle_signal(GdmSignal::ServiceUnavailable(&svc, &text))
+                }
+                Some("ConversationStopped") => {
+                    let (svc,): (String,) = msg
+                        .body()
+                        .deserialize()
+                        .context("decode ConversationStopped")?;
+                    state.handle_signal(GdmSignal::ConversationStopped(&svc))
+                }
+                _ => state.handle_signal(GdmSignal::Other),
+            };
+
+            match step {
+                GdmStep::WaitMore => {}
+                GdmStep::AnswerPassword => {
+                    p2p_conn
+                        .call_method(
+                            None::<&str>,
+                            "/org/gnome/DisplayManager/Session",
+                            Some("org.gnome.DisplayManager.UserVerifier"),
+                            "AnswerQuery",
+                            &(GDM_PASSWORD_SERVICE, password),
+                        )
+                        .await
+                        .context("call GDM UserVerifier.AnswerQuery")?;
+                }
+                GdmStep::Complete => {
+                    for _ in 0..50 {
+                        if matches!(query_gnome_screen_locked().await, Ok(false)) {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    bail!(
+                        "GDM reauthentication completed, but GNOME screen remained locked (host may be in a non-graphical logind session)"
+                    );
+                }
+                GdmStep::Fail(reason) => bail!("{reason}"),
+                GdmStep::CancelAndFail(reason) => {
+                    let _ = cancel_gdm_verifier(&p2p_conn).await;
+                    bail!("{reason}");
+                }
+            }
+        }
+        bail!("GDM reauthentication stream closed unexpectedly")
+    })
+    .await;
+
+    match outcome {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = tokio::time::timeout(Duration::from_millis(500), cancel_gdm_verifier(&p2p_conn))
+                .await;
+            bail!("GDM reauthentication timed out after 15s")
+        }
+    }
+}
+
+async fn cancel_gdm_verifier(p2p_conn: &zbus::Connection) -> Result<()> {
+    p2p_conn
+        .call_method(
+            None::<&str>,
+            "/org/gnome/DisplayManager/Session",
+            Some("org.gnome.DisplayManager.UserVerifier"),
+            "Cancel",
+            &(),
+        )
+        .await?;
+    Ok(())
+}
+
 impl WaylandPipeWireCapturer {
     /// Connects a screen-only Wayland ScreenCast + PipeWire session (no input injection).
     pub async fn connect_async() -> Result<Self> {
@@ -1163,8 +1622,22 @@ impl WaylandPipeWireCapturer {
         let (clip_local_tx, _clip_local_rx) = mpsc::unbounded_channel();
         let runtime = WaylandRuntime::new(false, inhibitor, clip_local_tx);
 
-        let bundle = connect_portal_bundle(false, 1, &runtime, true).await?;
-        runtime.install_bundle(1, bundle);
+        match connect_portal_bundle(false, 1, &runtime, true).await {
+            Ok(bundle) => runtime.install_bundle(1, bundle),
+            Err(err) => {
+                if !is_gnome_screen_locked().await && !is_transient_inhibit_error(&err) {
+                    return Err(err);
+                }
+                warn!(
+                    error = %err,
+                    "GNOME screen is locked at startup; starting Host in locked standby mode until unlocked"
+                );
+                runtime.width.store(1920, Ordering::Release);
+                runtime.height.store(1080, Ordering::Release);
+                runtime.recovery_notify.notify_one();
+            }
+        }
+
         let recovery_task = tokio::spawn(run_recovery_loop(Arc::clone(&runtime)));
         Ok(Self {
             runtime,
@@ -1187,9 +1660,26 @@ impl WaylandPipeWireCapturer {
         let (clip_local_tx, clip_local_rx) = mpsc::unbounded_channel();
         let runtime = WaylandRuntime::new(true, inhibitor, clip_local_tx);
 
-        let bundle = connect_portal_bundle(true, 1, &runtime, true).await?;
-        let has_clip = bundle.clip_set_tx.is_some();
-        runtime.install_bundle(1, bundle);
+        let has_clip = match connect_portal_bundle(true, 1, &runtime, true).await {
+            Ok(bundle) => {
+                let clip_active = bundle.clip_set_tx.is_some();
+                runtime.install_bundle(1, bundle);
+                clip_active
+            }
+            Err(err) => {
+                if !is_gnome_screen_locked().await && !is_transient_inhibit_error(&err) {
+                    return Err(err);
+                }
+                warn!(
+                    error = %err,
+                    "GNOME screen is locked at startup; starting Host in locked standby mode until unlocked"
+                );
+                runtime.width.store(1920, Ordering::Release);
+                runtime.height.store(1080, Ordering::Release);
+                runtime.recovery_notify.notify_one();
+                true
+            }
+        };
 
         let recovery_task = tokio::spawn(run_recovery_loop(Arc::clone(&runtime)));
         let capturer = Self {
@@ -1695,5 +2185,76 @@ mod tests {
         assert!(rt.invalidate(2, "Session::Closed"));
         assert!(!rt.available.load(Ordering::Acquire));
         assert!(!rt.invalidate(2, "duplicate input failure"));
+    }
+
+    #[test]
+    fn gdm_verifier_state_handles_happy_path_errors_and_other_services() {
+        let mut st = GdmVerifierState::new();
+        assert_eq!(
+            st.handle_signal(GdmSignal::SecretInfoQuery("gdm-fingerprint")),
+            GdmStep::WaitMore
+        );
+        assert_eq!(
+            st.handle_signal(GdmSignal::SecretInfoQuery("gdm-password")),
+            GdmStep::AnswerPassword
+        );
+        assert_eq!(
+            st.handle_signal(GdmSignal::VerificationComplete("gdm-password")),
+            GdmStep::Complete
+        );
+
+        let mut bad = GdmVerifierState::new();
+        assert_eq!(
+            bad.handle_signal(GdmSignal::SecretInfoQuery("gdm-password")),
+            GdmStep::AnswerPassword
+        );
+        assert_eq!(
+            bad.handle_signal(GdmSignal::Problem("gdm-password", "Sorry, password authentication didn't work.")),
+            GdmStep::WaitMore
+        );
+        assert_eq!(
+            bad.handle_signal(GdmSignal::SecretInfoQuery("gdm-password")),
+            GdmStep::CancelAndFail("Sorry, password authentication didn't work.".to_string())
+        );
+
+        let mut fail = GdmVerifierState::new();
+        assert_eq!(
+            fail.handle_signal(GdmSignal::VerificationFailed("gdm-password")),
+            GdmStep::Fail("authentication failed (invalid password)".to_string())
+        );
+
+        let mut unavail = GdmVerifierState::new();
+        assert_eq!(
+            unavail.handle_signal(GdmSignal::ServiceUnavailable("gdm-password", "locked out")),
+            GdmStep::Fail("locked out".to_string())
+        );
+    }
+
+    #[test]
+    fn cgroup_session_id_and_hop_detection_handles_ssh_and_user_manager() {
+        assert_eq!(
+            parse_cgroup_session_id("0::/user.slice/user-1000.slice/session-66.scope\n"),
+            Some("66".to_string())
+        );
+        assert_eq!(
+            parse_cgroup_session_id(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-123.service\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_cgroup_session_id("1:name=systemd:/user.slice/user-1000.slice/session-2.scope\n"),
+            Some("2".to_string())
+        );
+        assert_eq!(
+            parse_cgroup_session_id("0::/user.slice/user-1000.slice/session-.scope\n"),
+            None
+        );
+
+        assert!(!should_hop_to_user_manager(None, Some("2")));
+        assert!(!should_hop_to_user_manager(None, None));
+        assert!(should_hop_to_user_manager(Some("66"), Some("2")));
+        assert!(!should_hop_to_user_manager(Some("2"), Some("2")));
+        assert!(should_hop_to_user_manager(Some("66"), None));
     }
 }

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 #[cfg(target_os = "linux")]
-use localdesk_capture_linux::WaylandPipeWireCapturer;
+use localdesk_capture_linux::{
+    can_unlock_via_gdm, is_gnome_screen_locked, unlock_via_gdm, WaylandPipeWireCapturer,
+};
 #[cfg(target_os = "windows")]
 use localdesk_capture_windows::{DxgiCapturer, WindowsClipboard, WindowsInputInjector};
 use localdesk_core::{
@@ -16,7 +18,7 @@ use localdesk_core::{
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, InputEvent, InputStateTracker,
-    VideoCodec,
+    VideoCodec, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
@@ -77,6 +79,7 @@ pub struct PreparedHost {
     pub quic_host: QuicHost,
     pub capturer: Box<dyn ScreenCapturer>,
     pub encoder: FfmpegH264Encoder,
+    pub encoder_cfg: EncoderConfig,
     pub injector: Option<Box<dyn InputInjector>>,
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
     pub fps: u32,
@@ -252,15 +255,15 @@ fn prepare_host_with_capturer_identity(
     identity: HostIdentity,
 ) -> Result<PreparedHost> {
     let (cap_w, cap_h) = capturer.resolution();
-    let encoder = FfmpegH264Encoder::new(EncoderConfig {
+    let encoder_cfg = EncoderConfig {
         width: cap_w,
         height: cap_h,
         fps,
         bitrate_kbps,
         preference: encoder_pref,
         chroma,
-    })
-    .context("initialize video encoder")?;
+    };
+    let encoder = FfmpegH264Encoder::new(encoder_cfg.clone()).context("initialize video encoder")?;
 
     let (enc_w, enc_h) = encoder.output_resolution();
     let host_info = HostInfo {
@@ -277,6 +280,7 @@ fn prepare_host_with_capturer_identity(
         quic_host,
         capturer,
         encoder,
+        encoder_cfg,
         injector: None,
         clipboard: None,
         fps: fps.max(1),
@@ -615,6 +619,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         quic_host,
         mut capturer,
         mut encoder,
+        encoder_cfg: _encoder_cfg,
         injector,
         clipboard: _single_clip,
         fps,
@@ -781,6 +786,135 @@ struct ActiveSession {
     handle: tokio::task::JoinHandle<()>,
 }
 
+struct PasswordScrub(String);
+
+impl Drop for PasswordScrub {
+    fn drop(&mut self) {
+        // SAFETY: zeroing UTF-8 bytes to all-zeros produces valid all-NUL UTF-8 before String drops.
+        unsafe {
+            self.0.as_bytes_mut().fill(0);
+        }
+    }
+}
+
+/// Serializes out-of-band Host unlock requests, enforces failure cooldowns, and
+/// scrubs credential bytes immediately after verification completes.
+struct UnlockCoordinator {
+    last_failure: tokio::sync::Mutex<Option<Instant>>,
+}
+
+impl UnlockCoordinator {
+    fn new() -> Self {
+        Self {
+            last_failure: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn unlock(&self, password: String) -> ControlMsg {
+        let pw = PasswordScrub(password);
+        if pw.0.is_empty() {
+            return ControlMsg::UnlockResult {
+                ok: false,
+                message: "password must not be empty".to_string(),
+            };
+        }
+
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut last_fail_guard = self.last_failure.lock().await;
+        if let Some(last_fail) = *last_fail_guard {
+            if last_fail.elapsed() < Duration::from_secs(1) {
+                return ControlMsg::UnlockResult {
+                    ok: false,
+                    message: "unlock rate limited; wait 1s and retry".to_string(),
+                };
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if !is_gnome_screen_locked().await {
+                return ControlMsg::UnlockResult {
+                    ok: false,
+                    message: "host screen is not locked".to_string(),
+                };
+            }
+            if !can_unlock_via_gdm().await {
+                return ControlMsg::UnlockResult {
+                    ok: false,
+                    message: "GDM reauthentication interface is unavailable on this host"
+                        .to_string(),
+                };
+            }
+            match unlock_via_gdm(&pw.0).await {
+                Ok(()) => {
+                    *last_fail_guard = None;
+                    info!("remote host screen unlocked via GDM reauthentication");
+                    ControlMsg::UnlockResult {
+                        ok: true,
+                        message: "screen unlocked; restoring desktop session".to_string(),
+                    }
+                }
+                Err(err) => {
+                    *last_fail_guard = Some(Instant::now());
+                    warn!(error = %err, "remote GDM unlock failed");
+                    ControlMsg::UnlockResult {
+                        ok: false,
+                        message: format!("unlock failed: {err}"),
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = last_fail_guard;
+            ControlMsg::UnlockResult {
+                ok: false,
+                message: "remote unlock is only supported on Linux GNOME hosts".to_string(),
+            }
+        }
+    }
+}
+
+async fn compute_can_unlock() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        can_unlock_via_gdm().await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+async fn handle_unlock_session(mut session: HostSession, unlock_coord: Arc<UnlockCoordinator>) {
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match session.control_rx.recv_control().await {
+                Ok(ControlMsg::UnlockRequest { password }) => {
+                    let reply = unlock_coord.unlock(password).await;
+                    let _ = session.control_tx.send_control(&reply).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    session.close("unlock complete");
+                    break;
+                }
+                Ok(ControlMsg::Ping { client_us }) => {
+                    let _ = session
+                        .control_tx
+                        .send_control(&ControlMsg::Pong {
+                            client_us,
+                            host_us: unix_now_us(),
+                        })
+                        .await;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+}
+
 /// Runs a persistent multi-session Host lifecycle: capture, encoder, and input
 /// injector outlive individual Viewer connections, invalid pairing tokens are
 /// rejected without stopping the Host, and a newly authenticated Viewer cleanly
@@ -790,6 +924,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
         quic_host,
         mut capturer,
         mut encoder,
+        mut encoder_cfg,
         injector,
         clipboard,
         fps,
@@ -798,6 +933,10 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
 
     let meta = HostTelemetryMeta::from_host_info(quic_host.host_info());
     let quic_host = Arc::new(quic_host);
+    let can_unlock = compute_can_unlock().await;
+    let unlock_coord = Arc::new(UnlockCoordinator::new());
+    let init_available = capturer.is_available();
+    let capture_available = Arc::new(AtomicBool::new(init_available));
     let input_guard = Arc::new(std::sync::Mutex::new(InputGuard::new(injector)));
     let clipboard_backend = Arc::new(std::sync::Mutex::new(clipboard));
     let active_pkt_tx: Arc<
@@ -809,6 +948,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
     let stop_cap = Arc::clone(&stop);
     let fk_cap = Arc::clone(&force_keyframe);
     let dead_cap = Arc::clone(&capture_dead);
+    let avail_cap = Arc::clone(&capture_available);
     let tx_slot_cap = Arc::clone(&active_pkt_tx);
     let input_guard_cap = Arc::clone(&input_guard);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
@@ -817,9 +957,10 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
         .name("localdesk-host-encode".to_string())
         .spawn(move || {
             let mut last_raw: Option<RawFrame> = None;
-            let mut was_available = true;
+            let mut was_available = init_available;
             while !stop_cap.load(Ordering::Acquire) {
                 let avail = capturer.is_available();
+                avail_cap.store(avail, Ordering::Release);
                 if !avail {
                     if was_available {
                         was_available = false;
@@ -874,6 +1015,31 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
 
                 match cap_res {
                     Ok(Some(raw)) => {
+                        if raw.width != encoder_cfg.width || raw.height != encoder_cfg.height {
+                            let mut next_cfg = encoder_cfg.clone();
+                            next_cfg.width = raw.width.max(16);
+                            next_cfg.height = raw.height.max(16);
+                            match FfmpegH264Encoder::new(next_cfg.clone()) {
+                                Ok(new_enc) => {
+                                    encoder = new_enc;
+                                    encoder_cfg = next_cfg;
+                                    fk_cap.store(true, Ordering::Release);
+                                    info!(
+                                        width = raw.width,
+                                        height = raw.height,
+                                        "rebuilt encoder after capture resolution change"
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        error = %err,
+                                        width = raw.width,
+                                        height = raw.height,
+                                        "failed to rebuild encoder for new capture resolution"
+                                    );
+                                }
+                            }
+                        }
                         last_raw = Some(raw.clone());
                         if let Some((tx, counters)) = slot_opt {
                             let key = fk_cap.swap(false, Ordering::AcqRel);
@@ -947,14 +1113,20 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
 
     let (session_tx, mut session_rx) = mpsc::channel::<HostSession>(4);
     let quic_accept = Arc::clone(&quic_host);
+    let unlock_accept = Arc::clone(&unlock_coord);
     let accept_task = tokio::spawn(async move {
         while let Some(incoming) = quic_accept.accept_incoming().await {
             let quic_hs = Arc::clone(&quic_accept);
             let stx = session_tx.clone();
+            let uc = Arc::clone(&unlock_accept);
             tokio::spawn(async move {
                 match quic_hs.complete_handshake(incoming).await {
                     Ok(session) => {
-                        let _ = stx.send(session).await;
+                        if session.client_name == UNLOCK_CLIENT_NAME {
+                            handle_unlock_session(session, uc).await;
+                        } else {
+                            let _ = stx.send(session).await;
+                        }
                     }
                     Err(err) => {
                         warn!(error = %err, "rejected or failed viewer handshake");
@@ -1000,6 +1172,9 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                     &force_keyframe,
                     &input_guard,
                     &clipboard_backend,
+                    &capture_available,
+                    can_unlock,
+                    &unlock_coord,
                 ));
             }
             _ = async {
@@ -1042,6 +1217,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_session_task(
     sid: u64,
     session: HostSession,
@@ -1052,6 +1228,9 @@ fn spawn_session_task(
     force_keyframe: &Arc<AtomicBool>,
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
     clipboard_backend: &Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
+    capture_available: &Arc<AtomicBool>,
+    can_unlock: bool,
+    unlock_coord: &Arc<UnlockCoordinator>,
 ) -> ActiveSession {
     let session_stop = Arc::new(AtomicBool::new(false));
     let conn = session.handle();
@@ -1069,6 +1248,11 @@ fn spawn_session_task(
     info!(sid, "viewer authenticated and connected");
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let mut last_locked = !capture_available.load(Ordering::Acquire);
+    let _ = ctrl_out_tx.send(ControlMsg::HostStatus {
+        locked: last_locked,
+        can_unlock,
+    });
     let stop_send = Arc::clone(&session_stop);
     let ctrl_send_task = tokio::spawn(async move {
         while let Some(msg) = ctrl_out_rx.recv().await {
@@ -1087,11 +1271,25 @@ fn spawn_session_task(
     let clip_backend_poll = Arc::clone(clipboard_backend);
     let clip_guard_poll = Arc::clone(&clip_guard);
     let clip_tx = ctrl_out_tx.clone();
+    let cap_avail_poll = Arc::clone(capture_available);
     let clip_poll_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(200));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !stop_clip.load(Ordering::Acquire) {
             interval.tick().await;
+            let cur_locked = !cap_avail_poll.load(Ordering::Acquire);
+            if cur_locked != last_locked {
+                last_locked = cur_locked;
+                if clip_tx
+                    .send(ControlMsg::HostStatus {
+                        locked: cur_locked,
+                        can_unlock,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
             let polled = clip_backend_poll
                 .lock()
                 .ok()
@@ -1117,6 +1315,7 @@ fn spawn_session_task(
     let clip_guard_rx = Arc::clone(&clip_guard);
     let counters_ctrl = Arc::clone(&counters);
     let pong_tx = ctrl_out_tx;
+    let uc_ctrl = Arc::clone(unlock_coord);
     let mut ctrl_task = tokio::spawn(async move {
         loop {
             if stop_ctrl.load(Ordering::Relaxed) {
@@ -1152,6 +1351,14 @@ fn spawn_session_task(
                     let _ = pong_tx.send(ControlMsg::Pong {
                         client_us,
                         host_us: unix_now_us(),
+                    });
+                }
+                Ok(ControlMsg::UnlockRequest { password }) => {
+                    let uc = Arc::clone(&uc_ctrl);
+                    let tx = pong_tx.clone();
+                    tokio::spawn(async move {
+                        let reply = uc.unlock(password).await;
+                        let _ = tx.send(reply);
                     });
                 }
                 Ok(_) => {}
@@ -1457,6 +1664,74 @@ mod tests {
         assert!(pkt2.header.seq > max_s1_seq);
 
         drop(s2);
+        stop.store(true, Ordering::Release);
+        let _ = host_task.await;
+    }
+
+    #[tokio::test]
+    async fn unlock_session_does_not_evict_active_viewer() {
+        let available = Arc::new(AtomicBool::new(true));
+        let capturer = Box::new(ToggleCapturer {
+            width: 128,
+            height: 64,
+            available: Arc::clone(&available),
+            seq: Arc::new(AtomicU64::new(0)),
+            emitted_while_available: Arc::new(AtomicU64::new(0)),
+        });
+
+        let prepared = prepare_host_with_capturer(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            capturer,
+            EncoderPreference::X264,
+            ChromaFormat::Yuv420,
+            2000,
+            30,
+            true,
+        )
+        .expect("prepare host");
+
+        let addr = prepared.local_addr().expect("addr");
+        let fp = prepared.fingerprint().to_string();
+        let tok = prepared.pairing_token().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_host = Arc::clone(&stop);
+        let host_task = tokio::spawn(async move { serve_sessions(prepared, stop_host).await });
+
+        let (mut v1, _) = QuicClient::connect(addr, &fp, &tok, "viewer-keepalive")
+            .await
+            .expect("v1 connect");
+        let first_status = v1.control_rx.recv_control().await.expect("initial HostStatus");
+        assert!(matches!(first_status, ControlMsg::HostStatus { locked: false, .. }));
+
+        // Connect isolated unlock helper; must reply cleanly AND keep v1 alive.
+        let (mut unl, _) = QuicClient::connect(addr, &fp, &tok, UNLOCK_CLIENT_NAME)
+            .await
+            .expect("unlock connect");
+        unl.control_tx
+            .send_control(&ControlMsg::UnlockRequest {
+                password: "dummy-password".to_string(),
+            })
+            .await
+            .expect("send unlock");
+        let res = tokio::time::timeout(Duration::from_secs(3), unl.control_rx.recv_control())
+            .await
+            .expect("unlock result timeout")
+            .expect("unlock result");
+        assert!(matches!(res, ControlMsg::UnlockResult { ok: false, .. }));
+
+        // Active viewer v1 control stream must still respond to Ping!
+        v1.control_tx
+            .send_control(&ControlMsg::Ping { client_us: 42 })
+            .await
+            .expect("ping v1");
+        let pong = tokio::time::timeout(Duration::from_secs(2), v1.control_rx.recv_control())
+            .await
+            .expect("v1 pong timeout")
+            .expect("v1 pong");
+        assert!(matches!(pong, ControlMsg::Pong { client_us: 42, .. }));
+
+        drop(unl);
+        drop(v1);
         stop.store(true, Ordering::Release);
         let _ = host_task.await;
     }
