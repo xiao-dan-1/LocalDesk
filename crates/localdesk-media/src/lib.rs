@@ -315,6 +315,14 @@ impl VideoEncoder for FfmpegH264Encoder {
     }
 }
 
+const PERIODIC_GOP_SECS: u32 = 10;
+
+fn periodic_gop_frames(fps: u32) -> i32 {
+    fps.max(1)
+        .saturating_mul(PERIODIC_GOP_SECS)
+        .min(i32::MAX as u32) as i32
+}
+
 fn try_open_encoder(
     name: &str,
     width: u32,
@@ -345,7 +353,7 @@ fn try_open_encoder(
         num: fps as i32,
         den: 1,
     });
-    ctx.set_gop_size(fps as i32);
+    ctx.set_gop_size(periodic_gop_frames(fps));
     ctx.set_max_b_frames(0);
     ctx.set_bit_rate(i64::from(bitrate_kbps) * 1000);
     // SAFETY: configure capped VBR rate control (`maxrate = 2x target`, `bufsize = 1s`)
@@ -975,5 +983,30 @@ mod tests {
         assert!(bgra[13] >= 250 && bgra[14] <= 5 && bgra[12] <= 5);
         // Blue: B >= 250, R <= 5, G <= 5
         assert!(bgra[16] >= 250 && bgra[18] <= 5 && bgra[17] <= 5);
+    }
+
+    #[test]
+    fn periodic_gop_avoids_one_second_idr_churn() {
+        assert_eq!(periodic_gop_frames(60), 600);
+        let mut cap = SyntheticCapturer::new(640, 360);
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate_kbps: 4000,
+            preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
+        })
+        .expect("init libx264 encoder");
+
+        let mut keyframes = 0usize;
+        for _ in 0..120 {
+            let raw = cap.next_frame().unwrap().unwrap();
+            let pkt = enc.encode(&raw, false).expect("encode synthetic frame");
+            if pkt.header.is_keyframe {
+                keyframes += 1;
+            }
+        }
+        assert_eq!(keyframes, 1, "expected only initial IDR across 120 frames");
     }
 }

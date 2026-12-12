@@ -203,6 +203,7 @@ async fn release_inhibit_cookie(conn: &zbus::Connection, backend: &str, cookie: 
 struct WaylandRuntime {
     width: AtomicU32,
     height: AtomicU32,
+    max_fps: u32,
     enable_input: bool,
     available: AtomicBool,
     shutdown: AtomicBool,
@@ -220,12 +221,14 @@ struct WaylandRuntime {
 impl WaylandRuntime {
     fn new(
         enable_input: bool,
+        max_fps: u32,
         inhibitor: Option<WaylandIdleInhibitor>,
         clip_local_tx: mpsc::UnboundedSender<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
+            max_fps: max_fps.max(1),
             enable_input,
             available: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
@@ -247,6 +250,7 @@ impl WaylandRuntime {
         Arc::new(Self {
             width: AtomicU32::new(1920),
             height: AtomicU32::new(1080),
+            max_fps: 60,
             enable_input: true,
             available: AtomicBool::new(available),
             shutdown: AtomicBool::new(false),
@@ -1618,9 +1622,14 @@ async fn cancel_gdm_verifier(p2p_conn: &zbus::Connection) -> Result<()> {
 impl WaylandPipeWireCapturer {
     /// Connects a screen-only Wayland ScreenCast + PipeWire session (no input injection).
     pub async fn connect_async() -> Result<Self> {
+        Self::connect_with_fps_async(60).await
+    }
+
+    /// Connects a screen-only Wayland ScreenCast + PipeWire session capped at `max_fps`.
+    pub async fn connect_with_fps_async(max_fps: u32) -> Result<Self> {
         let inhibitor = WaylandIdleInhibitor::acquire().await;
         let (clip_local_tx, _clip_local_rx) = mpsc::unbounded_channel();
-        let runtime = WaylandRuntime::new(false, inhibitor, clip_local_tx);
+        let runtime = WaylandRuntime::new(false, max_fps, inhibitor, clip_local_tx);
 
         match connect_portal_bundle(false, 1, &runtime, true).await {
             Ok(bundle) => runtime.install_bundle(1, bundle),
@@ -1656,9 +1665,16 @@ impl WaylandPipeWireCapturer {
     /// returning the capturer, input injector, and optional clipboard backend.
     pub async fn connect_remote_desktop_with_clipboard_async(
     ) -> Result<(Self, WaylandInputInjector, Option<WaylandClipboard>)> {
+        Self::connect_remote_desktop_with_clipboard_and_fps_async(60).await
+    }
+
+    /// Connects a merged `RemoteDesktop + ScreenCast + Clipboard` portal session capped at `max_fps`.
+    pub async fn connect_remote_desktop_with_clipboard_and_fps_async(
+        max_fps: u32,
+    ) -> Result<(Self, WaylandInputInjector, Option<WaylandClipboard>)> {
         let inhibitor = WaylandIdleInhibitor::acquire().await;
         let (clip_local_tx, clip_local_rx) = mpsc::unbounded_channel();
-        let runtime = WaylandRuntime::new(true, inhibitor, clip_local_tx);
+        let runtime = WaylandRuntime::new(true, max_fps, inhibitor, clip_local_tx);
 
         let has_clip = match connect_portal_bundle(true, 1, &runtime, true).await {
             Ok(bundle) => {
@@ -1880,10 +1896,14 @@ fn run_pipewire_loop(
                 };
 
                 user_data.negotiated = true;
+                let fr = user_data.format.framerate();
+                let max_fr = user_data.format.max_framerate();
                 info!(
                     width = w,
                     height = h,
                     format = ?user_data.format.format(),
+                    framerate = %format!("{}/{}", fr.num, fr.denom),
+                    max_framerate = %format!("{}/{}", max_fr.num, max_fr.denom),
                     "PipeWire stream format negotiated"
                 );
                 if let Some(tx) = user_data.ready_tx.take() {
@@ -1973,7 +1993,7 @@ fn run_pipewire_loop(
             .register()
             .context("register PipeWire stream listener")?;
 
-        let format_pod_bytes = build_enum_format_pod()?;
+        let format_pod_bytes = build_enum_format_pod(runtime.max_fps)?;
         let mut params = [Pod::from_bytes(&format_pod_bytes)
             .ok_or_else(|| anyhow!("failed to build SPA EnumFormat Pod"))?];
 
@@ -2000,7 +2020,8 @@ fn run_pipewire_loop(
     }
 }
 
-fn build_enum_format_pod() -> Result<Vec<u8>> {
+fn build_enum_format_pod(max_fps: u32) -> Result<Vec<u8>> {
+    let max_fps = max_fps.max(1);
     let obj = spa::pod::object!(
         spa::utils::SpaTypes::ObjectParamFormat,
         spa::param::ParamType::EnumFormat,
@@ -2048,9 +2069,27 @@ fn build_enum_format_pod() -> Result<Vec<u8>> {
             Choice,
             Range,
             Fraction,
-            spa::utils::Fraction { num: 60, denom: 1 },
             spa::utils::Fraction { num: 0, denom: 1 },
-            spa::utils::Fraction { num: 120, denom: 1 }
+            spa::utils::Fraction { num: 0, denom: 1 },
+            spa::utils::Fraction {
+                num: max_fps,
+                denom: 1
+            }
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoMaxFramerate,
+            Choice,
+            Range,
+            Fraction,
+            spa::utils::Fraction {
+                num: max_fps,
+                denom: 1
+            },
+            spa::utils::Fraction { num: 1, denom: 1 },
+            spa::utils::Fraction {
+                num: max_fps,
+                denom: 1
+            }
         ),
     );
 
@@ -2256,5 +2295,14 @@ mod tests {
         assert!(should_hop_to_user_manager(Some("66"), Some("2")));
         assert!(!should_hop_to_user_manager(Some("2"), Some("2")));
         assert!(should_hop_to_user_manager(Some("66"), None));
+    }
+
+    #[test]
+    fn enum_format_pod_serializes_with_max_framerate() {
+        let pod60 = build_enum_format_pod(60).expect("serialize 60fps EnumFormat Pod");
+        assert!(Pod::from_bytes(&pod60).is_some());
+        let pod30 = build_enum_format_pod(30).expect("serialize 30fps EnumFormat Pod");
+        assert!(Pod::from_bytes(&pod30).is_some());
+        assert_ne!(pod60, pod30);
     }
 }

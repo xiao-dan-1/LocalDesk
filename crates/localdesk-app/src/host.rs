@@ -143,13 +143,15 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
             {
                 if opts.enable_input {
                     let (cap, inj, clip) =
-                        WaylandPipeWireCapturer::connect_remote_desktop_with_clipboard_async()
-                            .await?;
+                        WaylandPipeWireCapturer::connect_remote_desktop_with_clipboard_and_fps_async(
+                            opts.fps.max(1),
+                        )
+                        .await?;
                     let clip_box = clip.map(|c| Box::new(c) as Box<dyn ClipboardBackend>);
                     (Box::new(cap), Some(Box::new(inj)), clip_box)
                 } else {
                     (
-                        Box::new(WaylandPipeWireCapturer::connect_async().await?),
+                        Box::new(WaylandPipeWireCapturer::connect_with_fps_async(opts.fps.max(1)).await?),
                         None,
                         None,
                     )
@@ -958,6 +960,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
         .spawn(move || {
             let mut last_raw: Option<RawFrame> = None;
             let mut was_available = init_available;
+            let mut last_encoded_at: Option<Instant> = None;
             while !stop_cap.load(Ordering::Acquire) {
                 let avail = capturer.is_available();
                 avail_cap.store(avail, Ordering::Release);
@@ -965,6 +968,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                     if was_available {
                         was_available = false;
                         last_raw = None;
+                        last_encoded_at = None;
                         fk_cap.store(true, Ordering::Release);
                         if let Ok(mut guard) = input_guard_cap.lock() {
                             guard.release_all();
@@ -977,6 +981,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                     continue;
                 } else if !was_available {
                     was_available = true;
+                    last_encoded_at = None;
                     fk_cap.store(true, Ordering::Release);
                     info!("capture backend recovered; requesting fresh IDR keyframe");
                 }
@@ -987,6 +992,7 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                     .is_some_and(|g| g.is_some());
 
                 if !has_active {
+                    last_encoded_at = None;
                     if pace_to_fps {
                         thread::sleep(Duration::from_millis(20));
                     } else {
@@ -1001,6 +1007,17 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                         }
                     }
                     continue;
+                }
+
+                // Cap continuous damage-driven redraws (e.g. 144Hz compositor) to
+                // the configured `--fps` before pulling the freshest captured frame,
+                // while keeping the first frame after an idle period at 0ms delay.
+                if !pace_to_fps && !fk_cap.load(Ordering::Acquire) {
+                    if let Some(prev) = last_encoded_at {
+                        if let Some(rem) = frame_interval.checked_sub(prev.elapsed()) {
+                            thread::sleep(rem);
+                        }
+                    }
                 }
 
                 let tick_start = Instant::now();
@@ -1043,8 +1060,10 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                         last_raw = Some(raw.clone());
                         if let Some((tx, counters)) = slot_opt {
                             let key = fk_cap.swap(false, Ordering::AcqRel);
+                            let encode_start = Instant::now();
                             match encoder.encode(&raw, key) {
                                 Ok(pkt) => {
+                                    last_encoded_at = Some(encode_start);
                                     if tx.capacity() == 0 {
                                         counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
                                     }
