@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,12 +12,12 @@ use localdesk_media::FfmpegH264Decoder;
 use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, FrameTimestamps, InputEvent,
-    InputStateTracker, MouseButton, PixelFormat, MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES,
-    UNLOCK_CLIENT_NAME,
+    InputStateTracker, MouseButton, PixelFormat, VideoCodec, MAX_CURSOR_DIM,
+    MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
-    default_config_dir, ClientSession, KnownHostEntry, KnownHosts, QuicClient, QuicStatsSnapshot,
-    SessionHandle,
+    default_config_dir, ClientSession, DisconnectKind, KnownHostEntry, KnownHosts, QuicClient,
+    QuicStatsSnapshot, SessionHandle, CLOSE_CODE_NORMAL,
 };
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
@@ -35,6 +35,62 @@ use crate::observability::{
 
 const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(8);
 const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(400);
+const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(500);
+const RECONNECT_MAX_DELAY: Duration = Duration::from_millis(5000);
+const CONN_CONNECTED: u8 = 0;
+const CONN_RECONNECTING: u8 = 1;
+
+pub(crate) type ControlTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<ControlMsg>>>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReconnectPolicy {
+    initial: Duration,
+    max: Duration,
+    current: Duration,
+    attempt: u32,
+}
+
+impl ReconnectPolicy {
+    pub(crate) fn new(initial: Duration, max: Duration) -> Self {
+        let initial = initial.max(Duration::from_millis(10));
+        let max = max.max(initial);
+        Self {
+            initial,
+            max,
+            current: initial,
+            attempt: 0,
+        }
+    }
+
+    pub(crate) fn next_delay(&mut self) -> (u32, Duration) {
+        self.attempt = self.attempt.saturating_add(1);
+        let delay = self.current.min(self.max);
+        self.current = self.current.saturating_mul(2).min(self.max);
+        (self.attempt, delay)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.attempt = 0;
+        self.current = self.initial;
+    }
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self::new(RECONNECT_INITIAL_DELAY, RECONNECT_MAX_DELAY)
+    }
+}
+
+pub(crate) fn is_non_retryable_connect_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("invalid pairing token")
+        || msg.contains("host rejected pairing")
+        || msg.contains("certificate")
+        || msg.contains("fingerprint")
+        || msg.contains("unexpected handshake response")
+        || msg.contains("missing --token")
+        || msg.contains("unknown host")
+}
 
 #[derive(Clone)]
 pub struct ViewerOptions {
@@ -46,6 +102,7 @@ pub struct ViewerOptions {
     pub headless_frames: Option<usize>,
     pub encoder_label: String,
     pub enable_input: bool,
+    pub auto_reconnect: bool,
 }
 
 impl std::fmt::Debug for ViewerOptions {
@@ -59,6 +116,7 @@ impl std::fmt::Debug for ViewerOptions {
             .field("headless_frames", &self.headless_frames)
             .field("encoder_label", &self.encoder_label)
             .field("enable_input", &self.enable_input)
+            .field("auto_reconnect", &self.auto_reconnect)
             .finish()
     }
 }
@@ -125,6 +183,7 @@ impl ViewerTelemetryCounters {
 }
 
 struct ViewerTelemetryRecorder {
+    session_id: u64,
     mode: &'static str,
     meta: ViewerTelemetryMeta,
     conn_handle: SessionHandle,
@@ -143,6 +202,7 @@ struct ViewerTelemetryRecorder {
 
 impl ViewerTelemetryRecorder {
     fn new(
+        session_id: u64,
         mode: &'static str,
         meta: ViewerTelemetryMeta,
         conn_handle: SessionHandle,
@@ -152,6 +212,7 @@ impl ViewerTelemetryRecorder {
         let initial_quic = conn_handle.stats();
         let now = Instant::now();
         Self {
+            session_id,
             mode,
             meta,
             conn_handle,
@@ -314,7 +375,7 @@ impl ViewerTelemetryRecorder {
             schema_version: 1,
             ts_utc: format_utc_rfc3339_ms(unix_now_ms()),
             event,
-            session_id: 1,
+            session_id: self.session_id,
             version: env!("CARGO_PKG_VERSION"),
             role: "viewer",
             mode: self.mode,
@@ -605,99 +666,155 @@ fn read_password_masked(host_name: &str) -> Result<String> {
     Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
 }
 
-pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
-    // Pre-initialize shared HW decode device (e.g. CUDA/D3D11VA) before handshake
-    // so cold device startup never stalls early frames in the QUIC receive buffer.
-    let _ = tokio::task::spawn_blocking(localdesk_media::prewarm_hw_decoder).await;
+#[derive(Clone)]
+struct ViewerDisplayMeta {
+    host_name: String,
+    encoder_label: String,
+}
 
-    let (session, welcome) = connect_client_session(
-        opts.addr,
-        opts.fingerprint.as_deref(),
-        opts.token.as_deref(),
-        opts.tofu,
-        opts.persist_known_host,
-        "localdesk-viewer",
-    )
-    .await?;
+#[derive(Clone)]
+struct WelcomeInfo {
+    host_name: String,
+    stream_w: u32,
+    stream_h: u32,
+    host_codec: VideoCodec,
+    raw_encoder_name: String,
+    stream_chroma: ChromaFormat,
+    encoder_label: String,
+}
 
-    let (host_name, stream_w, stream_h, host_codec, raw_encoder_name, stream_chroma, encoder_label) =
-        match welcome {
-            ControlMsg::Welcome {
+fn parse_welcome_info(welcome: ControlMsg, fallback_label: &str) -> Result<WelcomeInfo> {
+    match welcome {
+        ControlMsg::Welcome {
+            host_name,
+            width,
+            height,
+            codec,
+            encoder_name,
+            chroma,
+            ..
+        } => {
+            let chroma_tag = chroma_tag(chroma);
+            let encoder_label = if encoder_name.is_empty() {
+                fallback_label.to_string()
+            } else {
+                format!("{encoder_name} {chroma_tag}")
+            };
+            let raw_encoder_name = if encoder_name.is_empty() {
+                fallback_label.to_string()
+            } else {
+                encoder_name
+            };
+            Ok(WelcomeInfo {
                 host_name,
-                width,
-                height,
-                codec,
-                encoder_name,
-                chroma,
-                ..
-            } => {
-                let chroma_tag = chroma_tag(chroma);
-                let label = if encoder_name.is_empty() {
-                    opts.encoder_label.clone()
-                } else {
-                    format!("{encoder_name} {chroma_tag}")
-                };
-                let resolved_encoder = if encoder_name.is_empty() {
-                    opts.encoder_label.clone()
-                } else {
-                    encoder_name
-                };
-                (
-                    host_name,
-                    width,
-                    height,
-                    codec,
-                    resolved_encoder,
-                    chroma,
-                    label,
-                )
-            }
-            other => bail!("unexpected welcome message: {other:?}"),
-        };
+                stream_w: width,
+                stream_h: height,
+                host_codec: codec,
+                raw_encoder_name,
+                stream_chroma: chroma,
+                encoder_label,
+            })
+        }
+        other => bail!("unexpected welcome message: {other:?}"),
+    }
+}
 
-    let decoder = FfmpegH264Decoder::new_for_codec(host_codec)
-        .with_context(|| format!("create {:?} decoder", host_codec))?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SupervisorEvent {
+    Connected(u64),
+    Reconnecting(u32),
+    Stopped(DisconnectKind),
+}
+
+struct ViewerUiShared {
+    latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
+    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    ui_closed: Arc<AtomicBool>,
+    host_locked: Arc<AtomicBool>,
+    clock_offset_us: Arc<AtomicI64>,
+    incoming_clip: Arc<Mutex<Option<String>>>,
+    remote_cursor: Arc<Mutex<RemoteCursorState>>,
+    ctrl_slot: ControlTxSlot,
+    conn_state: Arc<AtomicU8>,
+    reconnect_banner: Arc<Mutex<Option<String>>>,
+    display_meta: Arc<Mutex<ViewerDisplayMeta>>,
+    recorder_slot: Arc<Mutex<Option<ViewerTelemetryRecorder>>>,
+}
+
+impl ViewerUiShared {
+    fn new(host_name: String, encoder_label: String) -> Self {
+        Self {
+            latest: Arc::new((Mutex::new(None), Condvar::new())),
+            recycle_pool: Arc::new(Mutex::new(Vec::with_capacity(2))),
+            ui_closed: Arc::new(AtomicBool::new(false)),
+            host_locked: Arc::new(AtomicBool::new(false)),
+            clock_offset_us: Arc::new(AtomicI64::new(0)),
+            incoming_clip: Arc::new(Mutex::new(None)),
+            remote_cursor: Arc::new(Mutex::new(RemoteCursorState::default())),
+            ctrl_slot: Arc::new(Mutex::new(None)),
+            conn_state: Arc::new(AtomicU8::new(CONN_CONNECTED)),
+            reconnect_banner: Arc::new(Mutex::new(None)),
+            display_meta: Arc::new(Mutex::new(ViewerDisplayMeta {
+                host_name,
+                encoder_label,
+            })),
+            recorder_slot: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+struct SessionWorkers {
+    conn_handle: SessionHandle,
+    ctrl_out_tx: mpsc::UnboundedSender<ControlMsg>,
+    telemetry_meta: ViewerTelemetryMeta,
+    telemetry_counters: Arc<ViewerTelemetryCounters>,
+    session_stop: Arc<AtomicBool>,
+    ctrl_send_task: tokio::task::JoinHandle<()>,
+    ctrl_recv_task: tokio::task::JoinHandle<()>,
+    ping_task: tokio::task::JoinHandle<()>,
+    decode_task: tokio::task::JoinHandle<()>,
+}
+
+impl SessionWorkers {
+    fn abort_and_close(self, close_reason: &[u8]) {
+        self.session_stop.store(true, Ordering::Release);
+        self.conn_handle.close(CLOSE_CODE_NORMAL, close_reason);
+        self.decode_task.abort();
+        self.ping_task.abort();
+        self.ctrl_send_task.abort();
+        self.ctrl_recv_task.abort();
+    }
+}
+
+fn spawn_session_workers(
+    session: ClientSession,
+    info: &WelcomeInfo,
+    decoder: FfmpegH264Decoder,
+    peer_addr: SocketAddr,
+    shared: &ViewerUiShared,
+    wake_ui_on_stop: bool,
+) -> SessionWorkers {
     let mut decoder_name = decoder.name().to_string();
-    info!(
-        %host_name,
-        stream_w,
-        stream_h,
-        ?host_codec,
-        %encoder_label,
-        decoder = %decoder_name,
-        "connected to host"
-    );
-
     let conn_handle = session.handle();
     let decoder_slot = Arc::new(Mutex::new(decoder_name.clone()));
     let telemetry_meta = ViewerTelemetryMeta {
-        peer: opts.addr.to_string(),
-        width: stream_w,
-        height: stream_h,
-        chroma: stream_chroma,
-        encoder: raw_encoder_name,
+        peer: peer_addr.to_string(),
+        width: info.stream_w,
+        height: info.stream_h,
+        chroma: info.stream_chroma,
+        encoder: info.raw_encoder_name.clone(),
         decoder: Arc::clone(&decoder_slot),
     };
     let telemetry_counters = Arc::new(ViewerTelemetryCounters::default());
-
-    let latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)> =
-        Arc::new((Mutex::new(None), Condvar::new()));
-    let recycle_pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::with_capacity(2)));
-    let closed = Arc::new(AtomicBool::new(false));
-    let host_locked = Arc::new(AtomicBool::new(false));
-    let clock_offset_us = Arc::new(AtomicI64::new(0));
-    let incoming_clip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let remote_cursor: Arc<Mutex<RemoteCursorState>> =
-        Arc::new(Mutex::new(RemoteCursorState::default()));
+    let session_stop = Arc::new(AtomicBool::new(false));
 
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
     let video_rx = session.video;
-    let conn = session.conn;
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
 
-    let closed_ctrl_tx = Arc::clone(&closed);
+    let stop_ctrl_tx = Arc::clone(&session_stop);
     let counters_ctrl_tx = Arc::clone(&telemetry_counters);
     let ctrl_send_task = tokio::spawn(async move {
         while let Some(msg) = ctrl_out_rx.recv().await {
@@ -705,27 +822,29 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 counters_ctrl_tx.pli_requests.fetch_add(1, Ordering::Relaxed);
             }
             if control_tx.send_control(&msg).await.is_err() {
-                closed_ctrl_tx.store(true, Ordering::Release);
+                stop_ctrl_tx.store(true, Ordering::Release);
                 break;
             }
         }
     });
 
-    let closed_ctrl_rx = Arc::clone(&closed);
-    let offset_ctrl_rx = Arc::clone(&clock_offset_us);
-    let clip_ctrl_rx = Arc::clone(&incoming_clip);
+    let stop_ctrl_rx = Arc::clone(&session_stop);
+    let offset_ctrl_rx = Arc::clone(&shared.clock_offset_us);
+    let clip_ctrl_rx = Arc::clone(&shared.incoming_clip);
     let counters_ctrl_rx = Arc::clone(&telemetry_counters);
-    let locked_ctrl_rx = Arc::clone(&host_locked);
-    let latest_ctrl_rx = Arc::clone(&latest);
-    let cursor_ctrl_rx = Arc::clone(&remote_cursor);
-    let peer_addr_rx = opts.addr;
+    let locked_ctrl_rx = Arc::clone(&shared.host_locked);
+    let latest_ctrl_rx = Arc::clone(&shared.latest);
+    let cursor_ctrl_rx = Arc::clone(&shared.remote_cursor);
+    let ui_closed_ctrl_rx = Arc::clone(&shared.ui_closed);
     let ctrl_recv_task = tokio::spawn(async move {
         let mut estimator = ClockOffsetEstimator::new(16);
         loop {
             let msg = match control_rx.recv_control().await {
                 Ok(msg) => msg,
                 Err(err) => {
-                    if !closed_ctrl_rx.load(Ordering::Acquire) {
+                    if !stop_ctrl_rx.load(Ordering::Acquire)
+                        && !ui_closed_ctrl_rx.load(Ordering::Acquire)
+                    {
                         warn!(error = %err, "viewer control channel closed; ending session");
                     } else {
                         debug!(error = %err, "viewer control channel closed");
@@ -741,7 +860,11 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                     counters_ctrl_rx
                         .ping_min_rtt_us
                         .store(best_rtt, Ordering::Release);
-                    debug!(best_offset_us = best_offset, best_rtt_us = best_rtt, "updated clock offset");
+                    debug!(
+                        best_offset_us = best_offset,
+                        best_rtt_us = best_rtt,
+                        "updated clock offset"
+                    );
                 }
                 ControlMsg::ClipboardText(text) => {
                     if let Ok(mut guard) = clip_ctrl_rx.lock() {
@@ -814,9 +937,9 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                     if locked != prev {
                         if locked {
                             warn!(
-                                addr = %peer_addr_rx,
+                                addr = %peer_addr,
                                 can_unlock,
-                                "remote host screen is locked; run: localdesk unlock --addr {peer_addr_rx}"
+                                "remote host screen is locked; run: localdesk unlock --addr {peer_addr}"
                             );
                         } else {
                             info!("remote host screen unlocked; resuming stream");
@@ -827,16 +950,20 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 _ => {}
             }
         }
-        closed_ctrl_rx.store(true, Ordering::Release);
+        stop_ctrl_rx.store(true, Ordering::Release);
+        if wake_ui_on_stop {
+            ui_closed_ctrl_rx.store(true, Ordering::Release);
+        }
         wake_viewer_latest(&latest_ctrl_rx, true);
     });
 
     let ping_ctrl_tx = ctrl_out_tx.clone();
-    let ping_closed = Arc::clone(&closed);
+    let ping_stop = Arc::clone(&session_stop);
+    let ping_ui_closed = Arc::clone(&shared.ui_closed);
     let ping_task = tokio::spawn(async move {
         // Send 3 fast initial probes so HUD/headless clock offset converges within ~200ms.
         for i in 0..3u8 {
-            if ping_closed.load(Ordering::Acquire) {
+            if ping_stop.load(Ordering::Acquire) || ping_ui_closed.load(Ordering::Acquire) {
                 return;
             }
             if ping_ctrl_tx
@@ -854,7 +981,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
-        while !ping_closed.load(Ordering::Acquire) {
+        while !ping_stop.load(Ordering::Acquire) && !ping_ui_closed.load(Ordering::Acquire) {
             interval.tick().await;
             if ping_ctrl_tx
                 .send(ControlMsg::Ping {
@@ -867,11 +994,12 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         }
     });
 
-    let latest_rx = Arc::clone(&latest);
-    let closed_rx = Arc::clone(&closed);
+    let latest_rx = Arc::clone(&shared.latest);
+    let stop_rx = Arc::clone(&session_stop);
+    let ui_closed_rx = Arc::clone(&shared.ui_closed);
     let ctrl_pli = ctrl_out_tx.clone();
     let counters_rx = Arc::clone(&telemetry_counters);
-    let recycle_rx = Arc::clone(&recycle_pool);
+    let recycle_rx = Arc::clone(&shared.recycle_pool);
     let decode_task = tokio::spawn(async move {
         let mut decoder = decoder;
         let mut seq_tracker = VideoSeqTracker::default();
@@ -963,7 +1091,11 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 }
                 Err(err) => {
                     counters_rx.decode_errors.fetch_add(1, Ordering::Relaxed);
-                    warn!(seq = pkt.header.seq, error = %err, "H.264 decode failed; requesting keyframe");
+                    warn!(
+                        seq = pkt.header.seq,
+                        error = %err,
+                        "video decode failed; requesting keyframe"
+                    );
                     let _ = ctrl_pli.send(ControlMsg::RequestKeyframe {
                         reason: "decoder error".to_string(),
                     });
@@ -971,64 +1103,342 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             }
         }
 
-        closed_rx.store(true, Ordering::Release);
+        stop_rx.store(true, Ordering::Release);
+        if wake_ui_on_stop {
+            ui_closed_rx.store(true, Ordering::Release);
+        }
         wake_viewer_latest(&latest_rx, true);
     });
 
-    let ui_result = if let Some(target_frames) = opts.headless_frames {
-        run_headless_loop(
+    SessionWorkers {
+        conn_handle,
+        ctrl_out_tx,
+        telemetry_meta,
+        telemetry_counters,
+        session_stop,
+        ctrl_send_task,
+        ctrl_recv_task,
+        ping_task,
+        decode_task,
+    }
+}
+
+async fn wait_ui_abort_or_sleep(
+    delay: Duration,
+    ui_closed: &AtomicBool,
+    ui_closed_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if ui_closed.load(Ordering::Acquire) {
+        return true;
+    }
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return ui_closed.load(Ordering::Acquire),
+            res = ui_closed_rx.changed() => {
+                if ui_closed.load(Ordering::Acquire) || res.is_err() {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+async fn supervise_session_lifecycle(
+    opts: ViewerOptions,
+    initial_session: ClientSession,
+    initial_info: WelcomeInfo,
+    initial_decoder: FfmpegH264Decoder,
+    shared: Arc<ViewerUiShared>,
+    mut ui_closed_rx: tokio::sync::watch::Receiver<bool>,
+    telemetry_mode: &'static str,
+    policy: ReconnectPolicy,
+    event_tx: Option<mpsc::UnboundedSender<SupervisorEvent>>,
+) {
+    let mut policy = policy;
+    let mut session_id: u64 = 1;
+    let mut cur_session = initial_session;
+    let mut cur_info = initial_info;
+    let mut cur_decoder = initial_decoder;
+
+    'supervisor: loop {
+        shared.host_locked.store(false, Ordering::Release);
+        if let Ok(mut g) = shared.remote_cursor.lock() {
+            *g = RemoteCursorState::default();
+        }
+        if let Ok(mut g) = shared.display_meta.lock() {
+            g.host_name = cur_info.host_name.clone();
+            g.encoder_label = cur_info.encoder_label.clone();
+        }
+        if let Ok(mut b) = shared.reconnect_banner.lock() {
+            *b = None;
+        }
+
+        let mut workers = spawn_session_workers(
+            cur_session,
+            &cur_info,
+            cur_decoder,
+            opts.addr,
+            &shared,
+            false,
+        );
+        if let Ok(mut slot) = shared.ctrl_slot.lock() {
+            *slot = Some(workers.ctrl_out_tx.clone());
+        }
+        if let Ok(mut rec) = shared.recorder_slot.lock() {
+            *rec = Some(ViewerTelemetryRecorder::new(
+                session_id,
+                telemetry_mode,
+                workers.telemetry_meta.clone(),
+                workers.conn_handle.clone(),
+                Arc::clone(&workers.telemetry_counters),
+                Arc::clone(&shared.clock_offset_us),
+            ));
+        }
+        shared.conn_state.store(CONN_CONNECTED, Ordering::Release);
+        wake_viewer_latest(&shared.latest, true);
+        if let Some(ref tx) = event_tx {
+            let _ = tx.send(SupervisorEvent::Connected(session_id));
+        }
+
+        tokio::select! {
+            _ = &mut workers.decode_task => {}
+            _ = &mut workers.ctrl_recv_task => {}
+            _ = &mut workers.ctrl_send_task => {}
+            res = ui_closed_rx.changed(), if !*ui_closed_rx.borrow() => {
+                let _ = res;
+            }
+        }
+
+        let kind = workers.conn_handle.disconnect_kind();
+        workers.abort_and_close(b"viewer session ended");
+        if let Ok(mut slot) = shared.ctrl_slot.lock() {
+            *slot = None;
+        }
+        if let Ok(mut rec) = shared.recorder_slot.lock() {
+            if let Some(r) = rec.take() {
+                r.emit_session_end();
+            }
+        }
+
+        if shared.ui_closed.load(Ordering::Acquire) {
+            if let Some(ref tx) = event_tx {
+                let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
+            }
+            break;
+        }
+
+        if !opts.auto_reconnect || !kind.is_retryable() {
+            match &kind {
+                DisconnectKind::EvictedByTakeover => {
+                    warn!("viewer session evicted by another viewer takeover; not reconnecting");
+                }
+                DisconnectKind::AuthRejected | DisconnectKind::ProtocolError => {
+                    warn!(?kind, "viewer session terminated without reconnect");
+                }
+                DisconnectKind::LocalClose => {
+                    info!("viewer session closed locally");
+                }
+                DisconnectKind::Recoverable(reason) => {
+                    info!(%reason, "viewer disconnected (--no-reconnect active)");
+                }
+            }
+            shared.ui_closed.store(true, Ordering::Release);
+            wake_viewer_latest(&shared.latest, true);
+            if let Some(ref tx) = event_tx {
+                let _ = tx.send(SupervisorEvent::Stopped(kind));
+            }
+            break;
+        }
+
+        warn!(?kind, "viewer connection lost; starting auto-reconnect");
+        shared.conn_state.store(CONN_RECONNECTING, Ordering::Release);
+        shared.host_locked.store(false, Ordering::Release);
+        if let Ok(mut g) = shared.remote_cursor.lock() {
+            *g = RemoteCursorState::default();
+        }
+        if let Ok(mut b) = shared.reconnect_banner.lock() {
+            *b = Some("RECONNECTING...".to_string());
+        }
+        wake_viewer_latest(&shared.latest, true);
+
+        loop {
+            let (attempt, delay) = policy.next_delay();
+            if let Ok(mut b) = shared.reconnect_banner.lock() {
+                *b = Some(format!(
+                    "RECONNECTING #{attempt} ({:.1}s)",
+                    delay.as_secs_f64()
+                ));
+            }
+            wake_viewer_latest(&shared.latest, false);
+            if let Some(ref tx) = event_tx {
+                let _ = tx.send(SupervisorEvent::Reconnecting(attempt));
+            }
+
+            if wait_ui_abort_or_sleep(delay, &shared.ui_closed, &mut ui_closed_rx).await {
+                if let Some(ref tx) = event_tx {
+                    let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
+                }
+                break 'supervisor;
+            }
+
+            let connect_res = tokio::select! {
+                res = connect_client_session(
+                    opts.addr,
+                    opts.fingerprint.as_deref(),
+                    opts.token.as_deref(),
+                    opts.tofu,
+                    opts.persist_known_host,
+                    "localdesk-viewer",
+                ) => res,
+                _ = ui_closed_rx.changed(), if !*ui_closed_rx.borrow() => {
+                    if let Some(ref tx) = event_tx {
+                        let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
+                    }
+                    break 'supervisor;
+                }
+            };
+
+            match connect_res {
+                Ok((sess, welcome)) => {
+                    let info = match parse_welcome_info(welcome, &opts.encoder_label) {
+                        Ok(i) => i,
+                        Err(err) => {
+                            warn!(error = %err, "unexpected handshake welcome on reconnect; stopping");
+                            shared.ui_closed.store(true, Ordering::Release);
+                            wake_viewer_latest(&shared.latest, true);
+                            if let Some(ref tx) = event_tx {
+                                let _ = tx.send(SupervisorEvent::Stopped(
+                                    DisconnectKind::ProtocolError,
+                                ));
+                            }
+                            break 'supervisor;
+                        }
+                    };
+                    let dec = match FfmpegH264Decoder::new_for_codec(info.host_codec) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            warn!(error = %err, "failed to create decoder after reconnect; retrying");
+                            sess.close("decoder init failed");
+                            continue;
+                        }
+                    };
+                    info!(
+                        attempt,
+                        host_name = %info.host_name,
+                        stream_w = info.stream_w,
+                        stream_h = info.stream_h,
+                        decoder = %dec.name(),
+                        "viewer reconnected to host"
+                    );
+                    policy.reset();
+                    session_id = session_id.saturating_add(1);
+                    cur_session = sess;
+                    cur_info = info;
+                    cur_decoder = dec;
+                    break;
+                }
+                Err(err) => {
+                    if is_non_retryable_connect_error(&err) {
+                        warn!(error = %err, "non-retryable reconnect failure; stopping");
+                        shared.ui_closed.store(true, Ordering::Release);
+                        wake_viewer_latest(&shared.latest, true);
+                        if let Some(ref tx) = event_tx {
+                            let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::AuthRejected));
+                        }
+                        break 'supervisor;
+                    }
+                    warn!(attempt, error = %err, "reconnect attempt failed; backing off");
+                }
+            }
+        }
+    }
+}
+
+pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
+    // Pre-initialize shared HW decode device (e.g. CUDA/D3D11VA) before handshake
+    // so cold device startup never stalls early frames in the QUIC receive buffer.
+    let _ = tokio::task::spawn_blocking(localdesk_media::prewarm_hw_decoder).await;
+
+    let (session, welcome) = connect_client_session(
+        opts.addr,
+        opts.fingerprint.as_deref(),
+        opts.token.as_deref(),
+        opts.tofu,
+        opts.persist_known_host,
+        "localdesk-viewer",
+    )
+    .await?;
+
+    let info = parse_welcome_info(welcome, &opts.encoder_label)?;
+    let decoder = FfmpegH264Decoder::new_for_codec(info.host_codec)
+        .with_context(|| format!("create {:?} decoder", info.host_codec))?;
+    info!(
+        host_name = %info.host_name,
+        stream_w = info.stream_w,
+        stream_h = info.stream_h,
+        ?info.host_codec,
+        encoder_label = %info.encoder_label,
+        decoder = %decoder.name(),
+        "connected to host"
+    );
+
+    let shared = Arc::new(ViewerUiShared::new(
+        info.host_name.clone(),
+        info.encoder_label.clone(),
+    ));
+
+    if let Some(target_frames) = opts.headless_frames {
+        let workers =
+            spawn_session_workers(session, &info, decoder, opts.addr, &shared, true);
+        let ui_result = run_headless_loop(
             target_frames,
-            host_name.clone(),
-            stream_w,
-            stream_h,
-            encoder_label.clone(),
-            Arc::clone(&latest),
-            Arc::clone(&recycle_pool),
-            Arc::clone(&closed),
-            Arc::clone(&clock_offset_us),
-            conn_handle,
-            telemetry_meta,
-            telemetry_counters,
+            info.host_name.clone(),
+            info.stream_w,
+            info.stream_h,
+            info.encoder_label.clone(),
+            Arc::clone(&shared.latest),
+            Arc::clone(&shared.recycle_pool),
+            Arc::clone(&shared.ui_closed),
+            Arc::clone(&shared.clock_offset_us),
+            workers.conn_handle.clone(),
+            workers.telemetry_meta.clone(),
+            Arc::clone(&workers.telemetry_counters),
         )
-        .await
-    } else {
-        let enable_input = opts.enable_input;
-        let offset_sdl = Arc::clone(&clock_offset_us);
-        let clip_sdl = Arc::clone(&incoming_clip);
-        let locked_sdl = Arc::clone(&host_locked);
-        let recycle_sdl = Arc::clone(&recycle_pool);
-        let cursor_sdl = Arc::clone(&remote_cursor);
-        tokio::task::spawn_blocking(move || {
-            run_sdl_loop(
-                &host_name,
-                stream_w,
-                stream_h,
-                &encoder_label,
-                enable_input,
-                latest,
-                recycle_sdl,
-                closed,
-                locked_sdl,
-                ctrl_out_tx,
-                offset_sdl,
-                clip_sdl,
-                cursor_sdl,
-                conn_handle,
-                telemetry_meta,
-                telemetry_counters,
-            )
-        })
-        .await
-        .context("join SDL2 viewer thread")?
-    };
+        .await;
+        workers.abort_and_close(b"viewer closed");
+        return ui_result;
+    }
 
-    conn.close(0u32.into(), b"viewer closed");
-    decode_task.abort();
-    ping_task.abort();
-    ctrl_send_task.abort();
-    ctrl_recv_task.abort();
+    let (ui_closed_tx, ui_closed_rx) = tokio::sync::watch::channel(false);
+    let enable_input = opts.enable_input;
+    let init_w = info.stream_w;
+    let init_h = info.stream_h;
+    let shared_sdl = Arc::clone(&shared);
+    let mut sdl_handle = tokio::task::spawn_blocking(move || {
+        let res = run_sdl_loop(init_w, init_h, enable_input, &shared_sdl);
+        shared_sdl.ui_closed.store(true, Ordering::Release);
+        let _ = ui_closed_tx.send(true);
+        res
+    });
 
-    ui_result
+    let mut sup_handle = tokio::spawn(supervise_session_lifecycle(
+        opts,
+        session,
+        info,
+        decoder,
+        Arc::clone(&shared),
+        ui_closed_rx,
+        "sdl",
+        ReconnectPolicy::default(),
+        None,
+    ));
+
+    let sdl_res = (&mut sdl_handle).await.context("join SDL2 viewer thread")?;
+    shared.ui_closed.store(true, Ordering::Release);
+    let _ = (&mut sup_handle).await;
+    sdl_res
 }
 
 fn wake_viewer_latest(
@@ -1102,6 +1512,7 @@ async fn run_headless_loop(
 ) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         let mut recorder = ViewerTelemetryRecorder::new(
+            1,
             "headless",
             meta,
             conn_handle,
@@ -1188,48 +1599,12 @@ async fn run_headless_loop(
 
 #[allow(clippy::too_many_arguments)]
 fn run_sdl_loop(
-    host_name: &str,
     initial_w: u32,
     initial_h: u32,
-    encoder_label: &str,
     enable_input: bool,
-    latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
-    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
-    closed: Arc<AtomicBool>,
-    host_locked: Arc<AtomicBool>,
-    ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
-    clock_offset_us: Arc<AtomicI64>,
-    incoming_clip: Arc<Mutex<Option<String>>>,
-    remote_cursor: Arc<Mutex<RemoteCursorState>>,
-    conn_handle: SessionHandle,
-    meta: ViewerTelemetryMeta,
-    counters: Arc<ViewerTelemetryCounters>,
+    shared: &ViewerUiShared,
 ) -> Result<()> {
-    let mut recorder = ViewerTelemetryRecorder::new(
-        "sdl",
-        meta,
-        conn_handle,
-        counters,
-        Arc::clone(&clock_offset_us),
-    );
-    let res = run_sdl_inner(
-        host_name,
-        initial_w,
-        initial_h,
-        encoder_label,
-        enable_input,
-        latest,
-        recycle_pool,
-        closed,
-        host_locked,
-        ctrl_tx,
-        clock_offset_us,
-        incoming_clip,
-        remote_cursor,
-        &mut recorder,
-    );
-    recorder.emit_session_end();
-    res
+    run_sdl_inner(initial_w, initial_h, enable_input, shared)
 }
 
 #[derive(Default)]
@@ -1292,27 +1667,32 @@ pub(crate) fn should_stop_text_input(enable_input: bool) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn refresh_viewer_title(
     canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
-    host_name: &str,
+    display_meta: &Mutex<ViewerDisplayMeta>,
     stream_w: u32,
     stream_h: u32,
-    encoder_label: &str,
     one_to_one: bool,
     enable_input: bool,
     grabbed: bool,
     host_locked: bool,
+    reconnect_banner: Option<&str>,
     stats: &LatencyStats,
     last_hud: &mut Instant,
 ) {
     let report = stats.report();
-    let title = format_viewer_title(
-        host_name,
+    let (host_name, encoder_label) = display_meta
+        .lock()
+        .map(|g| (g.host_name.clone(), g.encoder_label.clone()))
+        .unwrap_or_else(|_| ("host".to_string(), "video".to_string()));
+    let title = format_viewer_title_with_status(
+        &host_name,
         stream_w,
         stream_h,
-        encoder_label,
+        &encoder_label,
         one_to_one,
         enable_input,
         grabbed,
         host_locked,
+        reconnect_banner,
         report.as_ref(),
     );
     let _ = canvas.window_mut().set_title(&title);
@@ -1373,21 +1753,20 @@ struct CachedOverlayCursor<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_sdl_inner(
-    host_name: &str,
     initial_w: u32,
     initial_h: u32,
-    encoder_label: &str,
     enable_input: bool,
-    latest: Arc<(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar)>,
-    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
-    closed: Arc<AtomicBool>,
-    host_locked: Arc<AtomicBool>,
-    ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
-    clock_offset_us: Arc<AtomicI64>,
-    incoming_clip: Arc<Mutex<Option<String>>>,
-    remote_cursor: Arc<Mutex<RemoteCursorState>>,
-    recorder: &mut ViewerTelemetryRecorder,
+    shared: &ViewerUiShared,
 ) -> Result<()> {
+    let latest = &shared.latest;
+    let recycle_pool = &shared.recycle_pool;
+    let closed = &shared.ui_closed;
+    let host_locked = &shared.host_locked;
+    let ctrl_tx = &shared.ctrl_slot;
+    let clock_offset_us = &shared.clock_offset_us;
+    let incoming_clip = &shared.incoming_clip;
+    let remote_cursor = &shared.remote_cursor;
+
     let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
     for &(key, val) in viewer_sdl_hints() {
         let _ = sdl2::hint::set(key, val);
@@ -1401,11 +1780,16 @@ fn run_sdl_inner(
     let mut stream_h = initial_h.max(16);
     let mut last_host_locked = host_locked.load(Ordering::Acquire);
     let (win_w, win_h) = fit_window_size(initial_w, initial_h, 1280, 720);
+    let (init_host_name, init_encoder_label) = shared
+        .display_meta
+        .lock()
+        .map(|g| (g.host_name.clone(), g.encoder_label.clone()))
+        .unwrap_or_else(|_| ("host".to_string(), "video".to_string()));
     let initial_title = format_viewer_title(
-        host_name,
+        &init_host_name,
         stream_w,
         stream_h,
-        encoder_label,
+        &init_encoder_label,
         false,
         enable_input,
         false,
@@ -1420,7 +1804,7 @@ fn run_sdl_inner(
         .build()
         .context("create SDL2 window")?;
 
-    let mut key_grab = ViewerKeyGrab::new(&window, Arc::clone(&latest));
+    let mut key_grab = ViewerKeyGrab::new(&window, Arc::clone(latest));
     let mut hook_events: Vec<(u32, bool)> = Vec::with_capacity(32);
 
     let mut canvas = window
@@ -1456,11 +1840,58 @@ fn run_sdl_inner(
     let _local_cursor_guard = LocalCursorGuard(&mouse_util);
     let mut local_cursor_hidden = false;
     let mut overlay_cursor: Option<CachedOverlayCursor<'_>> = None;
+    let mut last_conn_state = shared.conn_state.load(Ordering::Acquire);
+    let mut last_banner: Option<String> = None;
 
     'main: loop {
         if closed.load(Ordering::Acquire) {
             break;
         }
+
+        let cur_conn_state = shared.conn_state.load(Ordering::Acquire);
+        let cur_banner = shared
+            .reconnect_banner
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let banner_changed = cur_banner != last_banner || cur_conn_state != last_conn_state;
+        if cur_conn_state == CONN_RECONNECTING && last_conn_state != CONN_RECONNECTING {
+            last_rctrl_tap = None;
+            if grabbed {
+                grabbed = false;
+                key_grab.set_grabbed(canvas.window_mut(), false);
+            }
+            if local_cursor_hidden {
+                mouse_util.show_cursor(true);
+                local_cursor_hidden = false;
+            }
+            let _ = tracker.release_all();
+            let _ = coalescer.flush_pending(Instant::now());
+            stats.clear();
+        } else if cur_conn_state == CONN_CONNECTED && last_conn_state == CONN_RECONNECTING {
+            let _ = tracker.release_all();
+            stats.clear();
+        }
+        last_conn_state = cur_conn_state;
+        last_banner = cur_banner.clone();
+
+        if banner_changed {
+            refresh_viewer_title(
+                &mut canvas,
+                &shared.display_meta,
+                stream_w,
+                stream_h,
+                one_to_one,
+                enable_input,
+                grabbed,
+                last_host_locked,
+                cur_banner.as_deref(),
+                &stats,
+                &mut last_hud,
+            );
+        }
+
+        let is_connected = cur_conn_state == CONN_CONNECTED;
 
         for event in event_pump.poll_iter() {
             let now = Instant::now();
@@ -1475,10 +1906,10 @@ fn run_sdl_inner(
                         if should_stop_text_input(enable_input) {
                             video.text_input().stop();
                         }
-                        if enable_input {
+                        if enable_input && is_connected {
                             sync_local_clipboard_to_host(
                                 &video,
-                                &ctrl_tx,
+                                ctrl_tx,
                                 &mut clip_guard,
                                 &mut last_local_clip,
                             );
@@ -1502,20 +1933,20 @@ fn run_sdl_inner(
                             info!("viewer keyboard grab released on focus loss");
                             refresh_viewer_title(
                                 &mut canvas,
-                                host_name,
+                                &shared.display_meta,
                                 stream_w,
                                 stream_h,
-                                encoder_label,
                                 one_to_one,
                                 enable_input,
                                 grabbed,
                                 last_host_locked,
+                                cur_banner.as_deref(),
                                 &stats,
                                 &mut last_hud,
                             );
                         }
                         if enable_input {
-                            emit_release_all(&ctrl_tx, &mut tracker);
+                            emit_release_all(ctrl_tx, &mut tracker);
                         }
                     }
                     _ => {}
@@ -1527,13 +1958,22 @@ fn run_sdl_inner(
                     repeat,
                     ..
                 } => {
+                    if !is_connected {
+                        if matches!(keycode, Some(Keycode::Escape)) {
+                            break 'main;
+                        }
+                        continue;
+                    }
                     if !enable_input {
                         match keycode {
                             Some(Keycode::Escape) => break 'main,
                             Some(Keycode::K) if !repeat => {
-                                let _ = ctrl_tx.send(ControlMsg::RequestKeyframe {
-                                    reason: "user key K".to_string(),
-                                });
+                                send_control_msg(
+                                    ctrl_tx,
+                                    ControlMsg::RequestKeyframe {
+                                        reason: "user key K".to_string(),
+                                    },
+                                );
                             }
                             Some(Keycode::Num1) if !repeat => {
                                 toggle_one_to_one(&mut canvas, &mut one_to_one, stream_w, stream_h);
@@ -1551,14 +1991,17 @@ fn run_sdl_inner(
                     {
                         match keycode {
                             Some(Keycode::K) => {
-                                emit_release_all(&ctrl_tx, &mut tracker);
-                                let _ = ctrl_tx.send(ControlMsg::RequestKeyframe {
-                                    reason: "user Ctrl+Shift+K".to_string(),
-                                });
+                                emit_release_all(ctrl_tx, &mut tracker);
+                                send_control_msg(
+                                    ctrl_tx,
+                                    ControlMsg::RequestKeyframe {
+                                        reason: "user Ctrl+Shift+K".to_string(),
+                                    },
+                                );
                                 continue;
                             }
                             Some(Keycode::Num1) => {
-                                emit_release_all(&ctrl_tx, &mut tracker);
+                                emit_release_all(ctrl_tx, &mut tracker);
                                 toggle_one_to_one(&mut canvas, &mut one_to_one, stream_w, stream_h);
                                 redraw_state.request_redraw();
                                 continue;
@@ -1575,18 +2018,18 @@ fn run_sdl_inner(
                                 last_rctrl_tap = None;
                                 grabbed = !grabbed;
                                 key_grab.set_grabbed(canvas.window_mut(), grabbed);
-                                emit_release_all(&ctrl_tx, &mut tracker);
+                                emit_release_all(ctrl_tx, &mut tracker);
                                 info!(grabbed, "viewer keyboard grab state changed");
                                 refresh_viewer_title(
                                     &mut canvas,
-                                    host_name,
+                                    &shared.display_meta,
                                     stream_w,
                                     stream_h,
-                                    encoder_label,
                                     one_to_one,
                                     enable_input,
                                     grabbed,
                                     last_host_locked,
+                                    cur_banner.as_deref(),
                                     &stats,
                                     &mut last_hud,
                                 );
@@ -1601,7 +2044,7 @@ fn run_sdl_inner(
                             && hid_to_evdev(hid).is_some()
                         {
                             emit_input(
-                                &ctrl_tx,
+                                ctrl_tx,
                                 &mut tracker,
                                 InputEvent::Key {
                                     scancode: hid,
@@ -1612,7 +2055,7 @@ fn run_sdl_inner(
                     }
                 }
                 Event::KeyUp { scancode, .. } => {
-                    if !enable_input {
+                    if !enable_input || !is_connected {
                         continue;
                     }
                     let Some(sc) = scancode else { continue };
@@ -1621,7 +2064,7 @@ fn run_sdl_inner(
                         && hid_to_evdev(hid).is_some()
                     {
                         emit_input(
-                            &ctrl_tx,
+                            ctrl_tx,
                             &mut tracker,
                             InputEvent::Key {
                                 scancode: hid,
@@ -1630,11 +2073,11 @@ fn run_sdl_inner(
                         );
                     }
                 }
-                Event::MouseMotion { x, y, .. } if enable_input => {
+                Event::MouseMotion { x, y, .. } if enable_input && is_connected => {
                     if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
                         mouse_in_viewport = true;
                         if let Some(ev) = coalescer.push_move(nx, ny, now) {
-                            emit_input(&ctrl_tx, &mut tracker, ev);
+                            emit_input(ctrl_tx, &mut tracker, ev);
                         }
                     } else {
                         mouse_in_viewport = false;
@@ -1642,18 +2085,18 @@ fn run_sdl_inner(
                 }
                 Event::MouseButtonDown {
                     mouse_btn, x, y, ..
-                } if enable_input => {
+                } if enable_input && is_connected => {
                     if let Some(btn) = sdl_mouse_button(mouse_btn) {
                         if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
                             mouse_in_viewport = true;
                             let _ = coalescer.flush_pending(now);
                             emit_input(
-                                &ctrl_tx,
+                                ctrl_tx,
                                 &mut tracker,
                                 InputEvent::MouseMoveAbs { x: nx, y: ny },
                             );
                             emit_input(
-                                &ctrl_tx,
+                                ctrl_tx,
                                 &mut tracker,
                                 InputEvent::MouseButton {
                                     button: btn,
@@ -1665,18 +2108,18 @@ fn run_sdl_inner(
                 }
                 Event::MouseButtonUp {
                     mouse_btn, x, y, ..
-                } if enable_input => {
+                } if enable_input && is_connected => {
                     if let Some(btn) = sdl_mouse_button(mouse_btn) {
                         if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
                             let _ = coalescer.flush_pending(now);
                             emit_input(
-                                &ctrl_tx,
+                                ctrl_tx,
                                 &mut tracker,
                                 InputEvent::MouseMoveAbs { x: nx, y: ny },
                             );
                         }
                         emit_input(
-                            &ctrl_tx,
+                            ctrl_tx,
                             &mut tracker,
                             InputEvent::MouseButton {
                                 button: btn,
@@ -1687,22 +2130,22 @@ fn run_sdl_inner(
                 }
                 Event::MouseWheel {
                     x, y, direction, ..
-                } if enable_input => {
+                } if enable_input && is_connected => {
                     if let Some(ev) = coalescer.flush_pending(now) {
-                        emit_input(&ctrl_tx, &mut tracker, ev);
+                        emit_input(ctrl_tx, &mut tracker, ev);
                     }
                     let (dx, dy) = match direction {
                         MouseWheelDirection::Flipped => (-x, -y),
                         _ => (x, y),
                     };
                     if dx != 0 || dy != 0 {
-                        emit_input(&ctrl_tx, &mut tracker, InputEvent::MouseWheel { dx, dy });
+                        emit_input(ctrl_tx, &mut tracker, InputEvent::MouseWheel { dx, dy });
                     }
                 }
-                Event::ClipboardUpdate { .. } if enable_input => {
+                Event::ClipboardUpdate { .. } if enable_input && is_connected => {
                     sync_local_clipboard_to_host(
                         &video,
-                        &ctrl_tx,
+                        ctrl_tx,
                         &mut clip_guard,
                         &mut last_local_clip,
                     );
@@ -1711,14 +2154,14 @@ fn run_sdl_inner(
             }
         }
 
-        if enable_input {
+        if enable_input && is_connected {
             hook_events.clear();
             let release_needed = key_grab.drain_events(&mut hook_events);
             if grabbed && window_focused && !release_needed {
                 for &(hid, pressed) in &hook_events {
                     if hid_to_evdev(hid).is_some() {
                         emit_input(
-                            &ctrl_tx,
+                            ctrl_tx,
                             &mut tracker,
                             InputEvent::Key {
                                 scancode: hid,
@@ -1737,23 +2180,23 @@ fn run_sdl_inner(
                     info!("viewer keyboard grab released on foreground change");
                     refresh_viewer_title(
                         &mut canvas,
-                        host_name,
+                        &shared.display_meta,
                         stream_w,
                         stream_h,
-                        encoder_label,
                         one_to_one,
                         enable_input,
                         grabbed,
                         last_host_locked,
+                        cur_banner.as_deref(),
                         &stats,
                         &mut last_hud,
                     );
                 }
-                emit_release_all(&ctrl_tx, &mut tracker);
+                emit_release_all(ctrl_tx, &mut tracker);
             }
 
             if let Some(ev) = coalescer.poll_due(Instant::now()) {
-                emit_input(&ctrl_tx, &mut tracker, ev);
+                emit_input(ctrl_tx, &mut tracker, ev);
             }
             if let Some(remote_text) = incoming_clip.lock().ok().and_then(|mut g| g.take()) {
                 if let Some(clean_text) = clip_guard.accept_remote(&remote_text) {
@@ -1765,7 +2208,7 @@ fn run_sdl_inner(
             if window_focused && last_clip_poll.elapsed() >= Duration::from_millis(250) {
                 sync_local_clipboard_to_host(
                     &video,
-                    &ctrl_tx,
+                    ctrl_tx,
                     &mut clip_guard,
                     &mut last_local_clip,
                 );
@@ -1790,7 +2233,7 @@ fn run_sdl_inner(
             });
         let cur_host_locked_for_cursor = host_locked.load(Ordering::Acquire);
         let hide_local = should_hide_local_cursor(
-            enable_input,
+            enable_input && is_connected,
             mouse_in_viewport,
             window_focused,
             cur_host_locked_for_cursor,
@@ -1803,7 +2246,8 @@ fn run_sdl_inner(
         if cursor_snap.active && cursor_dirty {
             redraw_state.request_redraw();
         }
-        if cursor_snap.active && cursor_snap.visible && !cur_host_locked_for_cursor {
+        if is_connected && cursor_snap.active && cursor_snap.visible && !cur_host_locked_for_cursor
+        {
             if let Some(ref bmp) = cursor_snap.shape {
                 let needs_tex = overlay_cursor
                     .as_ref()
@@ -1833,12 +2277,12 @@ fn run_sdl_inner(
         }
 
         let maybe_frame = {
-            let (lock, cvar) = &*latest;
+            let (lock, cvar) = &**latest;
             let mut guard = lock
                 .lock()
                 .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
             if redraw_state.should_wait_for_frame(guard.is_some()) {
-                let wait_cap = if enable_input && grabbed {
+                let wait_cap = if enable_input && grabbed && is_connected {
                     Duration::from_millis(8)
                 } else {
                     Duration::from_millis(16)
@@ -1851,7 +2295,10 @@ fn run_sdl_inner(
             guard.take()
         };
 
-        let overlay_ref = if cursor_snap.active && cursor_snap.visible && !cur_host_locked_for_cursor
+        let overlay_ref = if is_connected
+            && cursor_snap.active
+            && cursor_snap.visible
+            && !cur_host_locked_for_cursor
         {
             match (overlay_cursor.as_ref(), cursor_snap.pos) {
                 (Some(c), Some((nx, ny))) => Some(ViewCursorOverlay {
@@ -1882,9 +2329,13 @@ fn run_sdl_inner(
             stream_h = frame.height;
             if changed_started.is_some() {
                 resolution_changed = true;
-                recorder.update_resolution(stream_w, stream_h);
+                if let Ok(mut rec) = shared.recorder_slot.lock() {
+                    if let Some(r) = rec.as_mut() {
+                        r.update_resolution(stream_w, stream_h);
+                    }
+                }
                 if enable_input {
-                    emit_release_all(&ctrl_tx, &mut tracker);
+                    emit_release_all(ctrl_tx, &mut tracker);
                 }
                 if one_to_one {
                     let _ = canvas.window_mut().set_size(stream_w, stream_h);
@@ -1912,14 +2363,18 @@ fn run_sdl_inner(
                 );
             }
             if let Some(old) = last_frame.replace(frame) {
-                push_recycled_frame_buf(&recycle_pool, old.data);
+                push_recycled_frame_buf(recycle_pool, old.data);
             }
             redraw_state.on_frame_presented();
             if uploaded {
                 ts.present_us = unix_now_us();
                 let offset = clock_offset_us.load(Ordering::Acquire);
                 stats.push_timestamps_with_offset(ts, offset);
-                recorder.record_presented(ts, offset);
+                if let Ok(mut rec) = shared.recorder_slot.lock() {
+                    if let Some(r) = rec.as_mut() {
+                        r.record_presented(ts, offset);
+                    }
+                }
             }
         } else if redraw_state.take_redraw() {
             if let Some(ref frame) = last_frame {
@@ -1946,24 +2401,29 @@ fn run_sdl_inner(
             }
         }
 
-        recorder.maybe_emit_interval();
+        if let Ok(mut rec) = shared.recorder_slot.lock() {
+            if let Some(r) = rec.as_mut() {
+                r.maybe_emit_interval();
+            }
+        }
 
         let cur_host_locked = host_locked.load(Ordering::Acquire);
         let locked_changed = cur_host_locked != last_host_locked;
         if locked_changed {
             last_host_locked = cur_host_locked;
         }
-        if locked_changed || resolution_changed || last_hud.elapsed() >= Duration::from_millis(500) {
+        if locked_changed || resolution_changed || last_hud.elapsed() >= Duration::from_millis(500)
+        {
             refresh_viewer_title(
                 &mut canvas,
-                host_name,
+                &shared.display_meta,
                 stream_w,
                 stream_h,
-                encoder_label,
                 one_to_one,
                 enable_input,
                 grabbed,
                 last_host_locked,
+                cur_banner.as_deref(),
                 &stats,
                 &mut last_hud,
             );
@@ -1974,7 +2434,7 @@ fn run_sdl_inner(
         if grabbed {
             key_grab.set_grabbed(canvas.window_mut(), false);
         }
-        emit_release_all(&ctrl_tx, &mut tracker);
+        emit_release_all(ctrl_tx, &mut tracker);
     }
 
     Ok(())
@@ -1994,8 +2454,8 @@ pub(crate) fn should_forward_sdl_key(grabbed: bool, hook_active: bool, hid: u32)
     }
 }
 
-/// Formats the Viewer window title, placing `HOST LOCKED` or `GRABBED` and escape hints at the
-/// front so narrow windows never truncate active lock/grab status.
+/// Formats the Viewer window title, placing `RECONNECTING`, `HOST LOCKED`, or `GRABBED` and
+/// escape hints at the front so narrow windows never truncate active status.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn format_viewer_title(
     host_name: &str,
@@ -2006,6 +2466,33 @@ pub(crate) fn format_viewer_title(
     enable_input: bool,
     grabbed: bool,
     host_locked: bool,
+    report: Option<&LatencyReport>,
+) -> String {
+    format_viewer_title_with_status(
+        host_name,
+        stream_w,
+        stream_h,
+        encoder_label,
+        one_to_one,
+        enable_input,
+        grabbed,
+        host_locked,
+        None,
+        report,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_viewer_title_with_status(
+    host_name: &str,
+    stream_w: u32,
+    stream_h: u32,
+    encoder_label: &str,
+    one_to_one: bool,
+    enable_input: bool,
+    grabbed: bool,
+    host_locked: bool,
+    reconnect_banner: Option<&str>,
     report: Option<&LatencyReport>,
 ) -> String {
     let scale_mode = if one_to_one { "1:1" } else { "Fit" };
@@ -2024,6 +2511,11 @@ pub(crate) fn format_viewer_title(
         ),
         None => String::new(),
     };
+    if let Some(banner) = reconnect_banner {
+        return format!(
+            "[{banner} | Esc=Quit] LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]"
+        );
+    }
     if host_locked {
         return format!(
             "[HOST LOCKED | run: localdesk unlock] LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics}"
@@ -2313,26 +2805,27 @@ fn toggle_one_to_one(
     let _ = canvas.window_mut().set_size(target_w, target_h);
 }
 
-fn emit_input(
-    ctrl_tx: &mpsc::UnboundedSender<ControlMsg>,
-    tracker: &mut InputStateTracker,
-    event: InputEvent,
-) {
-    tracker.apply(&event);
-    let _ = ctrl_tx.send(ControlMsg::Input(event));
+fn send_control_msg(ctrl_slot: &ControlTxSlot, msg: ControlMsg) {
+    if let Ok(guard) = ctrl_slot.lock() {
+        if let Some(ref tx) = *guard {
+            let _ = tx.send(msg);
+        }
+    }
 }
 
-fn emit_release_all(
-    ctrl_tx: &mpsc::UnboundedSender<ControlMsg>,
-    tracker: &mut InputStateTracker,
-) {
+fn emit_input(ctrl_slot: &ControlTxSlot, tracker: &mut InputStateTracker, event: InputEvent) {
+    tracker.apply(&event);
+    send_control_msg(ctrl_slot, ControlMsg::Input(event));
+}
+
+fn emit_release_all(ctrl_slot: &ControlTxSlot, tracker: &mut InputStateTracker) {
     let _ = tracker.release_all();
-    let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::ReleaseAll));
+    send_control_msg(ctrl_slot, ControlMsg::Input(InputEvent::ReleaseAll));
 }
 
 fn sync_local_clipboard_to_host(
     video: &sdl2::VideoSubsystem,
-    ctrl_tx: &mpsc::UnboundedSender<ControlMsg>,
+    ctrl_slot: &ControlTxSlot,
     clip_guard: &mut ClipboardGuard,
     last_local_clip: &mut Option<String>,
 ) {
@@ -2340,7 +2833,7 @@ fn sync_local_clipboard_to_host(
         if last_local_clip.as_deref() != Some(text.as_str()) {
             *last_local_clip = Some(text.clone());
             if let Some(to_send) = clip_guard.should_send_local(&text) {
-                let _ = ctrl_tx.send(ControlMsg::ClipboardText(to_send));
+                send_control_msg(ctrl_slot, ControlMsg::ClipboardText(to_send));
             }
         }
     }
@@ -2702,5 +3195,378 @@ mod tests {
         assert!(!dirty2);
         assert!(Arc::ptr_eq(snap1.shape.as_ref().unwrap(), &bmp));
         assert!(Arc::ptr_eq(snap2.shape.as_ref().unwrap(), &bmp));
+    }
+
+    #[test]
+    fn reconnect_policy_exponential_backoff_caps_and_resets() {
+        let mut policy =
+            ReconnectPolicy::new(Duration::from_millis(500), Duration::from_millis(5000));
+        assert_eq!(policy.next_delay(), (1, Duration::from_millis(500)));
+        assert_eq!(policy.next_delay(), (2, Duration::from_millis(1000)));
+        assert_eq!(policy.next_delay(), (3, Duration::from_millis(2000)));
+        assert_eq!(policy.next_delay(), (4, Duration::from_millis(4000)));
+        assert_eq!(policy.next_delay(), (5, Duration::from_millis(5000)));
+        assert_eq!(policy.next_delay(), (6, Duration::from_millis(5000)));
+        policy.reset();
+        assert_eq!(policy.next_delay(), (1, Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn non_retryable_connect_errors_detected() {
+        assert!(is_non_retryable_connect_error(&anyhow!(
+            "host rejected pairing: invalid pairing token"
+        )));
+        assert!(is_non_retryable_connect_error(&anyhow!(
+            "fingerprint mismatch for 127.0.0.1:9443"
+        )));
+        assert!(is_non_retryable_connect_error(&anyhow!(
+            "invalid peer certificate"
+        )));
+        assert!(!is_non_retryable_connect_error(&anyhow!(
+            "QUIC pairing handshake timed out"
+        )));
+        assert!(!is_non_retryable_connect_error(&anyhow!(
+            "connection refused"
+        )));
+    }
+
+    #[test]
+    fn viewer_title_shows_reconnecting_banner() {
+        let title = format_viewer_title_with_status(
+            "msi",
+            1920,
+            1080,
+            "hevc_nvenc 4:4:4",
+            false,
+            true,
+            true,
+            true,
+            Some("RECONNECTING #2 (1.0s)"),
+            None,
+        );
+        assert!(title.starts_with("[RECONNECTING #2 (1.0s) | Esc=Quit]"));
+        assert!(title.contains("msi (1920x1080)"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn supervise_viewer_reconnects_on_host_restart_and_stops_on_takeover_or_auth_reject() {
+        use localdesk_core::{RawFrame, VideoEncoder};
+        use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
+        use localdesk_transport::{
+            HostIdentity, HostInfo, QuicHost, CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 320,
+            height: 240,
+            fps: 60,
+            bitrate_kbps: 1500,
+            preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
+        })
+        .expect("x264 test encoder");
+        let idr_raw = RawFrame {
+            seq: 0,
+            width: 320,
+            height: 240,
+            stride: 320 * 4,
+            format: PixelFormat::Bgra,
+            data: vec![64u8; 320 * 240 * 4],
+            dirty_rects: Vec::new(),
+            capture_us: unix_now_us(),
+        };
+        let pkt0 = enc.encode(&idr_raw, true).expect("encode idr");
+        let pkt1 = pkt0.clone();
+
+        // Part A: Recoverable host restart auto-reconnects and restores video + control.
+        let id_a = HostIdentity::generate().expect("identity A");
+        let fp_a = id_a.fingerprint_sha256.clone();
+        let tok_a = id_a.pairing_token.clone();
+        let info_a = HostInfo {
+            host_name: "restart-host".to_string(),
+            width: 320,
+            height: 240,
+            codec: VideoCodec::H264,
+            encoder_name: "libx264".to_string(),
+            chroma: ChromaFormat::Yuv420,
+        };
+        let host1 = QuicHost::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            id_a.clone(),
+            info_a.clone(),
+        )
+        .expect("bind host1");
+        let addr_a = host1.local_addr().expect("addr_a");
+
+        let host_task_a = tokio::spawn(async move {
+            let s1 = host1.accept().await.expect("accept s1");
+            s1.video.send_video_frame(&pkt0).await.expect("send pkt0");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            s1.handle().close(CLOSE_CODE_NORMAL, b"host shutting down");
+            drop(s1);
+            host1.close();
+            drop(host1);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+
+            let host2 = loop {
+                match QuicHost::bind(addr_a, id_a.clone(), info_a.clone()) {
+                    Ok(h) => break h,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(40)).await,
+                }
+            };
+            let s2 = host2.accept().await.expect("accept reconnected s2");
+            s2.video.send_video_frame(&pkt1).await.expect("send pkt1");
+            (s2, host2)
+        });
+
+        let (sess_a, wel_a) = connect_client_session(
+            addr_a,
+            Some(&fp_a),
+            Some(&tok_a),
+            false,
+            false,
+            "test-viewer",
+        )
+        .await
+        .expect("initial connect A");
+        let parsed_a = parse_welcome_info(wel_a, "libx264").expect("welcome A");
+        let dec_a = FfmpegH264Decoder::new_for_codec(parsed_a.host_codec).expect("dec A");
+        let shared_a = Arc::new(ViewerUiShared::new(
+            parsed_a.host_name.clone(),
+            parsed_a.encoder_label.clone(),
+        ));
+        let (ui_tx_a, ui_rx_a) = tokio::sync::watch::channel(false);
+        let (ev_tx_a, mut ev_rx_a) = mpsc::unbounded_channel();
+        let opts_a = ViewerOptions {
+            addr: addr_a,
+            fingerprint: Some(fp_a.clone()),
+            token: Some(tok_a.clone()),
+            tofu: false,
+            persist_known_host: false,
+            headless_frames: None,
+            encoder_label: "libx264".to_string(),
+            enable_input: true,
+            auto_reconnect: true,
+        };
+        let sup_a = tokio::spawn(supervise_session_lifecycle(
+            opts_a,
+            sess_a,
+            parsed_a,
+            dec_a,
+            Arc::clone(&shared_a),
+            ui_rx_a,
+            "test",
+            ReconnectPolicy::new(Duration::from_millis(60), Duration::from_millis(200)),
+            Some(ev_tx_a),
+        ));
+
+        let mut events_a = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(500), ev_rx_a.recv()).await
+            {
+                events_a.push(ev.clone());
+                if matches!(ev, SupervisorEvent::Connected(2)) {
+                    break;
+                }
+            }
+        }
+        assert!(
+            events_a.contains(&SupervisorEvent::Reconnecting(1)),
+            "expected reconnect attempt, got {events_a:?}"
+        );
+        assert!(
+            events_a.contains(&SupervisorEvent::Connected(2)),
+            "expected reconnected session 2, got {events_a:?}"
+        );
+        // Confirm IDR frame from reconnected Host #2 arrived.
+        let got_reconnected_frame = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(mut g) = shared_a.latest.0.lock() {
+                    if let Some((f, _)) = g.take() {
+                        if f.width == 320 && f.height == 240 {
+                            return true;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(got_reconnected_frame, "expected decoded frame after reconnect");
+
+        shared_a.ui_closed.store(true, Ordering::Release);
+        let _ = ui_tx_a.send(true);
+        let _ = sup_a.await;
+        let (_s2, host2) = host_task_a.await.expect("host_task_a");
+        host2.close();
+
+        // Part B: Takeover eviction stops immediately with 0 reconnect attempts.
+        let id_b = HostIdentity::generate().expect("identity B");
+        let fp_b = id_b.fingerprint_sha256.clone();
+        let tok_b = id_b.pairing_token.clone();
+        let host_b = QuicHost::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            id_b,
+            HostInfo {
+                host_name: "takeover-host".to_string(),
+                width: 320,
+                height: 240,
+                codec: VideoCodec::H264,
+                encoder_name: "libx264".to_string(),
+                chroma: ChromaFormat::Yuv420,
+            },
+        )
+        .expect("bind host_b");
+        let addr_b = host_b.local_addr().expect("addr_b");
+        let host_task_b = tokio::spawn(async move {
+            let s1 = host_b.accept().await.expect("accept b");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s1.handle()
+                .close(CLOSE_CODE_EVICTED_TAKEOVER, b"replaced by new viewer session");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            host_b
+        });
+        let (sess_b, wel_b) =
+            connect_client_session(addr_b, Some(&fp_b), Some(&tok_b), false, false, "evict-v")
+                .await
+                .expect("connect B");
+        let parsed_b = parse_welcome_info(wel_b, "libx264").expect("welcome B");
+        let dec_b = FfmpegH264Decoder::new_for_codec(parsed_b.host_codec).expect("dec B");
+        let shared_b = Arc::new(ViewerUiShared::new(
+            parsed_b.host_name.clone(),
+            parsed_b.encoder_label.clone(),
+        ));
+        let (_ui_tx_b, ui_rx_b) = tokio::sync::watch::channel(false);
+        let (ev_tx_b, mut ev_rx_b) = mpsc::unbounded_channel();
+        let sup_b = tokio::spawn(supervise_session_lifecycle(
+            ViewerOptions {
+                addr: addr_b,
+                fingerprint: Some(fp_b),
+                token: Some(tok_b),
+                tofu: false,
+                persist_known_host: false,
+                headless_frames: None,
+                encoder_label: "libx264".to_string(),
+                enable_input: true,
+                auto_reconnect: true,
+            },
+            sess_b,
+            parsed_b,
+            dec_b,
+            shared_b,
+            ui_rx_b,
+            "test",
+            ReconnectPolicy::new(Duration::from_millis(50), Duration::from_millis(100)),
+            Some(ev_tx_b),
+        ));
+        let _ = sup_b.await;
+        let mut events_b = Vec::new();
+        while let Ok(ev) = ev_rx_b.try_recv() {
+            events_b.push(ev);
+        }
+        assert!(
+            !events_b
+                .iter()
+                .any(|e| matches!(e, SupervisorEvent::Reconnecting(_))),
+            "takeover eviction must never trigger reconnect: {events_b:?}"
+        );
+        assert!(
+            events_b.contains(&SupervisorEvent::Stopped(DisconnectKind::EvictedByTakeover)),
+            "expected EvictedByTakeover stop, got {events_b:?}"
+        );
+        let host_b = host_task_b.await.expect("host_task_b");
+        host_b.close();
+
+        // Part C: Auth / cert mismatch on reconnect stops immediately after 1 attempt.
+        let id_c1 = HostIdentity::generate().expect("identity C1");
+        let fp_c1 = id_c1.fingerprint_sha256.clone();
+        let tok_c = id_c1.pairing_token.clone();
+        let id_c2 = HostIdentity::generate()
+            .expect("identity C2")
+            .with_token(tok_c.clone());
+        let info_c = HostInfo {
+            host_name: "cert-change-host".to_string(),
+            width: 320,
+            height: 240,
+            codec: VideoCodec::H264,
+            encoder_name: "libx264".to_string(),
+            chroma: ChromaFormat::Yuv420,
+        };
+        let host_c1 = QuicHost::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            id_c1,
+            info_c.clone(),
+        )
+        .expect("bind host_c1");
+        let addr_c = host_c1.local_addr().expect("addr_c");
+        let host_task_c = tokio::spawn(async move {
+            let s1 = host_c1.accept().await.expect("accept c1");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            s1.handle().close(CLOSE_CODE_NORMAL, b"host restarting");
+            drop(s1);
+            host_c1.close();
+            drop(host_c1);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let host_c2 = loop {
+                match QuicHost::bind(addr_c, id_c2.clone(), info_c.clone()) {
+                    Ok(h) => break h,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(40)).await,
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(2), host_c2.accept()).await;
+            host_c2
+        });
+        let (sess_c, wel_c) =
+            connect_client_session(addr_c, Some(&fp_c1), Some(&tok_c), false, false, "auth-v")
+                .await
+                .expect("connect C");
+        let parsed_c = parse_welcome_info(wel_c, "libx264").expect("welcome C");
+        let dec_c = FfmpegH264Decoder::new_for_codec(parsed_c.host_codec).expect("dec C");
+        let shared_c = Arc::new(ViewerUiShared::new(
+            parsed_c.host_name.clone(),
+            parsed_c.encoder_label.clone(),
+        ));
+        let (_ui_tx_c, ui_rx_c) = tokio::sync::watch::channel(false);
+        let (ev_tx_c, mut ev_rx_c) = mpsc::unbounded_channel();
+        let sup_c = tokio::spawn(supervise_session_lifecycle(
+            ViewerOptions {
+                addr: addr_c,
+                fingerprint: Some(fp_c1),
+                token: Some(tok_c),
+                tofu: false,
+                persist_known_host: false,
+                headless_frames: None,
+                encoder_label: "libx264".to_string(),
+                enable_input: true,
+                auto_reconnect: true,
+            },
+            sess_c,
+            parsed_c,
+            dec_c,
+            shared_c,
+            ui_rx_c,
+            "test",
+            ReconnectPolicy::new(Duration::from_millis(250), Duration::from_millis(500)),
+            Some(ev_tx_c),
+        ));
+        let _ = sup_c.await;
+        let mut events_c = Vec::new();
+        while let Ok(ev) = ev_rx_c.try_recv() {
+            events_c.push(ev);
+        }
+        assert_eq!(
+            events_c,
+            vec![
+                SupervisorEvent::Connected(1),
+                SupervisorEvent::Reconnecting(1),
+                SupervisorEvent::Stopped(DisconnectKind::AuthRejected),
+            ]
+        );
+        let host_c2 = host_task_c.await.expect("host_task_c");
+        host_c2.close();
     }
 }

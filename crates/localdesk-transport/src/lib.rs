@@ -624,6 +624,56 @@ impl QuicStatsSnapshot {
     }
 }
 
+/// Application close codes exchanged over QUIC `CONNECTION_CLOSE` frames.
+pub const CLOSE_CODE_NORMAL: u32 = 0;
+pub const CLOSE_CODE_AUTH_REJECTED: u32 = 1;
+pub const CLOSE_CODE_PROTOCOL_ERROR: u32 = 2;
+pub const CLOSE_CODE_EVICTED_TAKEOVER: u32 = 3;
+
+/// Semantic classification of how an established QUIC session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisconnectKind {
+    LocalClose,
+    EvictedByTakeover,
+    AuthRejected,
+    ProtocolError,
+    Recoverable(String),
+}
+
+impl DisconnectKind {
+    /// Returns `true` only when the disconnect is transient/recoverable (e.g. network drop or
+    /// host restart) and safe for the Viewer to auto-reconnect without fighting another client or
+    /// retrying rejected credentials.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Recoverable(_))
+    }
+}
+
+/// Maps Quinn's `ConnectionError` close reason into [`DisconnectKind`].
+pub fn classify_close_reason(reason: Option<quinn::ConnectionError>) -> DisconnectKind {
+    match reason {
+        Some(quinn::ConnectionError::LocallyClosed) => DisconnectKind::LocalClose,
+        Some(quinn::ConnectionError::ApplicationClosed(ac)) => {
+            match ac.error_code.into_inner() as u32 {
+                CLOSE_CODE_AUTH_REJECTED => DisconnectKind::AuthRejected,
+                CLOSE_CODE_PROTOCOL_ERROR => DisconnectKind::ProtocolError,
+                CLOSE_CODE_EVICTED_TAKEOVER => DisconnectKind::EvictedByTakeover,
+                CLOSE_CODE_NORMAL => {
+                    let msg = String::from_utf8_lossy(&ac.reason).trim().to_string();
+                    DisconnectKind::Recoverable(if msg.is_empty() {
+                        "host closed".to_string()
+                    } else {
+                        msg
+                    })
+                }
+                code => DisconnectKind::Recoverable(format!("application closed ({code})")),
+            }
+        }
+        Some(other) => DisconnectKind::Recoverable(other.to_string()),
+        None => DisconnectKind::Recoverable("connection closed".to_string()),
+    }
+}
+
 /// Lightweight handle for terminating or inspecting a QUIC session from outside its I/O task.
 #[derive(Clone)]
 pub struct SessionHandle {
@@ -633,6 +683,10 @@ pub struct SessionHandle {
 impl SessionHandle {
     pub fn close(&self, code: u32, reason: &[u8]) {
         self.conn.close(code.into(), reason);
+    }
+
+    pub fn disconnect_kind(&self) -> DisconnectKind {
+        classify_close_reason(self.conn.close_reason())
     }
 
     pub fn stats(&self) -> QuicStatsSnapshot {
@@ -665,7 +719,7 @@ impl HostSession {
     }
 
     pub fn close(&self, reason: &str) {
-        self.conn.close(0u32.into(), reason.as_bytes());
+        self.conn.close(CLOSE_CODE_NORMAL.into(), reason.as_bytes());
     }
 }
 
@@ -689,7 +743,7 @@ impl ClientSession {
     }
 
     pub fn close(&self, reason: &str) {
-        self.conn.close(0u32.into(), reason.as_bytes());
+        self.conn.close(CLOSE_CODE_NORMAL.into(), reason.as_bytes());
     }
 }
 
@@ -761,7 +815,7 @@ impl QuicHost {
     }
 
     pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"host closed");
+        self.endpoint.close(CLOSE_CODE_NORMAL.into(), b"host closed");
     }
 
     /// Accepts the next incoming QUIC connection handle without blocking on its handshake.
@@ -793,7 +847,7 @@ impl QuicHost {
                             })
                             .await;
                         let _ = control_tx.send.finish();
-                        conn.close(1u32.into(), b"invalid pairing token");
+                        conn.close(CLOSE_CODE_AUTH_REJECTED.into(), b"invalid pairing token");
                         bail!("rejected client '{client_name}': invalid pairing token");
                     }
 
@@ -819,7 +873,7 @@ impl QuicHost {
                     })
                 }
                 other => {
-                    conn.close(2u32.into(), b"expected Hello");
+                    conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"expected Hello");
                     bail!("expected ControlMsg::Hello, got {other:?}");
                 }
             }
@@ -931,7 +985,7 @@ impl QuicClient {
             let (send, recv) = match conn.open_bi().await {
                 Ok(streams) => streams,
                 Err(err) => {
-                    conn.close(2u32.into(), b"open_bi failed");
+                    conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"open_bi failed");
                     return Err(err).context("open control bidirectional stream");
                 }
             };
@@ -945,14 +999,14 @@ impl QuicClient {
                 })
                 .await
             {
-                conn.close(2u32.into(), b"send Hello failed");
+                conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"send Hello failed");
                 return Err(err).context("send Hello control message");
             }
 
             let reply = match control_rx.recv_control().await {
                 Ok(msg) => msg,
                 Err(err) => {
-                    conn.close(2u32.into(), b"recv handshake failed");
+                    conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"recv handshake failed");
                     return Err(err).context("receive handshake response");
                 }
             };
@@ -968,11 +1022,11 @@ impl QuicClient {
                     reply,
                 )),
                 ControlMsg::Reject { reason } => {
-                    conn.close(1u32.into(), reason.as_bytes());
+                    conn.close(CLOSE_CODE_AUTH_REJECTED.into(), reason.as_bytes());
                     bail!("host rejected pairing: {reason}");
                 }
                 other => {
-                    conn.close(2u32.into(), b"unexpected handshake reply");
+                    conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"unexpected handshake reply");
                     bail!("unexpected handshake response: {other:?}");
                 }
             }
@@ -1147,5 +1201,48 @@ mod tests {
         .expect("stalled UDP blackhole must time out");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn disconnect_kind_classifies_close_reasons_and_retryability() {
+        assert_eq!(
+            classify_close_reason(Some(quinn::ConnectionError::LocallyClosed)),
+            DisconnectKind::LocalClose
+        );
+        assert!(!DisconnectKind::LocalClose.is_retryable());
+        assert!(!DisconnectKind::EvictedByTakeover.is_retryable());
+        assert!(!DisconnectKind::AuthRejected.is_retryable());
+        assert!(!DisconnectKind::ProtocolError.is_retryable());
+
+        let app_close = |code: u32, reason: &[u8]| {
+            Some(quinn::ConnectionError::ApplicationClosed(
+                quinn::ApplicationClose {
+                    error_code: code.into(),
+                    reason: bytes::Bytes::copy_from_slice(reason),
+                },
+            ))
+        };
+        assert_eq!(
+            classify_close_reason(app_close(CLOSE_CODE_AUTH_REJECTED, b"bad token")),
+            DisconnectKind::AuthRejected
+        );
+        assert_eq!(
+            classify_close_reason(app_close(CLOSE_CODE_PROTOCOL_ERROR, b"bad msg")),
+            DisconnectKind::ProtocolError
+        );
+        assert_eq!(
+            classify_close_reason(app_close(CLOSE_CODE_EVICTED_TAKEOVER, b"replaced")),
+            DisconnectKind::EvictedByTakeover
+        );
+        let normal = classify_close_reason(app_close(CLOSE_CODE_NORMAL, b"host shutting down"));
+        assert_eq!(
+            normal,
+            DisconnectKind::Recoverable("host shutting down".to_string())
+        );
+        assert!(normal.is_retryable());
+
+        let timed_out = classify_close_reason(Some(quinn::ConnectionError::TimedOut));
+        assert!(timed_out.is_retryable());
+        assert!(classify_close_reason(None).is_retryable());
     }
 }

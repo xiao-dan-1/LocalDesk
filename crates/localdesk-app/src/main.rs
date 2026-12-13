@@ -211,6 +211,9 @@ struct ViewerArgs {
     /// Disable local mouse/keyboard capture and forwarding.
     #[arg(long, default_value_t = false)]
     no_input: bool,
+    /// Disable automatic reconnection on recoverable network drops or host restarts.
+    #[arg(long, default_value_t = false)]
+    no_reconnect: bool,
 }
 
 #[derive(Args)]
@@ -333,6 +336,7 @@ async fn main() -> Result<()> {
                 headless_frames: args.headless_frames,
                 encoder_label: "h264".to_string(),
                 enable_input: !args.no_input,
+                auto_reconnect: !args.no_reconnect && args.headless_frames.is_none(),
             })
             .await
         }
@@ -386,6 +390,7 @@ async fn main() -> Result<()> {
                 headless_frames: args.headless_frames,
                 encoder_label,
                 enable_input: args.enable_input,
+                auto_reconnect: false,
             })
             .await
             .context("loopback viewer failed");

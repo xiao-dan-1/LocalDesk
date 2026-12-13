@@ -22,6 +22,7 @@ use localdesk_proto::{
 };
 use localdesk_transport::{
     HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
+    CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -1075,14 +1076,14 @@ fn dispatch_encoded_frame(
 ) {
     match res {
         Ok(pkt) => {
-            if tx.capacity() == 0 {
-                counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
-            }
+            let wait_t0 = (tx.capacity() == 0).then(Instant::now);
             if tx.blocking_send(pkt).is_err() {
                 counters.send_dropped.fetch_add(1, Ordering::Relaxed);
                 if key {
                     fk_cap.store(true, Ordering::Release);
                 }
+            } else if wait_t0.is_some_and(|t0| t0.elapsed() >= Duration::from_millis(5)) {
+                counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
             }
         }
         Err(err) => {
@@ -1399,6 +1400,7 @@ async fn serve_sessions_inner(
                     info!(old_id = cur.id, "new viewer authenticated; taking over active session");
                     teardown_active_session(
                         cur,
+                        CLOSE_CODE_EVICTED_TAKEOVER,
                         b"replaced by new viewer session",
                         &active_pkt_tx,
                         &active_ctrl_tx,
@@ -1449,6 +1451,7 @@ async fn serve_sessions_inner(
     if let Some(cur) = active.take() {
         teardown_active_session(
             cur,
+            CLOSE_CODE_NORMAL,
             b"host shutting down",
             &active_pkt_tx,
             &active_ctrl_tx,
@@ -1515,7 +1518,7 @@ fn spawn_session_task(
     );
     let target_bitrate_reset = Arc::clone(target_bitrate);
 
-    let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>(1);
+    let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>(2);
     force_keyframe.store(true, Ordering::Release);
     if let Ok(mut slot) = active_pkt_tx.lock() {
         *slot = Some((sid, pkt_tx, Arc::clone(&counters)));
@@ -1712,7 +1715,7 @@ fn spawn_session_task(
         target_bitrate_reset.store(max_bitrate_kbps, Ordering::Release);
         stop_video.store(true, Ordering::Release);
         video_send_task.abort();
-        conn_video.close(0, b"host session ended");
+        conn_video.close(CLOSE_CODE_NORMAL, b"host session ended");
         let _ = video_send_task.await;
         clip_poll_task.abort();
         ctrl_send_task.abort();
@@ -1751,6 +1754,7 @@ fn spawn_session_task(
 
 async fn teardown_active_session(
     mut cur: ActiveSession,
+    close_code: u32,
     close_reason: &[u8],
     active_pkt_tx: &Arc<
         std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>,
@@ -1759,7 +1763,7 @@ async fn teardown_active_session(
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
 ) {
     cur.session_stop.store(true, Ordering::Release);
-    cur.conn.close(3, close_reason);
+    cur.conn.close(close_code, close_reason);
     if let Ok(mut slot) = active_pkt_tx.lock() {
         if slot.as_ref().is_some_and(|(id, _, _)| *id == cur.id) {
             *slot = None;

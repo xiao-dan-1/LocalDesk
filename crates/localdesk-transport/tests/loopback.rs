@@ -8,7 +8,10 @@ use localdesk_proto::{
     unix_now_us, ChromaFormat, ControlMsg, FrameTimestamps, InputEvent, VideoCodec,
     VideoFrameHeader,
 };
-use localdesk_transport::{HostIdentity, HostInfo, QuicClient, QuicHost};
+use localdesk_transport::{
+    DisconnectKind, HostIdentity, HostInfo, QuicClient, QuicHost, CLOSE_CODE_EVICTED_TAKEOVER,
+    CLOSE_CODE_NORMAL,
+};
 
 fn localhost_any() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -304,4 +307,57 @@ async fn tofu_connect_pins_fingerprint_and_rejects_changed_cert() {
         "pinned reconnect must reject changed host certificate"
     );
     let _ = host2_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_handle_classifies_takeover_eviction_vs_normal_host_restart() {
+    let identity = HostIdentity::generate().expect("generate identity");
+    let fp = identity.fingerprint_sha256.clone();
+    let token = identity.pairing_token.clone();
+
+    let host = QuicHost::bind(
+        localhost_any(),
+        identity,
+        HostInfo {
+            host_name: "evict-host".to_string(),
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::H264,
+            encoder_name: "libx264".to_string(),
+            chroma: ChromaFormat::Yuv444,
+        },
+    )
+    .expect("bind host");
+    let addr = host.local_addr().expect("local addr");
+
+    let host_task = tokio::spawn(async move {
+        let s1 = host.accept().await.expect("accept client 1");
+        let s2 = host.accept().await.expect("accept client 2");
+        (s1, s2, host)
+    });
+
+    let (mut c1, _) = QuicClient::connect(addr, &fp, &token, "viewer-1")
+        .await
+        .expect("connect c1");
+    let (mut c2, _) = QuicClient::connect(addr, &fp, &token, "viewer-2")
+        .await
+        .expect("connect c2");
+
+    let (s1, s2, _host) = host_task.await.expect("join host");
+    let h1 = c1.handle();
+    let h2 = c2.handle();
+
+    s1.handle()
+        .close(CLOSE_CODE_EVICTED_TAKEOVER, b"replaced by new viewer session");
+    let _ = c1.control_rx.recv_control().await;
+    assert_eq!(h1.disconnect_kind(), DisconnectKind::EvictedByTakeover);
+    assert!(!h1.disconnect_kind().is_retryable());
+
+    s2.handle().close(CLOSE_CODE_NORMAL, b"host shutting down");
+    let _ = c2.control_rx.recv_control().await;
+    assert_eq!(
+        h2.disconnect_kind(),
+        DisconnectKind::Recoverable("host shutting down".to_string())
+    );
+    assert!(h2.disconnect_kind().is_retryable());
 }

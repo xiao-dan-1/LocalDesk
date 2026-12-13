@@ -1,0 +1,17 @@
+[Unit]
+Description=LocalDesk Unattended Desktop Host
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/localdesk/target/release/localdesk host
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target
