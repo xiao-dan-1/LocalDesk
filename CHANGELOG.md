@@ -2,6 +2,33 @@
 
 All notable changes to LocalDesk are documented in this file.
 
+## [1.5.0] - 2026-12-14
+
+### Added
+- **Classified Viewer auto-reconnect (`becbf7c`)**: Added `CLOSE_CODE_NORMAL=0` / `AUTH_REJECTED=1` / `PROTOCOL_ERROR=2` / `CLOSE_CODE_EVICTED_TAKEOVER=3` and `DisconnectKind` (`localdesk-transport`, `host.rs`), keeping the Viewer SDL window persistent across recoverable disconnects (`500 ms..5 s` exponential backoff, `--no-reconnect` opt-out, immediate grab/cursor/held-key release on drop) while stopping cleanly without retry on `Takeover` eviction or auth/cert rejection (`viewer.rs`).
+- **Unattended Host service templates (`becbf7c`)**: Added opt-in `scripts/localdesk-host.service`, `scripts/install-linux-user-service.sh` (`--dry-run` / `--install`), and `scripts/install-win11-logon-task.ps1` (Session 1 interactive logon template with `-DryRun`).
+- **Multi-monitor enumeration & selection (`7b681e0`)**: Added `localdesk monitors` and `host --monitor` (`MonitorInfo`, `select_monitor_index`, `list_dxgi_monitors`, `DxgiCapturer::new_with_monitor` with primary fallback in `localdesk-capture-windows`; `WaylandMonitorInfo`, `list_wayland_monitors` via Mutter `DisplayConfig.GetCurrentState`, and `--monitor reselect` token reset in `localdesk-capture-linux`).
+- **1440p GPU/copy breakdown profiler (`b3f9e2d`)**: Added `#[cfg(test)]` `encode_profiled` / `decode_profiled` and `#[ignore]` `profile_1440p_copy_and_codec_breakdown` (`localdesk-media`), measuring `RTX 2070` `1440p 4:4:4` (`cuda_readback 3.41 ms + avx2_csc 2.34 ms = 5.85 ms`, `66.0%` of `8.86 ms` decode P50).
+
+### Changed
+- **Wayland PipeWire integer-divisor pacing (`ab902d7`)**: Default `maxFramerate` to `target_fps` (overridable via `LOCALDESK_PW_MAX_FPS`), emitting an exact integer-divisor `48 Hz` on `144.003 Hz` displays and `60 Hz` on `60/120 Hz` displays, cutting live `Host Inter-Frame Jitter P95` from `18.80–22.59 ms` to `14.56 ms` (`Host check-telemetry` `9/9 PASS`).
+- **Anti-oscillation ABR mild-backpressure debounce (`a72c18b`)**: Added `bp_streak` to `AbrController` (`localdesk-core`) requiring 2 consecutive `queue_backpressure 2..=3` ticks before `0.85x` drop while keeping `>=4` and `severe_congestion` immediate.
+
+### Fixed
+- **Verify Suite 4 1440p drain window (`ca9b1f0`)**: Updated `verify.rs` Suite 4 `200 ms` drain loop inner timeout from `20 ms` to `rem.min(80 ms)` so a single in-flight `1440p` frame drains before the strict `550 ms` `idle_frames == 0` check without relaxing any threshold.
+
+### Baseline Verification (v1.5.0 `--locked`)
+- **Unit & Integration Tests**: Linux `cargo test --locked --offline --workspace` passed `123/123` (`4` ignored benchmarks/profilers, 0 warnings); `./target/release/localdesk --version` -> `localdesk 1.5.0`; Linux `--release` & `./scripts/build-win64.sh` (`--locked --offline`) built with 0 warnings; `sha256sum -c dist/SHA256SUMS.txt`: `OK` (`target/release/localdesk`: `8e59dd7eff10a7afa524e5806f7abd845fe09089568e359b2b527d74c85f4555`, `dist/localdesk-win64/localdesk.exe`: `bc8b4bffdf8111d7492bab81513bd8e10c8462860498c457d2f8a7a3a700bebf`).
+- **Multi-Monitor & Live Host**:
+  - `msi` (`./target/release/localdesk monitors`): `[0] HDMI-1 (AOC 2491W, 1920x1080@60.000Hz, 0,0)` & `[1] eDP-1 (CMN 0x1760, 1920x1080@144.003Hz, 1920,0, primary)`.
+  - `Win11` (`localdesk-v1.5.0.exe monitors` via Session 1): `[0] \\.\DISPLAY1 (NVIDIA GeForce RTX 4070 Ti SUPER, 2560x1440, 0,0, primary)`.
+  - `msi` `systemd --user` (`localdesk-host.service`, `active` & `enabled`, `PID 546396`): `reusing saved Wayland RemoteDesktop restore_token`, `max_framerate=60/1`, `cursor_metadata=true`, `DataType::DmaBuf`, `hevc_nvenc`, listening on `0.0.0.0:9443`, 0 errors.
+- **`localdesk verify --require-hw` (`31/31 PASSED`)**:
+  - Linux (`RTX 2070`) `1080p`: `4:2:0 [h264_nvenc → h264-cuda]` `59.7 fps`, `dec=4.01/5.12 ms`, `enc=6.96/8.66 ms`, `total=11.45/12.95 ms`, `jitter=5.19 ms`; `4:4:4 [hevc_nvenc → hevc-cuda]` `59.6 fps`, `dec=5.18/6.54 ms`, `enc=6.62/8.29 ms`, `total=12.09/14.22 ms`, `jitter=4.51 ms`, `SSIM=0.9999`, `PSNR=47.13 dB`, `Stroke=100.0%`, Suite 7 `max=360.18 ms`, Suite 8 `56464→20211 B (-64.2%), rec_ssim=0.9998`.
+  - Linux (`RTX 2070`, uncontested) `1440p`: `4:2:0` `59.0 fps`, `dec=9.04/10.62 ms`, `enc=12.99/15.09 ms`, `total=22.45/24.75 ms`, `jitter=4.53 ms`; `4:4:4` `57.3 fps`, `dec=10.61/12.89 ms`, `enc=13.99/16.52 ms`, `total=24.74/30.03 ms`, `jitter=5.15 ms`, `SSIM=0.9999`, `PSNR=45.87 dB`, `Stroke=100.0%`, Suite 7 `max=357.02 ms`, Suite 8 `54476→32445 B (-40.4%), rec_ssim=0.9998`. *(Note: running concurrently against an active/idle NVENC context on `RTX 2070` scored `28–30/31` due to `1440p 4:4:4` `P50=25.18–27.63 ms > 25.00 ms`.)*
+  - Win11 (`RTX 4070 Ti SUPER`, swapped live `localdesk.exe` `1.5.0`) `1080p`: `4:2:0` `59.0 fps`, `dec=1.91/2.16 ms`, `enc=3.52/4.04 ms`, `total=5.58/6.41 ms`, `jitter=1.11 ms`; `4:4:4` `58.8 fps`, `dec=2.08/2.31 ms`, `enc=3.14/3.51 ms`, `total=5.36/5.81 ms`, `jitter=1.11 ms`, `SSIM=0.9999`, `PSNR=47.13 dB`, `Stroke=100.0%`, Suite 7 `max=169.93 ms`, Suite 8 `56584→20213 B (-64.3%), rec_ssim=0.9998`.
+  - Win11 (`RTX 4070 Ti SUPER`) `1440p`: `4:2:0` `58.9 fps`, `dec=3.29/3.84 ms`, `enc=6.56/7.32 ms`, `total=10.03/10.78 ms`, `jitter=2.12 ms`; `4:4:4` `58.9 fps`, `dec=3.84/4.45 ms`, `enc=6.05/6.97 ms`, `total=10.09/11.24 ms`, `jitter=2.65 ms`, `SSIM=0.9999`, `PSNR=45.87 dB`, `Stroke=100.0%`, Suite 7 `max=194.74 ms`, Suite 8 `54476→32445 B (-40.4%), rec_ssim=0.9998`.
+
 ## [1.4.0] - 2026-12-13
 
 ### Added
