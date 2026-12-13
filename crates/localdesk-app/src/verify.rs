@@ -687,11 +687,20 @@ async fn measure_static_idle_frames(
     }
     static_flag.store(true, Ordering::Release);
 
-    // Allow any 1 already-in-flight frame to drain over the first 200ms, then push
-    // out-of-band cursor shape + 20 cursor moves across a 500ms strict video-idle window.
+    // Allow any 1 already-in-flight frame (which can take ~20-30ms at 1440p HW) to drain
+    // over the 200ms drain window, then push out-of-band cursor shape + 20 cursor moves
+    // across a 550ms strict video-idle window.
     let drain_deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < drain_deadline {
-        match tokio::time::timeout(Duration::from_millis(20), client.video.recv_video_frame()).await {
+    while let Some(rem) = drain_deadline.checked_duration_since(Instant::now()) {
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(
+            rem.min(Duration::from_millis(80)),
+            client.video.recv_video_frame(),
+        )
+        .await
+        {
             Ok(Ok(_)) => {}
             _ => break,
         }
