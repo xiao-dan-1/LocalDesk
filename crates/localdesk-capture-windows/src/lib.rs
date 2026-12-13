@@ -625,10 +625,10 @@ mod win_impl {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use anyhow::{anyhow, Context, Result};
+    use anyhow::{anyhow, bail, Context, Result};
     use localdesk_core::{
-        pop_recycled_frame_buffer, push_recycled_frame_buffer, ClipboardBackend, CursorBitmap,
-        CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
+        pop_recycled_frame_buffer, push_recycled_frame_buffer, CaptureMonitor, ClipboardBackend,
+        CursorBitmap, CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
     };
     use localdesk_proto::keymap::{hid_to_win_scancode, win_kbdll_to_hid};
     use localdesk_proto::{
@@ -710,6 +710,8 @@ mod win_impl {
         staging: ID3D11Texture2D,
         bounds: MonitorBounds,
         clean_bgra: Option<Vec<u8>>,
+        monitors: Vec<MonitorInfo>,
+        active_monitor_index: usize,
     }
 
     struct DxgiCandidate {
@@ -881,6 +883,7 @@ mod win_impl {
             }
         };
 
+        let active_monitor_index = chosen.info.index;
         Ok(DxgiPipeline {
             device,
             context,
@@ -889,6 +892,8 @@ mod win_impl {
             staging,
             bounds: chosen.info.bounds,
             clean_bgra,
+            monitors: infos,
+            active_monitor_index,
         })
     }
 
@@ -900,6 +905,8 @@ mod win_impl {
         duplication: Option<IDXGIOutputDuplication>,
         staging: ID3D11Texture2D,
         bounds: MonitorBounds,
+        monitors: Vec<MonitorInfo>,
+        active_monitor_index: usize,
         monitor_selector: Option<String>,
         shared_bounds: Arc<Mutex<MonitorBounds>>,
         pointer: PointerState,
@@ -958,6 +965,8 @@ mod win_impl {
                 duplication: Some(pipe.duplication),
                 staging: pipe.staging,
                 bounds: pipe.bounds,
+                monitors: pipe.monitors,
+                active_monitor_index: pipe.active_monitor_index,
                 monitor_selector,
                 shared_bounds,
                 pointer: PointerState::default(),
@@ -979,11 +988,19 @@ mod win_impl {
         }
 
         fn recreate_duplication(&mut self, reason: &str) -> Result<()> {
+            self.recreate_duplication_inner(reason, true)
+        }
+
+        fn recreate_duplication_inner(
+            &mut self,
+            reason: &str,
+            fallback_to_primary: bool,
+        ) -> Result<()> {
             let started = Instant::now();
             let old_bounds = self.bounds;
             self.duplication = None;
 
-            match acquire_dxgi_pipeline(self.monitor_selector.as_deref(), true) {
+            match acquire_dxgi_pipeline(self.monitor_selector.as_deref(), fallback_to_primary) {
                 Ok(pipe) => {
                     self.device = pipe.device;
                     self.context = pipe.context;
@@ -991,16 +1008,22 @@ mod win_impl {
                     self.duplication = Some(pipe.duplication);
                     self.staging = pipe.staging;
                     self.bounds = pipe.bounds;
+                    self.monitors = pipe.monitors;
+                    self.active_monitor_index = pipe.active_monitor_index;
                     self.initial_gate = DxgiInitialFrameGate::new(pipe.clean_bgra);
-                    self.pointer.shape = None;
+                    self.pointer = PointerState::default();
+                    self.pending_cursor = None;
                     self.current_cursor_bitmap = None;
                     self.last_emitted_shape_hash = None;
+                    self.last_cursor_pos = None;
+                    self.last_cursor_visible = None;
                     self.last_recreate_warn = None;
                     if let Ok(mut guard) = self.shared_bounds.lock() {
                         *guard = pipe.bounds;
                     }
                     info!(
                         reason,
+                        active_monitor_index = self.active_monitor_index,
                         old_w = old_bounds.width,
                         old_h = old_bounds.height,
                         new_w = pipe.bounds.width,
@@ -1188,6 +1211,48 @@ mod win_impl {
     impl ScreenCapturer for DxgiCapturer {
         fn resolution(&self) -> (u32, u32) {
             (self.bounds.width, self.bounds.height)
+        }
+
+        fn monitors(&self) -> (Vec<CaptureMonitor>, usize) {
+            let list = self
+                .monitors
+                .iter()
+                .map(|m| CaptureMonitor {
+                    index: m.index,
+                    name: m.name.clone(),
+                    width: m.bounds.width,
+                    height: m.bounds.height,
+                    is_primary: m.is_primary,
+                })
+                .collect();
+            (list, self.active_monitor_index)
+        }
+
+        fn switch_monitor(&mut self, index: usize) -> Result<bool> {
+            let refreshed = list_dxgi_monitors().unwrap_or_else(|_| self.monitors.clone());
+            if index >= refreshed.len() {
+                bail!(
+                    "DXGI monitor index {index} out of range (count={})",
+                    refreshed.len()
+                );
+            }
+            if index == self.active_monitor_index && self.duplication.is_some() {
+                self.monitors = refreshed;
+                return Ok(false);
+            }
+            let prev_selector = self.monitor_selector.clone();
+            self.monitor_selector = Some(index.to_string());
+            match self.recreate_duplication_inner("viewer switch_monitor", false) {
+                Ok(()) => Ok(true),
+                Err(err) => {
+                    self.monitor_selector = prev_selector;
+                    let _ = self.recreate_duplication_inner(
+                        "rollback after failed switch_monitor",
+                        true,
+                    );
+                    Err(err)
+                }
+            }
         }
 
         fn recycle_frame_buffer(&mut self, buf: Vec<u8>) {
