@@ -54,6 +54,7 @@ pub struct HostOptions {
     pub enable_input: bool,
     pub token_override: Option<String>,
     pub ephemeral: bool,
+    pub monitor: Option<String>,
 }
 
 impl std::fmt::Debug for HostOptions {
@@ -73,6 +74,7 @@ impl std::fmt::Debug for HostOptions {
                 &self.token_override.as_ref().map(|_| "<redacted>"),
             )
             .field("ephemeral", &self.ephemeral)
+            .field("monitor", &self.monitor)
             .finish()
     }
 }
@@ -143,6 +145,36 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         CaptureSource::Wayland => {
             #[cfg(target_os = "linux")]
             {
+                if let Some(sel) = opts
+                    .monitor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if sel.eq_ignore_ascii_case("reselect") {
+                        let removed = localdesk_capture_linux::clear_wayland_restore_tokens()?;
+                        info!(
+                            removed,
+                            "cleared saved Wayland restore tokens for --monitor reselect"
+                        );
+                    } else {
+                        let available = localdesk_capture_linux::list_wayland_monitors()
+                            .await
+                            .ok()
+                            .map(|ms| {
+                                ms.into_iter()
+                                    .map(|m| format!("[{}] {}", m.index, m.connector))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_else(|| "unknown".to_string());
+                        warn!(
+                            requested_monitor = sel,
+                            available = %available,
+                            "Wayland portal selects monitors interactively; pass --monitor reselect to reopen the GNOME portal picker"
+                        );
+                    }
+                }
                 if opts.enable_input {
                     let (cap, inj, clip) =
                         WaylandPipeWireCapturer::connect_remote_desktop_with_clipboard_and_fps_async(
@@ -167,7 +199,7 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         CaptureSource::Dxgi => {
             #[cfg(target_os = "windows")]
             {
-                let cap = DxgiCapturer::new()?;
+                let cap = DxgiCapturer::new_with_monitor(opts.monitor.as_deref())?;
                 let (inj, clip) = if opts.enable_input {
                     (
                         Some(Box::new(WindowsInputInjector::new_shared(

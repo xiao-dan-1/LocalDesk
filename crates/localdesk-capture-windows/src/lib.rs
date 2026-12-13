@@ -9,6 +9,101 @@ pub struct MonitorBounds {
     pub height: u32,
 }
 
+/// Metadata describing an attached DXGI desktop output monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub adapter_name: String,
+    pub bounds: MonitorBounds,
+    pub is_primary: bool,
+}
+
+fn format_available_monitors(monitors: &[MonitorInfo]) -> String {
+    monitors
+        .iter()
+        .map(|m| {
+            format!(
+                "[{}] {} ({}x{}@{},{}{})",
+                m.index,
+                m.name,
+                m.bounds.width,
+                m.bounds.height,
+                m.bounds.left,
+                m.bounds.top,
+                if m.is_primary { ",primary" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Selects a monitor index from `monitors` given an optional `--monitor` selector
+/// (`None`, `"primary"`, numeric index `"0"`, or device/adapter name substring).
+pub fn select_monitor_index(
+    monitors: &[MonitorInfo],
+    selector: Option<&str>,
+) -> Result<usize, String> {
+    if monitors.is_empty() {
+        return Err(
+            "no attached desktop monitor found via DXGI (check interactive Session 1)".to_string(),
+        );
+    }
+
+    let trimmed = selector.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        None => {}
+        Some(s) if s.eq_ignore_ascii_case("primary") => {}
+        Some(s) => {
+            if let Ok(idx) = s.parse::<usize>() {
+                return monitors
+                    .iter()
+                    .position(|m| m.index == idx)
+                    .ok_or_else(|| {
+                        format!(
+                            "DXGI monitor index {idx} out of range (available: {})",
+                            format_available_monitors(monitors)
+                        )
+                    });
+            }
+
+            if let Some(pos) = monitors.iter().position(|m| {
+                m.name.eq_ignore_ascii_case(s)
+                    || m.name
+                        .strip_prefix("\\\\.\\")
+                        .is_some_and(|short| short.eq_ignore_ascii_case(s))
+            }) {
+                return Ok(pos);
+            }
+
+            let needle = s.to_ascii_lowercase();
+            if let Some(pos) = monitors.iter().position(|m| {
+                m.name.to_ascii_lowercase().contains(&needle)
+                    || m.adapter_name.to_ascii_lowercase().contains(&needle)
+            }) {
+                return Ok(pos);
+            }
+
+            return Err(format!(
+                "DXGI monitor '{s}' not found (available: {})",
+                format_available_monitors(monitors)
+            ));
+        }
+    }
+
+    let mut best_pos = 0usize;
+    for (pos, m) in monitors.iter().enumerate().skip(1) {
+        let prev = &monitors[best_pos];
+        let area = u64::from(m.bounds.width) * u64::from(m.bounds.height);
+        let prev_area = u64::from(prev.bounds.width) * u64::from(prev.bounds.height);
+        if (m.is_primary && !prev.is_primary) || (m.is_primary == prev.is_primary && area > prev_area)
+        {
+            best_pos = pos;
+        }
+    }
+    Ok(best_pos)
+}
+
 /// Converts normalized `[0.0, 1.0]` coordinates inside `mon` into Windows
 /// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` `[0..=65535]` integers
 /// spanning `vscreen = (vx, vy, vw, vh)`.
@@ -594,9 +689,9 @@ mod win_impl {
     };
 
     use super::{
-        monitor_norm_to_virtual_abs, pointer_shape_to_rgba, DxgiInitialFrameGate, HookKeyAction,
-        MonitorBounds, PointerShape, PointerShapeKind, PointerState, RawWinKeyEvent,
-        WinKeyGrabState,
+        monitor_norm_to_virtual_abs, pointer_shape_to_rgba, select_monitor_index,
+        DxgiInitialFrameGate, HookKeyAction, MonitorBounds, MonitorInfo, PointerShape,
+        PointerShapeKind, PointerState, RawWinKeyEvent, WinKeyGrabState,
     };
 
     /// Marks the Windows process as Per-Monitor DPI Aware v2 so DXGI and `SendInput`
@@ -617,21 +712,14 @@ mod win_impl {
         clean_bgra: Option<Vec<u8>>,
     }
 
-    fn acquire_dxgi_pipeline() -> Result<DxgiPipeline> {
-        let factory: IDXGIFactory1 =
-            unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
+    struct DxgiCandidate {
+        info: MonitorInfo,
+        adapter: IDXGIAdapter1,
+        output: IDXGIOutput,
+    }
 
-        struct Candidate {
-            adapter: IDXGIAdapter1,
-            output: IDXGIOutput,
-            bounds: MonitorBounds,
-            is_primary: bool,
-            area: u64,
-            adapter_name: String,
-        }
-
-        let mut best: Option<Candidate> = None;
-
+    fn enumerate_dxgi_candidates(factory: &IDXGIFactory1) -> Result<Vec<DxgiCandidate>> {
+        let mut candidates = Vec::new();
         for adapter_idx in 0.. {
             let adapter = match unsafe { factory.EnumAdapters1(adapter_idx) } {
                 Ok(a) => a,
@@ -660,43 +748,73 @@ mod win_impl {
                 if w == 0 || h == 0 {
                     continue;
                 }
-                let is_primary = rc.left == 0 && rc.top == 0;
-                let area = u64::from(w) * u64::from(h);
-                let replace = match &best {
-                    None => true,
-                    Some(prev) => {
-                        (is_primary && !prev.is_primary)
-                            || (is_primary == prev.is_primary && area > prev.area)
-                    }
+                let index = candidates.len();
+                let name = utf16_cstr(&odesc.DeviceName);
+                let bounds = MonitorBounds {
+                    left: rc.left,
+                    top: rc.top,
+                    width: w,
+                    height: h,
                 };
-                if replace {
-                    best = Some(Candidate {
-                        adapter: adapter.clone(),
-                        output,
-                        bounds: MonitorBounds {
-                            left: rc.left,
-                            top: rc.top,
-                            width: w,
-                            height: h,
-                        },
-                        is_primary,
-                        area,
+                let is_primary = rc.left == 0 && rc.top == 0;
+                candidates.push(DxgiCandidate {
+                    info: MonitorInfo {
+                        index,
+                        name,
                         adapter_name: adapter_name.clone(),
-                    });
-                }
+                        bounds,
+                        is_primary,
+                    },
+                    adapter: adapter.clone(),
+                    output,
+                });
             }
         }
+        Ok(candidates)
+    }
 
-        let chosen = best.ok_or_else(|| {
-            anyhow!("no attached desktop monitor found via DXGI (check interactive Session 1)")
-        })?;
+    /// Lists attached hardware DXGI desktop monitors in enumeration order.
+    pub fn list_dxgi_monitors() -> Result<Vec<MonitorInfo>> {
+        enable_dpi_awareness();
+        let factory: IDXGIFactory1 =
+            unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
+        let candidates = enumerate_dxgi_candidates(&factory)?;
+        Ok(candidates.into_iter().map(|c| c.info).collect())
+    }
+
+    fn acquire_dxgi_pipeline(
+        monitor_selector: Option<&str>,
+        fallback_to_primary: bool,
+    ) -> Result<DxgiPipeline> {
+        let factory: IDXGIFactory1 =
+            unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
+        let mut candidates = enumerate_dxgi_candidates(&factory)?;
+        let infos: Vec<MonitorInfo> = candidates.iter().map(|c| c.info.clone()).collect();
+
+        let chosen_idx = match select_monitor_index(&infos, monitor_selector) {
+            Ok(idx) => idx,
+            Err(err) if fallback_to_primary && monitor_selector.is_some() => {
+                warn!(
+                    selector = ?monitor_selector,
+                    error = %err,
+                    "requested DXGI monitor unavailable on recreate; falling back to primary"
+                );
+                select_monitor_index(&infos, None).map_err(|e| anyhow!(e))?
+            }
+            Err(err) => return Err(anyhow!(err)),
+        };
+
+        let chosen = candidates.swap_remove(chosen_idx);
 
         info!(
-            adapter = %chosen.adapter_name,
-            left = chosen.bounds.left,
-            top = chosen.bounds.top,
-            width = chosen.bounds.width,
-            height = chosen.bounds.height,
+            index = chosen.info.index,
+            name = %chosen.info.name,
+            adapter = %chosen.info.adapter_name,
+            is_primary = chosen.info.is_primary,
+            left = chosen.info.bounds.left,
+            top = chosen.info.bounds.top,
+            width = chosen.info.bounds.width,
+            height = chosen.info.bounds.height,
             "selected DXGI desktop output"
         );
 
@@ -729,8 +847,8 @@ mod win_impl {
             .context("IDXGIOutput1::DuplicateOutput failed (Session 0 or protected desktop?)")?;
 
         let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: chosen.bounds.width,
-            Height: chosen.bounds.height,
+            Width: chosen.info.bounds.width,
+            Height: chosen.info.bounds.height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -748,11 +866,11 @@ mod win_impl {
             .context("CreateTexture2D(staging) failed")?;
         let staging = staging.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?;
 
-        let clean_bgra = match capture_gdi_desktop_bgra(chosen.bounds) {
+        let clean_bgra = match capture_gdi_desktop_bgra(chosen.info.bounds) {
             Ok(buf) => {
                 debug!(
-                    width = chosen.bounds.width,
-                    height = chosen.bounds.height,
+                    width = chosen.info.bounds.width,
+                    height = chosen.info.bounds.height,
                     "captured initial GDI fallback desktop frame"
                 );
                 Some(buf)
@@ -769,7 +887,7 @@ mod win_impl {
             output1,
             duplication,
             staging,
-            bounds: chosen.bounds,
+            bounds: chosen.info.bounds,
             clean_bgra,
         })
     }
@@ -782,6 +900,7 @@ mod win_impl {
         duplication: Option<IDXGIOutputDuplication>,
         staging: ID3D11Texture2D,
         bounds: MonitorBounds,
+        monitor_selector: Option<String>,
         shared_bounds: Arc<Mutex<MonitorBounds>>,
         pointer: PointerState,
         pointer_buf: Vec<u8>,
@@ -812,8 +931,18 @@ mod win_impl {
         /// Enumerates hardware DXGI adapters and attached desktop outputs, skipping empty
         /// virtual adapters and preferring the primary monitor (`(0, 0)`).
         pub fn new() -> Result<Self> {
+            Self::new_with_monitor(None)
+        }
+
+        /// Enumerates hardware DXGI outputs and selects a monitor matching `monitor`
+        /// (`None`, `"primary"`, numeric index `"0"`, or device/adapter name substring).
+        pub fn new_with_monitor(monitor: Option<&str>) -> Result<Self> {
             enable_dpi_awareness();
-            let pipe = acquire_dxgi_pipeline()?;
+            let monitor_selector = monitor
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let pipe = acquire_dxgi_pipeline(monitor_selector.as_deref(), false)?;
 
             unsafe {
                 let _ = SetThreadExecutionState(
@@ -829,6 +958,7 @@ mod win_impl {
                 duplication: Some(pipe.duplication),
                 staging: pipe.staging,
                 bounds: pipe.bounds,
+                monitor_selector,
                 shared_bounds,
                 pointer: PointerState::default(),
                 pointer_buf: Vec::new(),
@@ -853,7 +983,7 @@ mod win_impl {
             let old_bounds = self.bounds;
             self.duplication = None;
 
-            match acquire_dxgi_pipeline() {
+            match acquire_dxgi_pipeline(self.monitor_selector.as_deref(), true) {
                 Ok(pipe) => {
                     self.device = pipe.device;
                     self.context = pipe.context;
@@ -1820,8 +1950,8 @@ mod win_impl {
 
 #[cfg(target_os = "windows")]
 pub use win_impl::{
-    enable_dpi_awareness, DxgiCapturer, GrabbedKeyEvent, WindowsClipboard, WindowsInputInjector,
-    WindowsKeyGrabHook,
+    enable_dpi_awareness, list_dxgi_monitors, DxgiCapturer, GrabbedKeyEvent, WindowsClipboard,
+    WindowsInputInjector, WindowsKeyGrabHook,
 };
 
 #[cfg(test)]
@@ -2380,5 +2510,56 @@ mod tests {
             mono_bmp.rgba,
             vec![255, 255, 255, 220, 0, 0, 0, 255, 255, 255, 255, 255]
         );
+    }
+
+    #[test]
+    fn select_monitor_index_handles_primary_numeric_name_and_errors() {
+        let empty: Vec<MonitorInfo> = Vec::new();
+        assert!(select_monitor_index(&empty, None).is_err());
+
+        let monitors = vec![
+            MonitorInfo {
+                index: 0,
+                name: "\\\\.\\DISPLAY1".to_string(),
+                adapter_name: "NVIDIA GeForce RTX 4070 Ti SUPER".to_string(),
+                bounds: MonitorBounds {
+                    left: 1920,
+                    top: 0,
+                    width: 2560,
+                    height: 1440,
+                },
+                is_primary: false,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "\\\\.\\DISPLAY2".to_string(),
+                adapter_name: "NVIDIA GeForce RTX 4070 Ti SUPER".to_string(),
+                bounds: MonitorBounds {
+                    left: 0,
+                    top: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                is_primary: true,
+            },
+        ];
+
+        assert_eq!(select_monitor_index(&monitors, None).unwrap(), 1);
+        assert_eq!(select_monitor_index(&monitors, Some("primary")).unwrap(), 1);
+        assert_eq!(select_monitor_index(&monitors, Some("0")).unwrap(), 0);
+        assert_eq!(select_monitor_index(&monitors, Some("display1")).unwrap(), 0);
+        assert_eq!(select_monitor_index(&monitors, Some("\\\\.\\DISPLAY2")).unwrap(), 1);
+        assert!(select_monitor_index(&monitors, Some("5")).is_err());
+        assert!(select_monitor_index(&monitors, Some("DISPLAY9")).is_err());
+
+        // Without any primary monitor, falls back to largest area.
+        let no_primary = vec![
+            MonitorInfo {
+                is_primary: false,
+                ..monitors[1].clone()
+            },
+            monitors[0].clone(),
+        ];
+        assert_eq!(select_monitor_index(&no_primary, None).unwrap(), 1);
     }
 }

@@ -100,6 +100,8 @@ enum Commands {
     GdmUnlockHelper,
     Loopback(LoopbackArgs),
     Verify(VerifyArgs),
+    /// List available capture monitors (DXGI on Windows, Wayland Mutter on Linux).
+    Monitors,
     /// Check real-session telemetry-*.jsonl against latency, HW codec, jitter, and loss gates.
     CheckTelemetry(CheckTelemetryArgs),
 }
@@ -193,6 +195,9 @@ struct HostArgs {
     /// Use an ephemeral one-time TLS identity and token instead of persisting to config.
     #[arg(long, default_value_t = false)]
     ephemeral: bool,
+    /// Select capture monitor: Windows index/name/'primary', or Linux Wayland 'reselect'.
+    #[arg(long)]
+    monitor: Option<String>,
 }
 
 #[derive(Args)]
@@ -305,6 +310,9 @@ async fn main() -> Result<()> {
             std::process::exit(1);
         }
     }
+    if matches!(cli.command, Commands::Monitors) {
+        return run_monitors().await;
+    }
 
     let _obs_guard =
         observability::init_observability(cli.log_level.as_deref(), cli.log_dir.clone())?;
@@ -323,6 +331,7 @@ async fn main() -> Result<()> {
                 enable_input: !args.no_input,
                 token_override: args.token,
                 ephemeral: args.ephemeral,
+                monitor: args.monitor,
             })
             .await
         }
@@ -365,6 +374,7 @@ async fn main() -> Result<()> {
                 enable_input: args.enable_input,
                 token_override: None,
                 ephemeral: true,
+                monitor: None,
             })
             .await?;
 
@@ -402,11 +412,84 @@ async fn main() -> Result<()> {
         Commands::Verify(args) => {
             verify::run_verify(args.encoder.into(), args.width, args.height, args.require_hw).await
         }
+        Commands::Monitors => {
+            unreachable!("Monitors is handled before observability initialization")
+        }
         Commands::CheckTelemetry(_) => {
             unreachable!("CheckTelemetry is handled before observability initialization")
         }
         Commands::GdmUnlockHelper => {
             unreachable!("GdmUnlockHelper is handled before observability initialization")
         }
+    }
+}
+
+async fn run_monitors() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let monitors = localdesk_capture_linux::list_wayland_monitors().await?;
+        if monitors.is_empty() {
+            println!("No active Wayland monitors reported by Mutter DisplayConfig.");
+            return Ok(());
+        }
+        println!(
+            "{:<5} {:<12} {:<24} {:<18} {:<12} {:<6} {}",
+            "INDEX", "CONNECTOR", "MODEL", "MODE", "POSITION", "SCALE", "PRIMARY"
+        );
+        for m in &monitors {
+            let model = format!("{} {}", m.vendor, m.product);
+            let mode = format!("{}x{}@{:.3}Hz", m.width, m.height, m.refresh_hz);
+            let pos = format!("{},{}", m.left, m.top);
+            println!(
+                "{:<5} {:<12} {:<24} {:<18} {:<12} {:<6.2} {}",
+                m.index,
+                m.connector,
+                model.trim(),
+                mode,
+                pos,
+                m.scale,
+                if m.is_primary { "yes" } else { "no" }
+            );
+        }
+        println!(
+            "Note: GNOME Wayland ScreenCast selects the monitor via the portal dialog; pass `localdesk host --monitor reselect` to clear the saved restore_token and reopen the picker."
+        );
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let monitors = localdesk_capture_windows::list_dxgi_monitors()?;
+        if monitors.is_empty() {
+            println!("No attached DXGI desktop monitors found.");
+            return Ok(());
+        }
+        println!(
+            "{:<5} {:<16} {:<32} {:<12} {:<12} {}",
+            "INDEX", "NAME", "ADAPTER", "RESOLUTION", "POSITION", "PRIMARY"
+        );
+        for m in &monitors {
+            let res = format!("{}x{}", m.bounds.width, m.bounds.height);
+            let pos = format!("{},{}", m.bounds.left, m.bounds.top);
+            println!(
+                "{:<5} {:<16} {:<32} {:<12} {:<12} {}",
+                m.index,
+                m.name,
+                m.adapter_name,
+                res,
+                pos,
+                if m.is_primary { "yes" } else { "no" }
+            );
+        }
+        println!(
+            "Hint: pass `localdesk host --monitor <INDEX|NAME|primary>` (default selects primary)."
+        );
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        println!("Monitor enumeration is only implemented on Linux (Wayland) and Windows (DXGI).");
+        Ok(())
     }
 }

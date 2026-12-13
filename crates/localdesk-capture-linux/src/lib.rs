@@ -1395,9 +1395,193 @@ async fn query_gnome_screen_locked() -> Result<bool> {
         .context("call org.gnome.ScreenSaver.GetActive")
 }
 
-/// Returns `true` when GNOME ScreenSaver reports an active lock screen.
+/// Returns `true` when `org.gnome.ScreenSaver` reports an active lock screen.
 pub async fn is_gnome_screen_locked() -> bool {
     query_gnome_screen_locked().await.unwrap_or(false)
+}
+
+/// Metadata describing an active Wayland monitor reported by GNOME Mutter DisplayConfig.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaylandMonitorInfo {
+    pub index: usize,
+    pub connector: String,
+    pub vendor: String,
+    pub product: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: f64,
+    pub left: i32,
+    pub top: i32,
+    pub scale: f64,
+    pub is_primary: bool,
+}
+
+struct RawMutterMode {
+    width: i32,
+    height: i32,
+    refresh_hz: f64,
+    is_current: bool,
+}
+
+struct RawMutterMonitor {
+    connector: String,
+    vendor: String,
+    product: String,
+    modes: Vec<RawMutterMode>,
+}
+
+struct RawLogicalMonitor {
+    left: i32,
+    top: i32,
+    scale: f64,
+    is_primary: bool,
+    connectors: Vec<String>,
+}
+
+fn parse_mutter_monitors(
+    monitors: &[RawMutterMonitor],
+    logical: &[RawLogicalMonitor],
+) -> Vec<WaylandMonitorInfo> {
+    let mut result = Vec::with_capacity(monitors.len());
+    for (index, mon) in monitors.iter().enumerate() {
+        let mode = mon
+            .modes
+            .iter()
+            .find(|m| m.is_current)
+            .or_else(|| mon.modes.first());
+        let (width, height, refresh_hz) = match mode {
+            Some(m) => (m.width.max(0) as u32, m.height.max(0) as u32, m.refresh_hz),
+            None => (0, 0, 0.0),
+        };
+        let log = logical
+            .iter()
+            .find(|l| l.connectors.iter().any(|c| c == &mon.connector));
+        let (left, top, scale, is_primary) = match log {
+            Some(l) => (l.left, l.top, l.scale, l.is_primary),
+            None => (0, 0, 1.0, false),
+        };
+        result.push(WaylandMonitorInfo {
+            index,
+            connector: mon.connector.clone(),
+            vendor: mon.vendor.clone(),
+            product: mon.product.clone(),
+            width,
+            height,
+            refresh_hz,
+            left,
+            top,
+            scale,
+            is_primary,
+        });
+    }
+    result
+}
+
+/// Queries active Wayland monitors via `org.gnome.Mutter.DisplayConfig.GetCurrentState`.
+pub async fn list_wayland_monitors() -> Result<Vec<WaylandMonitorInfo>> {
+    type MutterMode = (
+        String,
+        i32,
+        i32,
+        f64,
+        f64,
+        Vec<f64>,
+        HashMap<String, zbus::zvariant::OwnedValue>,
+    );
+    type MutterMonitor = (
+        (String, String, String, String),
+        Vec<MutterMode>,
+        HashMap<String, zbus::zvariant::OwnedValue>,
+    );
+    type MutterLogicalMonitor = (
+        i32,
+        i32,
+        f64,
+        u32,
+        bool,
+        Vec<(String, String, String, String)>,
+        HashMap<String, zbus::zvariant::OwnedValue>,
+    );
+    type MutterDisplayState = (
+        u32,
+        Vec<MutterMonitor>,
+        Vec<MutterLogicalMonitor>,
+        HashMap<String, zbus::zvariant::OwnedValue>,
+    );
+
+    let conn = zbus::Connection::session()
+        .await
+        .context("connect to session D-Bus for DisplayConfig")?;
+    let reply = conn
+        .call_method(
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "/org/gnome/Mutter/DisplayConfig",
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "GetCurrentState",
+            &(),
+        )
+        .await
+        .context("call org.gnome.Mutter.DisplayConfig.GetCurrentState")?;
+    let (_serial, raw_monitors, raw_logical, _props): MutterDisplayState = reply
+        .body()
+        .deserialize()
+        .context("deserialize Mutter DisplayConfig.GetCurrentState")?;
+
+    let monitors: Vec<RawMutterMonitor> = raw_monitors
+        .into_iter()
+        .map(|((connector, vendor, product, _serial), modes, _props)| RawMutterMonitor {
+            connector,
+            vendor,
+            product,
+            modes: modes
+                .into_iter()
+                .map(|(_id, width, height, refresh_hz, _pref, _scales, mprops)| {
+                    let is_current = mprops
+                        .get("is-current")
+                        .and_then(|v| v.downcast_ref::<bool>().ok())
+                        .unwrap_or(false);
+                    RawMutterMode {
+                        width,
+                        height,
+                        refresh_hz,
+                        is_current,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+
+    let logical: Vec<RawLogicalMonitor> = raw_logical
+        .into_iter()
+        .map(
+            |(left, top, scale, _transform, is_primary, attached, _props)| RawLogicalMonitor {
+                left,
+                top,
+                scale,
+                is_primary,
+                connectors: attached.into_iter().map(|(c, _, _, _)| c).collect(),
+            },
+        )
+        .collect();
+
+    Ok(parse_mutter_monitors(&monitors, &logical))
+}
+
+/// Removes saved Wayland portal `restore_token` files so the next host session
+/// opens the GNOME portal monitor picker (`--monitor reselect`).
+pub fn clear_wayland_restore_tokens() -> Result<usize> {
+    let mut removed = 0usize;
+    for filename in ["wayland_rd_restore_token", "wayland_restore_token"] {
+        if let Some(path) = token_path_for(filename) {
+            if path.exists() {
+                fs::remove_file(&path).with_context(|| {
+                    format!("remove saved Wayland restore token {}", path.display())
+                })?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// Returns `true` when `org.gnome.DisplayManager` is reachable on the system bus.
@@ -3675,5 +3859,67 @@ mod tests {
             (49..=51).contains(&post_idle),
             "expected ~50 emitted post-idle at 72Hz->60fps, got {post_idle}"
         );
+    }
+
+    #[test]
+    fn parse_mutter_monitors_joins_current_mode_and_logical_layout() {
+        let raw_monitors = vec![
+            RawMutterMonitor {
+                connector: "HDMI-1".to_string(),
+                vendor: "AOC".to_string(),
+                product: "2491W".to_string(),
+                modes: vec![
+                    RawMutterMode {
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 60.0,
+                        is_current: false,
+                    },
+                    RawMutterMode {
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: 60.0,
+                        is_current: true,
+                    },
+                ],
+            },
+            RawMutterMonitor {
+                connector: "eDP-1".to_string(),
+                vendor: "CSO".to_string(),
+                product: "0x1504".to_string(),
+                modes: vec![RawMutterMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 144.003,
+                    is_current: true,
+                }],
+            },
+        ];
+        let raw_logical = vec![
+            RawLogicalMonitor {
+                left: 1920,
+                top: 0,
+                scale: 1.0,
+                is_primary: false,
+                connectors: vec!["HDMI-1".to_string()],
+            },
+            RawLogicalMonitor {
+                left: 0,
+                top: 0,
+                scale: 1.0,
+                is_primary: true,
+                connectors: vec!["eDP-1".to_string()],
+            },
+        ];
+
+        let parsed = parse_mutter_monitors(&raw_monitors, &raw_logical);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].connector, "HDMI-1");
+        assert_eq!((parsed[0].width, parsed[0].height), (1920, 1080));
+        assert_eq!((parsed[0].left, parsed[0].top), (1920, 0));
+        assert!(!parsed[0].is_primary);
+        assert_eq!(parsed[1].connector, "eDP-1");
+        assert!((parsed[1].refresh_hz - 144.003).abs() < 0.01);
+        assert!(parsed[1].is_primary);
     }
 }
