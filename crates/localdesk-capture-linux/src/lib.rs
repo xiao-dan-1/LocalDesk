@@ -2502,16 +2502,32 @@ fn push_latest_frame(
     }
 }
 
-/// Raises the PipeWire `maxFramerate` ceiling slightly above `target_fps` (e.g. `60 -> 75`)
-/// so fractional high-refresh outputs (such as `144.003 Hz`) do not quantize down to `3 vblanks`
-/// (`48 -> 36 fps`) while the host encoder pacer still caps delivery to `target_fps`.
+/// Uses `target_fps` as the PipeWire `maxFramerate` ceiling by default so compositors
+/// on high-refresh displays (e.g. `144.003 Hz`) lock onto an exact integer divisor
+/// (`48.0 Hz` with zero cadence beat) instead of quantizing to `72 Hz` and introducing
+/// deterministic `13.89 ms` frame-skip jitter (`18-22 ms` P95). Set
+/// `LOCALDESK_PW_MAX_FPS=<n>` to override the PipeWire ceiling explicitly.
 fn pipewire_max_fps_for_target(target_fps: u32) -> u32 {
+    let exact = std::env::var("LOCALDESK_PW_EXACT_FPS").ok().as_deref() == Some("1");
+    let override_max = std::env::var("LOCALDESK_PW_MAX_FPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    pipewire_max_fps_for_target_with(target_fps, exact, override_max)
+}
+
+fn pipewire_max_fps_for_target_with(
+    target_fps: u32,
+    exact: bool,
+    override_max: Option<u32>,
+) -> u32 {
     let target = target_fps.max(1);
-    if std::env::var("LOCALDESK_PW_EXACT_FPS").ok().as_deref() == Some("1") {
-        target
-    } else {
-        (target.saturating_mul(5) / 4).max(target.saturating_add(15))
+    if exact {
+        return target;
     }
+    if let Some(custom) = override_max.filter(|&v| v > 0) {
+        return custom.max(target);
+    }
+    target
 }
 
 fn build_enum_format_pod(max_fps: u32) -> Result<Vec<u8>> {
@@ -3516,10 +3532,13 @@ mod tests {
 
     #[test]
     fn dmabuf_enum_format_and_buffers_pods_serialize_cleanly() {
-        assert_eq!(pipewire_max_fps_for_target(60), 75);
-        assert_eq!(pipewire_max_fps_for_target(120), 150);
+        assert_eq!(pipewire_max_fps_for_target_with(60, false, None), 60);
+        assert_eq!(pipewire_max_fps_for_target_with(120, false, None), 120);
+        assert_eq!(pipewire_max_fps_for_target_with(60, true, None), 60);
+        assert_eq!(pipewire_max_fps_for_target_with(60, false, Some(75)), 75);
 
-        let dmabuf_pod = build_enum_format_dmabuf_linear_pod(75).expect("serialize DMA-BUF EnumFormat");
+        let dmabuf_pod =
+            build_enum_format_dmabuf_linear_pod(60).expect("serialize DMA-BUF EnumFormat");
         assert!(Pod::from_bytes(&dmabuf_pod).is_some());
         let (_, val) = spa::pod::deserialize::PodDeserializer::deserialize_any_from(&dmabuf_pod)
             .expect("deserialize DMA-BUF EnumFormat");
@@ -3558,18 +3577,58 @@ mod tests {
             "expected ~500 emitted at 72Hz->60fps, got {emitted}"
         );
 
-        // 144 Hz (6,944 us/frame) over 1200 source ticks (~8.33s) -> ~500 emitted (60.0 fps).
+        // 144 Hz (6,944 us/frame) over 1200 source ticks (~8.33s) -> ~500 emitted (60.0 fps)
+        // with consecutive inter-frame jitter <= 7.0 ms (half of 72 Hz's 13.9 ms step).
         let mut p144 = PipeWireFramePacer::new(60);
         emitted = 0;
+        let mut p144_emit_times = Vec::with_capacity(505);
         for i in 0..1200u64 {
             t = base + Duration::from_micros(i * 6_944);
             if p144.should_emit(t) {
                 emitted += 1;
+                p144_emit_times.push(t);
             }
         }
         assert!(
             (499..=501).contains(&emitted),
             "expected ~500 emitted at 144Hz->60fps, got {emitted}"
+        );
+        let max_144_jitter_us = p144_emit_times
+            .windows(3)
+            .map(|w| {
+                let d1 = w[1].duration_since(w[0]).as_micros() as u64;
+                let d2 = w[2].duration_since(w[1]).as_micros() as u64;
+                d1.abs_diff(d2)
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_144_jitter_us <= 7_000,
+            "expected 144Hz->60fps max consecutive jitter <= 7000us, got {max_144_jitter_us}us"
+        );
+
+        // 120 Hz (8,333 us/frame) over 600 source ticks (5.0s) -> 300 emitted (60.0 fps) with ~0 jitter.
+        let mut p120 = PipeWireFramePacer::new(60);
+        let mut p120_emit_times = Vec::with_capacity(300);
+        for i in 0..600u64 {
+            t = base + Duration::from_micros(i * 8_333);
+            if p120.should_emit(t) {
+                p120_emit_times.push(t);
+            }
+        }
+        assert_eq!(p120_emit_times.len(), 300);
+        let max_120_jitter_us = p120_emit_times
+            .windows(3)
+            .map(|w| {
+                let d1 = w[1].duration_since(w[0]).as_micros() as u64;
+                let d2 = w[2].duration_since(w[1]).as_micros() as u64;
+                d1.abs_diff(d2)
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_120_jitter_us <= 100,
+            "expected 120Hz->60fps max consecutive jitter <= 100us, got {max_120_jitter_us}us"
         );
 
         // 60 Hz with deterministic +-1,000 us jitter over 300 ticks -> >= 299 emitted.
