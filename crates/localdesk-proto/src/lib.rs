@@ -182,6 +182,16 @@ impl std::fmt::Debug for InputEvent {
     }
 }
 
+/// Summary metadata for a single capture monitor exposed to a connected Viewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfoMsg {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
 /// Control messages exchanged over the reliable bidirectional QUIC control stream.
 // IMPORTANT: Always append new variants at the end to preserve bincode wire discriminants.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +251,15 @@ pub enum ControlMsg {
         hotspot_y: i32,
         rgba: Vec<u8>,
         visible: bool,
+    },
+    /// Snapshot of host monitors and the currently captured monitor index.
+    MonitorList {
+        monitors: Vec<MonitorInfoMsg>,
+        active_index: u32,
+    },
+    /// Request the host to switch live capture to the specified monitor index.
+    SwitchMonitor {
+        index: u32,
     },
 }
 
@@ -325,6 +344,18 @@ impl std::fmt::Debug for ControlMsg {
                 .debug_struct("UnlockResult")
                 .field("ok", ok)
                 .field("message", message)
+                .finish(),
+            Self::MonitorList {
+                monitors,
+                active_index,
+            } => f
+                .debug_struct("MonitorList")
+                .field("count", &monitors.len())
+                .field("active_index", active_index)
+                .finish(),
+            Self::SwitchMonitor { index } => f
+                .debug_struct("SwitchMonitor")
+                .field("index", index)
                 .finish(),
         }
     }
@@ -892,6 +923,17 @@ mod tests {
                 rgba: vec![0, 0, 0, 255],
                 visible: true,
             },
+            ControlMsg::MonitorList {
+                monitors: vec![MonitorInfoMsg {
+                    index: 0,
+                    name: "eDP-1".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: true,
+                }],
+                active_index: 0,
+            },
+            ControlMsg::SwitchMonitor { index: 1 },
         ];
 
         for (expected_idx, msg) in variants.iter().enumerate() {
@@ -911,6 +953,8 @@ mod tests {
                 ControlMsg::UnlockRequest { .. } => 10,
                 ControlMsg::UnlockResult { .. } => 11,
                 ControlMsg::CursorShape { .. } => 12,
+                ControlMsg::MonitorList { .. } => 13,
+                ControlMsg::SwitchMonitor { .. } => 14,
             };
             assert_eq!(canonical_idx, expected_idx);
             let framed = encode_framed(msg, MAX_CONTROL_MSG_LEN).expect("encode variant");
@@ -920,6 +964,39 @@ mod tests {
                 "wire discriminant drifted for {msg:?}"
             );
         }
+    }
+
+    #[test]
+    fn monitor_control_msgs_roundtrip() {
+        let list = ControlMsg::MonitorList {
+            monitors: vec![
+                MonitorInfoMsg {
+                    index: 0,
+                    name: "HDMI-1".to_string(),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: false,
+                },
+                MonitorInfoMsg {
+                    index: 1,
+                    name: "eDP-1".to_string(),
+                    width: 2560,
+                    height: 1440,
+                    is_primary: true,
+                },
+            ],
+            active_index: 1,
+        };
+        let framed = encode_framed(&list, MAX_CONTROL_MSG_LEN).expect("encode MonitorList");
+        let decoded =
+            decode_framed::<ControlMsg>(&framed, MAX_CONTROL_MSG_LEN).expect("decode");
+        assert_eq!(decoded, list);
+
+        let sw = ControlMsg::SwitchMonitor { index: 0 };
+        let framed_sw = encode_framed(&sw, MAX_CONTROL_MSG_LEN).expect("encode SwitchMonitor");
+        let decoded_sw =
+            decode_framed::<ControlMsg>(&framed_sw, MAX_CONTROL_MSG_LEN).expect("decode");
+        assert_eq!(decoded_sw, sw);
     }
 
     struct XorShift64(u64);

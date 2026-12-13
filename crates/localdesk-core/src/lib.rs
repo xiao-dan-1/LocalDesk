@@ -79,10 +79,41 @@ impl CaptureAvailabilityState {
     }
 }
 
+/// Monitor descriptor returned by [`ScreenCapturer::monitors`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureMonitor {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
 /// Platform screen capturer abstraction (PipeWire/X11 on Linux, DXGI on Windows).
 pub trait ScreenCapturer: Send {
     fn resolution(&self) -> (u32, u32);
     fn next_frame(&mut self) -> Result<Option<RawFrame>>;
+
+    /// Lists available capture monitors and returns `(monitors, active_index)`.
+    fn monitors(&self) -> (Vec<CaptureMonitor>, usize) {
+        let (width, height) = self.resolution();
+        (
+            vec![CaptureMonitor {
+                index: 0,
+                name: "Display 1".to_string(),
+                width,
+                height,
+                is_primary: true,
+            }],
+            0,
+        )
+    }
+
+    /// Switches live capture to monitor `index`. Returns `Ok(true)` if the active
+    /// monitor changed, or `Ok(false)` if already on `index` or unsupported.
+    fn switch_monitor(&mut self, _index: usize) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Returns and clears any pending out-of-band cursor position/shape update.
     fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
