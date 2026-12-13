@@ -634,7 +634,8 @@ mod win_impl {
 
     use anyhow::{anyhow, Context, Result};
     use localdesk_core::{
-        ClipboardBackend, CursorBitmap, CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
+        pop_recycled_frame_buffer, push_recycled_frame_buffer, ClipboardBackend, CursorBitmap,
+        CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
     };
     use localdesk_proto::keymap::{hid_to_win_scancode, win_kbdll_to_hid};
     use localdesk_proto::{
@@ -893,6 +894,7 @@ mod win_impl {
         last_cursor_visible: Option<bool>,
         pending_initial_frame: bool,
         last_recreate_warn: Option<Instant>,
+        recycled_bufs: Vec<Vec<u8>>,
         seq: u64,
     }
 
@@ -940,6 +942,7 @@ mod win_impl {
                 last_cursor_visible: None,
                 pending_initial_frame: true,
                 last_recreate_warn: None,
+                recycled_bufs: Vec::with_capacity(2),
                 seq: 0,
             })
         }
@@ -1165,6 +1168,10 @@ mod win_impl {
             (self.bounds.width, self.bounds.height)
         }
 
+        fn recycle_frame_buffer(&mut self, buf: Vec<u8>) {
+            push_recycled_frame_buffer(&mut self.recycled_bufs, buf, 2);
+        }
+
         fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
             self.pending_cursor.take()
         }
@@ -1278,8 +1285,12 @@ mod win_impl {
                     let dst_stride = w * 4;
                     let src_pitch = mapped.RowPitch as usize;
                     let expected = dst_stride * h;
-                    let mut buf = vec![0u8; expected];
+                    let mut buf = pop_recycled_frame_buffer(&mut self.recycled_bufs, expected)
+                        .unwrap_or_else(|| Vec::with_capacity(expected));
                     unsafe {
+                        // SAFETY: the copy loop below initializes all `h * dst_stride == expected`
+                        // bytes in `0..expected` before `buf` is read.
+                        buf.set_len(expected);
                         let src_base = mapped.pData as *const u8;
                         for y in 0..h {
                             ptr::copy_nonoverlapping(

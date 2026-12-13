@@ -18,7 +18,7 @@ use localdesk_core::{
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, InputEvent, InputStateTracker,
-    MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
+    VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
@@ -518,6 +518,36 @@ async fn send_video_tracked(
     res
 }
 
+fn spawn_video_send_task(
+    video_tx: localdesk_transport::VideoSender,
+    mut pkt_rx: mpsc::Receiver<EncodedPacket>,
+    counters: Arc<HostSessionCounters>,
+    stop_flag: Arc<AtomicBool>,
+) -> (
+    mpsc::UnboundedReceiver<(VideoFrameHeader, usize, u64)>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (sent_tx, sent_rx) = mpsc::unbounded_channel();
+    let handle = tokio::spawn(async move {
+        while let Some(pkt) = pkt_rx.recv().await {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Err(err) = send_video_tracked(&video_tx, &pkt, &counters).await {
+                debug!(error = %err, "video send ended");
+                break;
+            }
+            if sent_tx
+                .send((pkt.header, pkt.payload.len(), unix_now_us()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    (sent_rx, handle)
+}
+
 #[derive(Default)]
 struct HostSessionCounters {
     encode_errors: AtomicU64,
@@ -600,20 +630,20 @@ impl HostTelemetryRecorder {
         }
     }
 
-    fn record_sent_packet(&mut self, pkt: &EncodedPacket) {
-        self.meta.width = pkt.header.width;
-        self.meta.height = pkt.header.height;
-        let mut ts = pkt.header.timestamps;
-        ts.present_us = unix_now_us();
+    fn record_sent_header(&mut self, header: &VideoFrameHeader, payload_len: usize, sent_done_us: u64) {
+        self.meta.width = header.width;
+        self.meta.height = header.height;
+        let mut ts = header.timestamps;
+        ts.present_us = sent_done_us;
         self.window_stats.push_timestamps(ts);
         self.session_stats.push_timestamps(ts);
 
-        let bytes = pkt.payload.len() as u64;
+        let bytes = payload_len as u64;
         self.win_frames += 1;
         self.win_bytes += bytes;
         self.tot_frames += 1;
         self.tot_bytes += bytes;
-        if pkt.header.is_keyframe {
+        if header.is_keyframe {
             self.win_idr += 1;
             self.tot_idr += 1;
         }
@@ -887,7 +917,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         input_guard.release_all();
     });
 
-    let (pkt_tx, mut pkt_rx) = mpsc::channel(1);
+    let (pkt_tx, pkt_rx) = mpsc::channel(1);
     let stop_cap = Arc::clone(&session_stop);
     let stop_ext = Arc::clone(&stop);
     let fk_cap = Arc::clone(&force_keyframe);
@@ -931,6 +961,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
                                     }
                                     if pkt_tx.blocking_send(pkt).is_err() {
                                         counters_cap.send_dropped.fetch_add(1, Ordering::Relaxed);
+                                        capturer.recycle_frame_buffer(raw.data);
                                         break;
                                     }
                                 }
@@ -940,6 +971,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
                                 }
                             }
                         }
+                        capturer.recycle_frame_buffer(raw.data);
                     }
                     Ok(None) => {
                         // Screen idle/static; skip encoding to save CPU/GPU.
@@ -973,6 +1005,12 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
         target_bitrate,
         QuicStatsSnapshot::from_conn(&conn),
     );
+    let (mut sent_rx, video_send_task) = spawn_video_send_task(
+        video_tx,
+        pkt_rx,
+        Arc::clone(&counters),
+        Arc::clone(&session_stop),
+    );
     let mut abr_tick = tokio::time::interval(ABR_TICK_INTERVAL);
     abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     abr_tick.tick().await;
@@ -985,13 +1023,9 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
             break;
         }
         tokio::select! {
-            maybe_pkt = pkt_rx.recv() => {
-                let Some(pkt) = maybe_pkt else { break; };
-                if let Err(err) = send_video_tracked(&video_tx, &pkt, &counters).await {
-                    debug!(error = %err, "video send ended");
-                    break;
-                }
-                telemetry.record_sent_packet(&pkt);
+            maybe_sent = sent_rx.recv() => {
+                let Some((header, payload_len, sent_done_us)) = maybe_sent else { break; };
+                telemetry.record_sent_header(&header, payload_len, sent_done_us);
             }
             _ = abr_tick.tick() => {
                 abr_loop.step(QuicStatsSnapshot::from_conn(&conn), &counters);
@@ -1004,7 +1038,9 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
 
     telemetry.emit_session_end(QuicStatsSnapshot::from_conn(&conn));
     session_stop.store(true, Ordering::Release);
+    video_send_task.abort();
     conn.close(0u32.into(), b"host session ended");
+    let _ = video_send_task.await;
     ctrl_send_task.abort();
     if tokio::time::timeout(Duration::from_millis(200), &mut ctrl_task)
         .await
@@ -1234,7 +1270,9 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                 if !avail {
                     if was_available {
                         was_available = false;
-                        last_raw = None;
+                        if let Some(prev) = last_raw.take() {
+                            capturer.recycle_frame_buffer(prev.data);
+                        }
                         last_encoded_at = None;
                         fk_cap.store(true, Ordering::Release);
                         if let Ok(mut guard) = input_guard_cap.lock() {
@@ -1264,7 +1302,11 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                         thread::sleep(Duration::from_millis(20));
                     } else {
                         match capturer.next_frame() {
-                            Ok(Some(raw)) => last_raw = Some(raw),
+                            Ok(Some(raw)) => {
+                                if let Some(prev) = last_raw.replace(raw) {
+                                    capturer.recycle_frame_buffer(prev.data);
+                                }
+                            }
                             Ok(None) => {}
                             Err(err) => {
                                 warn!(error = %err, "screen capture failed while idle");
@@ -1353,7 +1395,9 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                                 }
                             }
                         }
-                        last_raw = Some(raw.clone());
+                        if let Some(prev) = last_raw.replace(raw) {
+                            capturer.recycle_frame_buffer(prev.data);
+                        }
                         if let Some((tx, counters)) = slot_opt {
                             let key = fk_cap.swap(false, Ordering::AcqRel);
                             let send_stalled = !key
@@ -1364,14 +1408,14 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                                 );
                             if send_stalled {
                                 counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
-                            } else {
+                            } else if let Some(raw_ref) = last_raw.as_ref() {
                                 let desired_kbps = target_bitrate_cap.load(Ordering::Acquire);
                                 if desired_kbps != active_bitrate_kbps {
                                     encoder.set_bitrate_kbps(desired_kbps);
                                     active_bitrate_kbps = desired_kbps;
                                 }
                                 let encode_start = Instant::now();
-                                match encoder.encode(&raw, key) {
+                                match encoder.encode(raw_ref, key) {
                                     Ok(pkt) => {
                                         last_encoded_at = Some(encode_start);
                                         if tx.capacity() == 0 {
@@ -1400,9 +1444,9 @@ pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Re
                     Ok(None) => {
                         if let Some((tx, counters)) = slot_opt {
                             if fk_cap.swap(false, Ordering::AcqRel) {
-                                if let Some(mut cached) = last_raw.clone() {
+                                if let Some(cached) = last_raw.as_mut() {
                                     cached.capture_us = unix_now_us();
-                                    match encoder.encode(&cached, true) {
+                                    match encoder.encode(cached, true) {
                                         Ok(pkt) => {
                                             if tx.capacity() == 0 {
                                                 counters
@@ -1599,7 +1643,7 @@ fn spawn_session_task(
     );
     let target_bitrate_reset = Arc::clone(target_bitrate);
 
-    let (pkt_tx, mut pkt_rx) = mpsc::channel::<EncodedPacket>(1);
+    let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>(1);
     force_keyframe.store(true, Ordering::Release);
     if let Ok(mut slot) = active_pkt_tx.lock() {
         *slot = Some((sid, pkt_tx, Arc::clone(&counters)));
@@ -1757,6 +1801,12 @@ fn spawn_session_task(
             Arc::clone(&counters),
             conn_video.stats(),
         );
+        let (mut sent_rx, video_send_task) = spawn_video_send_task(
+            video_tx,
+            pkt_rx,
+            Arc::clone(&counters),
+            Arc::clone(&stop_video),
+        );
         let mut abr_tick = tokio::time::interval(ABR_TICK_INTERVAL);
         abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         abr_tick.tick().await;
@@ -1767,16 +1817,12 @@ fn spawn_session_task(
         let mut ctrl_done = false;
         loop {
             tokio::select! {
-                maybe_pkt = pkt_rx.recv() => {
-                    let Some(pkt) = maybe_pkt else { break; };
+                maybe_sent = sent_rx.recv() => {
+                    let Some((header, payload_len, sent_done_us)) = maybe_sent else { break; };
                     if stop_video.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Err(err) = send_video_tracked(&video_tx, &pkt, &counters).await {
-                        debug!(error = %err, "video send ended");
-                        break;
-                    }
-                    telemetry.record_sent_packet(&pkt);
+                    telemetry.record_sent_header(&header, payload_len, sent_done_us);
                 }
                 _ = abr_tick.tick() => {
                     abr_loop.step(conn_video.stats(), &counters);
@@ -1791,10 +1837,11 @@ fn spawn_session_task(
             }
         }
         telemetry.emit_session_end(conn_video.stats());
-        drop(pkt_rx);
         target_bitrate_reset.store(max_bitrate_kbps, Ordering::Release);
         stop_video.store(true, Ordering::Release);
+        video_send_task.abort();
         conn_video.close(0, b"host session ended");
+        let _ = video_send_task.await;
         clip_poll_task.abort();
         ctrl_send_task.abort();
         if let Ok(mut slot) = slot_cleanup.lock() {

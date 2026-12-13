@@ -19,7 +19,8 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, S
 use ashpd::desktop::{PersistMode, Session};
 use futures_util::StreamExt;
 use localdesk_core::{
-    ClipboardBackend, CursorBitmap, CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
+    pop_recycled_frame_buffer, push_recycled_frame_buffer, ClipboardBackend, CursorBitmap,
+    CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
 };
 use localdesk_proto::keymap::{hid_to_evdev, mouse_button_to_evdev};
 use localdesk_proto::{
@@ -219,6 +220,7 @@ struct WaylandRuntime {
     shutdown: AtomicBool,
     generation: AtomicU64,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
     cursor_metadata_active: AtomicBool,
     cursor_state: Arc<Mutex<WaylandCursorState>>,
     active_input_tx: Mutex<Option<mpsc::UnboundedSender<InputEvent>>>,
@@ -246,6 +248,7 @@ impl WaylandRuntime {
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             latest: Arc::new((Mutex::new(None), Condvar::new())),
+            recycled_bufs: Arc::new(Mutex::new(Vec::with_capacity(2))),
             cursor_metadata_active: AtomicBool::new(false),
             cursor_state: Arc::new(Mutex::new(WaylandCursorState::default())),
             active_input_tx: Mutex::new(None),
@@ -270,6 +273,7 @@ impl WaylandRuntime {
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(initial_gen),
             latest: Arc::new((Mutex::new(None), Condvar::new())),
+            recycled_bufs: Arc::new(Mutex::new(Vec::with_capacity(2))),
             cursor_metadata_active: AtomicBool::new(false),
             cursor_state: Arc::new(Mutex::new(WaylandCursorState::default())),
             active_input_tx: Mutex::new(None),
@@ -1866,6 +1870,15 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
         }
         Ok(guard.take())
     }
+
+    fn recycle_frame_buffer(&mut self, buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        if let Ok(mut pool) = self.runtime.recycled_bufs.lock() {
+            push_recycled_frame_buffer(&mut pool, buf, 2);
+        }
+    }
 }
 
 impl Drop for WaylandPipeWireCapturer {
@@ -1908,6 +1921,7 @@ struct StreamState {
     seq: u64,
     ready_tx: Option<oneshot::Sender<Result<(u32, u32)>>>,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
     cursor_state: Arc<Mutex<WaylandCursorState>>,
 }
 
@@ -1970,6 +1984,7 @@ fn run_pipewire_loop(
             seq: 0,
             ready_tx: Some(ready_tx),
             latest,
+            recycled_bufs: Arc::clone(&runtime.recycled_bufs),
             cursor_state: Arc::clone(&runtime.cursor_state),
         };
 
@@ -2158,7 +2173,13 @@ fn run_pipewire_loop(
                     return;
                 }
 
-                let mut pixels = frame_slice[..expected_bytes].to_vec();
+                let mut pixels = user_data
+                    .recycled_bufs
+                    .lock()
+                    .ok()
+                    .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
+                    .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
+                pixels.extend_from_slice(&frame_slice[..expected_bytes]);
                 let pw_fmt = user_data.format.format();
                 if pw_fmt == VideoFormat::RGBA || pw_fmt == VideoFormat::RGBx {
                     // Convert RGBA/RGBx -> BGRA in place by swapping R and B channels.
@@ -2185,11 +2206,19 @@ fn run_pipewire_loop(
                 user_data.seq += 1;
 
                 let (lock, cvar) = &*user_data.latest;
-                if let Ok(mut guard) = lock.lock() {
+                let displaced = if let Ok(mut guard) = lock.lock() {
                     // Latest-frame drop policy: replace any unconsumed frame so
                     // capture queue latency stays near zero.
-                    *guard = Some(frame);
+                    let prev = guard.replace(frame);
                     cvar.notify_one();
+                    prev
+                } else {
+                    None
+                };
+                if let Some(old_frame) = displaced {
+                    if let Ok(mut pool) = user_data.recycled_bufs.lock() {
+                        push_recycled_frame_buffer(&mut pool, old_frame.data, 2);
+                    }
                 }
             })
             .register()

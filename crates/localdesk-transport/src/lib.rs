@@ -922,7 +922,12 @@ impl QuicClient {
 
 fn default_transport_config() -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
-    cfg.max_concurrent_uni_streams(256u32.into());
+    // Bound in-flight per-frame unidirectional streams and flow-control windows so
+    // sudden congestion cannot build multi-second QUIC stream backlogs.
+    cfg.max_concurrent_uni_streams(6u32.into());
+    cfg.send_window(1_048_576);
+    cfg.receive_window((2u32 * 1024 * 1024).into());
+    cfg.stream_receive_window((1024u32 * 1024).into());
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     Arc::new(cfg)
 }

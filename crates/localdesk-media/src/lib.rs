@@ -215,14 +215,14 @@ impl FfmpegH264Encoder {
         // synchronous `encode()` calls on this exclusively owned `AVCodecContext`.
         unsafe {
             if clamped >= self.max_bitrate_kbps {
-                self.codec_ctx.deref_mut().rc_max_rate = i64::from(clamped) * 2000;
+                self.codec_ctx.deref_mut().rc_max_rate = i64::from(clamped) * 1350;
                 self.codec_ctx.deref_mut().rc_buffer_size =
-                    (clamped as i32).saturating_mul(1000);
+                    (clamped as i32).saturating_mul(750).max(125_000);
             } else {
-                self.codec_ctx.deref_mut().rc_max_rate = (i64::from(clamped) * 1250)
-                    .min(i64::from(self.max_bitrate_kbps) * 2000);
+                self.codec_ctx.deref_mut().rc_max_rate = (i64::from(clamped) * 1050)
+                    .min(i64::from(self.max_bitrate_kbps) * 1350);
                 self.codec_ctx.deref_mut().rc_buffer_size =
-                    (clamped as i32).saturating_mul(500).max(125_000);
+                    (clamped as i32).saturating_mul(350).max(100_000);
             }
         }
         self.bitrate_kbps = clamped;
@@ -457,11 +457,11 @@ fn try_open_encoder(
     ctx.set_gop_size(periodic_gop_frames(fps));
     ctx.set_max_b_frames(0);
     ctx.set_bit_rate(i64::from(bitrate_kbps) * 1000);
-    // SAFETY: configure capped VBR rate control (`maxrate = 2x target`, `bufsize = 1s`)
-    // so crisp text/IDR frames are never starved by strict single-frame CBR caps.
+    // SAFETY: configure capped VBR rate control (`maxrate = 1.35x target`, `bufsize = 0.75s`)
+    // so crisp text/IDR frames retain headroom without multi-x burst overshoot over LAN/Wi-Fi.
     unsafe {
-        ctx.deref_mut().rc_max_rate = i64::from(bitrate_kbps) * 2000;
-        ctx.deref_mut().rc_buffer_size = (bitrate_kbps as i32) * 1000;
+        ctx.deref_mut().rc_max_rate = i64::from(bitrate_kbps) * 1350;
+        ctx.deref_mut().rc_buffer_size = (bitrate_kbps as i32).saturating_mul(750).max(125_000);
     }
 
     let opts = if name == "hevc_nvenc" {

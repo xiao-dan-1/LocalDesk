@@ -68,6 +68,27 @@ pub trait ScreenCapturer: Send {
     fn is_available(&self) -> bool {
         true
     }
+
+    /// Returns a previously emitted frame's backing buffer to the capturer for reuse,
+    /// avoiding per-frame heap allocation / zero-page-fault churn.
+    fn recycle_frame_buffer(&mut self, _buf: Vec<u8>) {}
+}
+
+/// Pops a recycled buffer from `pool` with at least `min_cap` bytes of capacity,
+/// resetting its length to 0 without deallocating its backing pages.
+pub fn pop_recycled_frame_buffer(pool: &mut Vec<Vec<u8>>, min_cap: usize) -> Option<Vec<u8>> {
+    let pos = pool.iter().rposition(|b| b.capacity() >= min_cap)?;
+    let mut buf = pool.swap_remove(pos);
+    buf.clear();
+    Some(buf)
+}
+
+/// Pushes a frame buffer into `pool` (bounded to `max_entries`) for future reuse.
+pub fn push_recycled_frame_buffer(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>, max_entries: usize) {
+    if buf.capacity() > 0 && pool.len() < max_entries {
+        buf.clear();
+        pool.push(buf);
+    }
 }
 
 /// Low-latency video encoder abstraction (NVENC / VA-API / QSV / x264).
@@ -165,6 +186,7 @@ impl AbrController {
         let (target, reason) = if loss_rate >= 0.02
             || sample.congestion_events >= 2
             || sample.send_dropped > 0
+            || sample.queue_backpressure >= 5
             || (sample.active_frames >= 3 && rtt_inflation_us >= 45_000)
             || (sample.queue_backpressure >= 2 && rtt_inflation_us >= 25_000)
         {
@@ -507,6 +529,7 @@ pub struct SyntheticCapturer {
     seq: u64,
     bar_width: u32,
     base_bgra: Vec<u8>,
+    recycled_bufs: Vec<Vec<u8>>,
 }
 
 impl SyntheticCapturer {
@@ -530,6 +553,7 @@ impl SyntheticCapturer {
             seq: 0,
             bar_width: (width / 16).max(8),
             base_bgra,
+            recycled_bufs: Vec::with_capacity(2),
         }
     }
 }
@@ -539,9 +563,20 @@ impl ScreenCapturer for SyntheticCapturer {
         (self.width, self.height)
     }
 
+    fn recycle_frame_buffer(&mut self, buf: Vec<u8>) {
+        push_recycled_frame_buffer(&mut self.recycled_bufs, buf, 2);
+    }
+
     fn next_frame(&mut self) -> Result<Option<RawFrame>> {
         let stride = self.width * 4;
-        let mut data = self.base_bgra.clone();
+        let mut data = if let Some(mut buf) =
+            pop_recycled_frame_buffer(&mut self.recycled_bufs, self.base_bgra.len())
+        {
+            buf.extend_from_slice(&self.base_bgra);
+            buf
+        } else {
+            self.base_bgra.clone()
+        };
         let bar_x = ((self.seq * 8) as u32) % self.width.max(1);
         let bar_end = (bar_x + self.bar_width).min(self.width);
 
@@ -627,6 +662,20 @@ mod tests {
         assert_eq!(f0.data.len(), 128 * 64 * 4);
         assert_ne!(f0.data, f1.data);
         assert_eq!(f0.dirty_rects[0].x, 0);
+        assert_eq!(f1.dirty_rects[0].x, 8);
+    }
+
+    #[test]
+    fn synthetic_capturer_reuses_recycled_frame_buffers() {
+        let mut cap = SyntheticCapturer::new(128, 64);
+        let f0 = cap.next_frame().unwrap().unwrap();
+        let ptr0 = f0.data.as_ptr();
+        cap.recycle_frame_buffer(f0.data);
+
+        let f1 = cap.next_frame().unwrap().unwrap();
+        assert_eq!(f1.data.as_ptr(), ptr0);
+        assert_eq!(f1.seq, 1);
+        assert_eq!(f1.data.len(), 128 * 64 * 4);
         assert_eq!(f1.dirty_rects[0].x, 8);
     }
 
@@ -795,5 +844,19 @@ mod tests {
         assert!(abr.current_bitrate_kbps() < 12_000);
         abr.reset();
         assert_eq!(abr.current_bitrate_kbps(), 12_000);
+
+        // Sustained pre-encode stall backpressure (>= 5) triggers severe 30% drop even at low RTT.
+        let d_qbp = abr
+            .update(AbrSample {
+                rtt_us: 4_000,
+                min_rtt_us: 3_000,
+                sent_packets: 20,
+                queue_backpressure: 5,
+                active_frames: 10,
+                ..Default::default()
+            })
+            .expect("backpressure severe drop");
+        assert_eq!(d_qbp.reason, "severe_congestion");
+        assert_eq!(d_qbp.new_bitrate_kbps, 8_400);
     }
 }
