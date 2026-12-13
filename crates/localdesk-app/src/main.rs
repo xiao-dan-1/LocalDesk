@@ -102,10 +102,19 @@ enum Commands {
     Verify(VerifyArgs),
     /// List available capture monitors (DXGI on Windows, Wayland Mutter on Linux).
     Monitors,
+    /// Interactively authorize one or more Wayland monitors and update restore_token cleanly.
+    AuthorizeMonitors(AuthorizeMonitorsArgs),
     /// Check Linux Wayland unattended readiness (portal, restore_token, GDM unlock, systemd units).
     Doctor,
     /// Check real-session telemetry-*.jsonl against latency, HW codec, jitter, and loss gates.
     CheckTelemetry(CheckTelemetryArgs),
+}
+
+#[derive(Args)]
+struct AuthorizeMonitorsArgs {
+    /// Authorize ScreenCast capture only without RemoteDesktop keyboard/pointer input.
+    #[arg(long, default_value_t = false)]
+    view_only: bool,
 }
 
 #[derive(Args)]
@@ -318,6 +327,9 @@ async fn main() -> Result<()> {
     if matches!(cli.command, Commands::Monitors) {
         return run_monitors().await;
     }
+    if let Commands::AuthorizeMonitors(args) = cli.command {
+        return run_authorize_monitors(args.view_only).await;
+    }
     if matches!(cli.command, Commands::Doctor) {
         return run_doctor().await;
     }
@@ -425,6 +437,9 @@ async fn main() -> Result<()> {
         Commands::Monitors => {
             unreachable!("Monitors is handled before observability initialization")
         }
+        Commands::AuthorizeMonitors(_) => {
+            unreachable!("AuthorizeMonitors is handled before observability initialization")
+        }
         Commands::Doctor => {
             unreachable!("Doctor is handled before observability initialization")
         }
@@ -465,7 +480,7 @@ async fn run_monitors() -> Result<()> {
             );
         }
         println!(
-            "Note: GNOME Wayland ScreenCast selects the monitor via the portal dialog; pass `localdesk host --monitor reselect` to clear the saved restore_token and reopen the picker."
+            "Note: GNOME Wayland ScreenCast selects monitors via the portal dialog; run `localdesk authorize-monitors` to update saved monitors cleanly, or `localdesk host --monitor reselect`."
         );
         return Ok(());
     }
@@ -503,6 +518,35 @@ async fn run_monitors() -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         println!("Monitor enumeration is only implemented on Linux (Wayland) and Windows (DXGI).");
+        Ok(())
+    }
+}
+
+async fn run_authorize_monitors(view_only: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let monitors = localdesk_capture_linux::authorize_wayland_monitors(!view_only).await?;
+        println!("Authorized {} Wayland monitor(s):", monitors.len());
+        for m in &monitors {
+            println!(
+                "  [{}] {} ({}x{}{})",
+                m.index,
+                m.name,
+                m.width,
+                m.height,
+                if m.is_primary { ", primary" } else { "" }
+            );
+        }
+        println!("Restart the background host service to apply the updated monitor token:");
+        println!("  systemctl --user restart localdesk-host.service");
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = view_only;
+        println!(
+            "authorize-monitors is only needed on Linux Wayland; Windows DXGI enumerates all monitors automatically."
+        );
         Ok(())
     }
 }

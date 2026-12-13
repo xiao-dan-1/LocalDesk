@@ -1,12 +1,16 @@
 #![cfg(target_os = "linux")]
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{
+    compiler_fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -21,7 +25,8 @@ use ashpd::desktop::{PersistMode, Session};
 use futures_util::StreamExt;
 use localdesk_core::{
     pop_recycled_frame_buffer, push_recycled_frame_buffer, CaptureAvailabilityState,
-    ClipboardBackend, CursorBitmap, CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
+    CaptureMonitor, ClipboardBackend, CursorBitmap, CursorUpdate, InputInjector, RawFrame,
+    ScreenCapturer,
 };
 use localdesk_proto::keymap::{hid_to_evdev, mouse_button_to_evdev};
 use localdesk_proto::{
@@ -43,8 +48,49 @@ enum PortalSessionGuard {
     RemoteDesktop(Session<RemoteDesktop>),
 }
 
+enum PwCommand {
+    Quit,
+    SwitchNode {
+        node_id: u32,
+        portal_size: Option<(u32, u32)>,
+        reply_tx: std::sync::mpsc::SyncSender<Result<(u32, u32)>>,
+    },
+}
+
+enum StreamReadyReply {
+    Async(oneshot::Sender<Result<(u32, u32)>>),
+    Sync(std::sync::mpsc::SyncSender<Result<(u32, u32)>>),
+}
+
+impl StreamReadyReply {
+    fn send(self, res: Result<(u32, u32)>) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(res);
+            }
+            Self::Sync(tx) => {
+                let _ = tx.send(res);
+            }
+        }
+    }
+
+    fn is_sync(&self) -> bool {
+        matches!(self, Self::Sync(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PortalStreamMeta {
+    node_id: u32,
+    name: String,
+    width: u32,
+    height: u32,
+    position: Option<(i32, i32)>,
+    is_primary: bool,
+}
+
 struct ActivePipeWireSession {
-    quit_tx: pw::channel::Sender<()>,
+    cmd_tx: pw::channel::Sender<PwCommand>,
     thread: Option<JoinHandle<()>>,
     watcher_cancel: Option<oneshot::Sender<()>>,
 }
@@ -54,7 +100,7 @@ impl ActivePipeWireSession {
         if let Some(cancel) = self.watcher_cancel.take() {
             let _ = cancel.send(());
         }
-        let _ = self.quit_tx.send(());
+        let _ = self.cmd_tx.send(PwCommand::Quit);
     }
 
     fn take_thread(&mut self) -> Option<JoinHandle<()>> {
@@ -231,6 +277,9 @@ impl WaylandConnectOptions {
 struct WaylandRuntime {
     width: AtomicU32,
     height: AtomicU32,
+    active_node_id: AtomicU32,
+    active_monitor_index: AtomicUsize,
+    portal_streams: Mutex<Vec<PortalStreamMeta>>,
     max_fps: u32,
     enable_input: bool,
     unattended: bool,
@@ -262,6 +311,9 @@ impl WaylandRuntime {
         Arc::new(Self {
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
+            active_node_id: AtomicU32::new(0),
+            active_monitor_index: AtomicUsize::new(0),
+            portal_streams: Mutex::new(Vec::new()),
             max_fps: opts.max_fps.max(1),
             enable_input,
             unattended: opts.unattended,
@@ -290,6 +342,9 @@ impl WaylandRuntime {
         Arc::new(Self {
             width: AtomicU32::new(1920),
             height: AtomicU32::new(1080),
+            active_node_id: AtomicU32::new(0),
+            active_monitor_index: AtomicUsize::new(0),
+            portal_streams: Mutex::new(Vec::new()),
             max_fps: 60,
             enable_input: true,
             unattended: false,
@@ -376,6 +431,17 @@ impl WaylandRuntime {
     fn install_bundle(&self, gen: u64, bundle: PortalBundle) {
         self.width.store(bundle.width, Ordering::Release);
         self.height.store(bundle.height, Ordering::Release);
+        let active_node = bundle
+            .streams
+            .get(bundle.active_index)
+            .map(|s| s.node_id)
+            .unwrap_or(0);
+        self.active_node_id.store(active_node, Ordering::Release);
+        self.active_monitor_index
+            .store(bundle.active_index, Ordering::Release);
+        if let Ok(mut streams_slot) = self.portal_streams.lock() {
+            *streams_slot = bundle.streams;
+        }
         self.cursor_metadata_active
             .store(bundle.cursor_metadata_active, Ordering::Release);
         if let Ok(mut pw_slot) = self.active_pw.lock() {
@@ -391,14 +457,15 @@ impl WaylandRuntime {
         self.available.store(true, Ordering::Release);
         let (_, cvar) = &*self.latest;
         cvar.notify_all();
-        debug!(generation = gen, "installed rebuilt Wayland session bundle");
+        debug!(generation = gen, active_node, "installed rebuilt Wayland session bundle");
     }
 }
 
 struct PortalBundle {
     width: u32,
     height: u32,
-    node_id: u32,
+    streams: Vec<PortalStreamMeta>,
+    active_index: usize,
     pw: ActivePipeWireSession,
     cursor_metadata_active: bool,
     input_tx: Option<mpsc::UnboundedSender<InputEvent>>,
@@ -622,7 +689,6 @@ fn spawn_input_worker(
     session: Arc<PortalSessionGuard>,
     runtime: Arc<WaylandRuntime>,
     gen: u64,
-    stream_node_id: u32,
 ) -> mpsc::UnboundedSender<InputEvent> {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InputEvent>();
     let worker_session = Arc::clone(&session);
@@ -637,7 +703,8 @@ fn spawn_input_worker(
             {
                 break;
             }
-            // Read live stream dimensions so mid-stream PipeWire resolution changes stay aligned.
+            // Read live stream node & dimensions so mid-session monitor switches stay aligned.
+            let stream_node_id = runtime.active_node_id.load(Ordering::Acquire);
             let stream_width = runtime.width.load(Ordering::Acquire).max(1);
             let stream_height = runtime.height.load(Ordering::Acquire).max(1);
             if let Err(err) = dispatch_portal_input(
@@ -1131,7 +1198,11 @@ async fn run_recovery_loop(runtime: Arc<WaylandRuntime>) {
             let next_gen = runtime.generation.fetch_add(1, Ordering::AcqRel) + 1;
             match connect_portal_bundle(runtime.enable_input, next_gen, &runtime, false).await {
                 Ok(bundle) => {
-                    let node_id = bundle.node_id;
+                    let node_id = bundle
+                        .streams
+                        .get(bundle.active_index)
+                        .map(|s| s.node_id)
+                        .unwrap_or(0);
                     let width = bundle.width;
                     let height = bundle.height;
                     runtime.install_bundle(next_gen, bundle);
@@ -1305,18 +1376,98 @@ where
     }
 }
 
-fn primary_portal_stream(
+fn extract_portal_streams(
     streams: &[ashpd::desktop::screencast::Stream],
     label: &str,
-) -> Result<(u32, Option<(u32, u32)>)> {
-    let stream_info = streams
-        .first()
-        .ok_or_else(|| anyhow!("{label} portal returned no streams"))?;
-    let node_id = stream_info.pipe_wire_node_id();
-    let portal_size = stream_info
-        .size()
-        .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
-    Ok((node_id, portal_size))
+) -> Result<Vec<(u32, Option<(u32, u32)>, Option<(i32, i32)>)>> {
+    if streams.is_empty() {
+        bail!("{label} portal returned no streams");
+    }
+    Ok(streams
+        .iter()
+        .map(|s| {
+            (
+                s.pipe_wire_node_id(),
+                s.size().map(|(w, h)| (w.max(1) as u32, h.max(1) as u32)),
+                s.position(),
+            )
+        })
+        .collect())
+}
+
+fn match_portal_streams_to_monitors(
+    streams: &[(u32, Option<(u32, u32)>, Option<(i32, i32)>)],
+    mutter: &[WaylandMonitorInfo],
+) -> Vec<PortalStreamMeta> {
+    let mut used_mutter = vec![false; mutter.len()];
+    let mut metas = Vec::with_capacity(streams.len());
+
+    for (idx, &(node_id, portal_size, position)) in streams.iter().enumerate() {
+        let mut matched_idx = None;
+        if let (Some((px, py)), Some((pw, ph))) = (position, portal_size) {
+            matched_idx = mutter.iter().enumerate().position(|(mi, m)| {
+                !used_mutter[mi]
+                    && m.left == px
+                    && m.top == py
+                    && m.width == pw
+                    && m.height == ph
+            });
+        }
+        if matched_idx.is_none() {
+            if let Some((px, py)) = position {
+                matched_idx = mutter
+                    .iter()
+                    .enumerate()
+                    .position(|(mi, m)| !used_mutter[mi] && m.left == px && m.top == py);
+            }
+        }
+        if matched_idx.is_none() {
+            if let Some((pw, ph)) = portal_size {
+                let candidates: Vec<usize> = mutter
+                    .iter()
+                    .enumerate()
+                    .filter(|(mi, m)| !used_mutter[*mi] && m.width == pw && m.height == ph)
+                    .map(|(mi, _)| mi)
+                    .collect();
+                if candidates.len() == 1 {
+                    matched_idx = Some(candidates[0]);
+                }
+            }
+        }
+
+        if let Some(mi) = matched_idx {
+            used_mutter[mi] = true;
+            let m = &mutter[mi];
+            let (width, height) = portal_size.unwrap_or((m.width, m.height));
+            metas.push(PortalStreamMeta {
+                node_id,
+                name: m.connector.clone(),
+                width,
+                height,
+                position: position.or(Some((m.left, m.top))),
+                is_primary: m.is_primary,
+            });
+        } else {
+            let (width, height) = portal_size.unwrap_or((0, 0));
+            metas.push(PortalStreamMeta {
+                node_id,
+                name: format!("Monitor {}", idx + 1),
+                width,
+                height,
+                position,
+                is_primary: false,
+            });
+        }
+    }
+
+    if !metas.is_empty() && !metas.iter().any(|m| m.is_primary) {
+        metas[0].is_primary = true;
+    }
+    metas
+}
+
+fn initial_portal_stream_index(streams: &[PortalStreamMeta]) -> usize {
+    streams.iter().position(|s| s.is_primary).unwrap_or(0)
 }
 
 async fn connect_portal_bundle(
@@ -1349,7 +1500,7 @@ async fn connect_portal_bundle(
                 let mut opts = SelectSourcesOptions::default()
                     .set_cursor_mode(mode)
                     .set_sources(SourceType::Monitor | SourceType::Window)
-                    .set_multiple(false)
+                    .set_multiple(true)
                     .set_persist_mode(PersistMode::ExplicitlyRevoked);
                 if let Some(ref tok) = saved_token {
                     opts = opts.set_restore_token(tok.as_str());
@@ -1402,7 +1553,13 @@ async fn connect_portal_bundle(
             "ScreenCast",
         );
 
-        let (node_id, portal_size) = primary_portal_stream(response.streams(), "ScreenCast")?;
+        let raw_streams = extract_portal_streams(response.streams(), "ScreenCast")?;
+        let mutter = list_wayland_monitors().await.unwrap_or_default();
+        let mut streams = match_portal_streams_to_monitors(&raw_streams, &mutter);
+        let active_index = initial_portal_stream_index(&streams);
+        let node_id = streams[active_index].node_id;
+        let portal_size = (streams[active_index].width > 0 && streams[active_index].height > 0)
+            .then_some((streams[active_index].width, streams[active_index].height));
         let fd = screencast
             .open_pipe_wire_remote(&session, Default::default())
             .await
@@ -1420,10 +1577,20 @@ async fn connect_portal_bundle(
             gen,
         )
         .await?;
+        streams[active_index].width = width;
+        streams[active_index].height = height;
+        info!(
+            generation = gen,
+            stream_count = streams.len(),
+            active_index,
+            node_id,
+            "authorized Wayland ScreenCast streams"
+        );
         return Ok(PortalBundle {
             width,
             height,
-            node_id,
+            streams,
+            active_index,
             pw,
             cursor_metadata_active: cursor_metadata,
             input_tx: None,
@@ -1464,7 +1631,7 @@ async fn connect_portal_bundle(
             SelectSourcesOptions::default()
                 .set_cursor_mode(mode)
                 .set_sources(SourceType::Monitor | SourceType::Window)
-                .set_multiple(false)
+                .set_multiple(true)
                 .set_persist_mode(PersistMode::DoNot)
         },
     )
@@ -1528,7 +1695,13 @@ async fn connect_portal_bundle(
     );
 
     let granted_devices = response.devices();
-    let (node_id, portal_size) = primary_portal_stream(response.streams(), "RemoteDesktop")?;
+    let raw_streams = extract_portal_streams(response.streams(), "RemoteDesktop")?;
+    let mutter = list_wayland_monitors().await.unwrap_or_default();
+    let mut streams = match_portal_streams_to_monitors(&raw_streams, &mutter);
+    let active_index = initial_portal_stream_index(&streams);
+    let node_id = streams[active_index].node_id;
+    let portal_size = (streams[active_index].width > 0 && streams[active_index].height > 0)
+        .then_some((streams[active_index].width, streams[active_index].height));
     let fd = screencast
         .open_pipe_wire_remote(&session, Default::default())
         .await
@@ -1546,10 +1719,14 @@ async fn connect_portal_bundle(
         gen,
     )
     .await?;
+    streams[active_index].width = width;
+    streams[active_index].height = height;
 
     info!(
         generation = gen,
         ?granted_devices,
+        stream_count = streams.len(),
+        active_index,
         node_id,
         width,
         height,
@@ -1564,7 +1741,6 @@ async fn connect_portal_bundle(
         Arc::clone(&guard),
         Arc::clone(runtime),
         gen,
-        node_id,
     );
     let clip_set_tx = match clipboard_portal {
         Some(cb) => match spawn_clipboard_worker(
@@ -1590,12 +1766,143 @@ async fn connect_portal_bundle(
     Ok(PortalBundle {
         width,
         height,
-        node_id,
+        streams,
+        active_index,
         pw,
         cursor_metadata_active: cursor_metadata,
         input_tx: Some(input_tx),
         clip_set_tx,
     })
+}
+
+/// Opens a fresh interactive `xdg-desktop-portal` consent prompt allowing multi-monitor
+/// selection and atomically persists the resulting `restore_token` without disturbing
+/// any existing token if the user cancels or if no token is returned.
+pub async fn authorize_wayland_monitors(enable_input: bool) -> Result<Vec<CaptureMonitor>> {
+    let screencast = Screencast::new()
+        .await
+        .context("connect to org.freedesktop.portal.ScreenCast")?;
+
+    let (streams, new_token, token_path, close_res) = if enable_input {
+        let remote_desktop = RemoteDesktop::new()
+            .await
+            .context("connect to org.freedesktop.portal.RemoteDesktop")?;
+        let session = remote_desktop
+            .create_session(Default::default())
+            .await
+            .context("create RemoteDesktop portal session")?;
+
+        let dev_opts = SelectDevicesOptions::default()
+            .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
+            .set_persist_mode(PersistMode::ExplicitlyRevoked);
+        remote_desktop
+            .select_devices(&session, dev_opts)
+            .await
+            .context("select RemoteDesktop devices")?;
+
+        let _cursor_metadata = select_screencast_sources_with_fallback(
+            &screencast,
+            &session,
+            0,
+            "RemoteDesktop",
+            |mode| {
+                SelectSourcesOptions::default()
+                    .set_cursor_mode(mode)
+                    .set_sources(SourceType::Monitor | SourceType::Window)
+                    .set_multiple(true)
+                    .set_persist_mode(PersistMode::DoNot)
+            },
+        )
+        .await?;
+
+        let response = remote_desktop
+            .start(&session, None, Default::default())
+            .await
+            .context("start RemoteDesktop portal prompt")?
+            .response()
+            .context("read RemoteDesktop start response")?;
+
+        let raw_streams = extract_portal_streams(response.streams(), "RemoteDesktop")?;
+        let mutter = list_wayland_monitors().await.unwrap_or_default();
+        let metas = match_portal_streams_to_monitors(&raw_streams, &mutter);
+        let tok = response
+            .restore_token()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let close_res = session.close().await;
+        (
+            metas,
+            tok,
+            token_path_for("wayland_rd_restore_token"),
+            close_res,
+        )
+    } else {
+        let session = screencast
+            .create_session(Default::default())
+            .await
+            .context("create ScreenCast portal session")?;
+
+        let _cursor_metadata = select_screencast_sources_with_fallback(
+            &screencast,
+            &session,
+            0,
+            "ScreenCast",
+            |mode| {
+                SelectSourcesOptions::default()
+                    .set_cursor_mode(mode)
+                    .set_sources(SourceType::Monitor | SourceType::Window)
+                    .set_multiple(true)
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            },
+        )
+        .await?;
+
+        let response = screencast
+            .start(&session, None, Default::default())
+            .await
+            .context("start ScreenCast portal prompt")?
+            .response()
+            .context("read ScreenCast start response")?;
+
+        let raw_streams = extract_portal_streams(response.streams(), "ScreenCast")?;
+        let mutter = list_wayland_monitors().await.unwrap_or_default();
+        let metas = match_portal_streams_to_monitors(&raw_streams, &mutter);
+        let tok = response
+            .restore_token()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let close_res = session.close().await;
+        (metas, tok, default_token_path(), close_res)
+    };
+
+    if let Err(err) = close_res {
+        debug!(error = %err, "closing temporary monitor authorization portal session");
+    }
+
+    let tok = new_token.ok_or_else(|| {
+        anyhow!("Wayland portal did not return a restore_token; kept existing token unchanged")
+    })?;
+    let path = token_path.ok_or_else(|| {
+        anyhow!("cannot resolve LocalDesk config directory to store restore_token")
+    })?;
+    save_restore_token(&path, &tok)?;
+    info!(
+        stream_count = streams.len(),
+        path = %path.display(),
+        "saved authorized Wayland multi-monitor restore_token"
+    );
+
+    Ok(streams
+        .into_iter()
+        .enumerate()
+        .map(|(index, s)| CaptureMonitor {
+            index,
+            name: s.name,
+            width: s.width,
+            height: s.height,
+            is_primary: s.is_primary,
+        })
+        .collect())
 }
 
 async fn start_pipewire(
@@ -1607,7 +1914,7 @@ async fn start_pipewire(
     runtime: Arc<WaylandRuntime>,
     gen: u64,
 ) -> Result<(u32, u32, ActivePipeWireSession)> {
-    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+    let (cmd_tx, cmd_rx) = pw::channel::channel::<PwCommand>();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(u32, u32)>>();
 
     let latest_bg = Arc::clone(&runtime.latest);
@@ -1621,7 +1928,7 @@ async fn start_pipewire(
                 portal_size,
                 cursor_metadata,
                 latest_bg,
-                quit_rx,
+                cmd_rx,
                 ready_tx,
                 runtime_bg,
                 gen,
@@ -1640,7 +1947,7 @@ async fn start_pipewire(
         width,
         height,
         ActivePipeWireSession {
-            quit_tx,
+            cmd_tx,
             thread: Some(thread),
             watcher_cancel: Some(watcher_cancel),
         },
@@ -2670,6 +2977,159 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
         )
     }
 
+    fn monitors(&self) -> (Vec<CaptureMonitor>, usize) {
+        let streams = self
+            .runtime
+            .portal_streams
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if streams.is_empty() {
+            let (width, height) = self.resolution();
+            return (
+                vec![CaptureMonitor {
+                    index: 0,
+                    name: "Wayland Display".to_string(),
+                    width: width.max(1),
+                    height: height.max(1),
+                    is_primary: true,
+                }],
+                0,
+            );
+        }
+        let active = self
+            .runtime
+            .active_monitor_index
+            .load(Ordering::Acquire)
+            .min(streams.len() - 1);
+        let list = streams
+            .into_iter()
+            .enumerate()
+            .map(|(index, s)| CaptureMonitor {
+                index,
+                name: s.name,
+                width: s.width.max(1),
+                height: s.height.max(1),
+                is_primary: s.is_primary,
+            })
+            .collect();
+        (list, active)
+    }
+
+    fn switch_monitor(&mut self, index: usize) -> Result<bool> {
+        if !self.is_available() {
+            bail!("Wayland capture session unavailable during monitor switch");
+        }
+        let (target, prev_idx, prev_stream) = {
+            let streams = self
+                .runtime
+                .portal_streams
+                .lock()
+                .map_err(|_| anyhow!("portal_streams lock poisoned"))?;
+            if index >= streams.len() {
+                bail!(
+                    "Wayland monitor index {index} out of range (authorized streams={})",
+                    streams.len()
+                );
+            }
+            let cur_idx = self.runtime.active_monitor_index.load(Ordering::Acquire);
+            if index == cur_idx {
+                return Ok(false);
+            }
+            (streams[index].clone(), cur_idx, streams.get(cur_idx).cloned())
+        };
+
+        let cmd_tx = self
+            .runtime
+            .active_pw
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|pw| pw.cmd_tx.clone()))
+            .ok_or_else(|| anyhow!("PipeWire capture session not active"))?;
+
+        let portal_size = (target.width > 0 && target.height > 0)
+            .then_some((target.width, target.height));
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        cmd_tx
+            .send(PwCommand::SwitchNode {
+                node_id: target.node_id,
+                portal_size,
+                reply_tx,
+            })
+            .map_err(|_| anyhow!("failed to send SwitchNode command to PipeWire loop"))?;
+
+        match reply_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok((w, h))) => {
+                self.runtime
+                    .active_node_id
+                    .store(target.node_id, Ordering::Release);
+                self.runtime
+                    .active_monitor_index
+                    .store(index, Ordering::Release);
+                self.runtime.width.store(w, Ordering::Release);
+                self.runtime.height.store(h, Ordering::Release);
+                if let Ok(mut streams) = self.runtime.portal_streams.lock() {
+                    if let Some(slot) = streams.get_mut(index) {
+                        slot.width = w;
+                        slot.height = h;
+                    }
+                }
+                info!(
+                    monitor_index = index,
+                    monitor = %target.name,
+                    node_id = target.node_id,
+                    width = w,
+                    height = h,
+                    "switched active Wayland PipeWire monitor node"
+                );
+                Ok(true)
+            }
+            Ok(Err(err)) => {
+                if let Some(prev) = prev_stream {
+                    let prev_size =
+                        (prev.width > 0 && prev.height > 0).then_some((prev.width, prev.height));
+                    let (rb_tx, rb_rx) = std::sync::mpsc::sync_channel(1);
+                    if cmd_tx
+                        .send(PwCommand::SwitchNode {
+                            node_id: prev.node_id,
+                            portal_size: prev_size,
+                            reply_tx: rb_tx,
+                        })
+                        .is_ok()
+                    {
+                        let _ = rb_rx.recv_timeout(Duration::from_secs(2));
+                    }
+                    self.runtime
+                        .active_monitor_index
+                        .store(prev_idx, Ordering::Release);
+                    self.runtime
+                        .active_node_id
+                        .store(prev.node_id, Ordering::Release);
+                }
+                Err(err).context("PipeWire SwitchNode failed")
+            }
+            Err(err) => {
+                if let Some(prev) = prev_stream {
+                    let prev_size =
+                        (prev.width > 0 && prev.height > 0).then_some((prev.width, prev.height));
+                    let (rb_tx, _rb_rx) = std::sync::mpsc::sync_channel(1);
+                    let _ = cmd_tx.send(PwCommand::SwitchNode {
+                        node_id: prev.node_id,
+                        portal_size: prev_size,
+                        reply_tx: rb_tx,
+                    });
+                    self.runtime
+                        .active_monitor_index
+                        .store(prev_idx, Ordering::Release);
+                    self.runtime
+                        .active_node_id
+                        .store(prev.node_id, Ordering::Release);
+                }
+                bail!("timed out waiting for PipeWire SwitchNode to index {index}: {err}")
+            }
+        }
+    }
+
     fn is_available(&self) -> bool {
         self.runtime.available.load(Ordering::Acquire)
     }
@@ -2782,10 +3242,497 @@ struct StreamState {
     seq: u64,
     pacer: PipeWireFramePacer,
     dmabuf_maps: DmaBufMapCache,
-    ready_tx: Option<oneshot::Sender<Result<(u32, u32)>>>,
+    ready_tx: Option<StreamReadyReply>,
+    switched_out: Rc<Cell<bool>>,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
     recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
     cursor_state: Arc<Mutex<WaylandCursorState>>,
+}
+
+struct ActiveStream {
+    // Keep `_listener` declared before `_stream` so the listener drops first.
+    _listener: pw::stream::StreamListener<StreamState>,
+    _stream: pw::stream::StreamRc,
+    switched_out: Rc<Cell<bool>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_active_stream(
+    core: &pw::core::CoreRc,
+    mainloop: &pw::main_loop::MainLoopRc,
+    runtime: &Arc<WaylandRuntime>,
+    latest: &Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    node_id: u32,
+    portal_size: Option<(u32, u32)>,
+    cursor_metadata: bool,
+    ready_tx: StreamReadyReply,
+    gen: u64,
+) -> Result<ActiveStream> {
+    let stream = pw::stream::StreamRc::new(
+        core.clone(),
+        "localdesk-wayland-capture",
+        properties! {
+            *pw::keys::MEDIA_TYPE => "Video",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Screen",
+            *pw::keys::NODE_DONT_RECONNECT => "true",
+        },
+    )
+    .context("create PipeWire video stream")?;
+
+    let meta_cursor_pod_bytes = if cursor_metadata {
+        Some(build_meta_cursor_param_pod()?)
+    } else {
+        None
+    };
+    let meta_damage_pod_bytes = if cursor_metadata {
+        Some(build_meta_damage_param_pod()?)
+    } else {
+        None
+    };
+
+    let effective_pw_fps = pipewire_max_fps_for_target(runtime.max_fps);
+    let enable_dmabuf = std::env::var("LOCALDESK_PW_DMABUF").ok().as_deref() != Some("0");
+    let enable_pacer = std::env::var("LOCALDESK_PW_PACER").ok().as_deref() != Some("0");
+    let switched_out = Rc::new(Cell::new(false));
+
+    let state = StreamState {
+        format: Default::default(),
+        negotiated: false,
+        was_active: false,
+        cursor_metadata,
+        enable_dmabuf,
+        enable_pacer,
+        warned_dmabuf: false,
+        seq: 0,
+        pacer: PipeWireFramePacer::new(runtime.max_fps),
+        dmabuf_maps: DmaBufMapCache::default(),
+        ready_tx: Some(ready_tx),
+        switched_out: Rc::clone(&switched_out),
+        latest: Arc::clone(latest),
+        recycled_bufs: Arc::clone(&runtime.recycled_bufs),
+        cursor_state: Arc::clone(&runtime.cursor_state),
+    };
+
+    let rt_state = Arc::clone(runtime);
+    let rt_param = Arc::clone(runtime);
+    let mainloop_state = mainloop.clone();
+    let listener = stream
+        .add_local_listener_with_user_data(state)
+        .state_changed(move |_, user_data, old, new| {
+            debug!(generation = gen, node_id, ?old, ?new, "PipeWire stream state changed");
+            if user_data.switched_out.get() {
+                return;
+            }
+            if matches!(
+                new,
+                pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming
+            ) {
+                user_data.was_active = true;
+            }
+            let failed = matches!(new, pw::stream::StreamState::Error(_))
+                || (user_data.was_active && matches!(new, pw::stream::StreamState::Unconnected));
+            if failed {
+                let err = anyhow!("PipeWire stream state {old:?} -> {new:?}");
+                if let Some(tx) = user_data.ready_tx.take() {
+                    let is_sync_switch = tx.is_sync();
+                    tx.send(Err(err));
+                    if is_sync_switch {
+                        return;
+                    }
+                }
+                rt_state.invalidate(gen, &format!("PipeWire stream state {old:?} -> {new:?}"));
+                mainloop_state.quit();
+            }
+        })
+        .remove_buffer(|_stream, user_data, pw_buf| {
+            if pw_buf.is_null() {
+                return;
+            }
+            // SAFETY: PipeWire guarantees `pw_buf` points to a valid `pw_buffer` for the
+            // duration of `remove_buffer`; we only read its descriptor array to unmap cached fds.
+            let spa_buf = unsafe { (*pw_buf).buffer };
+            if spa_buf.is_null() {
+                return;
+            }
+            let (n_datas, datas_ptr) = unsafe { ((*spa_buf).n_datas as usize, (*spa_buf).datas) };
+            if n_datas == 0 || datas_ptr.is_null() {
+                return;
+            }
+            let datas = unsafe { std::slice::from_raw_parts(datas_ptr, n_datas) };
+            for d in datas {
+                if d.type_ == spa::sys::SPA_DATA_DmaBuf {
+                    user_data.dmabuf_maps.remove(d.fd as RawFd);
+                }
+            }
+        })
+        .param_changed(move |stream_ref, user_data, id, param| {
+            let Some(param) = param else {
+                return;
+            };
+            if id != spa::param::ParamType::Format.as_raw() {
+                return;
+            }
+
+            let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(param)
+            else {
+                return;
+            };
+            if media_type != spa::param::format::MediaType::Video
+                || media_subtype != spa::param::format::MediaSubtype::Raw
+            {
+                return;
+            }
+
+            user_data.dmabuf_maps.clear();
+            user_data.pacer.reset();
+
+            if let Err(err) = user_data.format.parse(param) {
+                warn!(?err, "failed to parse PipeWire VideoInfoRaw");
+                return;
+            }
+
+            let size = user_data.format.size();
+            let w = if size.width > 0 {
+                size.width
+            } else {
+                portal_size.map(|s| s.0).unwrap_or(1920)
+            };
+            let h = if size.height > 0 {
+                size.height
+            } else {
+                portal_size.map(|s| s.1).unwrap_or(1080)
+            };
+            rt_param.width.store(w, Ordering::Release);
+            rt_param.height.store(h, Ordering::Release);
+
+            let has_modifier =
+                (user_data.format.flags().bits() & spa::sys::SPA_VIDEO_FLAG_MODIFIER) != 0;
+            let modifier = user_data.format.modifier();
+            let allow_dmabuf = user_data.enable_dmabuf && has_modifier && modifier == 0;
+            let buffers_pod_bytes = build_buffers_param_pod(allow_dmabuf).ok();
+
+            let mut pods: Vec<&Pod> = Vec::with_capacity(3);
+            if let Some(ref b) = buffers_pod_bytes {
+                if let Some(p) = Pod::from_bytes(b) {
+                    pods.push(p);
+                }
+            }
+            if user_data.cursor_metadata {
+                if let Some(ref b) = meta_cursor_pod_bytes {
+                    if let Some(p) = Pod::from_bytes(b) {
+                        pods.push(p);
+                    }
+                }
+                if let Some(ref b) = meta_damage_pod_bytes {
+                    if let Some(p) = Pod::from_bytes(b) {
+                        pods.push(p);
+                    }
+                }
+            }
+            if !pods.is_empty() {
+                if let Err(err) = stream_ref.update_params(&mut pods) {
+                    warn!(generation = gen, error = ?err, "failed to negotiate PipeWire Buffers/Meta params");
+                }
+            }
+
+            user_data.negotiated = true;
+            let fr = user_data.format.framerate();
+            let max_fr = user_data.format.max_framerate();
+            info!(
+                node_id,
+                width = w,
+                height = h,
+                format = ?user_data.format.format(),
+                has_modifier,
+                modifier,
+                allow_dmabuf,
+                framerate = %format!("{}/{}", fr.num, fr.denom),
+                max_framerate = %format!("{}/{}", max_fr.num, max_fr.denom),
+                cursor_metadata = user_data.cursor_metadata,
+                "PipeWire stream format negotiated"
+            );
+            if let Some(tx) = user_data.ready_tx.take() {
+                tx.send(Ok((w, h)));
+            }
+        })
+        .process(|stream, user_data| {
+            // Always drain all queued PipeWire buffers so stale frames are
+            // returned immediately, while extracting cursor metadata from every buffer
+            // in the batch so shape updates are never lost.
+            let mut latest_buf = None;
+            let mut cursor_updated = false;
+            let cur_w = user_data.format.size().width.max(1);
+            let cur_h = user_data.format.size().height.max(1);
+            while let Some(buf) = stream.dequeue_buffer() {
+                if user_data.negotiated && user_data.cursor_metadata {
+                    if let Some(meta_cursor) = buf.find_meta::<spa::buffer::meta::MetaCursor>() {
+                        if let Ok(mut guard) = user_data.cursor_state.lock() {
+                            if extract_pipewire_cursor_update(
+                                meta_cursor,
+                                cur_w,
+                                cur_h,
+                                &mut guard,
+                            ) {
+                                cursor_updated = true;
+                            }
+                        }
+                    }
+                }
+                latest_buf = Some(buf);
+            }
+            if !user_data.negotiated {
+                return;
+            }
+            let Some(mut buffer) = latest_buf else {
+                if cursor_updated {
+                    user_data.latest.1.notify_one();
+                }
+                return;
+            };
+
+            // Skip empty buffers and zero-damage pure-cursor frames after frame 0.
+            let has_zero_damage = if user_data.seq > 0
+                && user_data.cursor_metadata
+                && cursor_updated
+            {
+                buffer
+                    .find_meta::<spa::buffer::meta::MetaVideoDamage>()
+                    .is_some_and(|damage| damage.iter().next().is_none())
+            } else {
+                false
+            };
+            if has_zero_damage {
+                user_data.latest.1.notify_one();
+                return;
+            }
+
+            let datas = buffer.datas_mut();
+            if datas.is_empty() {
+                if cursor_updated {
+                    user_data.latest.1.notify_one();
+                }
+                return;
+            }
+
+            // Pace BEFORE copying 8.3 MB of frame data so Mutter's 72 Hz / 144 Hz DMA-BUF
+            // stream aligns to the configured target FPS without sitting stale in `latest`.
+            if user_data.enable_pacer {
+                let now = Instant::now();
+                if user_data.seq == 0 {
+                    user_data.pacer.reset();
+                    let _ = user_data.pacer.should_emit(now);
+                } else if !user_data.pacer.should_emit(now) {
+                    if cursor_updated {
+                        user_data.latest.1.notify_one();
+                    }
+                    return;
+                }
+            }
+
+            let data = &mut datas[0];
+            let data_type = data.type_();
+            let chunk_offset = data.chunk().offset() as usize;
+            let chunk_size = data.chunk().size() as usize;
+            let chunk_stride = data.chunk().stride();
+            let width = user_data.format.size().width;
+            let height = user_data.format.size().height;
+            let sample_seq = user_data.seq;
+            let copy_t0 = (sample_seq == 0 || sample_seq == 60).then(Instant::now);
+
+            let (stride, expected_bytes, mut pixels) = if data_type == spa::buffer::DataType::DmaBuf
+            {
+                let raw_spa = data.as_raw();
+                let fd = data.fd();
+                let map_offset = raw_spa.mapoffset as usize;
+                let maxsize = raw_spa.maxsize as usize;
+                let eff_chunk_size = if chunk_size == 0 {
+                    maxsize.saturating_sub(chunk_offset)
+                } else {
+                    chunk_size
+                };
+                let buf_limit = maxsize.max(chunk_offset.saturating_add(eff_chunk_size));
+                let Some((stride, expected_bytes)) = validate_pipewire_chunk(
+                    width,
+                    height,
+                    chunk_offset,
+                    eff_chunk_size,
+                    chunk_stride,
+                    buf_limit,
+                ) else {
+                    if !user_data.warned_dmabuf {
+                        user_data.warned_dmabuf = true;
+                        warn!(
+                            width,
+                            height,
+                            chunk_offset,
+                            chunk_size,
+                            chunk_stride,
+                            map_offset,
+                            maxsize,
+                            "DMA-BUF PipeWire chunk failed validation"
+                        );
+                    }
+                    if cursor_updated {
+                        user_data.latest.1.notify_one();
+                    }
+                    return;
+                };
+                let mut pixels = user_data
+                    .recycled_bufs
+                    .lock()
+                    .ok()
+                    .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
+                    .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
+                if let Err(err) = read_dmabuf_linear_cached(
+                    &mut user_data.dmabuf_maps,
+                    fd,
+                    map_offset,
+                    chunk_offset,
+                    expected_bytes,
+                    maxsize,
+                    &mut pixels,
+                ) {
+                    if !user_data.warned_dmabuf {
+                        user_data.warned_dmabuf = true;
+                        warn!(error = %err, fd, map_offset, chunk_offset, maxsize, "failed to read linear DMA-BUF frame");
+                    }
+                    if cursor_updated {
+                        user_data.latest.1.notify_one();
+                    }
+                    return;
+                }
+                (stride, expected_bytes, pixels)
+            } else {
+                let Some(slice) = data.data() else {
+                    if cursor_updated {
+                        user_data.latest.1.notify_one();
+                    }
+                    return;
+                };
+                let Some((stride, expected_bytes)) = validate_pipewire_chunk(
+                    width,
+                    height,
+                    chunk_offset,
+                    chunk_size,
+                    chunk_stride,
+                    slice.len(),
+                ) else {
+                    if cursor_updated {
+                        user_data.latest.1.notify_one();
+                    }
+                    return;
+                };
+                let frame_slice = &slice[chunk_offset..chunk_offset + chunk_size];
+                let mut pixels = user_data
+                    .recycled_bufs
+                    .lock()
+                    .ok()
+                    .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
+                    .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
+                pixels.extend_from_slice(&frame_slice[..expected_bytes]);
+                (stride, expected_bytes, pixels)
+            };
+
+            let pw_fmt = user_data.format.format();
+            if pw_fmt == VideoFormat::RGBA || pw_fmt == VideoFormat::RGBx {
+                // Convert RGBA/RGBx -> BGRA in place by swapping R and B channels.
+                for row in pixels.chunks_exact_mut(stride as usize) {
+                    for px in row[..(width as usize * 4)].chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+                }
+            } else if pw_fmt != VideoFormat::BGRA && pw_fmt != VideoFormat::BGRx {
+                warn!(?pw_fmt, "unsupported PipeWire pixel format");
+                return;
+            }
+
+            if let Some(t0) = copy_t0 {
+                let step = ((expected_bytes / 4) / 64).max(1) * 4;
+                let mut non_zero_px = 0usize;
+                let (mut sum_b, mut sum_g, mut sum_r) = (0u64, 0u64, 0u64);
+                let mut samples = 0u64;
+                for px in pixels.chunks_exact(4).step_by((step / 4).max(1)).take(64) {
+                    sum_b += u64::from(px[0]);
+                    sum_g += u64::from(px[1]);
+                    sum_r += u64::from(px[2]);
+                    samples += 1;
+                    if px[0] != 0 || px[1] != 0 || px[2] != 0 || px[3] != 0 {
+                        non_zero_px += 1;
+                    }
+                }
+                let denom = samples.max(1);
+                let msg = if sample_seq == 0 {
+                    "captured first PipeWire frame"
+                } else {
+                    "captured PipeWire frame sample"
+                };
+                info!(
+                    seq = sample_seq,
+                    ?data_type,
+                    copy_us = t0.elapsed().as_micros() as u64,
+                    width,
+                    height,
+                    stride,
+                    non_zero_px,
+                    mean_b = sum_b / denom,
+                    mean_g = sum_g / denom,
+                    mean_r = sum_r / denom,
+                    cached_maps = user_data.dmabuf_maps.len(),
+                    "{msg}"
+                );
+            }
+
+            let frame = RawFrame {
+                seq: user_data.seq,
+                width,
+                height,
+                stride,
+                format: PixelFormat::Bgra,
+                data: pixels,
+                dirty_rects: Vec::new(),
+                capture_us: unix_now_us(),
+            };
+            user_data.seq += 1;
+
+            push_latest_frame(&user_data.latest, &user_data.recycled_bufs, frame);
+        })
+        .register()
+        .context("register PipeWire stream listener")?;
+
+    let shm_pod_bytes = build_enum_format_pod(effective_pw_fps)?;
+    let dmabuf_pod_bytes = if enable_dmabuf {
+        Some(build_enum_format_dmabuf_linear_pod(effective_pw_fps)?)
+    } else {
+        None
+    };
+    let mut params: Vec<&Pod> = Vec::with_capacity(2);
+    if let Some(ref b) = dmabuf_pod_bytes {
+        params.push(
+            Pod::from_bytes(b).ok_or_else(|| anyhow!("failed to build DMA-BUF EnumFormat Pod"))?,
+        );
+    }
+    params.push(
+        Pod::from_bytes(&shm_pod_bytes)
+            .ok_or_else(|| anyhow!("failed to build SPA EnumFormat Pod"))?,
+    );
+
+    stream
+        .connect(
+            spa::utils::Direction::Input,
+            Some(node_id),
+            pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::RT_PROCESS,
+            &mut params,
+        )
+        .context("connect PipeWire input stream")?;
+
+    Ok(ActiveStream {
+        _listener: listener,
+        _stream: stream,
+        switched_out,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2795,7 +3742,7 @@ fn run_pipewire_loop(
     portal_size: Option<(u32, u32)>,
     cursor_metadata: bool,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
-    quit_rx: pw::channel::Receiver<()>,
+    cmd_rx: pw::channel::Receiver<PwCommand>,
     ready_tx: oneshot::Sender<Result<(u32, u32)>>,
     runtime: Arc<WaylandRuntime>,
     gen: u64,
@@ -2811,459 +3758,72 @@ fn run_pipewire_loop(
             .connect_fd_rc(fd, None)
             .context("connect PipeWire Context to portal fd")?;
 
-        let _quit_listener = quit_rx.attach(mainloop.loop_(), {
-            let mainloop = mainloop.clone();
-            move |_| mainloop.quit()
-        });
-
-        let stream = pw::stream::StreamBox::new(
+        let initial_stream = connect_active_stream(
             &core,
-            "localdesk-wayland-capture",
-            properties! {
-                *pw::keys::MEDIA_TYPE => "Video",
-                *pw::keys::MEDIA_CATEGORY => "Capture",
-                *pw::keys::MEDIA_ROLE => "Screen",
-                *pw::keys::NODE_DONT_RECONNECT => "true",
-            },
-        )
-        .context("create PipeWire video stream")?;
-
-        let meta_cursor_pod_bytes = if cursor_metadata {
-            Some(build_meta_cursor_param_pod()?)
-        } else {
-            None
-        };
-        let meta_damage_pod_bytes = if cursor_metadata {
-            Some(build_meta_damage_param_pod()?)
-        } else {
-            None
-        };
-
-        let effective_pw_fps = pipewire_max_fps_for_target(runtime.max_fps);
-        let enable_dmabuf = std::env::var("LOCALDESK_PW_DMABUF").ok().as_deref() != Some("0");
-        let enable_pacer = std::env::var("LOCALDESK_PW_PACER").ok().as_deref() != Some("0");
-
-        let state = StreamState {
-            format: Default::default(),
-            negotiated: false,
-            was_active: false,
+            &mainloop,
+            &runtime,
+            &latest,
+            node_id,
+            portal_size,
             cursor_metadata,
-            enable_dmabuf,
-            enable_pacer,
-            warned_dmabuf: false,
-            seq: 0,
-            pacer: PipeWireFramePacer::new(runtime.max_fps),
-            dmabuf_maps: DmaBufMapCache::default(),
-            ready_tx: Some(ready_tx),
-            latest,
-            recycled_bufs: Arc::clone(&runtime.recycled_bufs),
-            cursor_state: Arc::clone(&runtime.cursor_state),
-        };
+            StreamReadyReply::Async(ready_tx),
+            gen,
+        )?;
+        let active_stream: Rc<RefCell<Option<ActiveStream>>> =
+            Rc::new(RefCell::new(Some(initial_stream)));
 
-        let rt_state = Arc::clone(&runtime);
-        let rt_param = Arc::clone(&runtime);
-        let mainloop_state = mainloop.clone();
-        let _listener = stream
-            .add_local_listener_with_user_data(state)
-            .state_changed(move |_, user_data, old, new| {
-                debug!(generation = gen, ?old, ?new, "PipeWire stream state changed");
-                if matches!(
-                    new,
-                    pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming
-                ) {
-                    user_data.was_active = true;
-                }
-                let failed = matches!(new, pw::stream::StreamState::Error(_))
-                    || (user_data.was_active
-                        && matches!(new, pw::stream::StreamState::Unconnected));
-                if failed {
-                    rt_state.invalidate(gen, &format!("PipeWire stream state {old:?} -> {new:?}"));
-                    mainloop_state.quit();
-                }
-            })
-            .remove_buffer(|_stream, user_data, pw_buf| {
-                if pw_buf.is_null() {
-                    return;
-                }
-                // SAFETY: PipeWire guarantees `pw_buf` points to a valid `pw_buffer` for the
-                // duration of `remove_buffer`; we only read its descriptor array to unmap cached fds.
-                let spa_buf = unsafe { (*pw_buf).buffer };
-                if spa_buf.is_null() {
-                    return;
-                }
-                let (n_datas, datas_ptr) = unsafe { ((*spa_buf).n_datas as usize, (*spa_buf).datas) };
-                if n_datas == 0 || datas_ptr.is_null() {
-                    return;
-                }
-                let datas = unsafe { std::slice::from_raw_parts(datas_ptr, n_datas) };
-                for d in datas {
-                    if d.type_ == spa::sys::SPA_DATA_DmaBuf {
-                        user_data.dmabuf_maps.remove(d.fd as RawFd);
+        let _cmd_listener = cmd_rx.attach(mainloop.loop_(), {
+            let mainloop = mainloop.clone();
+            let core = core.clone();
+            let runtime = Arc::clone(&runtime);
+            let latest = Arc::clone(&latest);
+            let active_stream = Rc::clone(&active_stream);
+            move |cmd| match cmd {
+                PwCommand::Quit => {
+                    if let Some(prev) = active_stream.borrow_mut().take() {
+                        prev.switched_out.set(true);
+                        drop(prev);
                     }
+                    mainloop.quit();
                 }
-            })
-            .param_changed(move |stream_ref, user_data, id, param| {
-                let Some(param) = param else {
-                    return;
-                };
-                if id != spa::param::ParamType::Format.as_raw() {
-                    return;
-                }
-
-                let Ok((media_type, media_subtype)) =
-                    spa::param::format_utils::parse_format(param)
-                else {
-                    return;
-                };
-                if media_type != spa::param::format::MediaType::Video
-                    || media_subtype != spa::param::format::MediaSubtype::Raw
-                {
-                    return;
-                }
-
-                user_data.dmabuf_maps.clear();
-                user_data.pacer.reset();
-
-                if let Err(err) = user_data.format.parse(param) {
-                    warn!(?err, "failed to parse PipeWire VideoInfoRaw");
-                    return;
-                }
-
-                let size = user_data.format.size();
-                let w = if size.width > 0 {
-                    size.width
-                } else {
-                    portal_size.map(|s| s.0).unwrap_or(1920)
-                };
-                let h = if size.height > 0 {
-                    size.height
-                } else {
-                    portal_size.map(|s| s.1).unwrap_or(1080)
-                };
-                rt_param.width.store(w, Ordering::Release);
-                rt_param.height.store(h, Ordering::Release);
-
-                let has_modifier =
-                    (user_data.format.flags().bits() & spa::sys::SPA_VIDEO_FLAG_MODIFIER) != 0;
-                let modifier = user_data.format.modifier();
-                let allow_dmabuf = user_data.enable_dmabuf && has_modifier && modifier == 0;
-                let buffers_pod_bytes = build_buffers_param_pod(allow_dmabuf).ok();
-
-                let mut pods: Vec<&Pod> = Vec::with_capacity(3);
-                if let Some(ref b) = buffers_pod_bytes {
-                    if let Some(p) = Pod::from_bytes(b) {
-                        pods.push(p);
+                PwCommand::SwitchNode {
+                    node_id,
+                    portal_size,
+                    reply_tx,
+                } => {
+                    if let Some(prev) = active_stream.borrow_mut().take() {
+                        prev.switched_out.set(true);
+                        drop(prev);
                     }
-                }
-                if user_data.cursor_metadata {
-                    if let Some(ref b) = meta_cursor_pod_bytes {
-                        if let Some(p) = Pod::from_bytes(b) {
-                            pods.push(p);
-                        }
+                    let (lock, cvar) = &*latest;
+                    if let Ok(mut guard) = lock.lock() {
+                        *guard = None;
+                        cvar.notify_all();
                     }
-                    if let Some(ref b) = meta_damage_pod_bytes {
-                        if let Some(p) = Pod::from_bytes(b) {
-                            pods.push(p);
-                        }
+                    if let Ok(mut guard) = runtime.cursor_state.lock() {
+                        *guard = WaylandCursorState::default();
                     }
-                }
-                if !pods.is_empty() {
-                    if let Err(err) = stream_ref.update_params(&mut pods) {
-                        warn!(generation = gen, error = ?err, "failed to negotiate PipeWire Buffers/Meta params");
-                    }
-                }
-
-                user_data.negotiated = true;
-                let fr = user_data.format.framerate();
-                let max_fr = user_data.format.max_framerate();
-                info!(
-                    width = w,
-                    height = h,
-                    format = ?user_data.format.format(),
-                    has_modifier,
-                    modifier,
-                    allow_dmabuf,
-                    framerate = %format!("{}/{}", fr.num, fr.denom),
-                    max_framerate = %format!("{}/{}", max_fr.num, max_fr.denom),
-                    cursor_metadata = user_data.cursor_metadata,
-                    "PipeWire stream format negotiated"
-                );
-                if let Some(tx) = user_data.ready_tx.take() {
-                    let _ = tx.send(Ok((w, h)));
-                }
-            })
-            .process(|stream, user_data| {
-                // Always drain all queued PipeWire buffers so stale frames are
-                // returned immediately, while extracting cursor metadata from every buffer
-                // in the batch so shape updates are never lost.
-                let mut latest_buf = None;
-                let mut cursor_updated = false;
-                let cur_w = user_data.format.size().width.max(1);
-                let cur_h = user_data.format.size().height.max(1);
-                while let Some(buf) = stream.dequeue_buffer() {
-                    if user_data.negotiated && user_data.cursor_metadata {
-                        if let Some(meta_cursor) = buf.find_meta::<spa::buffer::meta::MetaCursor>()
-                        {
-                            if let Ok(mut guard) = user_data.cursor_state.lock() {
-                                if extract_pipewire_cursor_update(
-                                    meta_cursor,
-                                    cur_w,
-                                    cur_h,
-                                    &mut guard,
-                                ) {
-                                    cursor_updated = true;
-                                }
-                            }
-                        }
-                    }
-                    latest_buf = Some(buf);
-                }
-                if !user_data.negotiated {
-                    return;
-                }
-                let Some(mut buffer) = latest_buf else {
-                    if cursor_updated {
-                        user_data.latest.1.notify_one();
-                    }
-                    return;
-                };
-
-                // Skip empty buffers and zero-damage pure-cursor frames after frame 0.
-                let has_zero_damage = if user_data.seq > 0
-                    && user_data.cursor_metadata
-                    && cursor_updated
-                {
-                    buffer
-                        .find_meta::<spa::buffer::meta::MetaVideoDamage>()
-                        .is_some_and(|damage| damage.iter().next().is_none())
-                } else {
-                    false
-                };
-                if has_zero_damage {
-                    user_data.latest.1.notify_one();
-                    return;
-                }
-
-                let datas = buffer.datas_mut();
-                if datas.is_empty() {
-                    if cursor_updated {
-                        user_data.latest.1.notify_one();
-                    }
-                    return;
-                }
-
-                // Pace BEFORE copying 8.3 MB of frame data so Mutter's 72 Hz / 144 Hz DMA-BUF
-                // stream aligns to the configured target FPS without sitting stale in `latest`.
-                if user_data.enable_pacer {
-                    let now = Instant::now();
-                    if user_data.seq == 0 {
-                        user_data.pacer.reset();
-                        let _ = user_data.pacer.should_emit(now);
-                    } else if !user_data.pacer.should_emit(now) {
-                        if cursor_updated {
-                            user_data.latest.1.notify_one();
-                        }
-                        return;
-                    }
-                }
-
-                let data = &mut datas[0];
-                let data_type = data.type_();
-                let chunk_offset = data.chunk().offset() as usize;
-                let chunk_size = data.chunk().size() as usize;
-                let chunk_stride = data.chunk().stride();
-                let width = user_data.format.size().width;
-                let height = user_data.format.size().height;
-                let sample_seq = user_data.seq;
-                let copy_t0 = (sample_seq == 0 || sample_seq == 60).then(Instant::now);
-
-                let (stride, expected_bytes, mut pixels) = if data_type == spa::buffer::DataType::DmaBuf
-                {
-                    let raw_spa = data.as_raw();
-                    let fd = data.fd();
-                    let map_offset = raw_spa.mapoffset as usize;
-                    let maxsize = raw_spa.maxsize as usize;
-                    let eff_chunk_size = if chunk_size == 0 {
-                        maxsize.saturating_sub(chunk_offset)
-                    } else {
-                        chunk_size
-                    };
-                    let buf_limit = maxsize.max(chunk_offset.saturating_add(eff_chunk_size));
-                    let Some((stride, expected_bytes)) = validate_pipewire_chunk(
-                        width,
-                        height,
-                        chunk_offset,
-                        eff_chunk_size,
-                        chunk_stride,
-                        buf_limit,
-                    ) else {
-                        if !user_data.warned_dmabuf {
-                            user_data.warned_dmabuf = true;
-                            warn!(
-                                width,
-                                height,
-                                chunk_offset,
-                                chunk_size,
-                                chunk_stride,
-                                map_offset,
-                                maxsize,
-                                "DMA-BUF PipeWire chunk failed validation"
-                            );
-                        }
-                        if cursor_updated {
-                            user_data.latest.1.notify_one();
-                        }
-                        return;
-                    };
-                    let mut pixels = user_data
-                        .recycled_bufs
-                        .lock()
-                        .ok()
-                        .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
-                        .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
-                    if let Err(err) = read_dmabuf_linear_cached(
-                        &mut user_data.dmabuf_maps,
-                        fd,
-                        map_offset,
-                        chunk_offset,
-                        expected_bytes,
-                        maxsize,
-                        &mut pixels,
+                    match connect_active_stream(
+                        &core,
+                        &mainloop,
+                        &runtime,
+                        &latest,
+                        node_id,
+                        portal_size,
+                        cursor_metadata,
+                        StreamReadyReply::Sync(reply_tx.clone()),
+                        gen,
                     ) {
-                        if !user_data.warned_dmabuf {
-                            user_data.warned_dmabuf = true;
-                            warn!(error = %err, fd, map_offset, chunk_offset, maxsize, "failed to read linear DMA-BUF frame");
+                        Ok(next) => {
+                            *active_stream.borrow_mut() = Some(next);
                         }
-                        if cursor_updated {
-                            user_data.latest.1.notify_one();
-                        }
-                        return;
-                    }
-                    (stride, expected_bytes, pixels)
-                } else {
-                    let Some(slice) = data.data() else {
-                        if cursor_updated {
-                            user_data.latest.1.notify_one();
-                        }
-                        return;
-                    };
-                    let Some((stride, expected_bytes)) = validate_pipewire_chunk(
-                        width,
-                        height,
-                        chunk_offset,
-                        chunk_size,
-                        chunk_stride,
-                        slice.len(),
-                    ) else {
-                        if cursor_updated {
-                            user_data.latest.1.notify_one();
-                        }
-                        return;
-                    };
-                    let frame_slice = &slice[chunk_offset..chunk_offset + chunk_size];
-                    let mut pixels = user_data
-                        .recycled_bufs
-                        .lock()
-                        .ok()
-                        .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
-                        .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
-                    pixels.extend_from_slice(&frame_slice[..expected_bytes]);
-                    (stride, expected_bytes, pixels)
-                };
-
-                let pw_fmt = user_data.format.format();
-                if pw_fmt == VideoFormat::RGBA || pw_fmt == VideoFormat::RGBx {
-                    // Convert RGBA/RGBx -> BGRA in place by swapping R and B channels.
-                    for row in pixels.chunks_exact_mut(stride as usize) {
-                        for px in row[..(width as usize * 4)].chunks_exact_mut(4) {
-                            px.swap(0, 2);
+                        Err(err) => {
+                            let _ = reply_tx.send(Err(err));
                         }
                     }
-                } else if pw_fmt != VideoFormat::BGRA && pw_fmt != VideoFormat::BGRx {
-                    warn!(?pw_fmt, "unsupported PipeWire pixel format");
-                    return;
                 }
-
-                if let Some(t0) = copy_t0 {
-                    let step = ((expected_bytes / 4) / 64).max(1) * 4;
-                    let mut non_zero_px = 0usize;
-                    let (mut sum_b, mut sum_g, mut sum_r) = (0u64, 0u64, 0u64);
-                    let mut samples = 0u64;
-                    for px in pixels.chunks_exact(4).step_by((step / 4).max(1)).take(64) {
-                        sum_b += u64::from(px[0]);
-                        sum_g += u64::from(px[1]);
-                        sum_r += u64::from(px[2]);
-                        samples += 1;
-                        if px[0] != 0 || px[1] != 0 || px[2] != 0 || px[3] != 0 {
-                            non_zero_px += 1;
-                        }
-                    }
-                    let denom = samples.max(1);
-                    let msg = if sample_seq == 0 {
-                        "captured first PipeWire frame"
-                    } else {
-                        "captured PipeWire frame sample"
-                    };
-                    info!(
-                        seq = sample_seq,
-                        ?data_type,
-                        copy_us = t0.elapsed().as_micros() as u64,
-                        width,
-                        height,
-                        stride,
-                        non_zero_px,
-                        mean_b = sum_b / denom,
-                        mean_g = sum_g / denom,
-                        mean_r = sum_r / denom,
-                        cached_maps = user_data.dmabuf_maps.len(),
-                        "{msg}"
-                    );
-                }
-
-                let frame = RawFrame {
-                    seq: user_data.seq,
-                    width,
-                    height,
-                    stride,
-                    format: PixelFormat::Bgra,
-                    data: pixels,
-                    dirty_rects: Vec::new(),
-                    capture_us: unix_now_us(),
-                };
-                user_data.seq += 1;
-
-                push_latest_frame(&user_data.latest, &user_data.recycled_bufs, frame);
-            })
-            .register()
-            .context("register PipeWire stream listener")?;
-
-        let shm_pod_bytes = build_enum_format_pod(effective_pw_fps)?;
-        let dmabuf_pod_bytes = if enable_dmabuf {
-            Some(build_enum_format_dmabuf_linear_pod(effective_pw_fps)?)
-        } else {
-            None
-        };
-        let mut params: Vec<&Pod> = Vec::with_capacity(2);
-        if let Some(ref b) = dmabuf_pod_bytes {
-            params.push(
-                Pod::from_bytes(b).ok_or_else(|| anyhow!("failed to build DMA-BUF EnumFormat Pod"))?,
-            );
-        }
-        params.push(
-            Pod::from_bytes(&shm_pod_bytes)
-                .ok_or_else(|| anyhow!("failed to build SPA EnumFormat Pod"))?,
-        );
-
-        stream
-            .connect(
-                spa::utils::Direction::Input,
-                Some(node_id),
-                pw::stream::StreamFlags::AUTOCONNECT
-                    | pw::stream::StreamFlags::MAP_BUFFERS
-                    | pw::stream::StreamFlags::RT_PROCESS,
-                &mut params,
-            )
-            .context("connect PipeWire input stream")?;
+            }
+        });
 
         mainloop.run();
         Ok(())
@@ -4707,5 +5267,60 @@ AutomaticLoginEnable=false
         let disabled = parse_gdm_autologin_conf("[daemon]\nAutomaticLoginEnable=false\n");
         assert!(!disabled.enabled);
         assert_eq!(disabled.user, None);
+    }
+
+    #[test]
+    fn match_portal_streams_to_monitors_disambiguates_same_size_by_position_and_fallbacks() {
+        let mutter = vec![
+            WaylandMonitorInfo {
+                index: 0,
+                connector: "HDMI-1".to_string(),
+                vendor: "AOC".to_string(),
+                product: "2491W".to_string(),
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60.0,
+                left: 0,
+                top: 0,
+                scale: 1.0,
+                is_primary: false,
+            },
+            WaylandMonitorInfo {
+                index: 1,
+                connector: "eDP-1".to_string(),
+                vendor: "CMN".to_string(),
+                product: "0x1760".to_string(),
+                width: 1920,
+                height: 1080,
+                refresh_hz: 144.0,
+                left: 1920,
+                top: 0,
+                scale: 1.0,
+                is_primary: true,
+            },
+        ];
+        // Reversed portal order with same 1920x1080 sizes, disambiguated by (left, top).
+        let streams = vec![
+            (121, Some((1920, 1080)), Some((1920, 0))),
+            (122, Some((1920, 1080)), Some((0, 0))),
+        ];
+        let matched = match_portal_streams_to_monitors(&streams, &mutter);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].name, "eDP-1");
+        assert!(matched[0].is_primary);
+        assert_eq!(matched[1].name, "HDMI-1");
+        assert!(!matched[1].is_primary);
+        assert_eq!(initial_portal_stream_index(&matched), 0);
+
+        // When primary is second in stream order, initial index selects it.
+        let flipped = vec![matched[1].clone(), matched[0].clone()];
+        assert_eq!(initial_portal_stream_index(&flipped), 1);
+
+        // Empty Mutter list falls back cleanly without panicking.
+        let fallback = match_portal_streams_to_monitors(&[(99, Some((2560, 1440)), None)], &[]);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].name, "Monitor 1");
+        assert!(fallback[0].is_primary);
+        assert_eq!(fallback[0].width, 2560);
     }
 }
