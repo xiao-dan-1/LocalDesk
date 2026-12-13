@@ -2446,4 +2446,253 @@ mod tests {
             assert_eq!(actual, expected, "mismatch w={w} h={h} full={full}");
         }
     }
+
+    #[derive(Default, Clone, Copy)]
+    struct StageDurationsUs {
+        enc_prep: u64,
+        enc_hw: u64,
+        enc_total: u64,
+        dec_hw: u64,
+        cuda_readback: u64,
+        avx2_csc: u64,
+        dec_total: u64,
+    }
+
+    fn encode_profiled(
+        enc: &mut FfmpegH264Encoder,
+        frame: &RawFrame,
+        force_keyframe: bool,
+    ) -> Result<(EncodedPacket, u64, u64, u64)> {
+        let t0 = std::time::Instant::now();
+        enc.prepare_input_frame(frame)?;
+        let t_prep = t0.elapsed().as_micros() as u64;
+
+        let t1 = std::time::Instant::now();
+        enc.input_frame.set_pts(enc.next_pts);
+        enc.next_pts += 1;
+        if force_keyframe || frame.seq == 0 {
+            enc.input_frame.set_pict_type(ffi::AV_PICTURE_TYPE_I);
+        } else {
+            enc.input_frame.set_pict_type(ffi::AV_PICTURE_TYPE_NONE);
+        }
+        enc.codec_ctx
+            .send_frame(Some(&enc.input_frame))
+            .context("send frame to encoder")?;
+        let mut out = BytesMut::new();
+        let mut is_keyframe = false;
+        loop {
+            match enc.codec_ctx.receive_packet() {
+                Ok(pkt) => {
+                    if (pkt.flags & ffi::AV_PKT_FLAG_KEY as i32) != 0 {
+                        is_keyframe = true;
+                    }
+                    if !pkt.data.is_null() && pkt.size > 0 {
+                        let slice = unsafe { slice::from_raw_parts(pkt.data, pkt.size as usize) };
+                        out.extend_from_slice(slice);
+                    }
+                }
+                Err(RsmpegError::EncoderDrainError) => break,
+                Err(err) => return Err(err).context("receive packet from encoder"),
+            }
+        }
+        let t_hw = t1.elapsed().as_micros() as u64;
+        let t_total = t0.elapsed().as_micros() as u64;
+
+        let payload: Bytes = out.freeze();
+        let header = VideoFrameHeader {
+            seq: frame.seq,
+            width: enc.width,
+            height: enc.height,
+            codec: enc.codec,
+            chroma: enc.chroma,
+            is_keyframe,
+            timestamps: FrameTimestamps {
+                capture_us: frame.capture_us,
+                encode_done_us: unix_now_us(),
+                ..Default::default()
+            },
+            payload_len: u32::try_from(payload.len())?,
+        };
+        Ok((EncodedPacket { header, payload }, t_prep, t_hw, t_total))
+    }
+
+    fn decode_profiled(
+        dec: &mut FfmpegH264Decoder,
+        packet: &EncodedPacket,
+    ) -> Result<(RawFrame, u64, u64, u64, u64)> {
+        let t0 = std::time::Instant::now();
+        let mut av_pkt = AVPacket::new();
+        let len_i32 = i32::try_from(packet.payload.len()).context("packet too large")?;
+        let alloc_rc = unsafe { ffi::av_new_packet(av_pkt.as_mut_ptr(), len_i32) };
+        if alloc_rc < 0 {
+            bail!("av_new_packet failed with error {alloc_rc}");
+        }
+        unsafe {
+            slice::from_raw_parts_mut(av_pkt.data, packet.payload.len())
+                .copy_from_slice(&packet.payload);
+        }
+        av_pkt.set_pts(packet.header.seq as i64);
+        av_pkt.set_dts(packet.header.seq as i64);
+
+        let t_hw_start = std::time::Instant::now();
+        let av_frame = dec.try_decode_packet(&av_pkt)?;
+        let t_hw = t_hw_start.elapsed().as_micros() as u64;
+
+        let t_xfer_start = std::time::Instant::now();
+        let mut transferred_to_sw = false;
+        if av_frame.format == dec.target_hw_fmt && dec.target_hw_fmt != ffi::AV_PIX_FMT_NONE {
+            let can_reuse = dec.sw_frame_hw_fmt == av_frame.format
+                && dec.sw_frame.width == av_frame.width
+                && dec.sw_frame.height == av_frame.height
+                && !dec.sw_frame.buf[0].is_null();
+            if !can_reuse {
+                unsafe {
+                    ffi::av_frame_unref(dec.sw_frame.as_mut_ptr());
+                }
+                dec.sw_frame_hw_fmt = ffi::AV_PIX_FMT_NONE;
+            }
+            dec.sw_frame
+                .hwframe_transfer_data(&av_frame)
+                .context("hwframe_transfer_data")?;
+            dec.sw_frame_hw_fmt = av_frame.format;
+            if av_frame.color_range != ffi::AVCOL_RANGE_UNSPECIFIED
+                || dec.sw_frame.color_range == ffi::AVCOL_RANGE_UNSPECIFIED
+            {
+                unsafe {
+                    dec.sw_frame.deref_mut().color_range = av_frame.color_range;
+                }
+            }
+            transferred_to_sw = true;
+        }
+        let t_xfer = t_xfer_start.elapsed().as_micros() as u64;
+
+        let decoded_ref: &AVFrame = if transferred_to_sw {
+            &dec.sw_frame
+        } else {
+            &av_frame
+        };
+        dec.had_decoded_frame = true;
+        let width = u32::try_from(decoded_ref.width)?;
+        let height = u32::try_from(decoded_ref.height)?;
+        dec.last_pkt_w = width;
+        dec.last_pkt_h = height;
+
+        let t_csc_start = std::time::Instant::now();
+        let bgra = FfmpegH264Decoder::extract_tight_bgra(
+            &mut dec.sws,
+            &mut dec.sws_w,
+            &mut dec.sws_h,
+            &mut dec.sws_src_fmt,
+            &mut dec.sws_dst_fmt,
+            &mut dec.sws_full_range,
+            &mut dec.recycled_bufs,
+            decoded_ref,
+            width,
+            height,
+        )?;
+        let t_csc = t_csc_start.elapsed().as_micros() as u64;
+        let t_total = t0.elapsed().as_micros() as u64;
+
+        let raw = RawFrame {
+            seq: packet.header.seq,
+            width,
+            height,
+            stride: width * 4,
+            format: PixelFormat::Bgra,
+            data: bgra,
+            dirty_rects: Vec::new(),
+            capture_us: packet.header.timestamps.capture_us,
+        };
+        Ok((raw, t_hw, t_xfer, t_csc, t_total))
+    }
+
+    fn pct_ms(mut vals: Vec<u64>, pct: usize) -> f64 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        vals.sort_unstable();
+        let idx = ((vals.len() - 1) * pct) / 100;
+        vals[idx] as f64 / 1000.0
+    }
+
+    #[test]
+    #[ignore]
+    fn profile_1440p_copy_and_codec_breakdown() {
+        let mut cap = SyntheticCapturer::new(2560, 1440);
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            bitrate_kbps: 12000,
+            preference: EncoderPreference::Auto,
+            chroma: ChromaFormat::Yuv444,
+        })
+        .expect("init 1440p 4:4:4 encoder");
+        let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).expect("init 1440p decoder");
+
+        let warmup = 10usize;
+        let measured = 180usize;
+        let mut samples = Vec::with_capacity(measured);
+        let mut payload_bytes = 0usize;
+
+        for i in 0..(warmup + measured) {
+            let raw = cap.next_frame().unwrap().unwrap();
+            let (pkt, enc_prep, enc_hw, enc_total) =
+                encode_profiled(&mut enc, &raw, i == 0).expect("encode 1440p frame");
+            let (out, dec_hw, cuda_readback, avx2_csc, dec_total) =
+                decode_profiled(&mut dec, &pkt).expect("decode 1440p frame");
+            dec.recycle_buffer(out.data);
+            if i >= warmup {
+                payload_bytes += pkt.payload.len();
+                samples.push(StageDurationsUs {
+                    enc_prep,
+                    enc_hw,
+                    enc_total,
+                    dec_hw,
+                    cuda_readback,
+                    avx2_csc,
+                    dec_total,
+                });
+            }
+        }
+
+        let print_stage = |label: &str, f: fn(&StageDurationsUs) -> u64| {
+            let v: Vec<u64> = samples.iter().map(f).collect();
+            println!(
+                "  {label:<16} P50={:>6.2} ms  P95={:>6.2} ms  P99={:>6.2} ms",
+                pct_ms(v.clone(), 50),
+                pct_ms(v.clone(), 95),
+                pct_ms(v, 99)
+            );
+        };
+
+        let copy_csc_p50 = pct_ms(
+            samples.iter().map(|s| s.cuda_readback + s.avx2_csc).collect(),
+            50,
+        );
+        let dec_tot_p50 = pct_ms(samples.iter().map(|s| s.dec_total).collect(), 50);
+        let copy_share = if dec_tot_p50 > 0.0 {
+            copy_csc_p50 / dec_tot_p50 * 100.0
+        } else {
+            0.0
+        };
+
+        println!(
+            "PROFILE_1440P_444 encoder={} decoder={} frames={} avg_pkt_kb={:.1}",
+            enc.name(),
+            dec.active_backend_name,
+            measured,
+            payload_bytes as f64 / measured as f64 / 1024.0
+        );
+        print_stage("enc_prep_bgra", |s| s.enc_prep);
+        print_stage("enc_hw", |s| s.enc_hw);
+        print_stage("enc_total", |s| s.enc_total);
+        print_stage("nvdec_decode", |s| s.dec_hw);
+        print_stage("cuda_readback", |s| s.cuda_readback);
+        print_stage("avx2_csc", |s| s.avx2_csc);
+        print_stage("dec_total", |s| s.dec_total);
+        println!(
+            "  decode_copy_plus_csc_p50={copy_csc_p50:.2} ms ({copy_share:.1}% of dec_total P50)"
+        );
+    }
 }
