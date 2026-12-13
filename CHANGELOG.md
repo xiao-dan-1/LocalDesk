@@ -2,6 +2,28 @@
 
 All notable changes to LocalDesk are documented in this file.
 
+## [1.4.0] - 2026-12-13
+
+### Added
+- **Wayland linear DMA-BUF capture & cached `mmap` (`49c7afd`)**: Negotiate PipeWire linear DMA-BUF (`modifier=0`, `allow_dmabuf=true`) with a persistent `DmaBufMapCache`, `DMA_BUF_IOCTL_SYNC` read bracketing, AVX2 write-combining memory copy (`copy_from_wc_memory`), and pre-copy `PipeWireFramePacer` (`ScreenCapturer::is_self_paced`, `max_framerate=75/1`) in `localdesk-capture-linux`, `localdesk-core`, and `host.rs`.
+- **Frame buffer recycling & decoupled QUIC send path (`51eb45c`)**: Added `ScreenCapturer::recycle_frame_buffer` across `localdesk-core`, `localdesk-capture-linux`, and `localdesk-capture-windows`, removed per-frame `last_raw` cloning in `host.rs`, and decoupled QUIC video sends from ABR/telemetry/control loops via `spawn_video_send_task`.
+- **Unix `SIGTERM` shutdown & expanded regression/property tests (`4ab299b`)**: Added Unix `SIGTERM` graceful shutdown in `host.rs` releasing Wayland inhibit leases cleanly, plus historical bug regression/property tests and multi-trial microbenchmarks (`113` active tests + `3` ignored benchmark suites).
+
+### Changed
+- **Hardened ABR, bounded QUIC concurrency & tighter VBV (`51eb45c`, `4ab299b`)**: Added sliding-window min-RTT tracking, 2-tick debounce, coarse recovery, and queue backpressure (`>=5`) `severe_congestion` triggers to `AbrController`; bounded QUIC concurrent unidirectional streams (`6`) and flow-control windows (`localdesk-transport`); and tightened NVENC/capped-VBR `maxrate` (`1.35x`, `1.05x` throttled) and `bufsize` (`0.75s`, `0.35s` throttled).
+- **Unified `serde_json` telemetry schema & zero-alloc hot paths (`4ab299b`)**: Unified host/viewer JSONL serialization (`observability.rs`) and `check-telemetry` parsing (`telemetry_check.rs`) via `serde_json`, added a compile-time keymap LUT (`keymap.rs`), zero-alloc `[u8; 81]` `VideoFrameHeader` framing (`localdesk-proto`), 4-thread `f32` `evaluate_bgra_quality` (`quality.rs`), and deduplicated helper logic across `host.rs`, `verify.rs`, and `localdesk-capture-windows`.
+
+### Baseline Verification (v1.4.0 `--locked`)
+- **Unit & Integration Tests**: Linux `cargo test --locked --offline --workspace` passed `113/113` (`3` ignored benchmarks, 0 warnings); `./target/release/localdesk --version` -> `localdesk 1.4.0`; Linux `--release` & `./scripts/build-win64.sh` (`--locked --offline`) built with 0 warnings; `sha256sum -c dist/SHA256SUMS.txt`: `OK` (`target/release/localdesk`: `35ae5116...12b31`, `dist/localdesk-win64/localdesk.exe`: `54fd78a0...4e223`).
+- **`localdesk verify --require-hw` (`31/31 PASSED`)**:
+  - Linux (`RTX 2070`) `1080p`: `4:2:0 [h264_nvenc → h264-cuda]` `59.7 fps`, `dec=4.10/5.00 ms`, `enc=6.84/8.32 ms`, `total=11.32/12.71 ms`, `jitter=4.48 ms`; `4:4:4 [hevc_nvenc → hevc-cuda]` `59.8 fps`, `dec=5.12/6.11 ms`, `enc=6.57/7.77 ms`, `total=11.96/13.22 ms`, `jitter=4.31 ms`, `SSIM=0.9999`, `PSNR=47.13 dB`, `Stroke=100.0%`, Suite 7 `max=340.40 ms`, Suite 8 `PLI=1/8 (16f)`, `56464→20211 B (-64.2%), rec_ssim=0.9998`.
+  - Linux (`RTX 2070`) `1440p`: `4:2:0` `59.0 fps`, `dec=8.17/10.62 ms`, `enc=11.98/15.26 ms`, `total=20.39/24.81 ms`, `jitter=5.05 ms`; `4:4:4` `58.3 fps`, `dec=10.30/12.54 ms`, `enc=13.49/16.22 ms`, `total=24.14/27.58 ms`, `jitter=7.24 ms`, `SSIM=0.9999`, `PSNR=45.87 dB`, `Stroke=100.0%`, Suite 7 `max=398.95 ms`, Suite 8 `PLI=1/8 (16f)`, `54476→32445 B (-40.4%), rec_ssim=0.9998`.
+  - Win11 (`RTX 4070 Ti SUPER`, staged side-by-side `localdesk-v1.4.0.exe` `1.4.0`) `1080p`: `4:2:0` `58.9 fps`, `dec=1.94/2.14 ms`, `enc=3.46/3.83 ms`, `total=5.55/6.00 ms`, `jitter=1.48 ms`; `4:4:4` `58.9 fps`, `dec=2.08/2.26 ms`, `enc=3.22/3.57 ms`, `total=5.44/5.88 ms`, `jitter=1.25 ms`, `SSIM=0.9999`, `PSNR=47.13 dB`, `Stroke=100.0%`, Suite 7 `max=140.98 ms`, Suite 8 `PLI=1/8 (18f)`, `56584→20213 B (-64.3%), rec_ssim=0.9998`.
+  - Win11 (`RTX 4070 Ti SUPER`) `1440p`: `4:2:0` `59.0 fps`, `dec=3.10/3.40 ms`, `enc=6.02/6.49 ms`, `total=9.30/9.91 ms`, `jitter=1.26 ms`; `4:4:4` `58.9 fps`, `dec=3.48/3.75 ms`, `enc=5.47/6.02 ms`, `total=9.14/9.73 ms`, `jitter=1.31 ms`, `SSIM=0.9999`, `PSNR=45.87 dB`, `Stroke=100.0%`, Suite 7 `max=154.78 ms`, Suite 8 `PLI=1/8 (18f)`, `54476→32445 B (-40.4%), rec_ssim=0.9998`.
+- **Live Wayland DMA-BUF & Hardened ABR Telemetry (`4ab299b`, `49c7afd`)**:
+  - Live `4ab299b` Wayland LAN closed-loop: reduced forced IDRs (`3–10 → 1`) and Viewer `P99` (`51.6–59.4 ms → 21.1–25.6 ms`); `telemetry-2026-12-13.jsonl` `session_id=2` (`1718.01 s`, `59,001f`, `10.100.50.102`): `enc=6.35/7.39/10.28 ms`, `loss=0.01%`, `frames_dropped=0`.
+  - Live `49c7afd` `msi` Host (`PID 473093`, `DataType::DmaBuf`, `modifier=0`): `copy_us=4019` (`seq=0`) / `3315` (`seq=60`, `cached_maps=8`); 24.8 min session `session_id=4` (`1489.64 s`, `87,603f`, `59.30 fps`): `enc=5.95/7.09/8.06 ms` (vs `v1.3.0` `session_id=3` `6.97/8.52/9.80 ms`), `loss=0.03% (80/302250)`, `frames_dropped=0`, `codec_errors=0`.
+
 ## [1.3.0] - 2026-12-13
 
 ### Added
