@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
-    evaluate_bgra_quality, percentile_index, ClipboardBackend, CursorBitmap, CursorUpdate,
-    FineTextCapturer, InputInjector, LatencyStats, QualityMetrics, RawFrame, ScreenCapturer,
-    SyntheticCapturer, VideoDecoder, VideoEncoder,
+    evaluate_bgra_quality, percentile_index, CaptureMonitor, ClipboardBackend, CursorBitmap,
+    CursorUpdate, FineTextCapturer, InputInjector, LatencyStats, QualityMetrics, RawFrame,
+    ScreenCapturer, SyntheticCapturer, VideoDecoder, VideoEncoder,
 };
 use localdesk_media::{
     raw_frame_to_bgra, EncoderConfig, EncoderPreference, FfmpegH264Decoder, FfmpegH264Encoder,
@@ -455,6 +455,12 @@ pub async fn run_verify(
         .await
         .context("Suite 8 (congestion & ABR)")?;
     rows.append(&mut abr_rows);
+
+    // Suite 9: Multi-monitor same-res + cross-res hot switch (< 500ms, IDR, SSIM, 0 stuck keys)
+    let mut mon_rows = measure_multi_monitor_switch(encoder, width, height)
+        .await
+        .context("Suite 9 (multi-monitor switch)")?;
+    rows.append(&mut mon_rows);
 
     print_summary_table(width, height, &rows, &codec_notes);
 
@@ -1638,6 +1644,382 @@ async fn measure_congestion_and_abr(
             ),
             threshold: ">=30% & >=0.96",
             passed: low_avg * 100 <= high_avg * 70 && rec_ssim >= 0.96,
+        },
+    ])
+}
+
+struct MultiMonitorCapturer {
+    monitors: Vec<CaptureMonitor>,
+    sources: Vec<FineTextCapturer>,
+    active: usize,
+    recorded: Arc<Mutex<HashMap<u64, (usize, u32, u32, Vec<u8>)>>>,
+    seq: u64,
+}
+
+impl MultiMonitorCapturer {
+    #[allow(clippy::type_complexity)]
+    fn new(
+        width: u32,
+        height: u32,
+        alt_width: u32,
+        alt_height: u32,
+    ) -> (
+        Self,
+        Arc<Mutex<HashMap<u64, (usize, u32, u32, Vec<u8>)>>>,
+    ) {
+        let recorded = Arc::new(Mutex::new(HashMap::new()));
+        let monitors = vec![
+            CaptureMonitor {
+                index: 0,
+                name: "Mon-1".to_string(),
+                width,
+                height,
+                is_primary: true,
+            },
+            CaptureMonitor {
+                index: 1,
+                name: "Mon-2".to_string(),
+                width,
+                height,
+                is_primary: false,
+            },
+            CaptureMonitor {
+                index: 2,
+                name: "Mon-3".to_string(),
+                width: alt_width,
+                height: alt_height,
+                is_primary: false,
+            },
+        ];
+        let sources = vec![
+            FineTextCapturer::new(width, height),
+            FineTextCapturer::new(width, height),
+            FineTextCapturer::new(alt_width, alt_height),
+        ];
+        (
+            Self {
+                monitors,
+                sources,
+                active: 0,
+                recorded: Arc::clone(&recorded),
+                seq: 0,
+            },
+            recorded,
+        )
+    }
+}
+
+impl ScreenCapturer for MultiMonitorCapturer {
+    fn resolution(&self) -> (u32, u32) {
+        let m = &self.monitors[self.active];
+        (m.width, m.height)
+    }
+
+    fn monitors(&self) -> (Vec<CaptureMonitor>, usize) {
+        (self.monitors.clone(), self.active)
+    }
+
+    fn switch_monitor(&mut self, index: usize) -> Result<bool> {
+        if index >= self.monitors.len() {
+            bail!(
+                "MultiMonitorCapturer index {index} out of range (count={})",
+                self.monitors.len()
+            );
+        }
+        if index == self.active {
+            return Ok(false);
+        }
+        self.active = index;
+        Ok(true)
+    }
+
+    fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+        let idx = self.active;
+        let Some(mut frame) = self.sources[idx].next_frame()? else {
+            return Ok(None);
+        };
+        if idx == 1 {
+            // Visually distinguish Monitor 1 from same-resolution Monitor 0 so SSIM
+            // proves Monitor 1's actual buffer was encoded and received after SwitchMonitor.
+            let banner_bytes = (frame.stride as usize)
+                .saturating_mul((frame.height as usize).min(180))
+                .min(frame.data.len());
+            for px in frame.data[..banner_bytes].chunks_exact_mut(4) {
+                px[0] ^= 0xff;
+                px[1] ^= 0x55;
+                px[2] ^= 0xff;
+            }
+        }
+        frame.seq = self.seq;
+        self.seq += 1;
+        if let Ok(mut map) = self.recorded.lock() {
+            if map.len() > 32 {
+                if let Some(&oldest) = map.keys().min() {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(frame.seq, (idx, frame.width, frame.height, frame.data.clone()));
+        }
+        Ok(Some(frame))
+    }
+}
+
+async fn await_monitor_switch_result(
+    video: &localdesk_transport::VideoReceiver,
+    ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ControlMsg>,
+    decoder: &mut FfmpegH264Decoder,
+    recorded: &Mutex<HashMap<u64, (usize, u32, u32, Vec<u8>)>>,
+    target_idx: usize,
+    expected_w: u32,
+    expected_h: u32,
+    label: &str,
+) -> Result<(f64, f64, bool)> {
+    let started = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut saw_list = false;
+    let mut saw_idr = false;
+    let mut ssim = 0.0;
+
+    while let Ok(msg) = ctrl_rx.try_recv() {
+        if matches!(
+            msg,
+            ControlMsg::MonitorList { active_index, .. } if active_index as usize == target_idx
+        ) {
+            saw_list = true;
+        }
+    }
+
+    while Instant::now() < deadline && !(saw_list && saw_idr) {
+        while let Ok(msg) = ctrl_rx.try_recv() {
+            if matches!(
+                msg,
+                ControlMsg::MonitorList { active_index, .. } if active_index as usize == target_idx
+            ) {
+                saw_list = true;
+            }
+        }
+        if saw_list && saw_idr {
+            break;
+        }
+        let pkt = tokio::time::timeout(Duration::from_secs(2), video.recv_video_frame())
+            .await
+            .with_context(|| format!("Suite 9 {label} video timeout"))??;
+        let seq = pkt.header.seq;
+        let is_key = pkt.header.is_keyframe;
+        let decoded = decoder.decode(&pkt)?;
+        let rec_entry = recorded
+            .lock()
+            .map_err(|_| anyhow!("Suite 9 recorded mutex poisoned"))?
+            .get(&seq)
+            .cloned();
+        if !saw_idr
+            && is_key
+            && decoded.width == expected_w
+            && decoded.height == expected_h
+            && matches!(&rec_entry, Some((mon_idx, rw, rh, _)) if *mon_idx == target_idx && *rw == expected_w && *rh == expected_h)
+        {
+            let cand_bgra = raw_frame_to_bgra(&decoded)?;
+            if let Some((_, _, _, ref_bgra)) = rec_entry {
+                ssim = evaluate_bgra_quality(&ref_bgra, &cand_bgra, expected_w, expected_h)
+                    .ssim_luma;
+            }
+            saw_idr = true;
+        }
+        decoder.recycle_buffer(decoded.data);
+    }
+
+    while !saw_list && Instant::now() < deadline {
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), ctrl_rx.recv()).await
+        {
+            if matches!(
+                msg,
+                ControlMsg::MonitorList { active_index, .. } if active_index as usize == target_idx
+            ) {
+                saw_list = true;
+            }
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Ok((elapsed_ms, ssim, saw_list && saw_idr))
+}
+
+async fn measure_multi_monitor_switch(
+    encoder: EncoderPreference,
+    width: u32,
+    height: u32,
+) -> Result<Vec<CheckRow>> {
+    let (alt_w, alt_h) = if width > 1920 {
+        (1920u32, 1080u32)
+    } else {
+        (1280u32, 720u32)
+    };
+    let (capturer, recorded) = MultiMonitorCapturer::new(width, height, alt_w, alt_h);
+    let (inj, inj_state) = RecordingInjector::new();
+
+    let prepared = prepare_host_with_capturer(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Box::new(capturer),
+        encoder,
+        ChromaFormat::Yuv444,
+        12_000,
+        60,
+        true,
+    )?
+    .with_injector(Some(Box::new(inj)));
+    let vhost = VerifyHost::spawn(prepared, true)?;
+
+    let (mut client, welcome) = vhost.connect("verify-multimon").await?;
+    let mut decoder = decoder_for_welcome(&welcome)?;
+    let session_handle = client.handle();
+
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut raw_ctrl_rx = client.control_rx;
+    let ctrl_fwd = tokio::spawn(async move {
+        while let Ok(msg) = raw_ctrl_rx.recv_control().await {
+            if ctrl_tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Wait for initial MonitorList(len=3, active=0) and warm up frame on Mon-1.
+    let mut saw_init_list = false;
+    let list_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < list_deadline && !saw_init_list {
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(250), ctrl_rx.recv()).await
+        {
+            if matches!(
+                msg,
+                ControlMsg::MonitorList { ref monitors, active_index: 0 } if monitors.len() == 3
+            ) {
+                saw_init_list = true;
+            }
+        }
+    }
+    let mut init_frame_ok = false;
+    for _ in 0..8 {
+        let pkt = tokio::time::timeout(Duration::from_secs(3), client.video.recv_video_frame())
+            .await
+            .context("Suite 9 initial frame timeout")??;
+        let decoded = decoder.decode(&pkt)?;
+        decoder.recycle_buffer(decoded.data);
+        if decoded.width == width && decoded.height == height {
+            init_frame_ok = true;
+            break;
+        }
+    }
+    if !saw_init_list || !init_frame_ok {
+        bail!("Suite 9 did not observe initial 3-monitor list and frame");
+    }
+
+    // Hold a modifier key before switching to confirm anti-stuck-key ReleaseAll fires.
+    client
+        .control_tx
+        .send_control(&ControlMsg::Input(InputEvent::Key {
+            scancode: HID_KEY_LEFT_CTRL,
+            pressed: true,
+        }))
+        .await?;
+    let held_deadline = Instant::now() + Duration::from_secs(1);
+    let mut held_before = 0usize;
+    while Instant::now() < held_deadline {
+        held_before = inj_state
+            .lock()
+            .map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?
+            .tracker
+            .active_count();
+        if held_before == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 1. Same-res switch 0 -> 1.
+    client
+        .control_tx
+        .send_control(&ControlMsg::SwitchMonitor { index: 1 })
+        .await?;
+    let (s1_ms, s1_ssim, s1_ok) = await_monitor_switch_result(
+        &client.video,
+        &mut ctrl_rx,
+        &mut decoder,
+        &recorded,
+        1,
+        width,
+        height,
+        "0->1",
+    )
+    .await?;
+
+    let (held_after, release_calls) = {
+        let guard = inj_state
+            .lock()
+            .map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?;
+        (guard.tracker.active_count(), guard.release_all_calls)
+    };
+
+    // 2. Cross-res switch 1 -> 2.
+    client
+        .control_tx
+        .send_control(&ControlMsg::SwitchMonitor { index: 2 })
+        .await?;
+    let (s2_ms, s2_ssim, s2_ok) = await_monitor_switch_result(
+        &client.video,
+        &mut ctrl_rx,
+        &mut decoder,
+        &recorded,
+        2,
+        alt_w,
+        alt_h,
+        "1->2",
+    )
+    .await?;
+
+    // 3. Cross-res switch back 2 -> 0.
+    client
+        .control_tx
+        .send_control(&ControlMsg::SwitchMonitor { index: 0 })
+        .await?;
+    let (s0_ms, s0_ssim, s0_ok) = await_monitor_switch_result(
+        &client.video,
+        &mut ctrl_rx,
+        &mut decoder,
+        &recorded,
+        0,
+        width,
+        height,
+        "2->0",
+    )
+    .await?;
+
+    ctrl_fwd.abort();
+    let _ = ctrl_fwd.await;
+    drop(client.control_tx);
+    drop(client.video);
+    session_handle.close(0, b"verify suite 9 done");
+    vhost.shutdown_checked("Suite 9 persistent host").await?;
+
+    let max_ms = s1_ms.max(s2_ms).max(s0_ms);
+    let min_ssim = s1_ssim.min(s2_ssim).min(s0_ssim);
+    let all_synced = s1_ok && s2_ok && s0_ok;
+
+    Ok(vec![
+        CheckRow {
+            suite: "9. Multi-Monitor Switch",
+            metric: "Same/Cross-Res Switch",
+            measured: format!(
+                "max={max_ms:.1}ms ({s1_ms:.0}/{s2_ms:.0}/{s0_ms:.0}), ssim={min_ssim:.4}, ok={all_synced}"
+            ),
+            threshold: "<=500ms & >=0.96",
+            passed: all_synced && max_ms > 0.0 && max_ms <= 500.0 && min_ssim >= 0.96,
+        },
+        CheckRow {
+            suite: "9. Multi-Monitor Switch",
+            metric: "Switch Key Release Safety",
+            measured: format!("held={held_after}/{held_before}, release_all={release_calls}"),
+            threshold: "0 stuck keys",
+            passed: held_before == 1 && held_after == 0 && release_calls >= 1,
         },
     ])
 }
