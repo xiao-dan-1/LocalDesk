@@ -1769,6 +1769,7 @@ async fn await_monitor_switch_result(
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ControlMsg>,
     decoder: &mut FfmpegH264Decoder,
     recorded: &Mutex<HashMap<u64, (usize, u32, u32, Vec<u8>)>>,
+    last_seq: &mut Option<u64>,
     target_idx: usize,
     expected_w: u32,
     expected_h: u32,
@@ -1805,6 +1806,12 @@ async fn await_monitor_switch_result(
             .await
             .with_context(|| format!("Suite 9 {label} video timeout"))??;
         let seq = pkt.header.seq;
+        if let Some(prev) = *last_seq {
+            if seq <= prev {
+                bail!("Suite 9 {label} non-monotonic seq: got {seq} after {prev}");
+            }
+        }
+        *last_seq = Some(seq);
         let is_key = pkt.header.is_keyframe;
         let decoded = decoder.decode(&pkt)?;
         let rec_entry = recorded
@@ -1898,10 +1905,17 @@ async fn measure_multi_monitor_switch(
         }
     }
     let mut init_frame_ok = false;
+    let mut last_seq: Option<u64> = None;
     for _ in 0..8 {
         let pkt = tokio::time::timeout(Duration::from_secs(3), client.video.recv_video_frame())
             .await
             .context("Suite 9 initial frame timeout")??;
+        if let Some(prev) = last_seq {
+            if pkt.header.seq <= prev {
+                bail!("Suite 9 initial non-monotonic seq: got {} after {prev}", pkt.header.seq);
+            }
+        }
+        last_seq = Some(pkt.header.seq);
         let decoded = decoder.decode(&pkt)?;
         decoder.recycle_buffer(decoded.data);
         if decoded.width == width && decoded.height == height {
@@ -1945,6 +1959,7 @@ async fn measure_multi_monitor_switch(
         &mut ctrl_rx,
         &mut decoder,
         &recorded,
+        &mut last_seq,
         1,
         width,
         height,
@@ -1969,6 +1984,7 @@ async fn measure_multi_monitor_switch(
         &mut ctrl_rx,
         &mut decoder,
         &recorded,
+        &mut last_seq,
         2,
         alt_w,
         alt_h,
@@ -1986,6 +2002,7 @@ async fn measure_multi_monitor_switch(
         &mut ctrl_rx,
         &mut decoder,
         &recorded,
+        &mut last_seq,
         0,
         width,
         height,

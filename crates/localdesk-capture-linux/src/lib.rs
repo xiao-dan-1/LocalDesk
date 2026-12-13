@@ -288,6 +288,7 @@ struct WaylandRuntime {
     sleeping: AtomicBool,
     shutdown: AtomicBool,
     generation: AtomicU64,
+    frame_seq: Arc<AtomicU64>,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
     recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
     cursor_metadata_active: AtomicBool,
@@ -322,6 +323,7 @@ impl WaylandRuntime {
             sleeping: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(1),
+            frame_seq: Arc::new(AtomicU64::new(0)),
             latest: Arc::new((Mutex::new(None), Condvar::new())),
             recycled_bufs: Arc::new(Mutex::new(Vec::with_capacity(2))),
             cursor_metadata_active: AtomicBool::new(false),
@@ -357,6 +359,7 @@ impl WaylandRuntime {
             sleeping: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(initial_gen),
+            frame_seq: Arc::new(AtomicU64::new(0)),
             latest: Arc::new((Mutex::new(None), Condvar::new())),
             recycled_bufs: Arc::new(Mutex::new(Vec::with_capacity(2))),
             cursor_metadata_active: AtomicBool::new(false),
@@ -3239,7 +3242,8 @@ struct StreamState {
     enable_dmabuf: bool,
     enable_pacer: bool,
     warned_dmabuf: bool,
-    seq: u64,
+    stream_frames: u64,
+    frame_seq: Arc<AtomicU64>,
     pacer: PipeWireFramePacer,
     dmabuf_maps: DmaBufMapCache,
     ready_tx: Option<StreamReadyReply>,
@@ -3304,7 +3308,8 @@ fn connect_active_stream(
         enable_dmabuf,
         enable_pacer,
         warned_dmabuf: false,
-        seq: 0,
+        stream_frames: 0,
+        frame_seq: Arc::clone(&runtime.frame_seq),
         pacer: PipeWireFramePacer::new(runtime.max_fps),
         dmabuf_maps: DmaBufMapCache::default(),
         ready_tx: Some(ready_tx),
@@ -3492,7 +3497,7 @@ fn connect_active_stream(
             };
 
             // Skip empty buffers and zero-damage pure-cursor frames after frame 0.
-            let has_zero_damage = if user_data.seq > 0
+            let has_zero_damage = if user_data.stream_frames > 0
                 && user_data.cursor_metadata
                 && cursor_updated
             {
@@ -3519,7 +3524,7 @@ fn connect_active_stream(
             // stream aligns to the configured target FPS without sitting stale in `latest`.
             if user_data.enable_pacer {
                 let now = Instant::now();
-                if user_data.seq == 0 {
+                if user_data.stream_frames == 0 {
                     user_data.pacer.reset();
                     let _ = user_data.pacer.should_emit(now);
                 } else if !user_data.pacer.should_emit(now) {
@@ -3537,7 +3542,7 @@ fn connect_active_stream(
             let chunk_stride = data.chunk().stride();
             let width = user_data.format.size().width;
             let height = user_data.format.size().height;
-            let sample_seq = user_data.seq;
+            let sample_seq = user_data.stream_frames;
             let copy_t0 = (sample_seq == 0 || sample_seq == 60).then(Instant::now);
 
             let (stride, expected_bytes, mut pixels) = if data_type == spa::buffer::DataType::DmaBuf
@@ -3647,6 +3652,7 @@ fn connect_active_stream(
                 return;
             }
 
+            let frame_seq = user_data.frame_seq.fetch_add(1, Ordering::AcqRel);
             if let Some(t0) = copy_t0 {
                 let step = ((expected_bytes / 4) / 64).max(1) * 4;
                 let mut non_zero_px = 0usize;
@@ -3668,7 +3674,8 @@ fn connect_active_stream(
                     "captured PipeWire frame sample"
                 };
                 info!(
-                    seq = sample_seq,
+                    seq = frame_seq,
+                    stream_frame = sample_seq,
                     ?data_type,
                     copy_us = t0.elapsed().as_micros() as u64,
                     width,
@@ -3684,7 +3691,7 @@ fn connect_active_stream(
             }
 
             let frame = RawFrame {
-                seq: user_data.seq,
+                seq: frame_seq,
                 width,
                 height,
                 stride,
@@ -3693,7 +3700,7 @@ fn connect_active_stream(
                 dirty_rects: Vec::new(),
                 capture_us: unix_now_us(),
             };
-            user_data.seq += 1;
+            user_data.stream_frames += 1;
 
             push_latest_frame(&user_data.latest, &user_data.recycled_bufs, frame);
         })

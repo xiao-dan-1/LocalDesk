@@ -1136,6 +1136,19 @@ fn dispatch_encoded_frame(
     }
 }
 
+/// Ensures outbound video frame sequence numbers remain strictly monotonic
+/// across monitor switches (where capture streams may reset per-node counters)
+/// and static cached-frame IDR re-encodes so Viewer's `VideoSeqTracker` never
+/// drops post-switch frames as stale.
+fn ensure_monotonic_frame_seq(last_emitted_seq: &mut Option<u64>, raw: &mut RawFrame) {
+    if let Some(prev) = *last_emitted_seq {
+        if raw.seq <= prev {
+            raw.seq = prev.saturating_add(1);
+        }
+    }
+    *last_emitted_seq = Some(raw.seq);
+}
+
 /// Runs a persistent multi-session Host lifecycle: capture, encoder, and input
 /// injector outlive individual Viewer connections, invalid pairing tokens are
 /// rejected without stopping the Host, and a newly authenticated Viewer cleanly
@@ -1208,6 +1221,7 @@ async fn serve_sessions_inner(
         .name("localdesk-host-encode".to_string())
         .spawn(move || {
             let mut last_raw: Option<RawFrame> = None;
+            let mut last_emitted_seq: Option<u64> = None;
             let mut was_available = init_available;
             let mut prev_state = init_state;
             let mut redraw_pacer = ContinuousRedrawPacer::new(frame_interval);
@@ -1421,7 +1435,8 @@ async fn serve_sessions_inner(
                                 );
                             if send_stalled {
                                 counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
-                            } else if let Some(raw_ref) = last_raw.as_ref() {
+                            } else if let Some(raw_ref) = last_raw.as_mut() {
+                                ensure_monotonic_frame_seq(&mut last_emitted_seq, raw_ref);
                                 let desired_kbps = target_bitrate_cap.load(Ordering::Acquire);
                                 if desired_kbps != active_bitrate_kbps {
                                     encoder.set_bitrate_kbps(desired_kbps);
@@ -1440,6 +1455,7 @@ async fn serve_sessions_inner(
                         if let Some((tx, counters)) = slot_opt {
                             if fk_cap.swap(false, Ordering::AcqRel) {
                                 if let Some(cached) = last_raw.as_mut() {
+                                    ensure_monotonic_frame_seq(&mut last_emitted_seq, cached);
                                     cached.capture_us = unix_now_us();
                                     let res = encoder.encode(cached, true);
                                     dispatch_encoded_frame(&tx, &counters, &fk_cap, res, true);
@@ -3024,6 +3040,9 @@ mod tests {
                 return Ok(false);
             }
             self.active = index;
+            // Intentionally reset per-stream seq to 0 (mimics PipeWire StreamRc recreate)
+            // to verify Host guarantees monotonic video frame seq across switches.
+            self.seq = 0;
             Ok(true)
         }
 
@@ -3106,6 +3125,13 @@ mod tests {
         }
         assert!(saw_init, "expected initial MonitorList");
 
+        // Consume at least one frame before switching to record pre-switch seq.
+        let init_pkt = tokio::time::timeout(Duration::from_secs(2), video_rx.recv_video_frame())
+            .await
+            .expect("init video timeout")
+            .expect("init video pkt");
+        let pre_switch_seq = init_pkt.header.seq;
+
         // Hold a modifier key before switching, then verify ReleaseAll runs on switch.
         control_tx
             .send_control(&ControlMsg::Input(InputEvent::Key {
@@ -3136,17 +3162,26 @@ mod tests {
 
         // Wait for IDR packet at same resolution 160x120.
         let mut saw_same_res_idr = false;
+        let mut post_switch_seq = 0;
         for _ in 0..40 {
             let pkt = tokio::time::timeout(Duration::from_secs(2), video_rx.recv_video_frame())
                 .await
                 .expect("video timeout")
                 .expect("video pkt");
-            if pkt.header.is_keyframe && pkt.header.width == 160 && pkt.header.height == 120 {
+            if pkt.header.is_keyframe
+                && pkt.header.width == 160
+                && pkt.header.height == 120
+                && pkt.header.seq > pre_switch_seq
+            {
                 saw_same_res_idr = true;
+                post_switch_seq = pkt.header.seq;
                 break;
             }
         }
-        assert!(saw_same_res_idr, "expected IDR on same-resolution monitor switch");
+        assert!(
+            saw_same_res_idr && post_switch_seq > pre_switch_seq,
+            "expected monotonic-seq IDR on same-resolution monitor switch"
+        );
         {
             let mut g = inj_state.lock().unwrap();
             assert!(
