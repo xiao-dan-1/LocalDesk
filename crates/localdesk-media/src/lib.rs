@@ -6,7 +6,10 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::{Bytes, BytesMut};
-use localdesk_core::{EncodedPacket, RawFrame, VideoDecoder, VideoEncoder};
+use localdesk_core::{
+    pop_recycled_frame_buffer, push_recycled_frame_buffer, EncodedPacket, RawFrame, VideoDecoder,
+    VideoEncoder,
+};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, FrameTimestamps, PixelFormat, VideoCodec, VideoFrameHeader,
 };
@@ -70,82 +73,47 @@ impl FfmpegH264Encoder {
 
         let chroma = config.chroma;
 
-        let (backend_name, codec, codec_ctx) = match config.preference {
+        let candidates: &[(&str, VideoCodec)] = match config.preference {
             EncoderPreference::Auto => {
                 if chroma == ChromaFormat::Yuv444 {
-                    match try_open_encoder("hevc_nvenc", width, height, fps, bitrate_kbps, chroma)
-                    {
-                        Ok(ctx) => ("hevc_nvenc", VideoCodec::Hevc, ctx),
-                        Err(hevc_err) => {
-                            warn!(
-                                error = %hevc_err,
-                                "hevc_nvenc unavailable, falling back to h264_nvenc"
-                            );
-                            match try_open_encoder(
-                                "h264_nvenc",
-                                width,
-                                height,
-                                fps,
-                                bitrate_kbps,
-                                chroma,
-                            ) {
-                                Ok(ctx) => ("h264_nvenc", VideoCodec::H264, ctx),
-                                Err(nv_err) => {
-                                    warn!(
-                                        error = %nv_err,
-                                        "h264_nvenc unavailable, falling back to libx264 zerolatency"
-                                    );
-                                    let ctx = try_open_encoder(
-                                        "libx264",
-                                        width,
-                                        height,
-                                        fps,
-                                        bitrate_kbps,
-                                        chroma,
-                                    )
-                                    .context("open fallback libx264 encoder")?;
-                                    ("libx264", VideoCodec::H264, ctx)
-                                }
-                            }
-                        }
-                    }
+                    &[
+                        ("hevc_nvenc", VideoCodec::Hevc),
+                        ("h264_nvenc", VideoCodec::H264),
+                        ("libx264", VideoCodec::H264),
+                    ]
                 } else {
-                    match try_open_encoder("h264_nvenc", width, height, fps, bitrate_kbps, chroma)
-                    {
-                        Ok(ctx) => ("h264_nvenc", VideoCodec::H264, ctx),
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                "h264_nvenc unavailable, falling back to libx264 zerolatency"
-                            );
-                            let ctx = try_open_encoder(
-                                "libx264",
-                                width,
-                                height,
-                                fps,
-                                bitrate_kbps,
-                                chroma,
-                            )
-                            .context("open fallback libx264 encoder")?;
-                            ("libx264", VideoCodec::H264, ctx)
-                        }
-                    }
+                    &[
+                        ("h264_nvenc", VideoCodec::H264),
+                        ("libx264", VideoCodec::H264),
+                    ]
                 }
             }
-            EncoderPreference::HevcNvenc => {
-                let ctx = try_open_encoder("hevc_nvenc", width, height, fps, bitrate_kbps, chroma)
-                    .context("open hevc_nvenc encoder")?;
-                ("hevc_nvenc", VideoCodec::Hevc, ctx)
+            EncoderPreference::HevcNvenc => &[("hevc_nvenc", VideoCodec::Hevc)],
+            EncoderPreference::Nvenc => &[("h264_nvenc", VideoCodec::H264)],
+            EncoderPreference::X264 => &[("libx264", VideoCodec::H264)],
+        };
+
+        let mut last_err = None;
+        let mut opened = None;
+        for &(name, c) in candidates {
+            match try_open_encoder(name, width, height, fps, bitrate_kbps, chroma) {
+                Ok(ctx) => {
+                    opened = Some((name, c, ctx));
+                    break;
+                }
+                Err(err) => {
+                    if candidates.len() > 1 {
+                        warn!(encoder = name, error = %err, "encoder unavailable, trying next fallback");
+                    }
+                    last_err = Some((name, err));
+                }
             }
-            EncoderPreference::Nvenc => {
-                let ctx = try_open_encoder("h264_nvenc", width, height, fps, bitrate_kbps, chroma)
-                    .context("open h264_nvenc encoder")?;
-                ("h264_nvenc", VideoCodec::H264, ctx)
-            }
-            EncoderPreference::X264 => {
-                let ctx = try_open_encoder("libx264", width, height, fps, bitrate_kbps, chroma)
-                    .context("open libx264 encoder")?;
-                ("libx264", VideoCodec::H264, ctx)
+        }
+        let (backend_name, codec, codec_ctx) = match opened {
+            Some(ok) => ok,
+            None => {
+                let (name, err) = last_err.expect("non-empty candidate list");
+                return Err(err).with_context(|| format!("open {name} encoder"));
             }
         };
 
@@ -216,13 +184,15 @@ impl FfmpegH264Encoder {
         unsafe {
             if clamped >= self.max_bitrate_kbps {
                 self.codec_ctx.deref_mut().rc_max_rate = i64::from(clamped) * 1350;
-                self.codec_ctx.deref_mut().rc_buffer_size =
-                    (clamped as i32).saturating_mul(750).max(125_000);
+                self.codec_ctx.deref_mut().rc_buffer_size = i64::from(clamped)
+                    .saturating_mul(750)
+                    .clamp(125_000, i64::from(i32::MAX)) as i32;
             } else {
                 self.codec_ctx.deref_mut().rc_max_rate = (i64::from(clamped) * 1050)
                     .min(i64::from(self.max_bitrate_kbps) * 1350);
-                self.codec_ctx.deref_mut().rc_buffer_size =
-                    (clamped as i32).saturating_mul(350).max(100_000);
+                self.codec_ctx.deref_mut().rc_buffer_size = i64::from(clamped)
+                    .saturating_mul(350)
+                    .clamp(100_000, i64::from(i32::MAX)) as i32;
             }
         }
         self.bitrate_kbps = clamped;
@@ -288,7 +258,14 @@ impl FfmpegH264Encoder {
         let sws = self.sws.as_mut().unwrap();
         match src_fmt {
             ffi::AV_PIX_FMT_BGRA => {
-                let needed = (frame.stride as usize)
+                let row_bytes = (frame.width as usize)
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow!("BGRA width overflow"))?;
+                let src_stride = frame.stride as usize;
+                if src_stride < row_bytes {
+                    bail!("BGRA stride {src_stride} smaller than row_bytes {row_bytes}");
+                }
+                let needed = src_stride
                     .checked_mul(frame.height as usize)
                     .ok_or_else(|| anyhow!("stride overflow"))?;
                 if frame.data.len() < needed {
@@ -315,7 +292,12 @@ impl FfmpegH264Encoder {
                 Ok(())
             }
             ffi::AV_PIX_FMT_YUV420P => {
-                let y_size = (frame.width * frame.height) as usize;
+                if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2) {
+                    bail!("I420 frame dimensions {}x{} must be even", frame.width, frame.height);
+                }
+                let y_size = (frame.width as usize)
+                    .checked_mul(frame.height as usize)
+                    .ok_or_else(|| anyhow!("I420 dimension overflow"))?;
                 let uv_w = (frame.width / 2) as usize;
                 let uv_h = (frame.height / 2) as usize;
                 let uv_size = uv_w * uv_h;
@@ -464,8 +446,9 @@ fn try_open_encoder(
         ctx.deref_mut().rc_buffer_size = (bitrate_kbps as i32).saturating_mul(750).max(125_000);
     }
 
-    let opts = if name == "hevc_nvenc" {
-        let base = AVDictionary::new(c"preset", c"p1", 0)
+    let opts = if name == "hevc_nvenc" || name == "h264_nvenc" {
+        let preset = if name == "hevc_nvenc" { c"p1" } else { c"p4" };
+        let base = AVDictionary::new(c"preset", preset, 0)
             .set(c"tune", c"ull", 0)
             .set(c"zerolatency", c"1", 0)
             .set(c"delay", c"0", 0)
@@ -475,24 +458,15 @@ fn try_open_encoder(
             .set(c"cq", c"18", 0);
         match chroma {
             ChromaFormat::Yuv420 => base.set(c"rgb_mode", c"yuv420", 0),
-            ChromaFormat::Yuv444 => base
-                .set(c"profile", c"rext", 0)
-                .set(c"rgb_mode", c"yuv444", 0),
-        }
-    } else if name == "h264_nvenc" {
-        let base = AVDictionary::new(c"preset", c"p4", 0)
-            .set(c"tune", c"ull", 0)
-            .set(c"zerolatency", c"1", 0)
-            .set(c"delay", c"0", 0)
-            .set(c"rc-lookahead", c"0", 0)
-            .set(c"forced-idr", c"1", 0)
-            .set(c"rc", c"vbr", 0)
-            .set(c"cq", c"18", 0);
-        match chroma {
-            ChromaFormat::Yuv420 => base.set(c"rgb_mode", c"yuv420", 0),
-            ChromaFormat::Yuv444 => base
-                .set(c"profile", c"high444p", 0)
-                .set(c"rgb_mode", c"yuv444", 0),
+            ChromaFormat::Yuv444 => {
+                let profile = if name == "hevc_nvenc" {
+                    c"rext"
+                } else {
+                    c"high444p"
+                };
+                base.set(c"profile", profile, 0)
+                    .set(c"rgb_mode", c"yuv444", 0)
+            }
         }
     } else {
         let base = AVDictionary::new(c"preset", c"ultrafast", 0)
@@ -511,8 +485,13 @@ fn try_open_encoder(
 }
 
 fn copy_bgra_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
-    let row_bytes = (frame.width as usize) * 4;
+    let row_bytes = (frame.width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("BGRA width overflow"))?;
     let src_stride = frame.stride as usize;
+    if src_stride < row_bytes {
+        bail!("BGRA stride {src_stride} smaller than row_bytes {row_bytes}");
+    }
     let rows = frame.height as usize;
     let needed = src_stride
         .checked_mul(rows)
@@ -526,7 +505,11 @@ fn copy_bgra_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
     }
 
     let dst_ptr = dst.data[0];
-    let dst_stride = dst.linesize[0] as usize;
+    let dst_stride = usize::try_from(dst.linesize[0])
+        .map_err(|_| anyhow!("negative AVFrame linesize {}", dst.linesize[0]))?;
+    if dst_ptr.is_null() || dst_stride < row_bytes {
+        bail!("invalid destination AVFrame BGRA plane");
+    }
     if src_stride == row_bytes && dst_stride == row_bytes {
         // SAFETY: `dst_ptr` is valid for `rows * row_bytes` bytes.
         unsafe {
@@ -546,18 +529,36 @@ fn copy_bgra_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
 }
 
 fn copy_i420_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
+    if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2) {
+        bail!(
+            "I420 frame dimensions {}x{} must be even",
+            frame.width,
+            frame.height
+        );
+    }
     let w = frame.width as usize;
     let h = frame.height as usize;
     let uv_w = w / 2;
     let uv_h = h / 2;
-    let expected = w * h + 2 * uv_w * uv_h;
+    let y_len = w
+        .checked_mul(h)
+        .ok_or_else(|| anyhow!("I420 dimension overflow"))?;
+    let expected = y_len + 2 * uv_w * uv_h;
     if frame.data.len() < expected {
         bail!("I420 frame smaller than expected");
     }
 
-    let src_y = &frame.data[..w * h];
-    let src_u = &frame.data[w * h..w * h + uv_w * uv_h];
-    let src_v = &frame.data[w * h + uv_w * uv_h..expected];
+    let src_y = &frame.data[..y_len];
+    let src_u = &frame.data[y_len..y_len + uv_w * uv_h];
+    let src_v = &frame.data[y_len + uv_w * uv_h..expected];
+
+    for (plane, req_row) in [(0usize, w), (1, uv_w), (2, uv_w)] {
+        let ls = usize::try_from(dst.linesize[plane])
+            .map_err(|_| anyhow!("negative AVFrame linesize on plane {plane}"))?;
+        if dst.data[plane].is_null() || ls < req_row {
+            bail!("invalid destination AVFrame I420 plane {plane}");
+        }
+    }
 
     unsafe {
         copy_plane_to_avframe(src_y, w, h, dst.data[0], dst.linesize[0] as usize);
@@ -821,10 +822,38 @@ impl FfmpegH264Decoder {
 
     /// Returns a previously decoded output `Vec<u8>` back to the decoder pool
     /// so subsequent frames reuse its pages without kernel `mmap`/page-fault churn.
-    pub fn recycle_buffer(&mut self, mut buf: Vec<u8>) {
-        if buf.capacity() > 0 && self.recycled_bufs.len() < 2 {
-            buf.clear();
-            self.recycled_bufs.push(buf);
+    pub fn recycle_buffer(&mut self, buf: Vec<u8>) {
+        push_recycled_frame_buffer(&mut self.recycled_bufs, buf, 2);
+    }
+
+    fn from_ctx(
+        codec: VideoCodec,
+        active_backend_name: &'static str,
+        target_hw_fmt: ffi::AVPixelFormat,
+        codec_ctx: AVCodecContext,
+        hw_state: Option<Box<HwFormatState>>,
+    ) -> Self {
+        Self {
+            codec,
+            active_backend_name,
+            sw_backend_name: sw_backend_name(codec),
+            target_hw_fmt,
+            hw_fallback_logged: false,
+            had_decoded_frame: false,
+            last_pkt_w: 0,
+            last_pkt_h: 0,
+            codec_ctx,
+            _hw_state: hw_state,
+            sw_frame: AVFrame::new(),
+            sw_frame_hw_fmt: ffi::AV_PIX_FMT_NONE,
+            recycled_bufs: Vec::with_capacity(2),
+            sws: None,
+            sws_w: 0,
+            sws_h: 0,
+            sws_src_fmt: ffi::AV_PIX_FMT_NONE,
+            sws_dst_fmt: ffi::AV_PIX_FMT_NONE,
+            sws_full_range: false,
+            i420_frame: AVFrame::new(),
         }
     }
 
@@ -855,28 +884,13 @@ impl FfmpegH264Decoder {
         ctx.open(None)
             .with_context(|| format!("open {codec:?} decoder with {hw_name}"))?;
 
-        Ok(Self {
+        Ok(Self::from_ctx(
             codec,
-            active_backend_name: hw_backend_name(codec, hw_name),
-            sw_backend_name: sw_backend_name(codec),
+            hw_backend_name(codec, hw_name),
             target_hw_fmt,
-            hw_fallback_logged: false,
-            had_decoded_frame: false,
-            last_pkt_w: 0,
-            last_pkt_h: 0,
-            codec_ctx: ctx,
-            _hw_state: Some(hw_state),
-            sw_frame: AVFrame::new(),
-            sw_frame_hw_fmt: ffi::AV_PIX_FMT_NONE,
-            recycled_bufs: Vec::with_capacity(2),
-            sws: None,
-            sws_w: 0,
-            sws_h: 0,
-            sws_src_fmt: ffi::AV_PIX_FMT_NONE,
-            sws_dst_fmt: ffi::AV_PIX_FMT_NONE,
-            sws_full_range: false,
-            i420_frame: AVFrame::new(),
-        })
+            ctx,
+            Some(hw_state),
+        ))
     }
 
     fn new_software(codec: VideoCodec) -> Result<Self> {
@@ -892,29 +906,13 @@ impl FfmpegH264Decoder {
         ctx.open(None)
             .with_context(|| format!("open software decoder for {codec:?}"))?;
 
-        let sw_name = sw_backend_name(codec);
-        Ok(Self {
+        Ok(Self::from_ctx(
             codec,
-            active_backend_name: sw_name,
-            sw_backend_name: sw_name,
-            target_hw_fmt: ffi::AV_PIX_FMT_NONE,
-            hw_fallback_logged: false,
-            had_decoded_frame: false,
-            last_pkt_w: 0,
-            last_pkt_h: 0,
-            codec_ctx: ctx,
-            _hw_state: None,
-            sw_frame: AVFrame::new(),
-            sw_frame_hw_fmt: ffi::AV_PIX_FMT_NONE,
-            recycled_bufs: Vec::with_capacity(2),
-            sws: None,
-            sws_w: 0,
-            sws_h: 0,
-            sws_src_fmt: ffi::AV_PIX_FMT_NONE,
-            sws_dst_fmt: ffi::AV_PIX_FMT_NONE,
-            sws_full_range: false,
-            i420_frame: AVFrame::new(),
-        })
+            sw_backend_name(codec),
+            ffi::AV_PIX_FMT_NONE,
+            ctx,
+            None,
+        ))
     }
 
     fn try_decode_packet(&mut self, av_pkt: &AVPacket) -> Result<AVFrame> {
@@ -1124,15 +1122,7 @@ impl FfmpegH264Decoder {
 }
 
 fn take_frame_buffer(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
-    if let Some(pos) = pool.iter().rposition(|b| b.capacity() >= len) {
-        let mut buf = pool.swap_remove(pos);
-        // SAFETY: callers overwrite every byte in `0..len` before returning the frame.
-        unsafe {
-            buf.set_len(len);
-        }
-        return buf;
-    }
-    let mut buf = Vec::with_capacity(len);
+    let mut buf = pop_recycled_frame_buffer(pool, len).unwrap_or_else(|| Vec::with_capacity(len));
     // SAFETY: callers overwrite every byte in `0..len` before returning the frame.
     unsafe {
         buf.set_len(len);
@@ -1289,13 +1279,7 @@ impl FfmpegH264Decoder {
         let mut out = take_frame_buffer(recycled_bufs, total);
 
         if src.format == ffi::AV_PIX_FMT_YUV420P || src.format == ffi::AV_PIX_FMT_YUVJ420P {
-            let (y_slice, rest) = out.split_at_mut(w * h);
-            let (u_slice, v_slice) = rest.split_at_mut(uv_w * uv_h);
-            unsafe {
-                copy_plane_from_avframe(src.data[0], src.linesize[0] as usize, w, h, y_slice);
-                copy_plane_from_avframe(src.data[1], src.linesize[1] as usize, uv_w, uv_h, u_slice);
-                copy_plane_from_avframe(src.data[2], src.linesize[2] as usize, uv_w, uv_h, v_slice);
-            }
+            copy_i420_from_avframe(src, w, h, &mut out);
             return Ok(out);
         }
 
@@ -1341,32 +1325,20 @@ impl FfmpegH264Decoder {
             .unwrap()
             .scale_frame(src, 0, src.height, i420_frame)?;
 
-        let (y_slice, rest) = out.split_at_mut(w * h);
-        let (u_slice, v_slice) = rest.split_at_mut(uv_w * uv_h);
-        unsafe {
-            copy_plane_from_avframe(
-                i420_frame.data[0],
-                i420_frame.linesize[0] as usize,
-                w,
-                h,
-                y_slice,
-            );
-            copy_plane_from_avframe(
-                i420_frame.data[1],
-                i420_frame.linesize[1] as usize,
-                uv_w,
-                uv_h,
-                u_slice,
-            );
-            copy_plane_from_avframe(
-                i420_frame.data[2],
-                i420_frame.linesize[2] as usize,
-                uv_w,
-                uv_h,
-                v_slice,
-            );
-        }
+        copy_i420_from_avframe(i420_frame, w, h, &mut out);
         Ok(out)
+    }
+}
+
+fn copy_i420_from_avframe(src: &AVFrame, w: usize, h: usize, out: &mut [u8]) {
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    let (y_slice, rest) = out.split_at_mut(w * h);
+    let (u_slice, v_slice) = rest.split_at_mut(uv_w * uv_h);
+    unsafe {
+        copy_plane_from_avframe(src.data[0], src.linesize[0] as usize, w, h, y_slice);
+        copy_plane_from_avframe(src.data[1], src.linesize[1] as usize, uv_w, uv_h, u_slice);
+        copy_plane_from_avframe(src.data[2], src.linesize[2] as usize, uv_w, uv_h, v_slice);
     }
 }
 
@@ -1440,7 +1412,7 @@ impl Drop for CscWorkerDoneGuard<'_> {
 fn csc_pool() -> &'static CscPool {
     static POOL: OnceLock<CscPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let total_workers = std::thread::available_parallelism()
+        let requested = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .clamp(1, 4);
@@ -1453,9 +1425,12 @@ fn csc_pool() -> &'static CscPool {
             Condvar::new(),
             Condvar::new(),
         ));
-        for worker_id in 1..total_workers {
+        let mut spawned = 0usize;
+        let total_workers_cell = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        for worker_id in 1..requested {
             let shared_w = Arc::clone(&shared);
-            let _ = std::thread::Builder::new()
+            let total_cell = Arc::clone(&total_workers_cell);
+            if std::thread::Builder::new()
                 .name(format!("localdesk-csc-{worker_id}"))
                 .spawn(move || {
                     let mut last_gen = 0u64;
@@ -1476,15 +1451,22 @@ fn csc_pool() -> &'static CscPool {
                         };
                         let _done = CscWorkerDoneGuard(&shared_w);
                         if let Some(job) = job {
+                            let tw = total_cell.load(Ordering::Acquire).max(1);
                             // SAFETY: caller validated buffer bounds before dispatching `job` and
                             // holds `call_lock` while workers run on disjoint output row stripes.
                             unsafe {
-                                run_csc_stripe(job, worker_id, total_workers);
+                                run_csc_stripe(job, worker_id, tw);
                             }
                         }
                     }
-                });
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
         }
+        let total_workers = 1 + spawned;
+        total_workers_cell.store(total_workers, Ordering::Release);
         CscPool {
             total_workers,
             call_lock: Mutex::new(()),
@@ -1742,10 +1724,15 @@ unsafe fn yuv444p_row_to_bgra_avx2(
 pub fn raw_frame_to_bgra(frame: &RawFrame) -> Result<Vec<u8>> {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let row_bytes = w * 4;
+    let row_bytes = w
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("BGRA row_bytes overflow"))?;
     match frame.format {
         PixelFormat::Bgra => {
             let src_stride = frame.stride as usize;
+            if src_stride < row_bytes {
+                bail!("BGRA stride {src_stride} smaller than row_bytes {row_bytes}");
+            }
             let needed = src_stride
                 .checked_mul(h)
                 .ok_or_else(|| anyhow!("BGRA stride overflow"))?;
@@ -1764,9 +1751,14 @@ pub fn raw_frame_to_bgra(frame: &RawFrame) -> Result<Vec<u8>> {
             }
         }
         PixelFormat::I420 => {
+            if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2) {
+                bail!("I420 frame dimensions {}x{} must be even", frame.width, frame.height);
+            }
             let uv_w = w / 2;
             let uv_h = h / 2;
-            let y_len = w * h;
+            let y_len = w
+                .checked_mul(h)
+                .ok_or_else(|| anyhow!("I420 dimension overflow"))?;
             let uv_len = uv_w * uv_h;
             if frame.data.len() < y_len + 2 * uv_len {
                 bail!("I420 buffer truncated");
@@ -2196,6 +2188,262 @@ mod tests {
                 assert_eq!((d.width, d.height), (w, h));
                 dec.recycle_buffer(d.data);
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_nvenc_idr_and_csc_honest() {
+        // 1. Probe hevc_nvenc IDR emission across bitrate changes
+        let w = 1280u32;
+        let h = 720u32;
+        let stride = w * 4;
+        let make_frame = |seq: u64| {
+            let mut data = vec![0u8; (stride * h) as usize];
+            for y in 0..h as usize {
+                let sy = y.wrapping_add((seq as usize) * 7);
+                let by = sy >> 4;
+                for x in 0..w as usize {
+                    let idx = y * (stride as usize) + x * 4;
+                    let sx = x.wrapping_add((seq as usize) * 11);
+                    let bx = sx >> 4;
+                    let tile = ((bx.wrapping_mul(37) ^ by.wrapping_mul(73))
+                        .wrapping_add((seq as usize) * 3))
+                        & 0xff;
+                    data[idx] = (((bx + by) * 29) + ((sx ^ sy) & 31)) as u8;
+                    data[idx + 1] = ((tile ^ 0x5a) + (sy & 15) * 6) as u8;
+                    data[idx + 2] = (tile + (sx & 15) * 6) as u8;
+                    data[idx + 3] = 255;
+                }
+            }
+            RawFrame {
+                seq,
+                width: w,
+                height: h,
+                stride,
+                format: PixelFormat::Bgra,
+                data,
+                dirty_rects: Vec::new(),
+                capture_us: seq * 16_667,
+            }
+        };
+
+        if available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
+            let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+                width: w,
+                height: h,
+                fps: 60,
+                bitrate_kbps: 12_000,
+                preference: EncoderPreference::HevcNvenc,
+                chroma: ChromaFormat::Yuv444,
+            })
+            .expect("hevc_nvenc");
+            let mut high_bytes = 0usize;
+            for seq in 0..25u64 {
+                let pkt = enc.encode(&make_frame(seq), false).unwrap();
+                if seq > 0 {
+                    high_bytes += pkt.payload.len();
+                }
+            }
+            let mut idrs = 0usize;
+            for (si, &kbps) in [10200u32, 8670, 7370, 1500].iter().enumerate() {
+                enc.set_bitrate_kbps(kbps);
+                for j in 0..3u64 {
+                    if enc
+                        .encode(&make_frame(25 + (si as u64) * 3 + j), false)
+                        .unwrap()
+                        .header
+                        .is_keyframe
+                    {
+                        idrs += 1;
+                    }
+                }
+            }
+            let mut low_bytes = 0usize;
+            for i in 0..25u64 {
+                let pkt = enc.encode(&make_frame(40 + i), false).unwrap();
+                low_bytes += pkt.payload.len();
+            }
+            println!(
+                "NVENC_PROBE_CURRENT: idrs={idrs}/12f high_avg={}B low_avg={}B",
+                high_bytes / 24,
+                low_bytes / 25
+            );
+        }
+
+        let (cw, ch) = (1920usize, 1080usize);
+        let y: Vec<u8> = (0..cw * ch).map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xff) as u8).collect();
+        let u: Vec<u8> = (0..cw * ch).map(|i| ((i.wrapping_mul(73) ^ (i >> 5)) & 0xff) as u8).collect();
+        let v: Vec<u8> = (0..cw * ch).map(|i| ((i.wrapping_mul(109) ^ (i >> 3)) & 0xff) as u8).collect();
+        let mut out_test = vec![0u8; cw * ch * 4];
+        let mut trials = Vec::with_capacity(20);
+        for tr in 0..23usize {
+            let t0 = Instant::now();
+            for _ in 0..10 {
+                yuv444p_to_bgra_bt601(
+                    std::hint::black_box(&y),
+                    cw,
+                    std::hint::black_box(&u),
+                    cw,
+                    std::hint::black_box(&v),
+                    cw,
+                    cw,
+                    ch,
+                    false,
+                    std::hint::black_box(&mut out_test),
+                );
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+            std::hint::black_box(out_test[0]);
+            if tr >= 3 {
+                trials.push(ms);
+            }
+        }
+        trials.sort_by(|a, b| a.total_cmp(b));
+        let n = trials.len();
+        let med = 0.5 * (trials[n / 2 - 1] + trials[n / 2]);
+        let mean = trials.iter().sum::<f64>() / (n as f64);
+        println!(
+            "CSC_1080P_HONEST (4-thread AVX2) n={n} min={:.3} med={med:.3} mean={mean:.3} max={:.3} ms/frame",
+            trials[0],
+            trials[n - 1]
+        );
+    }
+
+    #[test]
+    fn bug3_fine_text_yuv444_beats_yuv420_chroma_and_retains_1px_strokes() {
+        use localdesk_core::{evaluate_bgra_quality, FineTextCapturer};
+        let eval_chroma = |chroma: ChromaFormat| {
+            let mut cap = FineTextCapturer::new(1280, 720);
+            let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                bitrate_kbps: 12_000,
+                preference: EncoderPreference::X264,
+                chroma,
+            })
+            .expect("init x264");
+            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).expect("init decoder");
+            let mut last = None;
+            for _ in 0..4 {
+                let raw = cap.next_frame().unwrap().unwrap();
+                let pkt = enc.encode(&raw, false).unwrap();
+                let dec_raw = dec.decode(&pkt).unwrap();
+                let cand = raw_frame_to_bgra(&dec_raw).unwrap();
+                last = Some(evaluate_bgra_quality(&raw.data, &cand, 1280, 720));
+            }
+            last.unwrap()
+        };
+        let q420 = eval_chroma(ChromaFormat::Yuv420);
+        let q444 = eval_chroma(ChromaFormat::Yuv444);
+        assert!(q444.ssim_luma >= 0.99, "ssim={}", q444.ssim_luma);
+        assert!(q444.psnr_rgb_db >= 38.0, "psnr={}", q444.psnr_rgb_db);
+        assert!(q444.stroke_retention >= 0.95, "stroke={}", q444.stroke_retention);
+        assert!(
+            q444.psnr_colored_chroma_db - q420.psnr_colored_chroma_db >= 6.0,
+            "444={} vs 420={}",
+            q444.psnr_colored_chroma_db,
+            q420.psnr_colored_chroma_db
+        );
+    }
+
+    #[test]
+    fn bug6_reencoding_same_static_frame_seq_uses_monotonic_pts() {
+        let mut cap = SyntheticCapturer::new(320, 180);
+        let raw = cap.next_frame().unwrap().unwrap();
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 320,
+            height: 180,
+            fps: 60,
+            bitrate_kbps: 4000,
+            preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
+        })
+        .unwrap();
+        let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).unwrap();
+        for _ in 0..6 {
+            let pkt = enc.encode(&raw, true).expect("re-encode cached static frame");
+            assert!(pkt.header.is_keyframe);
+            let d = dec.decode(&pkt).expect("decode static reconnect IDR");
+            assert_eq!((d.width, d.height), (320, 180));
+        }
+        assert_eq!(enc.next_pts, 6);
+    }
+
+    #[test]
+    fn counterexamples_invalid_stride_odd_i420_and_extreme_bitrate_rejected_cleanly() {
+        let bad_bgra = RawFrame {
+            seq: 0,
+            width: 16,
+            height: 16,
+            stride: 8, // < width * 4!
+            format: PixelFormat::Bgra,
+            data: vec![0u8; 16 * 16 * 4],
+            dirty_rects: Vec::new(),
+            capture_us: 0,
+        };
+        assert!(raw_frame_to_bgra(&bad_bgra).is_err());
+
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 64,
+            height: 64,
+            fps: 60,
+            bitrate_kbps: 2000,
+            preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
+        })
+        .unwrap();
+        assert!(enc.encode(&bad_bgra, false).is_err());
+        enc.set_bitrate_kbps(u32::MAX);
+        // Must not wrap rc_buffer_size negative
+        assert!(enc.codec_ctx.rc_buffer_size > 0);
+
+        let odd_i420 = RawFrame {
+            seq: 0,
+            width: 17,
+            height: 17,
+            stride: 17,
+            format: PixelFormat::I420,
+            data: vec![0u8; 17 * 17 * 2],
+            dirty_rects: Vec::new(),
+            capture_us: 0,
+        };
+        assert!(raw_frame_to_bgra(&odd_i420).is_err());
+    }
+
+    #[test]
+    fn prop_yuv444p_to_bgra_avx2_matches_scalar_200_random_dims() {
+        let mut seed = 0x1357_9bdf_2468_ace0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200 {
+            let w = 1 + (next() % 130) as usize;
+            let h = 1 + (next() % 25) as usize;
+            let ys = w + (next() % 17) as usize;
+            let us = w + (next() % 17) as usize;
+            let vs = w + (next() % 17) as usize;
+            let full = (next() & 1) == 1;
+            let y: Vec<u8> = (0..h * ys).map(|_| (next() & 0xff) as u8).collect();
+            let u: Vec<u8> = (0..h * us).map(|_| (next() & 0xff) as u8).collect();
+            let v: Vec<u8> = (0..h * vs).map(|_| (next() & 0xff) as u8).collect();
+            let mut expected = vec![0u8; w * h * 4];
+            for r in 0..h {
+                yuv444p_row_to_bgra_scalar(
+                    &y[r * ys..r * ys + w],
+                    &u[r * us..r * us + w],
+                    &v[r * vs..r * vs + w],
+                    full,
+                    &mut expected[r * w * 4..(r + 1) * w * 4],
+                );
+            }
+            let mut actual = vec![0u8; w * h * 4];
+            yuv444p_to_bgra_bt601(&y, ys, &u, us, &v, vs, w, h, full, &mut actual);
+            assert_eq!(actual, expected, "mismatch w={w} h={h} full={full}");
         }
     }
 }

@@ -162,36 +162,91 @@ const KEY_TABLE: &[KeyEntry] = &[
     KeyEntry { hid: HID_KEY_RIGHT_GUI, evdev: 126, win_scan: 0x5C, win_ext: true },   // RGui
 ];
 
+const EVDEV_LUT: [u16; 256] = {
+    let mut lut = [0u16; 256];
+    let mut i = KEY_TABLE.len();
+    while i > 0 {
+        i -= 1;
+        let e = KEY_TABLE[i];
+        if (e.hid as usize) < 256 {
+            lut[e.hid as usize] = e.evdev as u16;
+        }
+    }
+    lut
+};
+
+const WIN_SCAN_LUT: [(u16, bool); 256] = {
+    let mut lut = [(0u16, false); 256];
+    let mut i = KEY_TABLE.len();
+    while i > 0 {
+        i -= 1;
+        let e = KEY_TABLE[i];
+        if (e.hid as usize) < 256 {
+            lut[e.hid as usize] = (e.win_scan, e.win_ext);
+        }
+    }
+    lut
+};
+
+const REV_WIN_EXT0_LUT: [u16; 256] = {
+    let mut lut = [0u16; 256];
+    let mut i = KEY_TABLE.len();
+    while i > 0 {
+        i -= 1;
+        let e = KEY_TABLE[i];
+        if !e.win_ext && (e.win_scan as usize) < 256 {
+            lut[e.win_scan as usize] = e.hid as u16;
+        }
+    }
+    lut
+};
+
+const REV_WIN_EXT1_LUT: [u16; 256] = {
+    let mut lut = [0u16; 256];
+    let mut i = KEY_TABLE.len();
+    while i > 0 {
+        i -= 1;
+        let e = KEY_TABLE[i];
+        if e.win_ext && (e.win_scan as usize) < 256 {
+            lut[e.win_scan as usize] = e.hid as u16;
+        }
+    }
+    lut
+};
+
 /// Converts a USB HID Usage Page `0x07` keycode to a Linux evdev keycode (`KEY_*`).
+#[inline]
 pub fn hid_to_evdev(hid: u32) -> Option<u32> {
-    KEY_TABLE
-        .iter()
-        .find(|entry| entry.hid == hid)
-        .map(|entry| entry.evdev)
+    let idx = usize::try_from(hid).ok()?;
+    let val = *EVDEV_LUT.get(idx)?;
+    (val != 0).then_some(u32::from(val))
 }
 
 /// Converts a USB HID Usage Page `0x07` keycode to a Windows Set 1 hardware scancode.
+#[inline]
 pub fn hid_to_win_scancode(hid: u32) -> Option<WinScanCode> {
-    KEY_TABLE
-        .iter()
-        .find(|entry| entry.hid == hid)
-        .map(|entry| WinScanCode {
-            code: entry.win_scan,
-            extended: entry.win_ext,
-        })
+    let idx = usize::try_from(hid).ok()?;
+    let &(code, extended) = WIN_SCAN_LUT.get(idx)?;
+    (code != 0).then_some(WinScanCode { code, extended })
 }
 
 /// Returns `true` for USB HID Left/Right GUI keys (Windows / Super).
+#[inline]
 pub fn is_gui_key(hid: u32) -> bool {
     matches!(hid, HID_KEY_LEFT_GUI | HID_KEY_RIGHT_GUI)
 }
 
 /// Converts a Windows Set 1 hardware scancode (`wScan` + `LLKHF_EXTENDED`) to a USB HID keycode.
+#[inline]
 pub fn win_scancode_to_hid(scan_code: u16, extended: bool) -> Option<u32> {
-    KEY_TABLE
-        .iter()
-        .find(|entry| entry.win_scan == scan_code && entry.win_ext == extended)
-        .map(|entry| entry.hid)
+    let idx = usize::from(scan_code);
+    let table = if extended {
+        &REV_WIN_EXT1_LUT
+    } else {
+        &REV_WIN_EXT0_LUT
+    };
+    let hid = *table.get(idx)?;
+    (hid != 0).then_some(u32::from(hid))
 }
 
 /// Converts a Windows `KBDLLHOOKSTRUCT` (`vkCode`, `scanCode`, `LLKHF_EXTENDED`) to a USB HID keycode.
@@ -381,5 +436,31 @@ mod tests {
         assert_eq!(win_kbdll_to_hid(0x27, 0x4D, true), Some(0x4F)); // Right
         assert_eq!(win_kbdll_to_hid(0x26, 0x48, true), Some(0x52)); // Up
         assert_eq!(win_kbdll_to_hid(0x28, 0x50, true), Some(0x51)); // Down
+    }
+
+    #[test]
+    fn lut_matches_linear_scan_exhaustively() {
+        for hid in 0..=512u32 {
+            let linear_evdev = KEY_TABLE.iter().find(|e| e.hid == hid).map(|e| e.evdev);
+            assert_eq!(hid_to_evdev(hid), linear_evdev, "evdev mismatch hid={hid}");
+            let linear_win = KEY_TABLE.iter().find(|e| e.hid == hid).map(|e| WinScanCode {
+                code: e.win_scan,
+                extended: e.win_ext,
+            });
+            assert_eq!(hid_to_win_scancode(hid), linear_win, "win mismatch hid={hid}");
+        }
+        for ext in [false, true] {
+            for scan in 0..=300u16 {
+                let linear_rev = KEY_TABLE
+                    .iter()
+                    .find(|e| e.win_scan == scan && e.win_ext == ext)
+                    .map(|e| e.hid);
+                assert_eq!(
+                    win_scancode_to_hid(scan, ext),
+                    linear_rev,
+                    "rev mismatch scan={scan} ext={ext}"
+                );
+            }
+        }
     }
 }

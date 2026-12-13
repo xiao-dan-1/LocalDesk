@@ -560,14 +560,21 @@ fn read_fd_limited(fd: OwnedFd) -> Result<Option<String>> {
     Ok(String::from_utf8(buf).ok())
 }
 
+fn normalize_pointer_coords(x: f32, y: f32, stream_width: u32, stream_height: u32) -> Option<(f64, f64)> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let px = f64::from(x.clamp(0.0, 1.0)) * f64::from(stream_width.max(1));
+    let py = f64::from(y.clamp(0.0, 1.0)) * f64::from(stream_height.max(1));
+    Some((px, py))
+}
+
 fn spawn_input_worker(
     remote_desktop: RemoteDesktop,
     session: Arc<PortalSessionGuard>,
     runtime: Arc<WaylandRuntime>,
     gen: u64,
     stream_node_id: u32,
-    stream_width: u32,
-    stream_height: u32,
 ) -> mpsc::UnboundedSender<InputEvent> {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InputEvent>();
     let worker_session = Arc::clone(&session);
@@ -582,6 +589,9 @@ fn spawn_input_worker(
             {
                 break;
             }
+            // Read live stream dimensions so mid-stream PipeWire resolution changes stay aligned.
+            let stream_width = runtime.width.load(Ordering::Acquire).max(1);
+            let stream_height = runtime.height.load(Ordering::Acquire).max(1);
             if let Err(err) = dispatch_portal_input(
                 &remote_desktop,
                 rd_session,
@@ -628,12 +638,12 @@ async fn dispatch_portal_input(
             }
         }
         InputEvent::MouseMoveAbs { x, y } => {
-            let px = f64::from(x.clamp(0.0, 1.0)) * f64::from(stream_width.max(1));
-            let py = f64::from(y.clamp(0.0, 1.0)) * f64::from(stream_height.max(1));
-            remote_desktop
-                .notify_pointer_motion_absolute(session, stream_node_id, px, py, Default::default())
-                .await
-                .context("notify_pointer_motion_absolute")?;
+            if let Some((px, py)) = normalize_pointer_coords(*x, *y, stream_width, stream_height) {
+                remote_desktop
+                    .notify_pointer_motion_absolute(session, stream_node_id, px, py, Default::default())
+                    .await
+                    .context("notify_pointer_motion_absolute")?;
+            }
         }
         InputEvent::MouseButton { button, pressed } => {
             let state = if *pressed {
@@ -658,7 +668,7 @@ async fn dispatch_portal_input(
                     .notify_pointer_axis_discrete(
                         session,
                         Axis::Vertical,
-                        -(*dy),
+                        dy.saturating_neg(),
                         Default::default(),
                     )
                     .await
@@ -910,16 +920,91 @@ async fn choose_portal_cursor_mode(screencast: &Screencast) -> CursorMode {
     }
 }
 
+async fn select_screencast_sources_with_fallback<I>(
+    screencast: &Screencast,
+    session: &Session<I>,
+    gen: u64,
+    label: &str,
+    build_opts: impl Fn(CursorMode) -> SelectSourcesOptions,
+) -> Result<bool>
+where
+    I: ashpd::desktop::SessionPortal + ashpd::desktop::screencast::IsScreencastSession,
+{
+    let mut cursor_mode = choose_portal_cursor_mode(screencast).await;
+    if let Err(err) = screencast
+        .select_sources(session, build_opts(cursor_mode))
+        .await
+    {
+        if cursor_mode == CursorMode::Metadata {
+            warn!(
+                generation = gen,
+                error = %err,
+                "{label} select_sources rejected CursorMode::Metadata; falling back to Embedded"
+            );
+            cursor_mode = CursorMode::Embedded;
+            screencast
+                .select_sources(session, build_opts(cursor_mode))
+                .await
+                .with_context(|| format!("select ScreenCast sources for {label}"))?;
+        } else {
+            return Err(err).with_context(|| format!("select ScreenCast sources for {label}"));
+        }
+    }
+    info!(generation = gen, ?cursor_mode, "{label}: selected Wayland cursor mode");
+    Ok(cursor_mode == CursorMode::Metadata)
+}
+
+fn handle_portal_token_after_start(
+    response_token: Option<&str>,
+    token_path: Option<&PathBuf>,
+    saved_token_present: bool,
+    allow_clear_token: bool,
+    start_err: Option<&anyhow::Error>,
+    label: &str,
+) {
+    if let Some(err) = start_err {
+        if allow_clear_token && saved_token_present && !is_transient_inhibit_error(err) {
+            if let Some(path) = token_path {
+                warn!(path = %path.display(), "clearing stale Wayland {label} restore_token after failed start");
+                clear_restore_token(path);
+            }
+        }
+        return;
+    }
+    if let (Some(new_token), Some(path)) = (response_token, token_path) {
+        if let Err(err) = save_restore_token(path, new_token) {
+            warn!(error = %err, path = %path.display(), "failed to save Wayland {label} restore_token");
+        } else {
+            info!(path = %path.display(), "saved Wayland {label} restore_token for silent reconnect");
+        }
+    }
+}
+
+fn primary_portal_stream(
+    streams: &[ashpd::desktop::screencast::Stream],
+    label: &str,
+) -> Result<(u32, Option<(u32, u32)>)> {
+    let stream_info = streams
+        .first()
+        .ok_or_else(|| anyhow!("{label} portal returned no streams"))?;
+    let node_id = stream_info.pipe_wire_node_id();
+    let portal_size = stream_info
+        .size()
+        .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
+    Ok((node_id, portal_size))
+}
+
 async fn connect_portal_bundle(
     enable_input: bool,
     gen: u64,
     runtime: &Arc<WaylandRuntime>,
     allow_clear_token: bool,
 ) -> Result<PortalBundle> {
+    let screencast = Screencast::new()
+        .await
+        .context("connect to org.freedesktop.portal.ScreenCast")?;
+
     if !enable_input {
-        let screencast = Screencast::new()
-            .await
-            .context("connect to org.freedesktop.portal.ScreenCast")?;
         let session = screencast
             .create_session(Default::default())
             .await
@@ -927,44 +1012,27 @@ async fn connect_portal_bundle(
 
         let token_path = default_token_path();
         let saved_token = token_path.as_deref().and_then(load_restore_token);
-
-        let build_opts = |mode: CursorMode| {
-            let mut opts = SelectSourcesOptions::default()
-                .set_cursor_mode(mode)
-                .set_sources(SourceType::Monitor | SourceType::Window)
-                .set_multiple(false)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked);
-            if let Some(ref tok) = saved_token {
-                opts = opts.set_restore_token(tok.as_str());
-            }
-            opts
-        };
         if saved_token.is_some() {
             info!(generation = gen, "reusing saved Wayland ScreenCast restore_token");
         }
-
-        let mut cursor_mode = choose_portal_cursor_mode(&screencast).await;
-        if let Err(err) = screencast
-            .select_sources(&session, build_opts(cursor_mode))
-            .await
-        {
-            if cursor_mode == CursorMode::Metadata {
-                warn!(
-                    generation = gen,
-                    error = %err,
-                    "ScreenCast select_sources rejected CursorMode::Metadata; falling back to Embedded"
-                );
-                cursor_mode = CursorMode::Embedded;
-                screencast
-                    .select_sources(&session, build_opts(cursor_mode))
-                    .await
-                    .context("select ScreenCast sources")?;
-            } else {
-                return Err(err).context("select ScreenCast sources");
-            }
-        }
-        info!(generation = gen, ?cursor_mode, "selected Wayland ScreenCast cursor mode");
-        let cursor_metadata = cursor_mode == CursorMode::Metadata;
+        let cursor_metadata = select_screencast_sources_with_fallback(
+            &screencast,
+            &session,
+            gen,
+            "ScreenCast",
+            |mode| {
+                let mut opts = SelectSourcesOptions::default()
+                    .set_cursor_mode(mode)
+                    .set_sources(SourceType::Monitor | SourceType::Window)
+                    .set_multiple(false)
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked);
+                if let Some(ref tok) = saved_token {
+                    opts = opts.set_restore_token(tok.as_str());
+                }
+                opts
+            },
+        )
+        .await?;
 
         let response = match screencast
             .start(&session, None, Default::default())
@@ -974,35 +1042,27 @@ async fn connect_portal_bundle(
         {
             Ok(resp) => resp,
             Err(err) => {
-                if allow_clear_token && saved_token.is_some() && !is_transient_inhibit_error(&err) {
-                    if let Some(ref path) = token_path {
-                        warn!(path = %path.display(), "clearing stale Wayland restore_token after failed start");
-                        clear_restore_token(path);
-                    }
-                }
+                handle_portal_token_after_start(
+                    None,
+                    token_path.as_ref(),
+                    saved_token.is_some(),
+                    allow_clear_token,
+                    Some(&err),
+                    "ScreenCast",
+                );
                 return Err(err);
             }
         };
+        handle_portal_token_after_start(
+            response.restore_token(),
+            token_path.as_ref(),
+            saved_token.is_some(),
+            allow_clear_token,
+            None,
+            "ScreenCast",
+        );
 
-        if let Some(new_token) = response.restore_token() {
-            if let Some(ref path) = token_path {
-                if let Err(err) = save_restore_token(path, new_token) {
-                    warn!(error = %err, path = %path.display(), "failed to save Wayland restore_token");
-                } else {
-                    info!(path = %path.display(), "saved Wayland ScreenCast restore_token for silent reconnect");
-                }
-            }
-        }
-
-        let stream_info = response
-            .streams()
-            .first()
-            .ok_or_else(|| anyhow!("ScreenCast portal returned no streams"))?;
-        let node_id = stream_info.pipe_wire_node_id();
-        let portal_size = stream_info
-            .size()
-            .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
-
+        let (node_id, portal_size) = primary_portal_stream(response.streams(), "ScreenCast")?;
         let fd = screencast
             .open_pipe_wire_remote(&session, Default::default())
             .await
@@ -1034,9 +1094,6 @@ async fn connect_portal_bundle(
     let remote_desktop = RemoteDesktop::new()
         .await
         .context("connect to org.freedesktop.portal.RemoteDesktop")?;
-    let screencast = Screencast::new()
-        .await
-        .context("connect to org.freedesktop.portal.ScreenCast")?;
     let session = remote_desktop
         .create_session(Default::default())
         .await
@@ -1058,35 +1115,20 @@ async fn connect_portal_bundle(
         .await
         .context("select RemoteDesktop devices")?;
 
-    let mut cursor_mode = choose_portal_cursor_mode(&screencast).await;
-    let build_rd_sc_opts = |mode: CursorMode| {
-        SelectSourcesOptions::default()
-            .set_cursor_mode(mode)
-            .set_sources(SourceType::Monitor | SourceType::Window)
-            .set_multiple(false)
-            .set_persist_mode(PersistMode::DoNot)
-    };
-    if let Err(err) = screencast
-        .select_sources(&session, build_rd_sc_opts(cursor_mode))
-        .await
-    {
-        if cursor_mode == CursorMode::Metadata {
-            warn!(
-                generation = gen,
-                error = %err,
-                "RemoteDesktop ScreenCast select_sources rejected CursorMode::Metadata; falling back to Embedded"
-            );
-            cursor_mode = CursorMode::Embedded;
-            screencast
-                .select_sources(&session, build_rd_sc_opts(cursor_mode))
-                .await
-                .context("select ScreenCast sources on RemoteDesktop session")?;
-        } else {
-            return Err(err).context("select ScreenCast sources on RemoteDesktop session");
-        }
-    }
-    info!(generation = gen, ?cursor_mode, "selected Wayland RemoteDesktop cursor mode");
-    let cursor_metadata = cursor_mode == CursorMode::Metadata;
+    let cursor_metadata = select_screencast_sources_with_fallback(
+        &screencast,
+        &session,
+        gen,
+        "RemoteDesktop",
+        |mode| {
+            SelectSourcesOptions::default()
+                .set_cursor_mode(mode)
+                .set_sources(SourceType::Monitor | SourceType::Window)
+                .set_multiple(false)
+                .set_persist_mode(PersistMode::DoNot)
+        },
+    )
+    .await?;
 
     let clipboard_portal = match Clipboard::new().await {
         Ok(cb) => match cb.request(&session, Default::default()).await {
@@ -1110,36 +1152,28 @@ async fn connect_portal_bundle(
     {
         Ok(resp) => resp,
         Err(err) => {
-            if allow_clear_token && saved_token.is_some() && !is_transient_inhibit_error(&err) {
-                if let Some(ref path) = token_path {
-                    warn!(path = %path.display(), "clearing stale Wayland RemoteDesktop restore_token after failed start");
-                    clear_restore_token(path);
-                }
-            }
+            handle_portal_token_after_start(
+                None,
+                token_path.as_ref(),
+                saved_token.is_some(),
+                allow_clear_token,
+                Some(&err),
+                "RemoteDesktop",
+            );
             return Err(err);
         }
     };
-
-    if let Some(new_token) = response.restore_token() {
-        if let Some(ref path) = token_path {
-            if let Err(err) = save_restore_token(path, new_token) {
-                warn!(error = %err, path = %path.display(), "failed to save Wayland RemoteDesktop restore_token");
-            } else {
-                info!(path = %path.display(), "saved Wayland RemoteDesktop restore_token for silent reconnect");
-            }
-        }
-    }
+    handle_portal_token_after_start(
+        response.restore_token(),
+        token_path.as_ref(),
+        saved_token.is_some(),
+        allow_clear_token,
+        None,
+        "RemoteDesktop",
+    );
 
     let granted_devices = response.devices();
-    let stream_info = response
-        .streams()
-        .first()
-        .ok_or_else(|| anyhow!("RemoteDesktop portal returned no streams"))?;
-    let node_id = stream_info.pipe_wire_node_id();
-    let portal_size = stream_info
-        .size()
-        .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
-
+    let (node_id, portal_size) = primary_portal_stream(response.streams(), "RemoteDesktop")?;
     let fd = screencast
         .open_pipe_wire_remote(&session, Default::default())
         .await
@@ -1176,8 +1210,6 @@ async fn connect_portal_bundle(
         Arc::clone(runtime),
         gen,
         node_id,
-        width,
-        height,
     );
     let clip_set_tx = match clipboard_portal {
         Some(cb) => match spawn_clipboard_worker(
@@ -1675,15 +1707,12 @@ pub async fn unlock_via_gdm_direct(password: &str) -> Result<()> {
                         .context("call GDM UserVerifier.AnswerQuery")?;
                 }
                 GdmStep::Complete => {
-                    for _ in 0..50 {
-                        if matches!(query_gnome_screen_locked().await, Ok(false)) {
-                            return Ok(());
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    bail!(
-                        "GDM reauthentication completed, but GNOME screen remained locked (host may be in a non-graphical logind session)"
-                    );
+                    return confirm_screen_unlocked_with(
+                        50,
+                        Duration::from_millis(100),
+                        query_gnome_screen_locked,
+                    )
+                    .await;
                 }
                 GdmStep::Fail(reason) => bail!("{reason}"),
                 GdmStep::CancelAndFail(reason) => {
@@ -1706,6 +1735,26 @@ pub async fn unlock_via_gdm_direct(password: &str) -> Result<()> {
     }
 }
 
+async fn confirm_screen_unlocked_with<F, Fut>(
+    max_polls: usize,
+    poll_interval: Duration,
+    mut query_locked: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    for _ in 0..max_polls {
+        if matches!(query_locked().await, Ok(false)) {
+            return Ok(());
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+    bail!(
+        "GDM reauthentication completed, but GNOME screen remained locked (host may be in a non-graphical logind session)"
+    );
+}
+
 async fn cancel_gdm_verifier(p2p_conn: &zbus::Connection) -> Result<()> {
     p2p_conn
         .call_method(
@@ -1719,12 +1768,21 @@ async fn cancel_gdm_verifier(p2p_conn: &zbus::Connection) -> Result<()> {
     Ok(())
 }
 
-impl WaylandPipeWireCapturer {
-    /// Connects a screen-only Wayland ScreenCast + PipeWire session (no input injection).
-    pub async fn connect_async() -> Result<Self> {
-        Self::connect_with_fps_async(60).await
+async fn init_runtime_locked_standby(runtime: &WaylandRuntime, err: anyhow::Error) -> Result<()> {
+    if !is_gnome_screen_locked().await && !is_transient_inhibit_error(&err) {
+        return Err(err);
     }
+    warn!(
+        error = %err,
+        "GNOME screen is locked at startup; starting Host in locked standby mode until unlocked"
+    );
+    runtime.width.store(1920, Ordering::Release);
+    runtime.height.store(1080, Ordering::Release);
+    runtime.recovery_notify.notify_one();
+    Ok(())
+}
 
+impl WaylandPipeWireCapturer {
     /// Connects a screen-only Wayland ScreenCast + PipeWire session capped at `max_fps`.
     pub async fn connect_with_fps_async(max_fps: u32) -> Result<Self> {
         let inhibitor = WaylandIdleInhibitor::acquire().await;
@@ -1733,18 +1791,7 @@ impl WaylandPipeWireCapturer {
 
         match connect_portal_bundle(false, 1, &runtime, true).await {
             Ok(bundle) => runtime.install_bundle(1, bundle),
-            Err(err) => {
-                if !is_gnome_screen_locked().await && !is_transient_inhibit_error(&err) {
-                    return Err(err);
-                }
-                warn!(
-                    error = %err,
-                    "GNOME screen is locked at startup; starting Host in locked standby mode until unlocked"
-                );
-                runtime.width.store(1920, Ordering::Release);
-                runtime.height.store(1080, Ordering::Release);
-                runtime.recovery_notify.notify_one();
-            }
+            Err(err) => init_runtime_locked_standby(&runtime, err).await?,
         }
 
         let recovery_task = tokio::spawn(run_recovery_loop(Arc::clone(&runtime)));
@@ -1752,20 +1799,6 @@ impl WaylandPipeWireCapturer {
             runtime,
             recovery_task: Some(recovery_task),
         })
-    }
-
-    /// Connects a merged `RemoteDesktop + ScreenCast` portal session returning both the
-    /// PipeWire screen capturer and a bound Wayland input injector.
-    pub async fn connect_remote_desktop_async() -> Result<(Self, WaylandInputInjector)> {
-        let (cap, inj, _clip) = Self::connect_remote_desktop_with_clipboard_async().await?;
-        Ok((cap, inj))
-    }
-
-    /// Connects a merged `RemoteDesktop + ScreenCast + Clipboard` portal session,
-    /// returning the capturer, input injector, and optional clipboard backend.
-    pub async fn connect_remote_desktop_with_clipboard_async(
-    ) -> Result<(Self, WaylandInputInjector, Option<WaylandClipboard>)> {
-        Self::connect_remote_desktop_with_clipboard_and_fps_async(60).await
     }
 
     /// Connects a merged `RemoteDesktop + ScreenCast + Clipboard` portal session capped at `max_fps`.
@@ -1783,16 +1816,7 @@ impl WaylandPipeWireCapturer {
                 clip_active
             }
             Err(err) => {
-                if !is_gnome_screen_locked().await && !is_transient_inhibit_error(&err) {
-                    return Err(err);
-                }
-                warn!(
-                    error = %err,
-                    "GNOME screen is locked at startup; starting Host in locked standby mode until unlocked"
-                );
-                runtime.width.store(1920, Ordering::Release);
-                runtime.height.store(1080, Ordering::Release);
-                runtime.recovery_notify.notify_one();
+                init_runtime_locked_standby(&runtime, err).await?;
                 true
             }
         };
@@ -1989,6 +2013,7 @@ fn run_pipewire_loop(
         };
 
         let rt_state = Arc::clone(&runtime);
+        let rt_param = Arc::clone(&runtime);
         let mainloop_state = mainloop.clone();
         let _listener = stream
             .add_local_listener_with_user_data(state)
@@ -2043,6 +2068,8 @@ fn run_pipewire_loop(
                 } else {
                     portal_size.map(|s| s.1).unwrap_or(1080)
                 };
+                rt_param.width.store(w, Ordering::Release);
+                rt_param.height.store(h, Ordering::Release);
 
                 if user_data.cursor_metadata {
                     let mut pods: Vec<&Pod> = Vec::with_capacity(2);
@@ -2149,29 +2176,22 @@ fn run_pipewire_loop(
                     }
                     return;
                 };
-                if chunk_size == 0 || chunk_offset + chunk_size > slice.len() {
+                let width = user_data.format.size().width;
+                let height = user_data.format.size().height;
+                let Some((stride, expected_bytes)) = validate_pipewire_chunk(
+                    width,
+                    height,
+                    chunk_offset,
+                    chunk_size,
+                    chunk_stride,
+                    slice.len(),
+                ) else {
                     if cursor_updated {
                         user_data.latest.1.notify_one();
                     }
                     return;
-                }
-
-                let width = user_data.format.size().width;
-                let height = user_data.format.size().height;
-                if width == 0 || height == 0 {
-                    return;
-                }
-
-                let stride = if chunk_stride > 0 {
-                    chunk_stride as u32
-                } else {
-                    width * 4
                 };
-                let expected_bytes = (stride as usize).saturating_mul(height as usize);
                 let frame_slice = &slice[chunk_offset..chunk_offset + chunk_size];
-                if frame_slice.len() < expected_bytes {
-                    return;
-                }
 
                 let mut pixels = user_data
                     .recycled_bufs
@@ -2205,21 +2225,7 @@ fn run_pipewire_loop(
                 };
                 user_data.seq += 1;
 
-                let (lock, cvar) = &*user_data.latest;
-                let displaced = if let Ok(mut guard) = lock.lock() {
-                    // Latest-frame drop policy: replace any unconsumed frame so
-                    // capture queue latency stays near zero.
-                    let prev = guard.replace(frame);
-                    cvar.notify_one();
-                    prev
-                } else {
-                    None
-                };
-                if let Some(old_frame) = displaced {
-                    if let Ok(mut pool) = user_data.recycled_bufs.lock() {
-                        push_recycled_frame_buffer(&mut pool, old_frame.data, 2);
-                    }
-                }
+                push_latest_frame(&user_data.latest, &user_data.recycled_bufs, frame);
             })
             .register()
             .context("register PipeWire stream listener")?;
@@ -2248,6 +2254,60 @@ fn run_pipewire_loop(
     }
     if !runtime.shutdown.load(Ordering::Acquire) {
         runtime.invalidate(gen, "PipeWire mainloop exited");
+    }
+}
+
+fn validate_pipewire_chunk(
+    width: u32,
+    height: u32,
+    chunk_offset: usize,
+    chunk_size: usize,
+    chunk_stride: i32,
+    slice_len: usize,
+) -> Option<(u32, usize)> {
+    if width == 0 || height == 0 || chunk_size == 0 || chunk_stride < 0 {
+        return None;
+    }
+    let chunk_end = chunk_offset.checked_add(chunk_size)?;
+    if chunk_end > slice_len {
+        return None;
+    }
+    let min_stride = (width as usize).checked_mul(4)?;
+    let stride = if chunk_stride > 0 {
+        let s = chunk_stride as usize;
+        if s < min_stride {
+            return None;
+        }
+        s
+    } else {
+        min_stride
+    };
+    let expected_bytes = stride.checked_mul(height as usize)?;
+    if chunk_size < expected_bytes {
+        return None;
+    }
+    Some((u32::try_from(stride).ok()?, expected_bytes))
+}
+
+fn push_latest_frame(
+    latest: &(Mutex<Option<RawFrame>>, Condvar),
+    recycled_bufs: &Mutex<Vec<Vec<u8>>>,
+    frame: RawFrame,
+) {
+    let (lock, cvar) = latest;
+    let displaced = if let Ok(mut guard) = lock.lock() {
+        // Latest-frame drop policy: replace any unconsumed frame so
+        // capture queue latency stays near zero.
+        let prev = guard.replace(frame);
+        cvar.notify_one();
+        prev
+    } else {
+        None
+    };
+    if let Some(old_frame) = displaced {
+        if let Ok(mut pool) = recycled_bufs.lock() {
+            push_recycled_frame_buffer(&mut pool, old_frame.data, 2);
+        }
     }
 }
 
@@ -2600,13 +2660,29 @@ fn save_restore_token(path: &Path, token: &str) -> Result<()> {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    fs::write(path, trimmed).with_context(|| format!("write {}", path.display()))?;
-    #[cfg(unix)]
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("token");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 0600 {}", path.display()))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("create temp {}", tmp_path.display()))?;
+        file.write_all(trimmed.as_bytes())
+            .and_then(|_| file.sync_all())
+            .with_context(|| format!("write temp {}", tmp_path.display()))?;
     }
+    fs::rename(&tmp_path, path)
+        .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()))?;
     Ok(())
 }
 
@@ -2758,36 +2834,152 @@ mod tests {
     }
 
     #[test]
-    fn enum_format_pod_serializes_with_max_framerate() {
-        let pod60 = build_enum_format_pod(60).expect("serialize 60fps EnumFormat Pod");
-        assert!(Pod::from_bytes(&pod60).is_some());
-        let pod30 = build_enum_format_pod(30).expect("serialize 30fps EnumFormat Pod");
-        assert!(Pod::from_bytes(&pod30).is_some());
-        assert_ne!(pod60, pod30);
+    fn bug1_push_latest_frame_drops_stale_frames_and_recycles_buffers() {
+        let latest = (Mutex::new(None), Condvar::new());
+        let recycled = Mutex::new(Vec::new());
+        for seq in 0..5u64 {
+            let mut data = vec![seq as u8; 64];
+            data.reserve(128);
+            push_latest_frame(
+                &latest,
+                &recycled,
+                RawFrame {
+                    seq,
+                    width: 4,
+                    height: 4,
+                    stride: 16,
+                    format: PixelFormat::Bgra,
+                    data,
+                    dirty_rects: Vec::new(),
+                    capture_us: seq * 1000,
+                },
+            );
+        }
+        let guard = latest.0.lock().unwrap();
+        let kept = guard.as_ref().expect("latest frame present");
+        assert_eq!(kept.seq, 4, "stale queued frames must be dropped in favor of latest");
+        let pool = recycled.lock().unwrap();
+        assert_eq!(pool.len(), 2, "displaced buffers recycled up to cap=2");
     }
 
     #[test]
-    fn meta_param_pods_serialize_cleanly() {
+    fn bug16_confirm_screen_unlocked_verifies_screensaver_transition() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut locked_polls = 0usize;
+            let ok = confirm_screen_unlocked_with(5, Duration::from_millis(1), || {
+                locked_polls += 1;
+                let still_locked = locked_polls < 3;
+                async move { Ok(still_locked) }
+            })
+            .await;
+            assert!(ok.is_ok());
+            assert_eq!(locked_polls, 3);
+
+            let still_locked = confirm_screen_unlocked_with(3, Duration::from_millis(1), || async {
+                Ok(true)
+            })
+            .await;
+            assert!(
+                still_locked.is_err(),
+                "must fail if ScreenSaver stays locked after GDM reauth"
+            );
+        });
+    }
+
+    #[test]
+    fn bug17_enum_format_pod_deserializes_exact_max_framerate() {
+        for &fps in &[1u32, 30, 60, 120] {
+            let pod_bytes = build_enum_format_pod(fps).expect("serialize EnumFormat Pod");
+            assert!(Pod::from_bytes(&pod_bytes).is_some());
+            let (_, val) = spa::pod::deserialize::PodDeserializer::deserialize_any_from(&pod_bytes)
+                .expect("deserialize EnumFormat Pod");
+            let spa::pod::Value::Object(obj) = val else {
+                panic!("expected Pod Object");
+            };
+            let max_fr_prop = obj
+                .properties
+                .iter()
+                .find(|p| p.key == spa::param::format::FormatProperties::VideoMaxFramerate.as_raw())
+                .expect("VideoMaxFramerate property");
+            let spa::pod::Value::Choice(spa::pod::ChoiceValue::Fraction(choice)) = &max_fr_prop.value else {
+                panic!("expected Fraction Choice");
+            };
+            let spa::utils::ChoiceEnum::Range { default, min, max } = choice.1 else {
+                panic!("expected Range choice");
+            };
+            assert_eq!(default, spa::utils::Fraction { num: fps, denom: 1 });
+            assert_eq!(min, spa::utils::Fraction { num: 1, denom: 1 });
+            assert_eq!(max, spa::utils::Fraction { num: fps, denom: 1 });
+        }
+    }
+
+    #[test]
+    fn bug25_meta_cursor_pod_covers_mutter_and_unpremultiply_exhaustive_65536() {
         let cursor_pod = build_meta_cursor_param_pod().expect("serialize MetaCursor Pod");
         assert!(Pod::from_bytes(&cursor_pod).is_some());
+        let (_, val) = spa::pod::deserialize::PodDeserializer::deserialize_any_from(&cursor_pod)
+            .expect("deserialize MetaCursor Pod");
+        let spa::pod::Value::Object(obj) = val else {
+            panic!("expected Pod Object");
+        };
+        let size_prop = obj
+            .properties
+            .iter()
+            .find(|p| p.key == spa::sys::SPA_PARAM_META_size)
+            .expect("SPA_PARAM_META_size property");
+        let spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(choice)) = &size_prop.value else {
+            panic!("expected Int Choice");
+        };
+        let spa::utils::ChoiceEnum::Range { max, .. } = choice.1 else {
+            panic!("expected Int Range");
+        };
+        assert!(
+            max >= 589_872,
+            "MetaCursor max={max} must accommodate Mutter 384x384 RGBA (589,872 B)"
+        );
+
         let damage_pod = build_meta_damage_param_pod().expect("serialize MetaVideoDamage Pod");
         assert!(Pod::from_bytes(&damage_pod).is_some());
-        assert_ne!(cursor_pod, damage_pod);
+
+        // Exhaustive 256 x 256 (channel, alpha) property check on unpremultiply_rgba.
+        for a in 0u8..=255 {
+            for c in 0u8..=255 {
+                let mut buf = [c, 0, 255 - c, a];
+                unpremultiply_rgba(&mut buf);
+                assert_eq!(buf[3], a);
+                if a == 0 || a == 255 {
+                    assert_eq!(buf[0], c);
+                } else {
+                    assert!(buf[0] >= c, "unpremultiplied channel cannot shrink: c={c}, a={a}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn unpremultiply_rgba_recovers_straight_alpha_and_preserves_extremes() {
-        let mut pixels = vec![
-            0, 0, 0, 0, // fully transparent stays 0
-            128, 64, 0, 128, // ~50% premultiplied -> ~255, ~128, 0, 128
-            10, 20, 30, 255, // fully opaque untouched
-        ];
-        unpremultiply_rgba(&mut pixels);
-        assert_eq!(&pixels[0..4], &[0, 0, 0, 0]);
-        assert_eq!(pixels[4], 255);
-        assert!((pixels[5] as i16 - 128).abs() <= 1);
-        assert_eq!(pixels[6], 0);
-        assert_eq!(pixels[7], 128);
-        assert_eq!(&pixels[8..12], &[10, 20, 30, 255]);
+    fn counterexamples_validate_pipewire_chunk_and_input_validation() {
+        // Chunk offset + size overflow must not wrap around.
+        assert_eq!(
+            validate_pipewire_chunk(100, 100, usize::MAX - 10, 20, 400, 40_000),
+            None
+        );
+        // Negative or undersized stride rejected cleanly.
+        assert_eq!(validate_pipewire_chunk(100, 100, 0, 40_000, -400, 40_000), None);
+        assert_eq!(validate_pipewire_chunk(100, 100, 0, 40_000, 200, 40_000), None);
+        assert_eq!(validate_pipewire_chunk(0, 100, 0, 40_000, 400, 40_000), None);
+        assert_eq!(
+            validate_pipewire_chunk(100, 100, 0, 40_000, 400, 40_000),
+            Some((400, 40_000))
+        );
+
+        // Non-finite coordinates and extreme wheel deltas never panic or NaN-propagate.
+        assert_eq!(normalize_pointer_coords(f32::NAN, 0.5, 1920, 1080), None);
+        assert_eq!(normalize_pointer_coords(0.5, f32::INFINITY, 1920, 1080), None);
+        assert_eq!(normalize_pointer_coords(0.5, 0.5, 1920, 1080), Some((960.0, 540.0)));
+        assert_eq!(i32::MIN.saturating_neg(), i32::MAX);
     }
 }

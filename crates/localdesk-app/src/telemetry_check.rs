@@ -7,7 +7,9 @@ use std::time::UNIX_EPOCH;
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_transport::default_config_dir;
 
-use crate::observability::{is_hardware_decoder, is_hardware_encoder};
+use crate::observability::{
+    is_hardware_decoder, is_hardware_encoder, StageSummaryJson, TelemetryJsonRecord,
+};
 
 #[derive(Debug, Clone)]
 pub struct CheckTelemetryOptions {
@@ -29,295 +31,6 @@ pub struct CheckTelemetryOptions {
     pub max_loss_rate_pct: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
-}
-
-impl JsonValue {
-    fn get(&self, key: &str) -> Option<&JsonValue> {
-        match self {
-            JsonValue::Object(entries) => {
-                entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
-            }
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonValue::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            JsonValue::Number(n) if n.is_finite() => Some(*n),
-            _ => None,
-        }
-    }
-
-    fn as_u64(&self) -> Option<u64> {
-        self.as_f64()
-            .filter(|n| *n >= 0.0 && *n <= (u64::MAX as f64))
-            .map(|n| n.round() as u64)
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            JsonValue::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn parse(input: &'a str) -> Result<JsonValue> {
-        let mut parser = Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        };
-        let value = parser.parse_value()?;
-        parser.skip_ws();
-        if parser.pos != parser.bytes.len() {
-            bail!("trailing characters in JSON at byte {}", parser.pos);
-        }
-        Ok(value)
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn expect_byte(&mut self, expected: u8) -> Result<()> {
-        match self.bytes.get(self.pos) {
-            Some(&b) if b == expected => {
-                self.pos += 1;
-                Ok(())
-            }
-            Some(&b) => bail!(
-                "expected '{}' at byte {}, found '{}'",
-                expected as char,
-                self.pos,
-                b as char
-            ),
-            None => bail!("unexpected EOF expecting '{}'", expected as char),
-        }
-    }
-
-    fn parse_value(&mut self) -> Result<JsonValue> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
-            Some(b't') => self.parse_literal(b"true", JsonValue::Bool(true)),
-            Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
-            Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_object(),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(b) => bail!("unexpected byte '{}' at {}", b as char, self.pos),
-            None => bail!("unexpected EOF in JSON"),
-        }
-    }
-
-    fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            bail!("invalid JSON literal at byte {}", self.pos);
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String> {
-        self.expect_byte(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or_else(|| anyhow!("unterminated escape"))?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code)
-                            && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
-                        {
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                bail!("invalid UTF-16 low surrogate \\u{low:04x}");
-                            }
-                            let combined = 0x10000
-                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            let ch = char::from_u32(combined)
-                                .ok_or_else(|| anyhow!("invalid Unicode scalar {combined:#x}"))?;
-                            out.push(ch);
-                        } else {
-                            let ch = char::from_u32(u32::from(code))
-                                .ok_or_else(|| anyhow!("invalid Unicode BMP \\u{code:04x}"))?;
-                            out.push(ch);
-                        }
-                    }
-                    other => bail!("invalid JSON escape '\\{}'", other as char),
-                }
-            } else if b < 0x20 {
-                bail!("unescaped control byte {b:#x} in JSON string");
-            } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
-                    .context("invalid UTF-8 in JSON string")?;
-                let ch = s.chars().next().ok_or_else(|| anyhow!("unexpected EOF"))?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
-            }
-        }
-        bail!("unterminated JSON string");
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| anyhow!("truncated \\uXXXX escape"))?;
-        let s = std::str::from_utf8(slice).context("non-UTF8 hex escape")?;
-        let val = u16::from_str_radix(s, 16).with_context(|| format!("invalid hex '{s}'"))?;
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => bail!("invalid JSON number at byte {start}"),
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                bail!("invalid JSON fraction at byte {}", self.pos);
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                bail!("invalid JSON exponent at byte {}", self.pos);
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])?;
-        let num: f64 = s.parse().with_context(|| format!("parse JSON number '{s}'"))?;
-        Ok(JsonValue::Number(num))
-    }
-
-    fn parse_array(&mut self) -> Result<JsonValue> {
-        self.expect_byte(b'[')?;
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => bail!("expected ',' or ']' in array at byte {}", self.pos),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonValue> {
-        self.expect_byte(b'{')?;
-        let mut entries = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(entries));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            let val = self.parse_value()?;
-            entries.push((key, val));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(entries));
-                }
-                _ => bail!("expected ',' or '}}' in object at byte {}", self.pos),
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct StageSummaryRecord {
-    p95: f64,
-    p99: f64,
-}
-
 #[derive(Debug, Clone)]
 struct TelemetryRecord {
     ts_utc: String,
@@ -334,13 +47,13 @@ struct TelemetryRecord {
     decoder: Option<String>,
     elapsed_ms: u64,
     window_ms: u64,
-    encode: StageSummaryRecord,
-    present: Option<StageSummaryRecord>,
-    total: Option<StageSummaryRecord>,
+    encode: StageSummaryJson,
+    present: Option<StageSummaryJson>,
+    total: Option<StageSummaryJson>,
     frames: u64,
     stats_samples: Option<u64>,
     stats_truncated: Option<bool>,
-    jitter: StageSummaryRecord,
+    jitter: StageSummaryJson,
     frames_dropped: u64,
     codec_errors: u64,
     quic_lost_packets: u64,
@@ -349,116 +62,38 @@ struct TelemetryRecord {
     log_dropped_events: u64,
 }
 
-fn parse_stage_summary(val: Option<&JsonValue>) -> Option<StageSummaryRecord> {
-    let obj = val?;
-    if matches!(obj, JsonValue::Null) {
-        return None;
-    }
-    Some(StageSummaryRecord {
-        p95: obj.get("p95").and_then(JsonValue::as_f64).unwrap_or(0.0),
-        p99: obj.get("p99").and_then(JsonValue::as_f64).unwrap_or(0.0),
-    })
-}
-
 impl TelemetryRecord {
     fn from_json_line(line: &str) -> Result<Self> {
-        let root = JsonParser::parse(line)?;
-        let latency = root
-            .get("latency_ms")
-            .ok_or_else(|| anyhow!("missing latency_ms"))?;
-        let backpressure = root
-            .get("backpressure")
-            .ok_or_else(|| anyhow!("missing backpressure"))?;
-        let transport = root
-            .get("transport")
-            .ok_or_else(|| anyhow!("missing transport"))?;
-
-        let event = root
-            .get("event")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| anyhow!("missing event"))?
-            .to_string();
-        let role = root
-            .get("role")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| anyhow!("missing role"))?
-            .to_string();
-
+        let raw: TelemetryJsonRecord =
+            serde_json::from_str(line).context("parse telemetry JSON line")?;
         Ok(Self {
-            ts_utc: root
-                .get("ts_utc")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            event,
-            session_id: root.get("session_id").and_then(JsonValue::as_u64).unwrap_or(0),
-            version: root
-                .get("version")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-            role,
-            mode: root
-                .get("mode")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-            peer: root
-                .get("peer")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            width: root.get("width").and_then(JsonValue::as_u64).unwrap_or(0),
-            height: root.get("height").and_then(JsonValue::as_u64).unwrap_or(0),
-            chroma: root
-                .get("chroma")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-            encoder: root
-                .get("encoder")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-            decoder: root
-                .get("decoder")
-                .and_then(|v| match v {
-                    JsonValue::Null => None,
-                    _ => v.as_str().map(ToOwned::to_owned),
-                }),
-            elapsed_ms: root.get("elapsed_ms").and_then(JsonValue::as_u64).unwrap_or(0),
-            window_ms: root.get("window_ms").and_then(JsonValue::as_u64).unwrap_or(0),
-            encode: parse_stage_summary(latency.get("encode")).unwrap_or_default(),
-            present: parse_stage_summary(latency.get("present")),
-            total: parse_stage_summary(latency.get("total")),
-            frames: root.get("frames").and_then(JsonValue::as_u64).unwrap_or(0),
-            stats_samples: root.get("stats_samples").and_then(JsonValue::as_u64),
-            stats_truncated: root.get("stats_truncated").and_then(JsonValue::as_bool),
-            jitter: parse_stage_summary(root.get("inter_frame_jitter_ms")).unwrap_or_default(),
-            frames_dropped: backpressure
-                .get("frames_dropped")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-            codec_errors: backpressure
-                .get("codec_errors")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-            quic_lost_packets: transport
-                .get("quic_lost_packets")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-            quic_sent_packets: transport
-                .get("quic_sent_packets")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-            quic_loss_rate_pct: transport
-                .get("quic_loss_rate_pct")
-                .and_then(JsonValue::as_f64)
-                .unwrap_or(0.0),
-            log_dropped_events: root
-                .get("log_dropped_events")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
+            ts_utc: raw.ts_utc,
+            event: raw.event,
+            session_id: raw.session_id,
+            version: raw.version,
+            role: raw.role,
+            mode: raw.mode,
+            peer: raw.peer,
+            width: u64::from(raw.width),
+            height: u64::from(raw.height),
+            chroma: raw.chroma,
+            encoder: raw.encoder,
+            decoder: raw.decoder,
+            elapsed_ms: raw.elapsed_ms,
+            window_ms: raw.window_ms,
+            encode: raw.latency_ms.encode,
+            present: raw.latency_ms.present,
+            total: raw.latency_ms.total,
+            frames: raw.frames,
+            stats_samples: raw.stats_samples,
+            stats_truncated: raw.stats_truncated,
+            jitter: raw.inter_frame_jitter_ms,
+            frames_dropped: raw.backpressure.frames_dropped,
+            codec_errors: raw.backpressure.codec_errors,
+            quic_lost_packets: raw.transport.quic_lost_packets,
+            quic_sent_packets: raw.transport.quic_sent_packets,
+            quic_loss_rate_pct: raw.transport.quic_loss_rate_pct,
+            log_dropped_events: raw.log_dropped_events,
         })
     }
 }
@@ -1168,15 +803,49 @@ mod tests {
     }
 
     #[test]
-    fn json_parser_handles_escapes_unicode_and_numbers() {
-        let v = JsonParser::parse(
-            r#"{"peer":"a\"b\\c\n\u4e2d","n":-12.5,"ok":true,"nil":null,"arr":[1,2]}"#,
-        )
-        .expect("parse json");
-        assert_eq!(v.get("peer").and_then(JsonValue::as_str), Some("a\"b\\c\n中"));
-        assert_eq!(v.get("n").and_then(JsonValue::as_f64), Some(-12.5));
-        assert_eq!(v.get("ok").and_then(JsonValue::as_bool), Some(true));
-        assert!(matches!(v.get("nil"), Some(JsonValue::Null)));
+    fn serde_json_handles_escapes_unicode_and_schema_roundtrip() {
+        use crate::observability::{BackpressureSummary, TelemetrySummary, TransportSummary};
+        use localdesk_core::StageSummary;
+
+        let summary = TelemetrySummary {
+            schema_version: 1,
+            ts_utc: "2026-12-13T00:00:00.000Z".into(),
+            event: "interval",
+            session_id: 9,
+            version: "1.3.0",
+            role: "host",
+            mode: "persistent",
+            peer: "a\"b\\c\n\u{4e2d}".into(),
+            width: 1920,
+            height: 1080,
+            chroma: "4:4:4",
+            encoder: "hevc_nvenc".into(),
+            decoder: None,
+            elapsed_ms: 5000,
+            window_ms: 5000,
+            encode_ms: StageSummary { p50_ms: 6.1, p95_ms: 8.25, p99_ms: 9.0 },
+            net_ms: None,
+            decode_ms: None,
+            present_ms: None,
+            total_ms: None,
+            clock_offset_us: 0,
+            ping_min_rtt_ms: None,
+            frames: 300,
+            stats_samples: 300,
+            stats_truncated: false,
+            fps: 60.0,
+            inter_frame_jitter_ms: StageSummary { p50_ms: 0.5, p95_ms: 1.5, p99_ms: 2.0 },
+            backpressure: BackpressureSummary::default(),
+            transport: TransportSummary::default(),
+            log_dropped_events: 0,
+        };
+        let line = summary.to_json_line();
+        let rec = TelemetryRecord::from_json_line(&line).expect("parse written telemetry JSON");
+        assert_eq!(rec.peer, "a\"b\\c\n中");
+        assert_eq!(rec.session_id, 9);
+        assert_eq!(rec.stats_samples, Some(300));
+        assert_eq!(rec.stats_truncated, Some(false));
+        assert!((rec.encode.p95 - 8.25).abs() < 1e-6);
     }
 
     #[test]
@@ -1288,5 +957,15 @@ mod tests {
         let opts = default_opts();
         let selected = select_session(&sessions, &opts).expect("select latest active");
         assert_eq!(selected.records[0].session_id, 1);
+    }
+
+    #[test]
+    fn counterexample_deep_nested_json_rejected_without_stack_overflow() {
+        let mut deep = "[".repeat(10_000);
+        deep.push_str(&"]".repeat(10_000));
+        assert!(TelemetryRecord::from_json_line(&deep).is_err());
+        let err = serde_json::from_str::<serde_json::Value>(&deep)
+            .expect_err("deeply nested JSON must be rejected");
+        assert!(err.to_string().contains("recursion limit"));
     }
 }

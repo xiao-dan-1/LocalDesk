@@ -19,17 +19,17 @@ pub fn monitor_norm_to_virtual_abs(
     vscreen: (i32, i32, i32, i32),
 ) -> (i32, i32) {
     let (vx, vy, vw, vh) = vscreen;
-    let cx = nx.clamp(0.0, 1.0);
-    let cy = ny.clamp(0.0, 1.0);
+    let cx = if nx.is_finite() { nx.clamp(0.0, 1.0) } else { 0.0 };
+    let cy = if ny.is_finite() { ny.clamp(0.0, 1.0) } else { 0.0 };
 
-    let mon_w = mon.width.max(1) as f64;
-    let mon_h = mon.height.max(1) as f64;
+    let mon_w = f64::from(mon.width.max(1));
+    let mon_h = f64::from(mon.height.max(1));
     // Center on pixel inside [left, left + width)
     let abs_px = f64::from(mon.left) + f64::from(cx) * (mon_w - 1.0).max(0.0);
     let abs_py = f64::from(mon.top) + f64::from(cy) * (mon_h - 1.0).max(0.0);
 
-    let span_w = f64::from((vw - 1).max(1));
-    let span_h = f64::from((vh - 1).max(1));
+    let span_w = f64::from(vw.saturating_sub(1).max(1));
+    let span_h = f64::from(vh.saturating_sub(1).max(1));
 
     let norm_vx = ((abs_px - f64::from(vx)) / span_w).clamp(0.0, 1.0);
     let norm_vy = ((abs_py - f64::from(vy)) / span_h).clamp(0.0, 1.0);
@@ -38,6 +38,40 @@ pub fn monitor_norm_to_virtual_abs(
         (norm_vx * 65535.0).round() as i32,
         (norm_vy * 65535.0).round() as i32,
     )
+}
+
+/// Gate controlling initial desktop GDI fallback emission when DXGI starts with
+/// `WAIT_TIMEOUT` or pointer-only updates before the first `LastPresentTime != 0` frame.
+#[derive(Debug, Default)]
+pub struct DxgiInitialFrameGate {
+    pending_initial_frame: bool,
+    clean_bgra: Option<Vec<u8>>,
+}
+
+impl DxgiInitialFrameGate {
+    pub fn new(clean_bgra: Option<Vec<u8>>) -> Self {
+        Self {
+            pending_initial_frame: true,
+            clean_bgra,
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending_initial_frame
+    }
+
+    pub fn on_real_frame(&mut self) {
+        self.pending_initial_frame = false;
+        self.clean_bgra = None;
+    }
+
+    pub fn take_fallback_if_pending(&mut self) -> Option<Vec<u8>> {
+        if !self.pending_initial_frame {
+            return None;
+        }
+        self.pending_initial_frame = false;
+        self.clean_bgra.take()
+    }
 }
 
 /// DXGI hardware cursor bitmap encoding format.
@@ -67,161 +101,6 @@ pub struct PointerState {
     pub y: i32,
     pub visible: bool,
     pub shape: Option<PointerShape>,
-}
-
-/// Composites `pointer` onto an in-place tightly packed `BGRA` frame (`stride = frame_w * 4`).
-///
-/// DXGI `PointerPosition.Position` is already the top-left of the pointer bitmap in
-/// desktop coordinates, so `hotspot` is not subtracted here.
-pub fn composite_pointer_bgra(
-    frame_bgra: &mut [u8],
-    frame_w: u32,
-    frame_h: u32,
-    pointer: &PointerState,
-) {
-    if !pointer.visible || frame_w == 0 || frame_h == 0 {
-        return;
-    }
-    let Some(ref shape) = pointer.shape else {
-        return;
-    };
-    let stride = (frame_w as usize).saturating_mul(4);
-    if frame_bgra.len() < stride.saturating_mul(frame_h as usize) {
-        return;
-    }
-
-    let cursor_w = shape.width as usize;
-    let cursor_h = match shape.kind {
-        PointerShapeKind::Monochrome => (shape.height / 2) as usize,
-        PointerShapeKind::Color | PointerShapeKind::MaskedColor => shape.height as usize,
-    };
-    let pitch = shape.pitch as usize;
-    if cursor_w == 0 || cursor_h == 0 || pitch == 0 {
-        return;
-    }
-
-    match shape.kind {
-        PointerShapeKind::Color => {
-            if shape.data.len() < cursor_h.saturating_mul(pitch) || pitch < cursor_w * 4 {
-                return;
-            }
-            for cy in 0..cursor_h {
-                let fy = pointer.y + cy as i32;
-                if fy < 0 || fy >= frame_h as i32 {
-                    continue;
-                }
-                let src_row = cy * pitch;
-                let dst_row = (fy as usize) * stride;
-                for cx in 0..cursor_w {
-                    let fx = pointer.x + cx as i32;
-                    if fx < 0 || fx >= frame_w as i32 {
-                        continue;
-                    }
-                    let sp = src_row + cx * 4;
-                    let dp = dst_row + (fx as usize) * 4;
-                    let a = shape.data[sp + 3] as u32;
-                    if a == 0 {
-                        continue;
-                    }
-                    if a == 255 {
-                        frame_bgra[dp] = shape.data[sp];
-                        frame_bgra[dp + 1] = shape.data[sp + 1];
-                        frame_bgra[dp + 2] = shape.data[sp + 2];
-                    } else {
-                        let inv = 255 - a;
-                        frame_bgra[dp] =
-                            ((shape.data[sp] as u32 * a + frame_bgra[dp] as u32 * inv + 127) / 255)
-                                as u8;
-                        frame_bgra[dp + 1] = ((shape.data[sp + 1] as u32 * a
-                            + frame_bgra[dp + 1] as u32 * inv
-                            + 127)
-                            / 255) as u8;
-                        frame_bgra[dp + 2] = ((shape.data[sp + 2] as u32 * a
-                            + frame_bgra[dp + 2] as u32 * inv
-                            + 127)
-                            / 255) as u8;
-                    }
-                }
-            }
-        }
-        PointerShapeKind::MaskedColor => {
-            if shape.data.len() < cursor_h.saturating_mul(pitch) || pitch < cursor_w * 4 {
-                return;
-            }
-            for cy in 0..cursor_h {
-                let fy = pointer.y + cy as i32;
-                if fy < 0 || fy >= frame_h as i32 {
-                    continue;
-                }
-                let src_row = cy * pitch;
-                let dst_row = (fy as usize) * stride;
-                for cx in 0..cursor_w {
-                    let fx = pointer.x + cx as i32;
-                    if fx < 0 || fx >= frame_w as i32 {
-                        continue;
-                    }
-                    let sp = src_row + cx * 4;
-                    let dp = dst_row + (fx as usize) * 4;
-                    let mask_flag = shape.data[sp + 3];
-                    if mask_flag == 0 {
-                        frame_bgra[dp] = shape.data[sp];
-                        frame_bgra[dp + 1] = shape.data[sp + 1];
-                        frame_bgra[dp + 2] = shape.data[sp + 2];
-                    } else {
-                        frame_bgra[dp] ^= shape.data[sp];
-                        frame_bgra[dp + 1] ^= shape.data[sp + 1];
-                        frame_bgra[dp + 2] ^= shape.data[sp + 2];
-                    }
-                }
-            }
-        }
-        PointerShapeKind::Monochrome => {
-            let xor_offset = cursor_h.saturating_mul(pitch);
-            if shape.data.len() < xor_offset.saturating_mul(2)
-                || pitch < cursor_w.div_ceil(8)
-            {
-                return;
-            }
-            for cy in 0..cursor_h {
-                let fy = pointer.y + cy as i32;
-                if fy < 0 || fy >= frame_h as i32 {
-                    continue;
-                }
-                let and_row = cy * pitch;
-                let xor_row = xor_offset + cy * pitch;
-                let dst_row = (fy as usize) * stride;
-                for cx in 0..cursor_w {
-                    let fx = pointer.x + cx as i32;
-                    if fx < 0 || fx >= frame_w as i32 {
-                        continue;
-                    }
-                    let byte_idx = cx >> 3;
-                    let bit_mask = 0x80u8 >> (cx & 7);
-                    let and_bit = (shape.data[and_row + byte_idx] & bit_mask) != 0;
-                    let xor_bit = (shape.data[xor_row + byte_idx] & bit_mask) != 0;
-                    let dp = dst_row + (fx as usize) * 4;
-                    match (and_bit, xor_bit) {
-                        (false, false) => {
-                            frame_bgra[dp] = 0;
-                            frame_bgra[dp + 1] = 0;
-                            frame_bgra[dp + 2] = 0;
-                        }
-                        (false, true) => {
-                            frame_bgra[dp] = 255;
-                            frame_bgra[dp + 1] = 255;
-                            frame_bgra[dp + 2] = 255;
-                        }
-                        (true, false) => {}
-                        (true, true) => {
-                            frame_bgra[dp] ^= 0xFF;
-                            frame_bgra[dp + 1] ^= 0xFF;
-                            frame_bgra[dp + 2] ^= 0xFF;
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Tightly packed RGBA8888 cursor bitmap produced from a [`PointerShape`].
@@ -431,13 +310,25 @@ pub enum HookKeyAction {
 
 /// Zero-allocation state machine deciding which keys a foreground-scoped Windows
 /// `WH_KEYBOARD_LL` hook intercepts vs passes through while Keyboard Grab is active.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WinKeyGrabState {
     held_gui: u8,
     held_alt: u8,
     held_ctrl: u8,
-    swallowed_non_gui: [u32; 16],
+    swallowed_non_gui: [u32; 32],
     swallowed_len: usize,
+}
+
+impl Default for WinKeyGrabState {
+    fn default() -> Self {
+        Self {
+            held_gui: 0,
+            held_alt: 0,
+            held_ctrl: 0,
+            swallowed_non_gui: [0; 32],
+            swallowed_len: 0,
+        }
+    }
 }
 
 impl WinKeyGrabState {
@@ -449,11 +340,11 @@ impl WinKeyGrabState {
         self.held_gui = 0;
         self.held_alt = 0;
         self.held_ctrl = 0;
-        self.swallowed_non_gui = [0; 16];
+        self.swallowed_non_gui = [0; 32];
         self.swallowed_len = 0;
     }
 
-    fn has_swallowed(&self) -> bool {
+    pub fn has_swallowed(&self) -> bool {
         self.held_gui != 0 || self.swallowed_len > 0
     }
 
@@ -461,12 +352,16 @@ impl WinKeyGrabState {
         self.swallowed_non_gui[..self.swallowed_len].contains(&hid)
     }
 
-    fn insert_swallowed(&mut self, hid: u32) {
-        if self.contains_swallowed(hid) || self.swallowed_len >= self.swallowed_non_gui.len() {
-            return;
+    fn insert_swallowed(&mut self, hid: u32) -> bool {
+        if self.contains_swallowed(hid) {
+            return true;
+        }
+        if self.swallowed_len >= self.swallowed_non_gui.len() {
+            return false;
         }
         self.swallowed_non_gui[self.swallowed_len] = hid;
         self.swallowed_len += 1;
+        true
     }
 
     fn remove_swallowed(&mut self, hid: u32) -> bool {
@@ -485,7 +380,10 @@ impl WinKeyGrabState {
         if self.contains_swallowed(hid) {
             return HookKeyAction::SwallowSilent;
         }
-        self.insert_swallowed(hid);
+        if !self.insert_swallowed(hid) {
+            // Table full: refuse to swallow so an untracked press can never stick on key-up.
+            return HookKeyAction::PassThrough;
+        }
         HookKeyAction::SwallowAndForward { hid, pressed: true }
     }
 
@@ -672,7 +570,7 @@ mod win_impl {
         IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
     use windows::Win32::System::Power::{
         SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -696,8 +594,9 @@ mod win_impl {
     };
 
     use super::{
-        monitor_norm_to_virtual_abs, pointer_shape_to_rgba, HookKeyAction, MonitorBounds,
-        PointerShape, PointerShapeKind, PointerState, RawWinKeyEvent, WinKeyGrabState,
+        monitor_norm_to_virtual_abs, pointer_shape_to_rgba, DxgiInitialFrameGate, HookKeyAction,
+        MonitorBounds, PointerShape, PointerShapeKind, PointerState, RawWinKeyEvent,
+        WinKeyGrabState,
     };
 
     /// Marks the Windows process as Per-Monitor DPI Aware v2 so DXGI and `SendInput`
@@ -884,7 +783,6 @@ mod win_impl {
         staging: ID3D11Texture2D,
         bounds: MonitorBounds,
         shared_bounds: Arc<Mutex<MonitorBounds>>,
-        clean_bgra: Option<Vec<u8>>,
         pointer: PointerState,
         pointer_buf: Vec<u8>,
         pending_cursor: Option<CursorUpdate>,
@@ -892,7 +790,7 @@ mod win_impl {
         last_emitted_shape_hash: Option<u64>,
         last_cursor_pos: Option<(f32, f32)>,
         last_cursor_visible: Option<bool>,
-        pending_initial_frame: bool,
+        initial_gate: DxgiInitialFrameGate,
         last_recreate_warn: Option<Instant>,
         recycled_bufs: Vec<Vec<u8>>,
         seq: u64,
@@ -932,7 +830,6 @@ mod win_impl {
                 staging: pipe.staging,
                 bounds: pipe.bounds,
                 shared_bounds,
-                clean_bgra: pipe.clean_bgra,
                 pointer: PointerState::default(),
                 pointer_buf: Vec::new(),
                 pending_cursor: None,
@@ -940,15 +837,11 @@ mod win_impl {
                 last_emitted_shape_hash: None,
                 last_cursor_pos: None,
                 last_cursor_visible: None,
-                pending_initial_frame: true,
+                initial_gate: DxgiInitialFrameGate::new(pipe.clean_bgra),
                 last_recreate_warn: None,
                 recycled_bufs: Vec::with_capacity(2),
                 seq: 0,
             })
-        }
-
-        pub fn monitor_bounds(&self) -> MonitorBounds {
-            self.bounds
         }
 
         pub fn shared_monitor_bounds(&self) -> Arc<Mutex<MonitorBounds>> {
@@ -968,11 +861,10 @@ mod win_impl {
                     self.duplication = Some(pipe.duplication);
                     self.staging = pipe.staging;
                     self.bounds = pipe.bounds;
-                    self.clean_bgra = pipe.clean_bgra;
+                    self.initial_gate = DxgiInitialFrameGate::new(pipe.clean_bgra);
                     self.pointer.shape = None;
                     self.current_cursor_bitmap = None;
                     self.last_emitted_shape_hash = None;
-                    self.pending_initial_frame = true;
                     self.last_recreate_warn = None;
                     if let Ok(mut guard) = self.shared_bounds.lock() {
                         *guard = pipe.bounds;
@@ -1208,11 +1100,8 @@ mod win_impl {
             match acquire_res {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    if self.pending_initial_frame {
-                        if let Some(clean) = self.clean_bgra.take() {
-                            self.pending_initial_frame = false;
-                            return Ok(Some(self.emit_raw_frame(clean, unix_now_us())));
-                        }
+                    if let Some(clean) = self.initial_gate.take_fallback_if_pending() {
+                        return Ok(Some(self.emit_raw_frame(clean, unix_now_us())));
                     }
                     return Ok(None);
                 }
@@ -1302,7 +1191,7 @@ mod win_impl {
                         self.context.Unmap(&self.staging, 0);
                     }
                     pixel_data = Some(buf);
-                    self.clean_bgra = None;
+                    self.initial_gate.on_real_frame();
                 }
             }
 
@@ -1315,14 +1204,11 @@ mod win_impl {
             }
 
             if let Some(buf) = pixel_data {
-                self.pending_initial_frame = false;
+                self.initial_gate.on_real_frame();
                 return Ok(Some(self.emit_raw_frame(buf, acquired_us)));
             }
-            if self.pending_initial_frame {
-                if let Some(clean) = self.clean_bgra.take() {
-                    self.pending_initial_frame = false;
-                    return Ok(Some(self.emit_raw_frame(clean, acquired_us)));
-                }
+            if let Some(clean) = self.initial_gate.take_fallback_if_pending() {
+                return Ok(Some(self.emit_raw_frame(clean, acquired_us)));
             }
 
             Ok(None)
@@ -1406,10 +1292,6 @@ mod win_impl {
     }
 
     impl WindowsInputInjector {
-        pub fn new(monitor: MonitorBounds) -> Self {
-            Self::new_shared(Arc::new(Mutex::new(monitor)))
-        }
-
         pub fn new_shared(monitor: Arc<Mutex<MonitorBounds>>) -> Self {
             enable_dpi_awareness();
             Self {
@@ -1446,6 +1328,9 @@ mod win_impl {
                     send_single_input(input)?;
                 }
                 InputEvent::MouseMoveAbs { x, y } => {
+                    if !x.is_finite() || !y.is_finite() {
+                        return Ok(());
+                    }
                     let vscreen = unsafe {
                         (
                             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -1518,7 +1403,7 @@ mod win_impl {
                                 mi: MOUSEINPUT {
                                     dx: 0,
                                     dy: 0,
-                                    mouseData: (*dy * 120) as u32,
+                                    mouseData: dy.saturating_mul(120) as u32,
                                     dwFlags: MOUSEEVENTF_WHEEL,
                                     time: 0,
                                     dwExtraInfo: 0,
@@ -1534,7 +1419,7 @@ mod win_impl {
                                 mi: MOUSEINPUT {
                                     dx: 0,
                                     dy: 0,
-                                    mouseData: (*dx * 120) as u32,
+                                    mouseData: dx.saturating_mul(120) as u32,
                                     dwFlags: MOUSEEVENTF_HWHEEL,
                                     time: 0,
                                     dwExtraInfo: 0,
@@ -1697,11 +1582,15 @@ mod win_impl {
         if hmem.is_invalid() {
             return None;
         }
+        let byte_cap = GlobalSize(hmem);
+        if byte_cap < 2 {
+            return None;
+        }
         let ptr = GlobalLock(hmem) as *const u16;
         if ptr.is_null() {
             return None;
         }
-        let max_units = (MAX_CLIPBOARD_TEXT_BYTES / 2) + 2;
+        let max_units = (byte_cap / 2).min((MAX_CLIPBOARD_TEXT_BYTES / 2) + 2);
         let mut len = 0usize;
         while len < max_units && *ptr.add(len) != 0 {
             len += 1;
@@ -1874,7 +1763,7 @@ mod win_impl {
                     let _ = ready_tx.send(Ok(tid));
 
                     unsafe {
-                        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
                             let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
@@ -1979,87 +1868,148 @@ mod tests {
     }
 
     #[test]
-    fn composite_color_and_masked_pointer_and_clipping() {
-        let mut frame = vec![100u8; 4 * 4 * 4];
-        // Semi-transparent blue cursor 2x2 placed at (3, 3) -> clipped to (3,3) only.
-        let color_ptr = PointerState {
-            x: 3,
-            y: 3,
-            visible: true,
-            shape: Some(PointerShape {
-                kind: PointerShapeKind::Color,
-                width: 2,
-                height: 2,
-                pitch: 8,
-                hotspot_x: 0,
-                hotspot_y: 0,
-                data: vec![
-                    255, 0, 0, 255, 0, 255, 0, 255, // row 0: opaque B, opaque G
-                    0, 0, 255, 255, 0, 0, 0, 0,
-                ],
-            }),
+    fn counterexamples_monitor_norm_to_virtual_abs_handles_nan_and_min_bounds() {
+        let mon = MonitorBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
         };
-        composite_pointer_bgra(&mut frame, 4, 4, &color_ptr);
-        let idx = (3 * 4 + 3) * 4;
-        assert_eq!(&frame[idx..idx + 4], &[255, 0, 0, 100]);
-        // Adjacent pixel untouched.
-        assert_eq!(&frame[0..4], &[100, 100, 100, 100]);
-
-        // Invisible cursor makes no change.
-        let hidden = PointerState {
-            visible: false,
-            ..color_ptr
-        };
-        let before = frame.clone();
-        composite_pointer_bgra(&mut frame, 4, 4, &hidden);
-        assert_eq!(frame, before);
-
-        // MaskedColor: alpha==0 replaces, alpha!=0 XORs RGB.
-        let mut frame2 = vec![0x10u8; 4 * 2 * 2];
-        let masked = PointerState {
-            x: 0,
-            y: 0,
-            visible: true,
-            shape: Some(PointerShape {
-                kind: PointerShapeKind::MaskedColor,
-                width: 2,
-                height: 1,
-                pitch: 8,
-                hotspot_x: 0,
-                hotspot_y: 0,
-                data: vec![0xAA, 0xBB, 0xCC, 0x00, 0xFF, 0x00, 0xFF, 0xFF],
-            }),
-        };
-        composite_pointer_bgra(&mut frame2, 2, 2, &masked);
-        assert_eq!(&frame2[0..3], &[0xAA, 0xBB, 0xCC]);
-        assert_eq!(&frame2[4..7], &[0xEF, 0x10, 0xEF]);
+        let (x_nan, y_nan) = monitor_norm_to_virtual_abs(
+            f32::NAN,
+            f32::INFINITY,
+            mon,
+            (0, 0, i32::MIN, i32::MIN),
+        );
+        assert!((0..=65535).contains(&x_nan));
+        assert!((0..=65535).contains(&y_nan));
     }
 
     #[test]
-    fn composite_monochrome_pointer_masks() {
-        // 4x2 monochrome bitmap: height=4 (2 AND rows + 2 XOR rows), pitch=1.
-        // Row 0 bits: px0=(0,0) black, px1=(0,1) white, px2=(1,0) transparent, px3=(1,1) invert
-        // AND row 0 = 0b0011_0000 = 0x30; XOR row 0 = 0b0101_0000 = 0x50.
-        let mut frame = vec![40u8; 4 * 4 * 1];
-        let mono = PointerState {
-            x: 0,
-            y: 0,
-            visible: true,
-            shape: Some(PointerShape {
-                kind: PointerShapeKind::Monochrome,
-                width: 4,
-                height: 2,
-                pitch: 1,
-                hotspot_x: 0,
-                hotspot_y: 0,
-                data: vec![0x30, 0x50],
-            }),
+    fn bug10_and_22_dxgi_initial_frame_gate_emits_once_and_never_clobbers_live_frame() {
+        // Case 1: Initial WAIT_TIMEOUT or LastPresentTime==0 emits fallback once.
+        let mut gate = DxgiInitialFrameGate::new(Some(vec![42u8; 16]));
+        assert!(gate.is_pending());
+        assert_eq!(gate.take_fallback_if_pending(), Some(vec![42u8; 16]));
+        assert!(!gate.is_pending());
+        assert_eq!(gate.take_fallback_if_pending(), None);
+
+        // Case 2: Live DXGI frame arrives first -> drops fallback so stale frame never emits.
+        let mut gate2 = DxgiInitialFrameGate::new(Some(vec![99u8; 16]));
+        gate2.on_real_frame();
+        assert!(!gate2.is_pending());
+        assert_eq!(gate2.take_fallback_if_pending(), None);
+    }
+
+    #[test]
+    fn bug14_prop_win_key_grab_state_500_random_sequences_never_leaks_held_keys() {
+        use std::collections::HashSet;
+
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 32) as u32
         };
-        composite_pointer_bgra(&mut frame, 4, 1, &mono);
-        assert_eq!(&frame[0..3], &[0, 0, 0]);
-        assert_eq!(&frame[4..7], &[255, 255, 255]);
-        assert_eq!(&frame[8..11], &[40, 40, 40]);
-        assert_eq!(&frame[12..15], &[40 ^ 0xFF, 40 ^ 0xFF, 40 ^ 0xFF]);
+
+        let key_pool: &[(u32, Option<u32>)] = &[
+            (WIN_VK_LWIN, Some(WIN_HID_LEFT_GUI)),
+            (WIN_VK_RWIN, Some(WIN_HID_RIGHT_GUI)),
+            (WIN_VK_RCONTROL, Some(0xE4)),
+            (WIN_VK_LCONTROL, Some(0xE0)),
+            (WIN_VK_LMENU, Some(0xE2)),
+            (WIN_VK_TAB, Some(WIN_HID_TAB)),
+            (WIN_VK_ESCAPE, Some(WIN_HID_ESCAPE)),
+            (b'L' as u32, Some(0x0F)),
+            (b'R' as u32, Some(0x15)),
+            (b'A' as u32, Some(0x04)),
+        ];
+
+        for _seed in 0..500 {
+            let mut st = WinKeyGrabState::new();
+            let mut host_swallowed: HashSet<u32> = HashSet::new();
+
+            for _step in 0..48 {
+                let fg = (next_u32() % 10) != 0; // 10% chance focus leaves viewer
+                let (vk, hid) = key_pool[(next_u32() as usize) % key_pool.len()];
+                let pressed = (next_u32() & 1) != 0;
+                let alt_down = (next_u32() & 3) == 0;
+                let scan_code = if vk == WIN_VK_LCONTROL && (next_u32() % 5) == 0 {
+                    WIN_ALTGR_FAKE_LCTRL_SCAN
+                } else {
+                    0
+                };
+                let action = st.handle_event(
+                    fg,
+                    RawWinKeyEvent {
+                        vk_code: vk,
+                        scan_code,
+                        pressed,
+                        alt_down,
+                        hid,
+                    },
+                );
+                match action {
+                    HookKeyAction::PassThrough => {
+                        assert_ne!(vk == WIN_VK_LWIN && fg && pressed, true);
+                    }
+                    HookKeyAction::PassThroughAndRelease => {
+                        assert!(!fg, "PassThroughAndRelease only on focus loss");
+                        assert!(!host_swallowed.is_empty());
+                        host_swallowed.clear();
+                    }
+                    HookKeyAction::SwallowAndForward { hid: h, pressed: p } => {
+                        if p {
+                            assert!(
+                                host_swallowed.insert(h),
+                                "duplicate SwallowAndForward pressed for hid={h:#x}"
+                            );
+                        } else {
+                            assert!(
+                                host_swallowed.remove(&h),
+                                "unmatched SwallowAndForward release for hid={h:#x}"
+                            );
+                        }
+                    }
+                    HookKeyAction::SwallowSilent => {
+                        assert!(fg);
+                        assert!(pressed);
+                    }
+                }
+            }
+
+            // Losing focus at the end must either cleanly release all or have nothing held.
+            let end_action = st.handle_event(false, mk_ev(b'A' as u32, false, Some(0x04)));
+            if host_swallowed.is_empty() {
+                assert_eq!(end_action, HookKeyAction::PassThrough);
+            } else {
+                assert_eq!(end_action, HookKeyAction::PassThroughAndRelease);
+            }
+            assert!(!st.has_swallowed());
+        }
+
+        // Table overflow (>32 swallowed keys while Win is held) refuses new swallows so keys never stick.
+        let mut full = WinKeyGrabState::new();
+        assert_eq!(
+            full.handle_event(true, mk_ev(WIN_VK_LWIN, true, Some(WIN_HID_LEFT_GUI))),
+            HookKeyAction::SwallowAndForward {
+                hid: WIN_HID_LEFT_GUI,
+                pressed: true
+            }
+        );
+        for i in 0..32u32 {
+            let hid = 0x04 + i;
+            let vk = if i < 26 { b'A' as u32 + i } else { 0x70 + (i - 26) };
+            assert_eq!(
+                full.handle_event(true, mk_ev(vk, true, Some(hid))),
+                HookKeyAction::SwallowAndForward { hid, pressed: true }
+            );
+        }
+        assert_eq!(
+            full.handle_event(true, mk_ev(b'Z' as u32, true, Some(0x99))),
+            HookKeyAction::PassThrough
+        );
     }
 
     fn mk_ev(vk_code: u32, pressed: bool, hid: Option<u32>) -> RawWinKeyEvent {

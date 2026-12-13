@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use localdesk_core::StageSummary;
 use localdesk_proto::ChromaFormat;
-use localdesk_transport::{default_config_dir, QuicStatsSnapshot};
+use localdesk_transport::{default_config_dir, ensure_private_dir, QuicStatsSnapshot};
+use serde::{Deserialize, Serialize};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -151,6 +151,7 @@ struct RotatingFileCore {
     active_date: String,
     active_path: PathBuf,
     current_bytes: u64,
+    next_rotate_at: u64,
     writer: BufWriter<File>,
 }
 
@@ -159,17 +160,19 @@ impl RotatingFileCore {
         ensure_private_dir(&dir)?;
         let active_path = dir.join(format!("{prefix}-{date}.{ext}"));
         let (writer, current_bytes) = open_append_private(&active_path)?;
+        let max_bytes = cfg.max_bytes.max(1);
         let core = Self {
             dir,
             prefix: prefix.to_string(),
             ext: ext.to_string(),
             cfg: RotatingConfig {
-                max_bytes: cfg.max_bytes.max(1),
+                max_bytes,
                 max_files: cfg.max_files.max(1),
             },
             active_date: date,
             active_path,
             current_bytes,
+            next_rotate_at: max_bytes,
             writer,
         };
         core.prune_old_files()?;
@@ -180,7 +183,7 @@ impl RotatingFileCore {
         if date != self.active_date {
             self.switch_date(date)?;
         } else if self.current_bytes > 0
-            && self.current_bytes.saturating_add(bytes.len() as u64) > self.cfg.max_bytes
+            && self.current_bytes.saturating_add(bytes.len() as u64) > self.next_rotate_at
         {
             self.rotate_size()?;
         }
@@ -203,38 +206,60 @@ impl RotatingFileCore {
         self.active_date = new_date.to_string();
         self.active_path = new_path;
         self.current_bytes = len;
+        self.next_rotate_at = self.cfg.max_bytes;
         self.prune_old_files()
     }
 
     fn rotate_size(&mut self) -> Result<()> {
+        const MAX_ROTATE_SEQ: u32 = 10_000;
         self.writer.flush()?;
         let mut seq = 1u32;
-        loop {
-            let rotated = self.dir.join(format!(
+        let rotated = loop {
+            if seq > MAX_ROTATE_SEQ {
+                self.next_rotate_at = self.current_bytes.saturating_add(self.cfg.max_bytes);
+                anyhow::bail!(
+                    "exhausted rotated file sequence numbers (> {MAX_ROTATE_SEQ}) in {}",
+                    self.dir.display()
+                );
+            }
+            let candidate = self.dir.join(format!(
                 "{}-{}.{seq:03}.{}",
                 self.prefix, self.active_date, self.ext
             ));
-            if !rotated.exists() {
-                // Close old handle before rename (required on Windows).
-                let tmp = self.dir.join(format!(
-                    ".{}-{}.tmp.{}.{}",
-                    self.prefix,
-                    self.active_date,
-                    std::process::id(),
-                    self.ext
-                ));
-                let (placeholder, _) = open_append_private(&tmp)?;
-                let old = std::mem::replace(&mut self.writer, placeholder);
-                drop(old);
-                let _ = fs::rename(&self.active_path, &rotated);
-                let (fresh, len) = open_append_private(&self.active_path)?;
-                self.writer = fresh;
-                self.current_bytes = len;
-                let _ = fs::remove_file(&tmp);
-                break;
+            if !candidate.exists() {
+                break candidate;
             }
-            seq = seq.saturating_add(1);
+            seq += 1;
+        };
+
+        // Close old handle before rename (required on Windows).
+        let tmp = self.dir.join(format!(
+            ".{}-{}.tmp.{}.{}",
+            self.prefix,
+            self.active_date,
+            std::process::id(),
+            self.ext
+        ));
+        let (placeholder, _) = open_append_private(&tmp)?;
+        let old = std::mem::replace(&mut self.writer, placeholder);
+        drop(old);
+        let rename_res = fs::rename(&self.active_path, &rotated);
+        let (fresh, len) = open_append_private(&self.active_path)?;
+        self.writer = fresh;
+        self.current_bytes = len;
+        let _ = fs::remove_file(&tmp);
+        if let Err(err) = rename_res {
+            // Defer next rotation attempt rather than thrashing rename on every subsequent line.
+            self.next_rotate_at = self.current_bytes.saturating_add(self.cfg.max_bytes);
+            return Err(err).with_context(|| {
+                format!(
+                    "rotate log {} -> {}",
+                    self.active_path.display(),
+                    rotated.display()
+                )
+            });
         }
+        self.next_rotate_at = self.cfg.max_bytes;
         self.prune_old_files()
     }
 
@@ -298,9 +323,14 @@ fn is_yyyy_mm_dd(s: &str) -> bool {
 }
 
 fn open_append_private(path: &Path) -> Result<(BufWriter<File>, u64)> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
         .open(path)
         .with_context(|| format!("open log file {}", path.display()))?;
     #[cfg(unix)]
@@ -310,18 +340,6 @@ fn open_append_private(path: &Path) -> Result<(BufWriter<File>, u64)> {
     }
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     Ok((BufWriter::new(file), len))
-}
-
-fn ensure_private_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)
-        .with_context(|| format!("create log directory {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("chmod 0700 {}", dir.display()))?;
-    }
-    Ok(())
 }
 
 fn spawn_rotating_writer(
@@ -408,8 +426,10 @@ pub fn init_observability(
     let target_dir = explicit_log_dir.or_else(|| default_config_dir().map(|d| d.join("logs")));
 
     let mut log_handle: Option<AsyncWriterHandle> = None;
-    let mut log_thread: Option<ManagedWriterThread> = None;
-    let mut telemetry_thread: Option<ManagedWriterThread> = None;
+    let mut guard = ObservabilityGuard {
+        log_thread: None,
+        telemetry_thread: None,
+    };
 
     if let Some(dir) = target_dir {
         match spawn_rotating_writer(
@@ -422,7 +442,7 @@ pub fn init_observability(
             Ok((lh, lt)) => {
                 let _ = LOG_DROPPED_COUNTER.set(Arc::clone(&lh.dropped));
                 log_handle = Some(lh);
-                log_thread = Some(lt);
+                guard.log_thread = Some(lt);
 
                 match spawn_rotating_writer(
                     dir,
@@ -433,10 +453,10 @@ pub fn init_observability(
                 ) {
                     Ok((th, tt)) => {
                         let slot = TELEMETRY_WRITER.get_or_init(|| Mutex::new(None));
-                        if let Ok(mut guard) = slot.lock() {
-                            *guard = Some(th);
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(th);
                         }
-                        telemetry_thread = Some(tt);
+                        guard.telemetry_thread = Some(tt);
                     }
                     Err(err) if explicit_provided => return Err(err),
                     Err(err) => {
@@ -464,10 +484,7 @@ pub fn init_observability(
         .try_init()
         .context("initialize tracing subscriber")?;
 
-    Ok(ObservabilityGuard {
-        log_thread,
-        telemetry_thread,
-    })
+    Ok(guard)
 }
 
 pub fn log_dropped_events() -> u64 {
@@ -489,7 +506,8 @@ pub fn emit_telemetry(summary: &TelemetrySummary) {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BackpressureSummary {
     pub frames_dropped: u64,
     pub queue_overwrites: u64,
@@ -498,17 +516,22 @@ pub struct BackpressureSummary {
     pub codec_errors: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TransportSummary {
     pub video_bytes: u64,
+    #[serde(serialize_with = "ser_finite_f64")]
     pub bitrate_kbps: f64,
     pub idr_frames: u64,
     pub pli_requests: u64,
+    #[serde(serialize_with = "ser_finite_f64")]
     pub quic_rtt_ms: f64,
+    #[serde(serialize_with = "ser_finite_f64")]
     pub quic_min_rtt_ms: f64,
     pub quic_lost_packets: u64,
     pub quic_lost_bytes: u64,
     pub quic_sent_packets: u64,
+    #[serde(serialize_with = "ser_finite_f64")]
     pub quic_loss_rate_pct: f64,
     pub quic_congestion_events: u64,
     pub quic_udp_tx_bytes: u64,
@@ -585,103 +608,167 @@ pub struct TelemetrySummary {
     pub log_dropped_events: u64,
 }
 
-impl TelemetrySummary {
-    pub fn to_json_line(&self) -> String {
-        let mut out = String::with_capacity(768);
-        out.push('{');
-        let _ = write!(
-            out,
-            "\"schema_version\":{},\"ts_utc\":",
-            self.schema_version
-        );
-        push_json_str(&mut out, &self.ts_utc);
-        out.push_str(",\"event\":");
-        push_json_str(&mut out, self.event);
-        let _ = write!(out, ",\"session_id\":{},\"version\":", self.session_id);
-        push_json_str(&mut out, self.version);
-        out.push_str(",\"role\":");
-        push_json_str(&mut out, self.role);
-        out.push_str(",\"mode\":");
-        push_json_str(&mut out, self.mode);
-        out.push_str(",\"peer\":");
-        push_json_str(&mut out, &self.peer);
-        let _ = write!(
-            out,
-            ",\"width\":{},\"height\":{},\"chroma\":",
-            self.width, self.height
-        );
-        push_json_str(&mut out, self.chroma);
-        out.push_str(",\"encoder\":");
-        push_json_str(&mut out, &self.encoder);
-        out.push_str(",\"decoder\":");
-        push_opt_str(&mut out, self.decoder.as_deref());
-        let _ = write!(
-            out,
-            ",\"elapsed_ms\":{},\"window_ms\":{},\"latency_ms\":{{\"encode\":",
-            self.elapsed_ms, self.window_ms
-        );
-        push_stage_summary(&mut out, &self.encode_ms);
-        out.push_str(",\"net\":");
-        push_opt_stage_summary(&mut out, self.net_ms.as_ref());
-        out.push_str(",\"decode\":");
-        push_opt_stage_summary(&mut out, self.decode_ms.as_ref());
-        out.push_str(",\"present\":");
-        push_opt_stage_summary(&mut out, self.present_ms.as_ref());
-        out.push_str(",\"total\":");
-        push_opt_stage_summary(&mut out, self.total_ms.as_ref());
-        let _ = write!(out, "}},\"clock_offset_us\":{},\"ping_min_rtt_ms\":", self.clock_offset_us);
-        match self.ping_min_rtt_ms {
-            Some(v) => push_f64_2(&mut out, v),
-            None => out.push_str("null"),
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct StageSummaryJson {
+    #[serde(serialize_with = "ser_finite_f64")]
+    pub p50: f64,
+    #[serde(serialize_with = "ser_finite_f64")]
+    pub p95: f64,
+    #[serde(serialize_with = "ser_finite_f64")]
+    pub p99: f64,
+}
+
+impl From<StageSummary> for StageSummaryJson {
+    fn from(s: StageSummary) -> Self {
+        Self {
+            p50: s.p50_ms,
+            p95: s.p95_ms,
+            p99: s.p99_ms,
         }
-        let _ = write!(
-            out,
-            ",\"frames\":{},\"stats_samples\":{},\"stats_truncated\":{},\"fps\":",
-            self.frames, self.stats_samples, self.stats_truncated
-        );
-        push_f64_2(&mut out, self.fps);
-        out.push_str(",\"inter_frame_jitter_ms\":");
-        push_stage_summary(&mut out, &self.inter_frame_jitter_ms);
-        let _ = write!(
-            out,
-            ",\"backpressure\":{{\"frames_dropped\":{},\"queue_overwrites\":{},\"queue_backpressure\":{},\"seq_gap_dropped\":{},\"codec_errors\":{}}}",
-            self.backpressure.frames_dropped,
-            self.backpressure.queue_overwrites,
-            self.backpressure.queue_backpressure,
-            self.backpressure.seq_gap_dropped,
-            self.backpressure.codec_errors,
-        );
-        let _ = write!(
-            out,
-            ",\"transport\":{{\"video_bytes\":{},\"bitrate_kbps\":",
-            self.transport.video_bytes
-        );
-        push_f64_2(&mut out, self.transport.bitrate_kbps);
-        let _ = write!(
-            out,
-            ",\"idr_frames\":{},\"pli_requests\":{},\"quic_rtt_ms\":",
-            self.transport.idr_frames, self.transport.pli_requests
-        );
-        push_f64_2(&mut out, self.transport.quic_rtt_ms);
-        out.push_str(",\"quic_min_rtt_ms\":");
-        push_f64_2(&mut out, self.transport.quic_min_rtt_ms);
-        let _ = write!(
-            out,
-            ",\"quic_lost_packets\":{},\"quic_lost_bytes\":{},\"quic_sent_packets\":{},\"quic_loss_rate_pct\":",
-            self.transport.quic_lost_packets,
-            self.transport.quic_lost_bytes,
-            self.transport.quic_sent_packets
-        );
-        push_f64_2(&mut out, self.transport.quic_loss_rate_pct);
-        let _ = write!(
-            out,
-            ",\"quic_congestion_events\":{},\"quic_udp_tx_bytes\":{},\"quic_udp_rx_bytes\":{}}}",
-            self.transport.quic_congestion_events,
-            self.transport.quic_udp_tx_bytes,
-            self.transport.quic_udp_rx_bytes
-        );
-        let _ = write!(out, ",\"log_dropped_events\":{}}}", self.log_dropped_events);
-        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct LatencyBreakdownJson {
+    pub encode: StageSummaryJson,
+    pub net: Option<StageSummaryJson>,
+    pub decode: Option<StageSummaryJson>,
+    pub present: Option<StageSummaryJson>,
+    pub total: Option<StageSummaryJson>,
+}
+
+/// Shared wire schema serialized by `observability` and deserialized by `telemetry_check`
+/// to prevent write/read schema drift.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TelemetryJsonRecord {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub ts_utc: String,
+    pub event: String,
+    #[serde(default)]
+    pub session_id: u64,
+    #[serde(default = "default_unknown_str")]
+    pub version: String,
+    pub role: String,
+    #[serde(default = "default_unknown_str")]
+    pub mode: String,
+    #[serde(default)]
+    pub peer: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default = "default_unknown_str")]
+    pub chroma: String,
+    #[serde(default = "default_unknown_str")]
+    pub encoder: String,
+    #[serde(default)]
+    pub decoder: Option<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub window_ms: u64,
+    pub latency_ms: LatencyBreakdownJson,
+    #[serde(default)]
+    pub clock_offset_us: i64,
+    #[serde(default, serialize_with = "ser_opt_finite_f64")]
+    pub ping_min_rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub frames: u64,
+    #[serde(default)]
+    pub stats_samples: Option<u64>,
+    #[serde(default)]
+    pub stats_truncated: Option<bool>,
+    #[serde(default, serialize_with = "ser_finite_f64")]
+    pub fps: f64,
+    #[serde(default)]
+    pub inter_frame_jitter_ms: StageSummaryJson,
+    pub backpressure: BackpressureSummary,
+    pub transport: TransportSummary,
+    #[serde(default)]
+    pub log_dropped_events: u64,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_unknown_str() -> String {
+    "unknown".to_string()
+}
+
+fn ser_finite_f64<S: serde::Serializer>(val: &f64, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    let finite = if val.is_finite() { *val } else { 0.0 };
+    serializer.serialize_f64(finite)
+}
+
+fn ser_opt_finite_f64<S: serde::Serializer>(
+    val: &Option<f64>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match val {
+        Some(v) => ser_finite_f64(v, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+struct TwoDecimalFormatter;
+
+impl serde_json::ser::Formatter for TwoDecimalFormatter {
+    #[inline]
+    fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
+        write!(writer, "{value:.2}")
+    }
+}
+
+impl TelemetrySummary {
+    fn to_wire_record(&self) -> TelemetryJsonRecord {
+        TelemetryJsonRecord {
+            schema_version: self.schema_version,
+            ts_utc: self.ts_utc.clone(),
+            event: self.event.to_string(),
+            session_id: self.session_id,
+            version: self.version.to_string(),
+            role: self.role.to_string(),
+            mode: self.mode.to_string(),
+            peer: self.peer.clone(),
+            width: self.width,
+            height: self.height,
+            chroma: self.chroma.to_string(),
+            encoder: self.encoder.clone(),
+            decoder: self.decoder.clone(),
+            elapsed_ms: self.elapsed_ms,
+            window_ms: self.window_ms,
+            latency_ms: LatencyBreakdownJson {
+                encode: self.encode_ms.into(),
+                net: self.net_ms.map(Into::into),
+                decode: self.decode_ms.map(Into::into),
+                present: self.present_ms.map(Into::into),
+                total: self.total_ms.map(Into::into),
+            },
+            clock_offset_us: self.clock_offset_us,
+            ping_min_rtt_ms: self.ping_min_rtt_ms,
+            frames: self.frames,
+            stats_samples: Some(self.stats_samples),
+            stats_truncated: Some(self.stats_truncated),
+            fps: self.fps,
+            inter_frame_jitter_ms: self.inter_frame_jitter_ms.into(),
+            backpressure: self.backpressure.clone(),
+            transport: self.transport.clone(),
+            log_dropped_events: self.log_dropped_events,
+        }
+    }
+
+    pub fn to_json_line(&self) -> String {
+        let mut buf = Vec::with_capacity(768);
+        let mut ser = serde_json::Serializer::with_formatter(&mut buf, TwoDecimalFormatter);
+        self.to_wire_record()
+            .serialize(&mut ser)
+            .expect("TelemetryJsonRecord serialization is infallible");
+        String::from_utf8(buf).expect("serde_json produces valid UTF-8")
     }
 }
 
@@ -708,55 +795,6 @@ pub fn is_hardware_decoder(name: &str) -> bool {
         || name.ends_with("-vaapi")
         || name.ends_with("-videotoolbox")
         || name.ends_with("-qsv")
-}
-
-fn push_opt_str(out: &mut String, opt: Option<&str>) {
-    match opt {
-        Some(s) => push_json_str(out, s),
-        None => out.push_str("null"),
-    }
-}
-
-fn push_opt_stage_summary(out: &mut String, opt: Option<&StageSummary>) {
-    match opt {
-        Some(s) => push_stage_summary(out, s),
-        None => out.push_str("null"),
-    }
-}
-
-fn push_stage_summary(out: &mut String, s: &StageSummary) {
-    out.push_str("{\"p50\":");
-    push_f64_2(out, s.p50_ms);
-    out.push_str(",\"p95\":");
-    push_f64_2(out, s.p95_ms);
-    out.push_str(",\"p99\":");
-    push_f64_2(out, s.p99_ms);
-    out.push('}');
-}
-
-fn push_f64_2(out: &mut String, val: f64) {
-    let finite = if val.is_finite() { val } else { 0.0 };
-    let _ = write!(out, "{finite:.2}");
-}
-
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 pub fn unix_now_secs() -> u64 {
@@ -964,6 +1002,15 @@ mod tests {
         assert!(line.contains("\"stats_truncated\":false"));
         assert!(!line.contains("NaN"));
         assert!(!line.contains("inf"));
+
+        let parsed: TelemetryJsonRecord =
+            serde_json::from_str(&line).expect("serde_json round-trip parses TelemetrySummary");
+        assert_eq!(parsed.session_id, 7);
+        assert_eq!(parsed.peer, "host\"win\\1\nctrl\x07");
+        assert_eq!(parsed.ping_min_rtt_ms, Some(0.0));
+        assert_eq!(parsed.stats_samples, Some(300));
+        assert_eq!(parsed.stats_truncated, Some(false));
+        assert!((parsed.latency_ms.encode.p95 - 6.2).abs() < 1e-6);
     }
 
     #[test]
@@ -984,5 +1031,64 @@ mod tests {
         assert!(!is_hardware_decoder("hevc-sw"));
         assert!(!is_hardware_decoder("unknown"));
         assert!(!is_hardware_decoder(""));
+    }
+
+    #[test]
+    fn rotate_size_failure_backs_off_and_cleans_temp_file() {
+        let unique = format!(
+            "localdesk-obs-rotate-fail-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let cfg = RotatingConfig {
+            max_bytes: 16,
+            max_files: 3,
+        };
+        let mut core = RotatingFileCore::open(dir.clone(), "localdesk", "log", cfg, "2026-12-13".into())
+            .expect("open log core");
+        // First write brings current_bytes > 0 so next write past 16B attempts rotation.
+        core.write_record(b"init\n", "2026-12-13")
+            .expect("initial write");
+        // Occupy .001 with a directory so rotation advances cleanly to .002.
+        fs::create_dir_all(dir.join("localdesk-2026-12-13.001.log")).unwrap();
+        core.write_record(b"12345678901234567\n", "2026-12-13")
+            .expect("write past 16 bytes advances seq past blocking dir");
+        assert!(dir.join("localdesk-2026-12-13.002.log").exists());
+
+        // Now force rename() to fail (active_path removed before rotate) and verify next_rotate_at backs off cleanly.
+        fs::remove_file(dir.join("localdesk-2026-12-13.log")).unwrap();
+        core.current_bytes = 32;
+        assert!(core.write_record(b"trigger-fail\n", "2026-12-13").is_err());
+        assert_eq!(core.next_rotate_at, core.current_bytes + cfg.max_bytes);
+        assert!(
+            core.write_record(b"succeeds-without-thrashing\n", "2026-12-13").is_ok(),
+            "subsequent write must not thrash rename until backed-off threshold"
+        );
+        // Temp placeholder must never linger after rotation.
+        let leftover_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_tmp, "temp file leaked after rotation");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observability_guard_drops_cleanly_without_hanging_on_second_init() {
+        let unique = format!(
+            "localdesk-obs-reinit-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let g1 = init_observability(Some("warn"), Some(dir.clone()));
+        let g2 = init_observability(Some("warn"), Some(dir.clone()));
+        // Whichever call loses the global tracing init race must fail cleanly and clean its threads.
+        assert!(g1.is_ok() || g2.is_ok());
+        assert!(g1.is_err() || g2.is_err());
+        drop(g1);
+        drop(g2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

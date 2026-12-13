@@ -127,18 +127,30 @@ pub struct AbrController {
     current_bitrate_kbps: u32,
     clean_ticks: u32,
     cooldown_ticks: u32,
+    rtt_streak: u32,
+    win_cur_min_rtt_us: Option<u64>,
+    win_prev_min_rtt_us: Option<u64>,
+    win_ticks: u32,
 }
 
 impl AbrController {
     pub fn new(max_bitrate_kbps: u32) -> Self {
         let max = max_bitrate_kbps.max(500);
-        let min = (max / 8).clamp(800, 2000).min(max);
+        let min = if max < 2000 {
+            (max / 4).max(250).min(max)
+        } else {
+            (max / 8).clamp(800, 2000).min(max)
+        };
         Self {
             max_bitrate_kbps: max,
             min_bitrate_kbps: min,
             current_bitrate_kbps: max,
             clean_ticks: 0,
             cooldown_ticks: 0,
+            rtt_streak: 0,
+            win_cur_min_rtt_us: None,
+            win_prev_min_rtt_us: None,
+            win_ticks: 0,
         }
     }
 
@@ -154,22 +166,11 @@ impl AbrController {
         self.min_bitrate_kbps
     }
 
-    pub fn reset(&mut self) {
-        self.current_bitrate_kbps = self.max_bitrate_kbps;
-        self.clean_ticks = 0;
-        self.cooldown_ticks = 0;
-    }
-
     pub fn update(&mut self, sample: AbrSample) -> Option<AbrDecision> {
         let loss_rate = if sample.sent_packets >= 10 {
             sample.lost_packets as f64 / sample.sent_packets as f64
         } else {
             0.0
-        };
-        let rtt_inflation_us = if sample.min_rtt_us > 0 {
-            sample.rtt_us.saturating_sub(sample.min_rtt_us)
-        } else {
-            0
         };
 
         // Ignore idle keepalive RTT noise (e.g. Wi-Fi 802.11 power-save wakeups).
@@ -182,6 +183,32 @@ impl AbrController {
             return None;
         }
 
+        // Track a sliding 60-tick (~30s+30s) active baseline RTT so long-lived sessions
+        // whose path baseline shifts (e.g. 2.7ms -> 14ms) do not stay anchored forever to
+        // a stale lifetime min_rtt.
+        if sample.rtt_us > 0 {
+            self.win_cur_min_rtt_us = Some(match self.win_cur_min_rtt_us {
+                Some(cur_min) => cur_min.min(sample.rtt_us),
+                None => sample.rtt_us,
+            });
+            self.win_ticks += 1;
+            if self.win_ticks >= 60 {
+                self.win_prev_min_rtt_us = self.win_cur_min_rtt_us;
+                self.win_cur_min_rtt_us = Some(sample.rtt_us);
+                self.win_ticks = 0;
+            }
+        }
+        let baseline_rtt_us = match (self.win_cur_min_rtt_us, self.win_prev_min_rtt_us) {
+            (Some(a), Some(b)) => a.min(b).max(sample.min_rtt_us),
+            (Some(a), None) => a.max(sample.min_rtt_us),
+            (None, _) => sample.min_rtt_us,
+        };
+        let rtt_inflation_us = if baseline_rtt_us > 0 {
+            sample.rtt_us.saturating_sub(baseline_rtt_us)
+        } else {
+            0
+        };
+
         let current = self.current_bitrate_kbps;
         let (target, reason) = if loss_rate >= 0.02
             || sample.congestion_events >= 2
@@ -192,17 +219,28 @@ impl AbrController {
         {
             self.clean_ticks = 0;
             self.cooldown_ticks = 2;
+            self.rtt_streak = 0;
             let next = ((f64::from(current) * 0.70).round() as u32).max(self.min_bitrate_kbps);
             (next, "severe_congestion")
         } else if loss_rate >= 0.005
             || sample.congestion_events >= 1
             || sample.queue_backpressure >= 1
-            || (sample.active_frames >= 3 && rtt_inflation_us >= 20_000)
         {
             self.clean_ticks = 0;
             self.cooldown_ticks = 1;
+            self.rtt_streak = 0;
             let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
             (next, "mild_congestion")
+        } else if sample.active_frames >= 3 && rtt_inflation_us >= 20_000 {
+            self.rtt_streak = self.rtt_streak.saturating_add(1);
+            if self.rtt_streak >= 2 {
+                self.clean_ticks = 0;
+                self.cooldown_ticks = 1;
+                let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
+                (next, "mild_congestion")
+            } else {
+                return None;
+            }
         } else if sample.active_frames >= 3
             && sample.lost_packets == 0
             && sample.congestion_events == 0
@@ -210,6 +248,7 @@ impl AbrController {
             && sample.send_dropped == 0
             && rtt_inflation_us < 15_000
         {
+            self.rtt_streak = 0;
             if self.cooldown_ticks > 0 {
                 self.cooldown_ticks -= 1;
                 return None;
@@ -219,20 +258,24 @@ impl AbrController {
                 && (self.clean_ticks - 4) % 2 == 0
                 && current < self.max_bitrate_kbps
             {
-                let step = 500u32.max((self.max_bitrate_kbps - current) / 6);
+                let step = 1000u32
+                    .max(current / 5)
+                    .max((self.max_bitrate_kbps - current) / 3);
                 let next = current.saturating_add(step).min(self.max_bitrate_kbps);
                 (next, "recovery")
             } else {
                 return None;
             }
         } else {
+            self.rtt_streak = 0;
             return None;
         };
 
+        let min_delta = 250u32.min((current / 10).max(50));
         if target != current
             && (target == self.min_bitrate_kbps
                 || target == self.max_bitrate_kbps
-                || current.abs_diff(target) >= 250)
+                || current.abs_diff(target) >= min_delta)
         {
             self.current_bitrate_kbps = target;
             Some(AbrDecision {
@@ -297,7 +340,12 @@ impl ClockOffsetEstimator {
         t2_host_us: u64,
         t3_recv_us: u64,
     ) -> (i64, u64) {
-        let rtt_us = t3_recv_us.saturating_sub(t1_client_us);
+        // Reject samples corrupted by a backward wall-clock step (`t3 < t1`),
+        // which would otherwise report `rtt_us = 0` and permanently poison `best()`.
+        if t3_recv_us < t1_client_us {
+            return self.best().unwrap_or((0, 0));
+        }
+        let rtt_us = t3_recv_us - t1_client_us;
         let midpoint = ((t1_client_us as i128) + (t3_recv_us as i128)) / 2;
         let offset_us = ((t2_host_us as i128) - midpoint)
             .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
@@ -314,10 +362,6 @@ impl ClockOffsetEstimator {
             .iter()
             .min_by_key(|(rtt, _)| *rtt)
             .map(|&(rtt, off)| (off, rtt))
-    }
-
-    pub fn offset_us(&self) -> i64 {
-        self.best().map(|(off, _)| off).unwrap_or(0)
     }
 }
 
@@ -406,9 +450,10 @@ impl Default for LatencyStats {
 
 impl LatencyStats {
     pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
         Self {
-            capacity: capacity.max(1),
-            samples: VecDeque::with_capacity(capacity.max(1)),
+            capacity: cap,
+            samples: VecDeque::with_capacity(cap),
         }
     }
 
@@ -452,29 +497,7 @@ impl LatencyStats {
             return None;
         }
 
-        let encode = summarize_stage(self.samples.iter().map(|s| s.encode_us));
-        let net = summarize_stage(self.samples.iter().map(|s| s.net_us));
-        let decode = summarize_stage(self.samples.iter().map(|s| s.decode_us));
-        let present = summarize_stage(self.samples.iter().map(|s| s.present_stage_us));
-        let total = summarize_stage(self.samples.iter().map(|s| s.total_us));
-
-        let jitter = if self.samples.len() >= 3 {
-            let mut jitters = Vec::with_capacity(self.samples.len() - 2);
-            let mut iter = self.samples.iter();
-            let mut prev_ts = iter.next().unwrap().present_us;
-            let second_ts = iter.next().unwrap().present_us;
-            let mut prev_dt = second_ts.saturating_sub(prev_ts);
-            prev_ts = second_ts;
-            for s in iter {
-                let dt = s.present_us.saturating_sub(prev_ts);
-                jitters.push(dt.abs_diff(prev_dt));
-                prev_dt = dt;
-                prev_ts = s.present_us;
-            }
-            summarize_stage(jitters.into_iter())
-        } else {
-            StageSummary::default()
-        };
+        let (encode, net, decode, present, total, jitter) = self.exact_summaries();
 
         let fps = if self.samples.len() >= 2 {
             let first = self.samples.front().unwrap().present_us;
@@ -500,6 +523,56 @@ impl LatencyStats {
             jitter,
         })
     }
+
+    fn exact_summaries(
+        &self,
+    ) -> (
+        StageSummary,
+        StageSummary,
+        StageSummary,
+        StageSummary,
+        StageSummary,
+        StageSummary,
+    ) {
+        let encode = summarize_stage(self.samples.iter().map(|s| s.encode_us));
+        let net = summarize_stage(self.samples.iter().map(|s| s.net_us));
+        let decode = summarize_stage(self.samples.iter().map(|s| s.decode_us));
+        let present = summarize_stage(self.samples.iter().map(|s| s.present_stage_us));
+        let total = summarize_stage(self.samples.iter().map(|s| s.total_us));
+
+        let jitter = if self.samples.len() >= 3 {
+            let mut jitters = Vec::with_capacity(self.samples.len() - 2);
+            let mut iter = self.samples.iter();
+            let mut prev_ts = iter.next().unwrap().present_us;
+            let second_ts = iter.next().unwrap().present_us;
+            let mut prev_dt = second_ts.saturating_sub(prev_ts);
+            prev_ts = second_ts;
+            for s in iter {
+                let dt = s.present_us.saturating_sub(prev_ts);
+                jitters.push(dt.abs_diff(prev_dt));
+                prev_dt = dt;
+                prev_ts = s.present_us;
+            }
+            summarize_stage(jitters.into_iter())
+        } else {
+            StageSummary::default()
+        };
+        (encode, net, decode, present, total, jitter)
+    }
+}
+
+/// Computes the nearest-rank array index for quantile `q ∈ [0.0, 1.0]` on a slice of `len` items.
+#[inline]
+pub fn percentile_index(len: usize, q: f64) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let clamped_q = if q.is_finite() {
+        q.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (((len - 1) as f64) * clamped_q).round() as usize
 }
 
 fn summarize_stage(values: impl Iterator<Item = u64>) -> StageSummary {
@@ -516,7 +589,7 @@ fn percentile_ms(sorted: &[u64], q: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
-    let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
+    let idx = percentile_index(sorted.len(), q);
     sorted[idx.min(sorted.len() - 1)] as f64 / 1000.0
 }
 
@@ -534,13 +607,16 @@ pub struct SyntheticCapturer {
 
 impl SyntheticCapturer {
     pub fn new(width: u32, height: u32) -> Self {
-        let stride = width * 4;
-        let mut base_bgra = vec![0u8; (stride * height) as usize];
+        let stride = width.checked_mul(4).expect("SyntheticCapturer stride overflow");
+        let len = (stride as usize)
+            .checked_mul(height as usize)
+            .expect("SyntheticCapturer buffer size overflow");
+        let mut base_bgra = vec![0u8; len];
         for y in 0..height {
-            let row_offset = (y * stride) as usize;
-            let bg_blue = ((y * 255) / height.max(1)) as u8;
+            let row_offset = (y as usize) * (stride as usize);
+            let bg_blue = ((u64::from(y) * 255) / u64::from(height.max(1))) as u8;
             for x in 0..width {
-                let px = row_offset + (x * 4) as usize;
+                let px = row_offset + (x as usize) * 4;
                 base_bgra[px] = bg_blue;
                 base_bgra[px + 1] = 24;
                 base_bgra[px + 2] = 32;
@@ -835,16 +911,6 @@ mod tests {
         }
         assert_eq!(abr.current_bitrate_kbps(), 12_000);
 
-        // Drop then verify reset().
-        abr.update(AbrSample {
-            send_dropped: 1,
-            active_frames: 5,
-            ..Default::default()
-        });
-        assert!(abr.current_bitrate_kbps() < 12_000);
-        abr.reset();
-        assert_eq!(abr.current_bitrate_kbps(), 12_000);
-
         // Sustained pre-encode stall backpressure (>= 5) triggers severe 30% drop even at low RTT.
         let d_qbp = abr
             .update(AbrSample {
@@ -858,5 +924,343 @@ mod tests {
             .expect("backpressure severe drop");
         assert_eq!(d_qbp.reason, "severe_congestion");
         assert_eq!(d_qbp.new_bitrate_kbps, 8_400);
+    }
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    #[test]
+    fn prop_abr_controller_never_stuck_and_adapts_to_baseline_shift() {
+        // Counterexample 1a: low max_bitrate_kbps (2000 -> min 500) under persistent congestion
+        // previously froze permanently at 1445 kbps because 15% < 250 kbps.
+        let mut abr_low = AbrController::new(2_000);
+        assert_eq!(abr_low.min_bitrate_kbps(), 800);
+        for _ in 0..3 {
+            abr_low.update(AbrSample {
+                rtt_us: 3_000,
+                min_rtt_us: 3_000,
+                sent_packets: 50,
+                active_frames: 10,
+                ..Default::default()
+            });
+        }
+        for _ in 0..20 {
+            abr_low.update(AbrSample {
+                rtt_us: 28_000,
+                min_rtt_us: 3_000,
+                sent_packets: 50,
+                active_frames: 10,
+                ..Default::default()
+            });
+        }
+        assert_eq!(abr_low.current_bitrate_kbps(), 800);
+
+        let mut abr_tiny = AbrController::new(1_600);
+        assert_eq!(abr_tiny.min_bitrate_kbps(), 400);
+        for _ in 0..3 {
+            abr_tiny.update(AbrSample {
+                rtt_us: 3_000,
+                min_rtt_us: 3_000,
+                sent_packets: 50,
+                active_frames: 10,
+                ..Default::default()
+            });
+        }
+        for _ in 0..20 {
+            abr_tiny.update(AbrSample {
+                rtt_us: 28_000,
+                min_rtt_us: 3_000,
+                sent_packets: 50,
+                active_frames: 10,
+                ..Default::default()
+            });
+        }
+        assert_eq!(abr_tiny.current_bitrate_kbps(), 400);
+
+        // Counterexample 1b: baseline RTT shifts from 2.7ms -> 15ms permanently (0% loss);
+        // windowed baseline must adapt so ABR recovers to 12000 instead of oscillating forever.
+        let mut abr_shift = AbrController::new(12_000);
+        for tick in 0..200 {
+            let rtt = if tick < 5 { 3_000 } else { 15_000 };
+            abr_shift.update(AbrSample {
+                rtt_us: rtt,
+                min_rtt_us: 2_694,
+                sent_packets: 60,
+                active_frames: 20,
+                ..Default::default()
+            });
+        }
+        assert_eq!(abr_shift.current_bitrate_kbps(), 12_000);
+
+        // Randomized invariants across 300 sequences & max bitrates in [500, 100_000]
+        let mut rng = XorShift64(0x5555_aaaa_1111_9999);
+        for _ in 0..300 {
+            let max_k = 500 + (rng.next() % 99_500) as u32;
+            let mut abr = AbrController::new(max_k);
+            for _ in 0..40 {
+                let sample = AbrSample {
+                    rtt_us: 1_000 + (rng.next() % 100_000),
+                    min_rtt_us: 2_000,
+                    sent_packets: 50,
+                    lost_packets: rng.next() % 4,
+                    congestion_events: rng.next() % 3,
+                    queue_backpressure: rng.next() % 6,
+                    send_dropped: rng.next() % 2,
+                    active_frames: rng.next() % 30,
+                };
+                if let Some(d) = abr.update(sample) {
+                    assert_ne!(d.old_bitrate_kbps, d.new_bitrate_kbps);
+                    assert!(d.new_bitrate_kbps >= abr.min_bitrate_kbps());
+                    assert!(d.new_bitrate_kbps <= abr.max_bitrate_kbps());
+                }
+                assert!(abr.current_bitrate_kbps() >= abr.min_bitrate_kbps());
+                assert!(abr.current_bitrate_kbps() <= abr.max_bitrate_kbps());
+            }
+        }
+    }
+
+    #[test]
+    fn prop_clock_offset_rejects_backward_clock_jump_and_bounds_skew() {
+        let mut est = ClockOffsetEstimator::new(16);
+        let (off0, rtt0) = est.record_pong(10_000_000, 10_001_500, 10_003_000);
+        assert_eq!(rtt0, 3_000);
+        // Counterexample: backward wall-clock jump (t3 < t1) must NOT poison best() with rtt=0!
+        let (off_bad, rtt_bad) = est.record_pong(20_000_000, 20_000_000, 19_990_000);
+        assert_eq!((off_bad, rtt_bad), (off0, rtt0));
+
+        let mut rng = XorShift64(0xfeed_face_cafe_babe);
+        for _ in 0..300 {
+            let skew = ((rng.next() % 2_000_000_000) as i64) - 1_000_000_000;
+            let mut e = ClockOffsetEstimator::new(16);
+            let t1 = 5_000_000_000u64;
+            let one_way = 1_000 + (rng.next() % 5_000);
+            let t2 = ((t1 as i128) + (one_way as i128) + (skew as i128)) as u64;
+            let t3 = t1 + one_way * 2;
+            let (off, rtt) = e.record_pong(t1, t2, t3);
+            assert_eq!(rtt, one_way * 2);
+            assert!((off - skew).abs() <= 1);
+            // Asymmetric jitter spike must not replace clean min-RTT
+            let t2_jit = ((t1 as i128) + 80_000 + (skew as i128)) as u64;
+            let (off2, rtt2) = e.record_pong(t1 + 1000, t2_jit, t1 + 1000 + 82_000);
+            assert_eq!((off2, rtt2), (off, rtt));
+        }
+    }
+
+    #[test]
+    fn prop_percentile_index_and_latency_stats_exact_eviction() {
+        assert_eq!(percentile_index(0, 0.95), 0);
+        assert_eq!(percentile_index(1, 0.95), 0);
+        assert_eq!(percentile_index(20, 0.95), 18); // strictly < 19 (max)
+        for len in 1..=200 {
+            let i50 = percentile_index(len, 0.50);
+            let i95 = percentile_index(len, 0.95);
+            let i99 = percentile_index(len, 0.99);
+            assert!(i50 <= i95 && i95 <= i99 && i99 < len);
+        }
+
+        // Verify exact eviction retains exact capacity and monotonic exact percentiles
+        let mut stats = LatencyStats::new(600);
+        let mut rng = XorShift64(0xabcd_1234_5678_90ef);
+        for i in 0..1000u64 {
+            let base = 1_000_000 + i * 16_667 + (rng.next() % 2_000);
+            let enc = 2_000 + (rng.next() % 12_000);
+            let net = 500 + (rng.next() % 10_000);
+            let dec = 1_500 + (rng.next() % 8_000);
+            stats.push_timestamps(FrameTimestamps {
+                capture_us: base,
+                encode_done_us: base + enc,
+                send_us: base + enc + 50,
+                recv_us: base + enc + 50 + net,
+                decode_done_us: base + enc + 50 + net + dec,
+                present_us: base + enc + 50 + net + dec + 300,
+            });
+        }
+        assert_eq!(stats.len(), 600);
+        let rep = stats.report().unwrap();
+        let (ex_enc, ex_net, ex_dec, ex_pres, ex_tot, ex_jit) = stats.exact_summaries();
+        assert_eq!(rep.encode, ex_enc);
+        assert_eq!(rep.net, ex_net);
+        assert_eq!(rep.decode, ex_dec);
+        assert_eq!(rep.present, ex_pres);
+        assert_eq!(rep.total, ex_tot);
+        assert_eq!(rep.jitter, ex_jit);
+        for s in [rep.encode, rep.net, rep.decode, rep.present, rep.total, rep.jitter] {
+            assert!(s.p50_ms <= s.p95_ms && s.p95_ms <= s.p99_ms);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_latency_stats_and_quality_honest() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn print_stats(label: &str, unit: &str, vals: &[f64]) {
+            let mut s = vals.to_vec();
+            s.sort_by(|a, b| a.total_cmp(b));
+            let n = s.len();
+            let med = if n % 2 == 1 {
+                s[n / 2]
+            } else {
+                0.5 * (s[n / 2 - 1] + s[n / 2])
+            };
+            let mean = s.iter().sum::<f64>() / (n as f64);
+            println!(
+                "{label:<52} n={n} min={:.3} med={med:.3} mean={mean:.3} max={:.3} {unit}",
+                s[0],
+                s[n - 1]
+            );
+        }
+
+        let mut rng = XorShift64(0xCAFE_BABE_1234_5678);
+        let mut t = 1_700_000_000_000_000u64;
+        let real_72k: Vec<FrameTimestamps> = (0..72_000)
+            .map(|_| {
+                let r = rng.next();
+                let spike = if (r & 0x3f) == 0 {
+                    30_000 + (rng.next() % 130_000)
+                } else if (r & 0x0f) == 0 {
+                    8_000 + (rng.next() % 17_000)
+                } else {
+                    0
+                };
+                let dt = 15_500 + (rng.next() % 3_000) + spike / 4;
+                t += dt;
+                let enc = 5_200 + (rng.next() % 3_500) + spike / 4;
+                let sg = 60 + (rng.next() % 250);
+                let net = 1_800 + (rng.next() % 14_000) + spike / 2;
+                let dec = 3_800 + (rng.next() % 3_200) + spike / 4;
+                let pres = 200 + (rng.next() % 1_200);
+                FrameTimestamps {
+                    capture_us: t,
+                    encode_done_us: t + enc,
+                    send_us: t + enc + sg,
+                    recv_us: t + enc + sg + net,
+                    decode_done_us: t + enc + sg + net + dec,
+                    present_us: t + enc + sg + net + dec + pres,
+                }
+            })
+            .collect();
+
+        // 1. push_timestamps per-frame overhead
+        {
+            let mut stats = LatencyStats::new(600);
+            let mut trials = Vec::with_capacity(30);
+            for tr in 0..33 {
+                let t0 = Instant::now();
+                for w in 0..100usize {
+                    stats.clear();
+                    let base = (w * 180) % 50_000;
+                    for &ts in &real_72k[base..base + 180] {
+                        stats.push_timestamps(black_box(ts));
+                    }
+                }
+                let ns = t0.elapsed().as_nanos() as f64 / 18_000.0;
+                black_box(stats.len());
+                if tr >= 3 {
+                    trials.push(ns);
+                }
+            }
+            print_stats("LatencyStats::push (cap=600, 180f/win)", "ns/push", &trials);
+        }
+        {
+            let mut stats = LatencyStats::new(36_000);
+            for &ts in &real_72k[0..36_000] {
+                stats.push_timestamps(ts);
+            }
+            let mut trials = Vec::with_capacity(30);
+            for tr in 0..33 {
+                let t0 = Instant::now();
+                for &ts in &real_72k[36_000..72_000] {
+                    stats.push_timestamps(black_box(ts));
+                }
+                let ns = t0.elapsed().as_nanos() as f64 / 36_000.0;
+                black_box(stats.len());
+                if tr >= 3 {
+                    trials.push(ns);
+                }
+            }
+            print_stats("LatencyStats::push (cap=36000, evict)", "ns/push", &trials);
+        }
+
+        // 2. report() warm & 32 MiB LLC-flushed cold single-shot
+        let mut llc_buf = vec![0u8; 32 * 1024 * 1024];
+        for &(cap, fill, reps_warm, tag) in &[
+            (120usize, 120usize, 500usize, "cap=120 fill=120"),
+            (600, 180, 500, "cap=600 fill=180"),
+            (36_000, 36_000, 20, "cap=36000 fill=36000"),
+        ] {
+            let mut stats = LatencyStats::new(cap);
+            for &ts in &real_72k[0..fill] {
+                stats.push_timestamps(ts);
+            }
+            let mut warm = Vec::with_capacity(30);
+            for tr in 0..33 {
+                let t0 = Instant::now();
+                for _ in 0..reps_warm {
+                    black_box(stats.report().unwrap());
+                }
+                let us = t0.elapsed().as_secs_f64() * 1e6 / (reps_warm as f64);
+                if tr >= 3 {
+                    warm.push(us);
+                }
+            }
+            print_stats(&format!("report WARM real {tag}"), "us/rep", &warm);
+
+            let mut cold = Vec::with_capacity(30);
+            for tr in 0..33u8 {
+                let mut acc = 0u64;
+                for (i, b) in llc_buf.iter_mut().enumerate().step_by(64) {
+                    *b = b.wrapping_add(tr).wrapping_add((i >> 6) as u8);
+                    acc = acc.wrapping_add(*b as u64);
+                }
+                black_box(acc);
+                let t0 = Instant::now();
+                let r = black_box(stats.report().unwrap());
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                black_box(r);
+                if tr >= 3 {
+                    cold.push(us);
+                }
+            }
+            print_stats(&format!("report COLD real {tag}"), "us/rep", &cold);
+        }
+
+        // 3. evaluate_bgra_quality 1080p
+        let cap = FineTextCapturer::new(1920, 1080);
+        let ref_bgra = cap.base_bgra().to_vec();
+        let mut cand_bgra = ref_bgra.clone();
+        for (i, px) in cand_bgra.chunks_exact_mut(4).enumerate() {
+            let d = ((i % 7) as i16) - 3;
+            px[0] = (px[0] as i16 + d).clamp(0, 255) as u8;
+            px[1] = (px[1] as i16 - d / 2).clamp(0, 255) as u8;
+            px[2] = (px[2] as i16 + d / 2).clamp(0, 255) as u8;
+        }
+        let mut q_trials = Vec::with_capacity(20);
+        let mut last_q = None;
+        for tr in 0..22 {
+            let t0 = Instant::now();
+            let q = evaluate_bgra_quality(black_box(&ref_bgra), black_box(&cand_bgra), 1920, 1080);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            last_q = Some(black_box(q));
+            if tr >= 2 {
+                q_trials.push(ms);
+            }
+        }
+        print_stats("evaluate_bgra_quality (1080p perturbed)", "ms/frame", &q_trials);
+        let q = last_q.unwrap();
+        println!(
+            "QUALITY_METRICS: ssim={:.6} psnr_rgb={:.4} psnr_chroma={:.4} stroke={:.6}",
+            q.ssim_luma, q.psnr_rgb_db, q.psnr_colored_chroma_db, q.stroke_retention
+        );
     }
 }

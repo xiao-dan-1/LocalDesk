@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
-    ClockOffsetEstimator, CursorBitmap, LatencyReport, LatencyStats, RawFrame, StageSummary,
-    VideoDecoder,
+    push_recycled_frame_buffer, ClockOffsetEstimator, CursorBitmap, LatencyReport, LatencyStats,
+    RawFrame, StageSummary, VideoDecoder,
 };
 use localdesk_media::FfmpegH264Decoder;
 use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
@@ -770,14 +770,14 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                         if let Ok(mut guard) = cursor_ctrl_rx.lock() {
                             guard.active = true;
                             guard.visible = visible;
-                            guard.shape = Some(CursorBitmap {
+                            guard.shape = Some(Arc::new(CursorBitmap {
                                 shape_hash,
                                 width,
                                 height,
                                 hotspot_x: hotspot_x.clamp(0, width.saturating_sub(1) as i32),
                                 hotspot_y: hotspot_y.clamp(0, height.saturating_sub(1) as i32),
                                 rgba,
-                            });
+                            }));
                             guard.shape_version = guard.shape_version.wrapping_add(1);
                             guard.dirty = true;
                         }
@@ -790,21 +790,23 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                             visible,
                             "received remote cursor shape"
                         );
-                        latest_ctrl_rx.1.notify_one();
+                        wake_viewer_latest(&latest_ctrl_rx, false);
                     }
                 }
                 ControlMsg::CursorPos { x, y, visible } => {
-                    let mut should_wake = false;
-                    if let Ok(mut guard) = cursor_ctrl_rx.lock() {
-                        guard.pos = Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
-                        guard.visible = visible;
-                        if guard.active {
-                            guard.dirty = true;
-                            should_wake = true;
+                    if let Some(pos) = normalize_cursor_pos(x, y) {
+                        let mut should_wake = false;
+                        if let Ok(mut guard) = cursor_ctrl_rx.lock() {
+                            guard.pos = Some(pos);
+                            guard.visible = visible;
+                            if guard.active {
+                                guard.dirty = true;
+                                should_wake = true;
+                            }
                         }
-                    }
-                    if should_wake {
-                        latest_ctrl_rx.1.notify_one();
+                        if should_wake {
+                            wake_viewer_latest(&latest_ctrl_rx, false);
+                        }
                     }
                 }
                 ControlMsg::HostStatus { locked, can_unlock } => {
@@ -819,14 +821,14 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                         } else {
                             info!("remote host screen unlocked; resuming stream");
                         }
-                        latest_ctrl_rx.1.notify_one();
+                        wake_viewer_latest(&latest_ctrl_rx, false);
                     }
                 }
                 _ => {}
             }
         }
         closed_ctrl_rx.store(true, Ordering::Release);
-        latest_ctrl_rx.1.notify_one();
+        wake_viewer_latest(&latest_ctrl_rx, true);
     });
 
     let ping_ctrl_tx = ctrl_out_tx.clone();
@@ -872,7 +874,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let recycle_rx = Arc::clone(&recycle_pool);
     let decode_task = tokio::spawn(async move {
         let mut decoder = decoder;
-        let mut last_seq: Option<u64> = None;
+        let mut seq_tracker = VideoSeqTracker::default();
 
         loop {
             let pkt = match video_rx.recv_video_frame().await {
@@ -883,14 +885,19 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
                 }
             };
 
-            if let Some(prev) = last_seq {
-                if pkt.header.seq > prev + 1 {
-                    counters_rx
-                        .seq_gap_dropped
-                        .fetch_add(pkt.header.seq - prev - 1, Ordering::Relaxed);
+            match seq_tracker.observe(pkt.header.seq) {
+                SeqObserve::Accept { gap_dropped } => {
+                    if gap_dropped > 0 {
+                        counters_rx
+                            .seq_gap_dropped
+                            .fetch_add(gap_dropped, Ordering::Relaxed);
+                    }
+                }
+                SeqObserve::StaleOutOfOrder => {
+                    counters_rx.seq_gap_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
             }
-            last_seq = Some(pkt.header.seq);
             counters_rx
                 .video_bytes
                 .fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
@@ -965,8 +972,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         }
 
         closed_rx.store(true, Ordering::Release);
-        let (_, cvar) = &*latest_rx;
-        cvar.notify_all();
+        wake_viewer_latest(&latest_rx, true);
     });
 
     let ui_result = if let Some(target_frames) = opts.headless_frames {
@@ -1025,15 +1031,57 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     ui_result
 }
 
-fn push_recycled_frame_buf(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
+fn wake_viewer_latest(
+    latest: &(Mutex<Option<(RawFrame, FrameTimestamps)>>, Condvar),
+    all: bool,
+) {
+    let _guard = latest.0.lock();
+    if all {
+        latest.1.notify_all();
+    } else {
+        latest.1.notify_one();
+    }
+}
+
+fn normalize_cursor_pos(x: f32, y: f32) -> Option<(f32, f32)> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeqObserve {
+    Accept { gap_dropped: u64 },
+    StaleOutOfOrder,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct VideoSeqTracker {
+    max_seq: Option<u64>,
+}
+
+impl VideoSeqTracker {
+    pub(crate) fn observe(&mut self, seq: u64) -> SeqObserve {
+        let Some(prev) = self.max_seq else {
+            self.max_seq = Some(seq);
+            return SeqObserve::Accept { gap_dropped: 0 };
+        };
+        if seq <= prev {
+            return SeqObserve::StaleOutOfOrder;
+        }
+        let gap_dropped = seq.saturating_sub(prev).saturating_sub(1);
+        self.max_seq = Some(seq);
+        SeqObserve::Accept { gap_dropped }
+    }
+}
+
+fn push_recycled_frame_buf(pool: &Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
     if buf.capacity() == 0 {
         return;
     }
     if let Ok(mut guard) = pool.lock() {
-        if guard.len() < 2 {
-            buf.clear();
-            guard.push(buf);
-        }
+        push_recycled_frame_buffer(&mut guard, buf, 2);
     }
 }
 
@@ -1189,7 +1237,7 @@ struct RemoteCursorState {
     active: bool,
     visible: bool,
     pos: Option<(f32, f32)>,
-    shape: Option<CursorBitmap>,
+    shape: Option<Arc<CursorBitmap>>,
     shape_version: u64,
     dirty: bool,
 }
@@ -1199,8 +1247,76 @@ struct CursorSnapshot {
     active: bool,
     visible: bool,
     pos: Option<(f32, f32)>,
-    shape: Option<CursorBitmap>,
+    shape: Option<Arc<CursorBitmap>>,
     shape_version: u64,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct ViewerRedrawState {
+    needs_redraw: bool,
+}
+
+impl ViewerRedrawState {
+    pub(crate) fn request_redraw(&mut self) {
+        self.needs_redraw = true;
+    }
+
+    pub(crate) fn should_wait_for_frame(&self, has_pending_frame: bool) -> bool {
+        !has_pending_frame && !self.needs_redraw
+    }
+
+    pub(crate) fn on_frame_presented(&mut self) {
+        self.needs_redraw = false;
+    }
+
+    pub(crate) fn take_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.needs_redraw)
+    }
+}
+
+pub(crate) fn viewer_sdl_hints() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("SDL_RENDER_SCALE_QUALITY", "2"),
+        ("SDL_IME_SHOW_UI", "0"),
+        ("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0"),
+        ("SDL_GRAB_KEYBOARD", "1"),
+        #[cfg(target_os = "windows")]
+        ("SDL_RENDER_DRIVER", "direct3d11"),
+    ]
+}
+
+pub(crate) fn should_stop_text_input(enable_input: bool) -> bool {
+    enable_input
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_viewer_title(
+    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+    host_name: &str,
+    stream_w: u32,
+    stream_h: u32,
+    encoder_label: &str,
+    one_to_one: bool,
+    enable_input: bool,
+    grabbed: bool,
+    host_locked: bool,
+    stats: &LatencyStats,
+    last_hud: &mut Instant,
+) {
+    let report = stats.report();
+    let title = format_viewer_title(
+        host_name,
+        stream_w,
+        stream_h,
+        encoder_label,
+        one_to_one,
+        enable_input,
+        grabbed,
+        host_locked,
+        report.as_ref(),
+    );
+    let _ = canvas.window_mut().set_title(&title);
+    *last_hud = Instant::now();
 }
 
 impl RemoteCursorState {
@@ -1273,14 +1389,11 @@ fn run_sdl_inner(
     recorder: &mut ViewerTelemetryRecorder,
 ) -> Result<()> {
     let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
-    let _ = sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "2");
-    let _ = sdl2::hint::set("SDL_IME_SHOW_UI", "0");
-    let _ = sdl2::hint::set("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0");
-    let _ = sdl2::hint::set("SDL_GRAB_KEYBOARD", "1");
-    #[cfg(target_os = "windows")]
-    let _ = sdl2::hint::set("SDL_RENDER_DRIVER", "direct3d11");
+    for &(key, val) in viewer_sdl_hints() {
+        let _ = sdl2::hint::set(key, val);
+    }
     let video = sdl.video().map_err(|e| anyhow!("sdl2 video: {e}"))?;
-    if enable_input {
+    if should_stop_text_input(enable_input) {
         video.text_input().stop();
     }
 
@@ -1324,7 +1437,7 @@ fn run_sdl_inner(
         .create_texture_streaming(PixelFormatEnum::IYUV, tex_w, tex_h)
         .context("create SDL2 IYUV streaming texture")?;
     let mut last_frame: Option<RawFrame> = None;
-    let mut needs_redraw = false;
+    let mut redraw_state = ViewerRedrawState::default();
 
     let mut event_pump = sdl.event_pump().map_err(|e| anyhow!("sdl2 event_pump: {e}"))?;
     let mut stats = LatencyStats::new(120);
@@ -1359,8 +1472,10 @@ fn run_sdl_inner(
                 Event::Window { win_event, .. } => match win_event {
                     WindowEvent::FocusGained => {
                         window_focused = true;
-                        if enable_input {
+                        if should_stop_text_input(enable_input) {
                             video.text_input().stop();
+                        }
+                        if enable_input {
                             sync_local_clipboard_to_host(
                                 &video,
                                 &ctrl_tx,
@@ -1372,7 +1487,7 @@ fn run_sdl_inner(
                     WindowEvent::Resized(..)
                     | WindowEvent::SizeChanged(..)
                     | WindowEvent::Exposed => {
-                        needs_redraw = true;
+                        redraw_state.request_redraw();
                     }
                     WindowEvent::Leave => {
                         mouse_in_viewport = false;
@@ -1385,8 +1500,8 @@ fn run_sdl_inner(
                             grabbed = false;
                             key_grab.set_grabbed(canvas.window_mut(), false);
                             info!("viewer keyboard grab released on focus loss");
-                            let report = stats.report();
-                            let title = format_viewer_title(
+                            refresh_viewer_title(
+                                &mut canvas,
                                 host_name,
                                 stream_w,
                                 stream_h,
@@ -1395,10 +1510,9 @@ fn run_sdl_inner(
                                 enable_input,
                                 grabbed,
                                 last_host_locked,
-                                report.as_ref(),
+                                &stats,
+                                &mut last_hud,
                             );
-                            let _ = canvas.window_mut().set_title(&title);
-                            last_hud = Instant::now();
                         }
                         if enable_input {
                             emit_release_all(&ctrl_tx, &mut tracker);
@@ -1423,7 +1537,7 @@ fn run_sdl_inner(
                             }
                             Some(Keycode::Num1) if !repeat => {
                                 toggle_one_to_one(&mut canvas, &mut one_to_one, stream_w, stream_h);
-                                needs_redraw = true;
+                                redraw_state.request_redraw();
                             }
                             _ => {}
                         }
@@ -1446,7 +1560,7 @@ fn run_sdl_inner(
                             Some(Keycode::Num1) => {
                                 emit_release_all(&ctrl_tx, &mut tracker);
                                 toggle_one_to_one(&mut canvas, &mut one_to_one, stream_w, stream_h);
-                                needs_redraw = true;
+                                redraw_state.request_redraw();
                                 continue;
                             }
                             _ => {}
@@ -1463,8 +1577,8 @@ fn run_sdl_inner(
                                 key_grab.set_grabbed(canvas.window_mut(), grabbed);
                                 emit_release_all(&ctrl_tx, &mut tracker);
                                 info!(grabbed, "viewer keyboard grab state changed");
-                                let report = stats.report();
-                                let title = format_viewer_title(
+                                refresh_viewer_title(
+                                    &mut canvas,
                                     host_name,
                                     stream_w,
                                     stream_h,
@@ -1473,10 +1587,9 @@ fn run_sdl_inner(
                                     enable_input,
                                     grabbed,
                                     last_host_locked,
-                                    report.as_ref(),
+                                    &stats,
+                                    &mut last_hud,
                                 );
-                                let _ = canvas.window_mut().set_title(&title);
-                                last_hud = Instant::now();
                                 continue;
                             }
                             last_rctrl_tap = Some(now);
@@ -1622,8 +1735,8 @@ fn run_sdl_inner(
                     grabbed = false;
                     key_grab.set_grabbed(canvas.window_mut(), false);
                     info!("viewer keyboard grab released on foreground change");
-                    let report = stats.report();
-                    let title = format_viewer_title(
+                    refresh_viewer_title(
+                        &mut canvas,
                         host_name,
                         stream_w,
                         stream_h,
@@ -1632,10 +1745,9 @@ fn run_sdl_inner(
                         enable_input,
                         grabbed,
                         last_host_locked,
-                        report.as_ref(),
+                        &stats,
+                        &mut last_hud,
                     );
-                    let _ = canvas.window_mut().set_title(&title);
-                    last_hud = Instant::now();
                 }
                 emit_release_all(&ctrl_tx, &mut tracker);
             }
@@ -1689,7 +1801,7 @@ fn run_sdl_inner(
             local_cursor_hidden = hide_local;
         }
         if cursor_snap.active && cursor_dirty {
-            needs_redraw = true;
+            redraw_state.request_redraw();
         }
         if cursor_snap.active && cursor_snap.visible && !cur_host_locked_for_cursor {
             if let Some(ref bmp) = cursor_snap.shape {
@@ -1725,7 +1837,7 @@ fn run_sdl_inner(
             let mut guard = lock
                 .lock()
                 .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-            if guard.is_none() && !needs_redraw {
+            if redraw_state.should_wait_for_frame(guard.is_some()) {
                 let wait_cap = if enable_input && grabbed {
                     Duration::from_millis(8)
                 } else {
@@ -1802,15 +1914,14 @@ fn run_sdl_inner(
             if let Some(old) = last_frame.replace(frame) {
                 push_recycled_frame_buf(&recycle_pool, old.data);
             }
-            needs_redraw = false;
+            redraw_state.on_frame_presented();
             if uploaded {
                 ts.present_us = unix_now_us();
                 let offset = clock_offset_us.load(Ordering::Acquire);
                 stats.push_timestamps_with_offset(ts, offset);
                 recorder.record_presented(ts, offset);
             }
-        } else if needs_redraw {
-            needs_redraw = false;
+        } else if redraw_state.take_redraw() {
             if let Some(ref frame) = last_frame {
                 if frame.width == tex_w && frame.height == tex_h && frame.format == tex_format {
                     render_viewport_with_cursor(
@@ -1843,8 +1954,8 @@ fn run_sdl_inner(
             last_host_locked = cur_host_locked;
         }
         if locked_changed || resolution_changed || last_hud.elapsed() >= Duration::from_millis(500) {
-            let report = stats.report();
-            let title = format_viewer_title(
+            refresh_viewer_title(
+                &mut canvas,
                 host_name,
                 stream_w,
                 stream_h,
@@ -1853,10 +1964,9 @@ fn run_sdl_inner(
                 enable_input,
                 grabbed,
                 last_host_locked,
-                report.as_ref(),
+                &stats,
+                &mut last_hud,
             );
-            let _ = canvas.window_mut().set_title(&title);
-            last_hud = Instant::now();
         }
     }
 
@@ -1935,12 +2045,20 @@ pub(crate) fn format_viewer_title(
 #[cfg(target_os = "windows")]
 fn sdl_window_hwnd(window: &sdl2::video::Window) -> Option<isize> {
     #[repr(C)]
-    struct WinWmInfoUnion {
+    #[derive(Clone, Copy)]
+    struct WinWmInfoWin {
         window: *mut std::ffi::c_void,
         hdc: *mut std::ffi::c_void,
         hinstance: *mut std::ffi::c_void,
-        _pad: [u64; 5],
     }
+
+    #[repr(C)]
+    union WinWmInfoUnion {
+        win: WinWmInfoWin,
+        raw: [u8; 64],
+    }
+
+    const _: () = assert!(std::mem::size_of::<WinWmInfoUnion>() == 64);
 
     #[repr(C)]
     struct SdlWinSysWmInfo {
@@ -1961,10 +2079,11 @@ fn sdl_window_hwnd(window: &sdl2::video::Window) -> Option<isize> {
             return None;
         }
     }
-    if info.subsystem != SDL_SYSWM_WINDOWS || info.info.window.is_null() {
+    let hwnd = unsafe { info.info.win.window };
+    if info.subsystem != SDL_SYSWM_WINDOWS || hwnd.is_null() {
         return None;
     }
-    Some(info.info.window as isize)
+    Some(hwnd as isize)
 }
 
 #[cfg(target_os = "windows")]
@@ -1986,7 +2105,7 @@ impl ViewerKeyGrab {
             warn!("SDL_GetWindowWMInfo did not return a Win32 HWND; Windows key-grab will fall back to SDL2 grab");
         }
         let wake_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            latest.1.notify_one();
+            wake_viewer_latest(&latest, false);
         });
         Self {
             viewer_hwnd,
@@ -2082,7 +2201,8 @@ fn present_frame<'a, 'ov>(
         *tex_format = frame.format;
         let sdl_fmt = match *tex_format {
             PixelFormat::Bgra => PixelFormatEnum::BGRA32,
-            _ => PixelFormatEnum::IYUV,
+            PixelFormat::I420 => PixelFormatEnum::IYUV,
+            other => bail!("unsupported SDL presentation pixel format: {other:?}"),
         };
         *texture = texture_creator
             .create_texture_streaming(sdl_fmt, *tex_w, *tex_h)
@@ -2091,41 +2211,53 @@ fn present_frame<'a, 'ov>(
 
     let uploaded = match frame.format {
         PixelFormat::Bgra => {
-            let needed = (frame.stride as usize).saturating_mul(frame.height as usize);
-            if frame.data.len() >= needed {
-                texture
-                    .update(None, &frame.data[..needed], frame.stride as usize)
-                    .map_err(|e| anyhow!("SDL2 update BGRA failed: {e}"))?;
-                true
+            let min_stride = (frame.width as usize).checked_mul(4);
+            let needed = (frame.stride as usize).checked_mul(frame.height as usize);
+            if let (Some(ms), Some(n)) = (min_stride, needed) {
+                if (frame.stride as usize) >= ms && frame.data.len() >= n {
+                    texture
+                        .update(None, &frame.data[..n], frame.stride as usize)
+                        .map_err(|e| anyhow!("SDL2 update BGRA failed: {e}"))?;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
         }
-        _ => {
-            let y_len = (frame.width * frame.height) as usize;
+        PixelFormat::I420 => {
+            let y_len = (frame.width as usize).checked_mul(frame.height as usize);
             let uv_w = (frame.width / 2) as usize;
             let uv_h = (frame.height / 2) as usize;
-            let uv_len = uv_w * uv_h;
-            if frame.data.len() >= y_len + 2 * uv_len {
-                let y_plane = &frame.data[..y_len];
-                let u_plane = &frame.data[y_len..y_len + uv_len];
-                let v_plane = &frame.data[y_len + uv_len..y_len + 2 * uv_len];
-                texture
-                    .update_yuv(
-                        None,
-                        y_plane,
-                        frame.width as usize,
-                        u_plane,
-                        uv_w,
-                        v_plane,
-                        uv_w,
-                    )
-                    .map_err(|e| anyhow!("SDL2 update_yuv failed: {e}"))?;
-                true
+            let uv_len = uv_w.checked_mul(uv_h);
+            let total_needed = y_len
+                .and_then(|y| uv_len.and_then(|uv| uv.checked_mul(2).and_then(|u2| y.checked_add(u2).map(|tot| (y, uv, tot)))));
+            if let Some((y_len, uv_len, total)) = total_needed {
+                if frame.width > 0 && frame.height > 0 && frame.data.len() >= total {
+                    let y_plane = &frame.data[..y_len];
+                    let u_plane = &frame.data[y_len..y_len + uv_len];
+                    let v_plane = &frame.data[y_len + uv_len..y_len + 2 * uv_len];
+                    texture
+                        .update_yuv(
+                            None,
+                            y_plane,
+                            frame.width as usize,
+                            u_plane,
+                            uv_w,
+                            v_plane,
+                            uv_w,
+                        )
+                        .map_err(|e| anyhow!("SDL2 update_yuv failed: {e}"))?;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
         }
+        _ => false,
     };
 
     if uploaded {
@@ -2470,5 +2602,105 @@ mod tests {
         assert!(!should_hide_local_cursor(true, true, true, true, true));
         // Host does not have active out-of-band cursor (e.g., Embedded fallback).
         assert!(!should_hide_local_cursor(true, true, true, false, false));
+    }
+
+    #[test]
+    fn bug4_sdl_hints_have_no_redundant_hint_prefix_and_focus_gained_stops_ime() {
+        for &(key, _val) in viewer_sdl_hints() {
+            assert!(key.starts_with("SDL_"));
+            assert!(
+                !key.starts_with("SDL_HINT_"),
+                "rust-sdl2 expects raw SDL_* hint names without SDL_HINT_ prefix: {key}"
+            );
+        }
+        assert!(should_stop_text_input(true));
+        assert!(!should_stop_text_input(false));
+    }
+
+    #[test]
+    fn bug5_viewer_redraw_state_triggers_present_without_new_frame() {
+        let mut st = ViewerRedrawState::default();
+        assert!(st.should_wait_for_frame(false));
+        st.request_redraw();
+        // Exposed / Resized / cursor dirty wakes main loop even with no new video frame.
+        assert!(!st.should_wait_for_frame(false));
+        assert!(st.take_redraw());
+        assert!(!st.take_redraw());
+        st.request_redraw();
+        st.on_frame_presented();
+        assert!(st.should_wait_for_frame(false));
+    }
+
+    #[test]
+    fn prop_video_seq_tracker_500_seeds_monotonic_and_overflow_safe() {
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for _seed in 0..500 {
+            let mut tr = VideoSeqTracker::default();
+            let mut highest = None::<u64>;
+            for _step in 0..50 {
+                let candidate = match next_u64() % 10 {
+                    0 => u64::MAX - (next_u64() % 3),
+                    _ => highest.unwrap_or(0).saturating_add(next_u64() % 5),
+                };
+                // Also inject occasional older seq to verify monotonicity & zero rewind.
+                let seq = if (next_u64() % 7) == 0 && highest.is_some() {
+                    highest.unwrap().saturating_sub((next_u64() % 4) + 1)
+                } else {
+                    candidate
+                };
+                match tr.observe(seq) {
+                    SeqObserve::Accept { gap_dropped } => {
+                        if let Some(prev) = highest {
+                            assert!(seq > prev);
+                            assert_eq!(gap_dropped, seq - prev - 1);
+                        } else {
+                            assert_eq!(gap_dropped, 0);
+                        }
+                        highest = Some(seq);
+                    }
+                    SeqObserve::StaleOutOfOrder => {
+                        let prev = highest.expect("first seq cannot be stale");
+                        assert!(seq <= prev);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counterexamples_cursor_pos_nan_rejected_and_bitmap_arc_zero_copy() {
+        assert_eq!(normalize_cursor_pos(f32::NAN, 0.5), None);
+        assert_eq!(normalize_cursor_pos(0.5, f32::NEG_INFINITY), None);
+        assert_eq!(normalize_cursor_pos(-0.5, 1.5), Some((0.0, 1.0)));
+
+        let bmp = Arc::new(CursorBitmap {
+            shape_hash: 42,
+            width: 64,
+            height: 64,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![255u8; 64 * 64 * 4],
+        });
+        let mut st = RemoteCursorState {
+            active: true,
+            visible: true,
+            pos: Some((0.5, 0.5)),
+            shape: Some(Arc::clone(&bmp)),
+            shape_version: 1,
+            dirty: true,
+        };
+        let (snap1, dirty1) = st.snapshot_and_clear_dirty();
+        assert!(dirty1);
+        let (snap2, dirty2) = st.snapshot_and_clear_dirty();
+        assert!(!dirty2);
+        assert!(Arc::ptr_eq(snap1.shape.as_ref().unwrap(), &bmp));
+        assert!(Arc::ptr_eq(snap2.shape.as_ref().unwrap(), &bmp));
     }
 }

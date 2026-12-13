@@ -28,59 +28,86 @@ pub fn evaluate_bgra_quality(
 ) -> QualityMetrics {
     let w = width as usize;
     let h = height as usize;
-    let px_count = w * h;
+    let px_count = w.checked_mul(h).expect("frame pixel count overflow");
+    let expected_bytes = px_count.checked_mul(4).expect("BGRA byte count overflow");
     assert!(
-        reference.len() >= px_count * 4 && candidate.len() >= px_count * 4,
+        reference.len() >= expected_bytes && candidate.len() >= expected_bytes,
         "BGRA buffer smaller than {w}x{h}x4"
     );
+    if px_count == 0 {
+        return QualityMetrics {
+            psnr_rgb_db: 99.0,
+            psnr_luma_db: 99.0,
+            psnr_chroma_db: 99.0,
+            psnr_colored_chroma_db: 99.0,
+            ssim_luma: 1.0,
+            stroke_retention: 1.0,
+        };
+    }
 
-    let mut ref_luma = Vec::with_capacity(px_count);
-    let mut cand_luma = Vec::with_capacity(px_count);
+    let mut ref_luma = vec![0.0_f32; px_count];
+    let mut cand_luma = vec![0.0_f32; px_count];
 
-    let mut rgb_sq_err = 0.0_f64;
-    let mut luma_sq_err = 0.0_f64;
-    let mut chroma_sq_err = 0.0_f64;
-    let mut colored_chroma_sq_err = 0.0_f64;
-    let mut colored_count = 0usize;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    let stripe_blocks = (h / 8).div_ceil(threads).max(1);
+    let stripe_rows = stripe_blocks * 8;
 
-    for i in 0..px_count {
-        let base = i * 4;
-        let rb = reference[base] as f64;
-        let rg = reference[base + 1] as f64;
-        let rr = reference[base + 2] as f64;
+    let stripe_stats: Vec<(u64, f64, f64, f64, usize, f64, usize)> = if threads <= 1 || h < 64 {
+        vec![eval_stripe(
+            &reference[..expected_bytes],
+            &candidate[..expected_bytes],
+            &mut ref_luma,
+            &mut cand_luma,
+            w,
+            h,
+        )]
+    } else {
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            let mut ref_chunks = ref_luma.chunks_mut(stripe_rows * w);
+            let mut cand_chunks = cand_luma.chunks_mut(stripe_rows * w);
+            for tid in 0..threads {
+                let y0 = tid * stripe_rows;
+                if y0 >= h {
+                    break;
+                }
+                let y1 = (y0 + stripe_rows).min(h);
+                let r_luma = ref_chunks.next().unwrap();
+                let c_luma = cand_chunks.next().unwrap();
+                let r_pix = &reference[y0 * w * 4..y1 * w * 4];
+                let c_pix = &candidate[y0 * w * 4..y1 * w * 4];
+                handles.push(s.spawn(move || {
+                    eval_stripe(r_pix, c_pix, r_luma, c_luma, w, y1 - y0)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
 
-        let cb_b = candidate[base] as f64;
-        let cg = candidate[base + 1] as f64;
-        let cr_r = candidate[base + 2] as f64;
-
-        let db = rb - cb_b;
-        let dg = rg - cg;
-        let dr = rr - cr_r;
-        rgb_sq_err += db * db + dg * dg + dr * dr;
-
-        let ry = 0.299 * rr + 0.587 * rg + 0.114 * rb;
-        let cy = 0.299 * cr_r + 0.587 * cg + 0.114 * cb_b;
-        ref_luma.push(ry);
-        cand_luma.push(cy);
-        let dy = ry - cy;
-        luma_sq_err += dy * dy;
-
-        let rcb = -0.168736 * rr - 0.331264 * rg + 0.5 * rb + 128.0;
-        let rcr = 0.5 * rr - 0.418688 * rg - 0.081312 * rb + 128.0;
-        let ccb = -0.168736 * cr_r - 0.331264 * cg + 0.5 * cb_b + 128.0;
-        let ccr = 0.5 * cr_r - 0.418688 * cg - 0.081312 * cb_b + 128.0;
-        let dcb = rcb - ccb;
-        let dcr = rcr - ccr;
-        chroma_sq_err += dcb * dcb + dcr * dcr;
-
-        if (rcb - 128.0).abs() + (rcr - 128.0).abs() >= 24.0 {
-            colored_chroma_sq_err += dcb * dcb + dcr * dcr;
-            colored_count += 1;
-        }
+    let (
+        mut rgb_sq_err,
+        mut luma_sq_err,
+        mut chroma_sq_err,
+        mut colored_chroma_sq_err,
+        mut colored_count,
+        mut ssim_sum,
+        mut block_count,
+    ) = (0u64, 0.0_f64, 0.0_f64, 0.0_f64, 0usize, 0.0_f64, 0usize);
+    for st in stripe_stats {
+        rgb_sq_err += st.0;
+        luma_sq_err += st.1;
+        chroma_sq_err += st.2;
+        colored_chroma_sq_err += st.3;
+        colored_count += st.4;
+        ssim_sum += st.5;
+        block_count += st.6;
     }
 
     let n = px_count.max(1) as f64;
-    let psnr_rgb_db = mse_to_psnr(rgb_sq_err / (3.0 * n));
+    let psnr_rgb_db = mse_to_psnr((rgb_sq_err as f64) / (3.0 * n));
     let psnr_luma_db = mse_to_psnr(luma_sq_err / n);
     let psnr_chroma_db = mse_to_psnr(chroma_sq_err / (2.0 * n));
     let psnr_colored_chroma_db = if colored_count == 0 {
@@ -88,7 +115,11 @@ pub fn evaluate_bgra_quality(
     } else {
         mse_to_psnr(colored_chroma_sq_err / (2.0 * (colored_count as f64)))
     };
-    let ssim_luma = compute_ssim_8x8(&ref_luma, &cand_luma, w, h);
+    let ssim_luma = if block_count == 0 {
+        1.0
+    } else {
+        ssim_sum / (block_count as f64)
+    };
     let stroke_retention = compute_stroke_retention(&ref_luma, &cand_luma, w, h);
 
     QualityMetrics {
@@ -101,6 +132,85 @@ pub fn evaluate_bgra_quality(
     }
 }
 
+fn eval_stripe(
+    r_pix: &[u8],
+    c_pix: &[u8],
+    r_luma: &mut [f32],
+    c_luma: &mut [f32],
+    w: usize,
+    rows_here: usize,
+) -> (u64, f64, f64, f64, usize, f64, usize) {
+    let mut rgb_sq = 0u64;
+    let mut luma_sq = 0.0_f64;
+    let mut chr_sq = 0.0_f64;
+    let mut cchr_sq = 0.0_f64;
+    let mut c_cnt = 0usize;
+    for (i, (rp, cp)) in r_pix.chunks_exact(4).zip(c_pix.chunks_exact(4)).enumerate() {
+        let (rb, rg, rr) = (rp[0] as i32, rp[1] as i32, rp[2] as i32);
+        let (cb_b, cg, cr_r) = (cp[0] as i32, cp[1] as i32, cp[2] as i32);
+        let (db, dg, dr) = ((rb - cb_b) as i64, (rg - cg) as i64, (rr - cr_r) as i64);
+        rgb_sq += (db * db + dg * dg + dr * dr) as u64;
+        let ry = 0.299_f32 * rr as f32 + 0.587_f32 * rg as f32 + 0.114_f32 * rb as f32;
+        let cy = 0.299_f32 * cr_r as f32 + 0.587_f32 * cg as f32 + 0.114_f32 * cb_b as f32;
+        r_luma[i] = ry;
+        c_luma[i] = cy;
+        let dy = (ry - cy) as f64;
+        luma_sq += dy * dy;
+        let rcb = -0.168736 * rr as f64 - 0.331264 * rg as f64 + 0.5 * rb as f64 + 128.0;
+        let rcr = 0.5 * rr as f64 - 0.418688 * rg as f64 - 0.081312 * rb as f64 + 128.0;
+        let ccb = -0.168736 * cr_r as f64 - 0.331264 * cg as f64 + 0.5 * cb_b as f64 + 128.0;
+        let ccr = 0.5 * cr_r as f64 - 0.418688 * cg as f64 - 0.081312 * cb_b as f64 + 128.0;
+        let (dcb, dcr) = (rcb - ccb, rcr - ccr);
+        chr_sq += dcb * dcb + dcr * dcr;
+        if (rcb - 128.0).abs() + (rcr - 128.0).abs() >= 24.0 {
+            cchr_sq += dcb * dcb + dcr * dcr;
+            c_cnt += 1;
+        }
+    }
+    let blocks_x = w / 8;
+    let blocks_y = rows_here / 8;
+    let mut ssim_sum = 0.0_f64;
+    if blocks_x > 0 && blocks_y > 0 {
+        const C1: f64 = 6.5025;
+        const C2: f64 = 58.5225;
+        for by in 0..blocks_y {
+            for bx in 0..blocks_x {
+                let (mut sx, mut sy, mut sxx, mut syy, mut sxy) =
+                    (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                for dy in 0..8 {
+                    let row = (by * 8 + dy) * w + bx * 8;
+                    for dx in 0..8 {
+                        let x = r_luma[row + dx] as f64;
+                        let y = c_luma[row + dx] as f64;
+                        sx += x;
+                        sy += y;
+                        sxx += x * x;
+                        syy += y * y;
+                        sxy += x * y;
+                    }
+                }
+                let inv = 1.0 / 64.0;
+                let (mx, my) = (sx * inv, sy * inv);
+                let vx = (sxx * inv - mx * mx).max(0.0);
+                let vy = (syy * inv - my * my).max(0.0);
+                let cxy = sxy * inv - mx * my;
+                let num = (2.0 * mx * my + C1) * (2.0 * cxy + C2);
+                let den = (mx * mx + my * my + C1) * (vx + vy + C2);
+                ssim_sum += if den > 0.0 { num / den } else { 1.0 };
+            }
+        }
+    }
+    (
+        rgb_sq,
+        luma_sq,
+        chr_sq,
+        cchr_sq,
+        c_cnt,
+        ssim_sum,
+        blocks_x * blocks_y,
+    )
+}
+
 fn mse_to_psnr(mse: f64) -> f64 {
     if mse <= 1e-12 {
         99.0
@@ -109,58 +219,7 @@ fn mse_to_psnr(mse: f64) -> f64 {
     }
 }
 
-fn compute_ssim_8x8(ref_luma: &[f64], cand_luma: &[f64], w: usize, h: usize) -> f64 {
-    const C1: f64 = 6.5025; // (0.01 * 255)^2
-    const C2: f64 = 58.5225; // (0.03 * 255)^2
-
-    let blocks_x = w / 8;
-    let blocks_y = h / 8;
-    if blocks_x == 0 || blocks_y == 0 {
-        return 1.0;
-    }
-
-    let mut ssim_sum = 0.0_f64;
-    let mut block_count = 0usize;
-
-    for by in 0..blocks_y {
-        for bx in 0..blocks_x {
-            let mut sum_x = 0.0_f64;
-            let mut sum_y = 0.0_f64;
-            let mut sum_xx = 0.0_f64;
-            let mut sum_yy = 0.0_f64;
-            let mut sum_xy = 0.0_f64;
-
-            for dy in 0..8 {
-                let row = (by * 8 + dy) * w + bx * 8;
-                for dx in 0..8 {
-                    let x = ref_luma[row + dx];
-                    let y = cand_luma[row + dx];
-                    sum_x += x;
-                    sum_y += y;
-                    sum_xx += x * x;
-                    sum_yy += y * y;
-                    sum_xy += x * y;
-                }
-            }
-
-            let inv = 1.0 / 64.0;
-            let mu_x = sum_x * inv;
-            let mu_y = sum_y * inv;
-            let var_x = (sum_xx * inv - mu_x * mu_x).max(0.0);
-            let var_y = (sum_yy * inv - mu_y * mu_y).max(0.0);
-            let cov_xy = sum_xy * inv - mu_x * mu_y;
-
-            let num = (2.0 * mu_x * mu_y + C1) * (2.0 * cov_xy + C2);
-            let den = (mu_x * mu_x + mu_y * mu_y + C1) * (var_x + var_y + C2);
-            ssim_sum += if den > 0.0 { num / den } else { 1.0 };
-            block_count += 1;
-        }
-    }
-
-    ssim_sum / (block_count.max(1) as f64)
-}
-
-fn compute_stroke_retention(ref_luma: &[f64], cand_luma: &[f64], w: usize, h: usize) -> f64 {
+fn compute_stroke_retention(ref_luma: &[f32], cand_luma: &[f32], w: usize, h: usize) -> f64 {
     if w < 3 || h < 3 {
         return 1.0;
     }

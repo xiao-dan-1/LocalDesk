@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
-    evaluate_bgra_quality, ClipboardBackend, CursorBitmap, CursorUpdate, FineTextCapturer,
-    InputInjector, LatencyStats, QualityMetrics, RawFrame, ScreenCapturer, SyntheticCapturer,
-    VideoDecoder, VideoEncoder,
+    evaluate_bgra_quality, percentile_index, ClipboardBackend, CursorBitmap, CursorUpdate,
+    FineTextCapturer, InputInjector, LatencyStats, QualityMetrics, RawFrame, ScreenCapturer,
+    SyntheticCapturer, VideoDecoder, VideoEncoder,
 };
 use localdesk_media::{
     raw_frame_to_bgra, EncoderConfig, EncoderPreference, FfmpegH264Decoder, FfmpegH264Encoder,
@@ -18,6 +18,12 @@ use localdesk_proto::{
     cursor_shape_hash, unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker,
     MouseButton, PixelFormat, VideoCodec, MAX_CLIPBOARD_TEXT_BYTES,
 };
+use localdesk_transport::{ClientSession, QuicClient};
+
+use crate::host::{
+    prepare_host_with_capturer, serve_sessions, serve_single_session, PreparedHost,
+};
+use crate::observability::{is_hardware_decoder, is_hardware_encoder};
 
 fn decoder_for_welcome(welcome: &ControlMsg) -> Result<FfmpegH264Decoder> {
     let codec = match welcome {
@@ -33,10 +39,80 @@ fn welcome_encoder_name(welcome: &ControlMsg) -> String {
         _ => "unknown".to_string(),
     }
 }
-use localdesk_transport::QuicClient;
 
-use crate::host::{prepare_host_with_capturer, serve_sessions, serve_single_session};
-use crate::observability::{is_hardware_decoder, is_hardware_encoder};
+struct VerifyHost {
+    addr: SocketAddr,
+    fp: String,
+    token: String,
+    stop: Arc<AtomicBool>,
+    host_task: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl VerifyHost {
+    fn spawn(prepared: PreparedHost, persistent: bool) -> Result<Self> {
+        let addr = prepared.local_addr()?;
+        let fp = prepared.fingerprint().to_string();
+        let token = prepared.pairing_token().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_host = Arc::clone(&stop);
+        let host_task = tokio::spawn(async move {
+            if persistent {
+                serve_sessions(prepared, stop_host).await
+            } else {
+                serve_single_session(prepared, stop_host).await
+            }
+        });
+        Ok(Self {
+            addr,
+            fp,
+            token,
+            stop,
+            host_task,
+        })
+    }
+
+    async fn connect(&self, client_name: &str) -> Result<(ClientSession, ControlMsg)> {
+        QuicClient::connect(self.addr, &self.fp, &self.token, client_name).await
+    }
+
+    async fn connect_rejected(&self, token: &str, client_name: &str) -> bool {
+        QuicClient::connect(self.addr, &self.fp, token, client_name)
+            .await
+            .is_err()
+    }
+
+    async fn shutdown(self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.host_task.await;
+    }
+
+    async fn shutdown_checked(self, label: &str) -> Result<()> {
+        self.stop.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), self.host_task)
+            .await
+            .with_context(|| format!("{label} did not shut down cleanly"))?
+            .with_context(|| format!("{label} join error"))??;
+        Ok(())
+    }
+}
+
+async fn ping_barrier(client: &mut ClientSession, label: &str) -> Result<f64> {
+    let t0 = Instant::now();
+    client
+        .control_tx
+        .send_control(&ControlMsg::Ping {
+            client_us: unix_now_us(),
+        })
+        .await?;
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(2), client.control_rx.recv_control())
+            .await
+            .with_context(|| format!("timed out waiting for Pong ({label})"))??;
+        if matches!(msg, ControlMsg::Pong { .. }) {
+            return Ok(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
 
 struct RecordingInputState {
     events: Vec<InputEvent>,
@@ -405,15 +481,9 @@ async fn measure_text_quality(
         60,
         true,
     )?;
-    let addr = prepared.local_addr()?;
-    let fp = prepared.fingerprint().to_string();
-    let token = prepared.pairing_token().to_string();
+    let vhost = VerifyHost::spawn(prepared, false)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_host = Arc::clone(&stop);
-    let host_task = tokio::spawn(async move { serve_single_session(prepared, stop_host).await });
-
-    let (client, welcome) = QuicClient::connect(addr, &fp, &token, "verify-quality").await?;
+    let (client, welcome) = vhost.connect("verify-quality").await?;
     let mut decoder = decoder_for_welcome(&welcome)?;
 
     let mut target_metrics: Option<QualityMetrics> = None;
@@ -442,9 +512,8 @@ async fn measure_text_quality(
         }
     }
 
-    stop.store(true, Ordering::Release);
     client.close("verify done");
-    let _ = host_task.await;
+    vhost.shutdown().await;
 
     target_metrics.ok_or_else(|| anyhow!("never decoded target frame seq 4"))
 }
@@ -465,15 +534,9 @@ async fn measure_latency_60fps(
         60,
         true,
     )?;
-    let addr = prepared.local_addr()?;
-    let fp = prepared.fingerprint().to_string();
-    let token = prepared.pairing_token().to_string();
+    let vhost = VerifyHost::spawn(prepared, false)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_host = Arc::clone(&stop);
-    let host_task = tokio::spawn(async move { serve_single_session(prepared, stop_host).await });
-
-    let (client, welcome) = QuicClient::connect(addr, &fp, &token, "verify-latency").await?;
+    let (client, welcome) = vhost.connect("verify-latency").await?;
     let enc_name = welcome_encoder_name(&welcome);
     const WARMUP_FRAMES: usize = 5;
     const SAMPLE_FRAMES: usize = 180;
@@ -511,10 +574,9 @@ async fn measure_latency_60fps(
     }
 
     let dec_name = decoder.name();
-    stop.store(true, Ordering::Release);
     client.close("verify done");
     let _ = recv_task.await;
-    let _ = host_task.await;
+    vhost.shutdown().await;
 
     let report = stats
         .report()
@@ -538,15 +600,9 @@ async fn measure_pli_recovery(
         60,
         true,
     )?;
-    let addr = prepared.local_addr()?;
-    let fp = prepared.fingerprint().to_string();
-    let token = prepared.pairing_token().to_string();
+    let vhost = VerifyHost::spawn(prepared, false)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_host = Arc::clone(&stop);
-    let host_task = tokio::spawn(async move { serve_single_session(prepared, stop_host).await });
-
-    let (mut client, welcome) = QuicClient::connect(addr, &fp, &token, "verify-pli").await?;
+    let (mut client, welcome) = vhost.connect("verify-pli").await?;
     let mut decoder = decoder_for_welcome(&welcome)?;
 
     let mut pli_sent_at: Option<Instant> = None;
@@ -597,9 +653,8 @@ async fn measure_pli_recovery(
         let _ = decoder.decode(&pkt)?;
     }
 
-    stop.store(true, Ordering::Release);
     client.close("verify done");
-    let _ = host_task.await;
+    vhost.shutdown().await;
 
     recovery_result.ok_or_else(|| anyhow!("did not receive recovery keyframe after PLI"))
 }
@@ -620,15 +675,9 @@ async fn measure_static_idle_frames(
         60,
         true,
     )?;
-    let addr = prepared.local_addr()?;
-    let fp = prepared.fingerprint().to_string();
-    let token = prepared.pairing_token().to_string();
+    let vhost = VerifyHost::spawn(prepared, false)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_host = Arc::clone(&stop);
-    let host_task = tokio::spawn(async move { serve_single_session(prepared, stop_host).await });
-
-    let (mut client, _) = QuicClient::connect(addr, &fp, &token, "verify-idle").await?;
+    let (mut client, _) = vhost.connect("verify-idle").await?;
 
     // Receive 3 active frames first, then switch capturer into static/idle mode.
     for _ in 0..3 {
@@ -709,9 +758,8 @@ async fn measure_static_idle_frames(
         }
     }
 
-    stop.store(true, Ordering::Release);
     client.close("verify done");
-    let _ = host_task.await;
+    vhost.shutdown().await;
 
     Ok((idle_count, cursor_shapes, cursor_pos, cursor_hash_ok))
 }
@@ -733,15 +781,9 @@ async fn measure_input_and_safety(
         true,
     )?
     .with_injector(Some(Box::new(recorder_a)));
-    let addr_a = prepared_a.local_addr()?;
-    let fp_a = prepared_a.fingerprint().to_string();
-    let token_a = prepared_a.pairing_token().to_string();
+    let vhost_a = VerifyHost::spawn(prepared_a, false)?;
 
-    let stop_a = Arc::new(AtomicBool::new(false));
-    let stop_host_a = Arc::clone(&stop_a);
-    let host_task_a = tokio::spawn(async move { serve_single_session(prepared_a, stop_host_a).await });
-
-    let (mut client_a, _) = QuicClient::connect(addr_a, &fp_a, &token_a, "verify-input-a").await?;
+    let (mut client_a, _) = vhost_a.connect("verify-input-a").await?;
 
     let mut expected_discrete = Vec::with_capacity(50);
     for i in 0..20u32 {
@@ -794,25 +836,7 @@ async fn measure_input_and_safety(
 
     let mut rtts_ms = Vec::with_capacity(20);
     for _ in 0..20 {
-        let t0 = Instant::now();
-        client_a
-            .control_tx
-            .send_control(&ControlMsg::Ping {
-                client_us: unix_now_us(),
-            })
-            .await?;
-        loop {
-            let msg = tokio::time::timeout(
-                Duration::from_secs(2),
-                client_a.control_rx.recv_control(),
-            )
-            .await
-            .context("timed out waiting for Pong in Suite 5")??;
-            if matches!(msg, ControlMsg::Pong { .. }) {
-                rtts_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                break;
-            }
-        }
+        rtts_ms.push(ping_barrier(&mut client_a, "Suite 5 Phase A").await?);
     }
 
     let (matched_discrete, received_moves) = {
@@ -840,12 +864,11 @@ async fn measure_input_and_safety(
         (count, moves)
     };
 
-    stop_a.store(true, Ordering::Release);
     client_a.close("verify input phase A done");
-    let _ = host_task_a.await;
+    vhost_a.shutdown().await;
 
     rtts_ms.sort_by(|a, b| a.total_cmp(b));
-    let p95_idx = (((rtts_ms.len().saturating_sub(1)) as f64) * 0.95).round() as usize;
+    let p95_idx = percentile_index(rtts_ms.len(), 0.95);
     let rtt_p95_ms = rtts_ms[p95_idx];
 
     // Phase B: Hard disconnect while Ctrl + A + MouseLeft are held; verify InputGuard releases all.
@@ -860,15 +883,9 @@ async fn measure_input_and_safety(
         true,
     )?
     .with_injector(Some(Box::new(recorder_b)));
-    let addr_b = prepared_b.local_addr()?;
-    let fp_b = prepared_b.fingerprint().to_string();
-    let token_b = prepared_b.pairing_token().to_string();
+    let vhost_b = VerifyHost::spawn(prepared_b, false)?;
 
-    let stop_b = Arc::new(AtomicBool::new(false));
-    let stop_host_b = Arc::clone(&stop_b);
-    let host_task_b = tokio::spawn(async move { serve_single_session(prepared_b, stop_host_b).await });
-
-    let (mut client_b, _) = QuicClient::connect(addr_b, &fp_b, &token_b, "verify-input-b").await?;
+    let (mut client_b, _) = vhost_b.connect("verify-input-b").await?;
     for held in [
         InputEvent::Key {
             scancode: HID_KEY_LEFT_CTRL,
@@ -890,23 +907,7 @@ async fn measure_input_and_safety(
     }
 
     // Ping/Pong barrier proves Host injected all 3 press events before simulated crash.
-    client_b
-        .control_tx
-        .send_control(&ControlMsg::Ping {
-            client_us: unix_now_us(),
-        })
-        .await?;
-    loop {
-        let msg = tokio::time::timeout(
-            Duration::from_secs(2),
-            client_b.control_rx.recv_control(),
-        )
-        .await
-        .context("timed out waiting for Pong barrier in Suite 5 Phase B")??;
-        if matches!(msg, ControlMsg::Pong { .. }) {
-            break;
-        }
-    }
+    let _ = ping_barrier(&mut client_b, "Suite 5 Phase B").await?;
 
     let held_before = state_b
         .lock()
@@ -916,7 +917,7 @@ async fn measure_input_and_safety(
 
     // Simulate hard disconnect without sending ReleaseAll or key-up events.
     client_b.close("simulated viewer crash");
-    tokio::time::timeout(Duration::from_secs(5), host_task_b)
+    tokio::time::timeout(Duration::from_secs(5), vhost_b.host_task)
         .await
         .context("host session did not exit after client disconnect in Suite 5 Phase B")?
         .context("host task join error in Suite 5 Phase B")??;
@@ -975,26 +976,16 @@ async fn measure_session_lifecycle(
     .with_injector(Some(Box::new(recorder)))
     .with_clipboard(Some(Box::new(mem_clip)));
 
-    let addr = prepared.local_addr()?;
-    let fp = prepared.fingerprint().to_string();
-    let token = prepared.pairing_token().to_string();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_host = Arc::clone(&stop);
-    let host_task = tokio::spawn(async move { serve_sessions(prepared, stop_host).await });
+    let vhost = VerifyHost::spawn(prepared, true)?;
 
     let mut bad_rejected = 0usize;
-    if QuicClient::connect(addr, &fp, "000000", "verify-bad-idle")
-        .await
-        .is_err()
-    {
+    if vhost.connect_rejected("000000", "verify-bad-idle").await {
         bad_rejected += 1;
     }
 
     let mut reconnect_ok = 0usize;
     for cycle in 0..5usize {
-        let (client, welcome) =
-            QuicClient::connect(addr, &fp, &token, &format!("verify-reconn-{cycle}")).await?;
+        let (client, welcome) = vhost.connect(&format!("verify-reconn-{cycle}")).await?;
         let mut decoder = decoder_for_welcome(&welcome)?;
         let mut decoded = 0usize;
         for f in 0..2usize {
@@ -1005,10 +996,7 @@ async fn measure_session_lifecycle(
             let _ = decoder.decode(&pkt)?;
             decoded += 1;
             if cycle == 2 && f == 0 {
-                if QuicClient::connect(addr, &fp, "999999", "verify-bad-active")
-                    .await
-                    .is_err()
-                {
+                if vhost.connect_rejected("999999", "verify-bad-active").await {
                     bad_rejected += 1;
                 }
             }
@@ -1021,7 +1009,7 @@ async fn measure_session_lifecycle(
     }
 
     // Takeover while LCtrl + A + MouseLeft are held on Viewer A.
-    let (mut client_a, _) = QuicClient::connect(addr, &fp, &token, "verify-takeover-a").await?;
+    let (mut client_a, _) = vhost.connect("verify-takeover-a").await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), client_a.video.recv_video_frame())
         .await
         .context("Suite 6 Viewer A first frame timeout")??;
@@ -1044,28 +1032,14 @@ async fn measure_session_lifecycle(
             .send_control(&ControlMsg::Input(held))
             .await?;
     }
-    client_a
-        .control_tx
-        .send_control(&ControlMsg::Ping {
-            client_us: unix_now_us(),
-        })
-        .await?;
-    loop {
-        let msg =
-            tokio::time::timeout(Duration::from_secs(2), client_a.control_rx.recv_control())
-                .await
-                .context("Suite 6 Viewer A Pong barrier timeout")??;
-        if matches!(msg, ControlMsg::Pong { .. }) {
-            break;
-        }
-    }
+    let _ = ping_barrier(&mut client_a, "Suite 6 Viewer A").await?;
     let held_before = rec_state
         .lock()
         .map_err(|_| anyhow!("Suite 6 rec_state mutex poisoned"))?
         .tracker
         .active_count();
 
-    let (client_b, welcome_b) = QuicClient::connect(addr, &fp, &token, "verify-takeover-b").await?;
+    let (client_b, welcome_b) = vhost.connect("verify-takeover-b").await?;
     let mut dec_b = decoder_for_welcome(&welcome_b)?;
     let mut takeover_idr = false;
     for _ in 0..2usize {
@@ -1097,7 +1071,7 @@ async fn measure_session_lifecycle(
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let t0 = Instant::now();
-    let (mut client_c, welcome_c) = QuicClient::connect(addr, &fp, &token, "verify-static-c").await?;
+    let (mut client_c, welcome_c) = vhost.connect("verify-static-c").await?;
     let mut dec_c = decoder_for_welcome(&welcome_c)?;
     let pkt_c = tokio::time::timeout(Duration::from_secs(5), client_c.video.recv_video_frame())
         .await
@@ -1194,12 +1168,7 @@ async fn measure_session_lifecycle(
     let oversize_dropped = applied_after_oversize == applied_before_oversize && ping_ok;
 
     client_c.close("verify suite 6 done");
-
-    stop.store(true, Ordering::Release);
-    tokio::time::timeout(Duration::from_secs(5), host_task)
-        .await
-        .context("Suite 6 persistent host did not shut down cleanly")?
-        .context("Suite 6 host task join error")??;
+    vhost.shutdown_checked("Suite 6 persistent host").await?;
 
     Ok(vec![
         CheckRow {
@@ -1326,15 +1295,9 @@ async fn measure_dynamic_resolution(
         true,
     )?
     .with_injector(Some(Box::new(inj)));
-    let addr = prepared.local_addr()?;
-    let fp = prepared.fingerprint().to_string();
-    let token = prepared.pairing_token().to_string();
+    let vhost = VerifyHost::spawn(prepared, true)?;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_host = Arc::clone(&stop);
-    let host_task = tokio::spawn(async move { serve_sessions(prepared, stop_host).await });
-
-    let (mut client, welcome) = QuicClient::connect(addr, &fp, &token, "verify-dynres-1").await?;
+    let (mut client, welcome) = vhost.connect("verify-dynres-1").await?;
     let mut decoder = decoder_for_welcome(&welcome)?;
 
     // Warm up at initial resolution before switching.
@@ -1466,18 +1429,14 @@ async fn measure_dynamic_resolution(
     }
     client.close("verify suite 7 phase 1 done");
 
-    let (client2, welcome2) = QuicClient::connect(addr, &fp, &token, "verify-dynres-2").await?;
+    let (client2, welcome2) = vhost.connect("verify-dynres-2").await?;
     let welcome_sync = matches!(
         welcome2,
         ControlMsg::Welcome { width: w2, height: h2, .. } if w2 == alt_w && h2 == alt_h
     );
     client2.close("verify suite 7 done");
 
-    stop.store(true, Ordering::Release);
-    tokio::time::timeout(Duration::from_secs(5), host_task)
-        .await
-        .context("Suite 7 persistent host did not shut down cleanly")?
-        .context("Suite 7 host task join error")??;
+    vhost.shutdown_checked("Suite 7 persistent host").await?;
 
     let max_ms = down_ms.max(up_ms);
     let idr_ok = down_idr && up_idr;
@@ -1522,14 +1481,9 @@ async fn measure_congestion_and_abr(
         60,
         true,
     )?;
-    let addr = prepared.local_addr()?;
-    let fp = prepared.fingerprint().to_string();
-    let tok = prepared.pairing_token().to_string();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_host = Arc::clone(&stop);
-    let host_task = tokio::spawn(async move { serve_sessions(prepared, stop_host).await });
+    let vhost = VerifyHost::spawn(prepared, true)?;
 
-    let (mut client, _) = QuicClient::connect(addr, &fp, &tok, "verify-pli-throttle").await?;
+    let (mut client, _) = vhost.connect("verify-pli-throttle").await?;
     // Drain the initial session IDR before issuing the burst.
     let init_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < init_deadline {
@@ -1573,8 +1527,7 @@ async fn measure_congestion_and_abr(
     }
 
     client.close("verify suite 8 done");
-    stop.store(true, Ordering::Release);
-    let _ = tokio::time::timeout(Duration::from_secs(5), host_task).await;
+    vhost.shutdown().await;
 
     // 2. In-place dynamic bitrate reconfiguration + post-recovery SSIM check.
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {

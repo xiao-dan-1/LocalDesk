@@ -1,7 +1,7 @@
 use std::collections::HashSet;
-use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use bincode::Options as _;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -65,13 +65,6 @@ pub enum ProtoError {
 
     #[error("bincode error: {0}")]
     Bincode(#[from] bincode::Error),
-}
-
-/// Returns monotonic microseconds elapsed since an arbitrary process-wide epoch.
-pub fn now_us() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    start.elapsed().as_micros() as u64
 }
 
 /// Returns microseconds elapsed since the Unix epoch (`1970-01-01T00:00:00Z`).
@@ -427,9 +420,7 @@ impl ClipboardGuard {
         Self::default()
     }
 
-    /// Returns `Some(text)` if a locally observed clipboard change should be sent
-    /// to the peer (non-empty, `<= MAX_CLIPBOARD_TEXT_BYTES`, and not matching `last_synced`).
-    pub fn should_send_local(&mut self, text: &str) -> Option<String> {
+    fn filter_and_record(&mut self, text: &str) -> Option<String> {
         if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return None;
         }
@@ -438,38 +429,41 @@ impl ClipboardGuard {
         }
         self.last_synced = Some(text.to_string());
         Some(text.to_string())
+    }
+
+    /// Returns `Some(text)` if a locally observed clipboard change should be sent
+    /// to the peer (non-empty, `<= MAX_CLIPBOARD_TEXT_BYTES`, and not matching `last_synced`).
+    pub fn should_send_local(&mut self, text: &str) -> Option<String> {
+        self.filter_and_record(text)
     }
 
     /// Returns `Some(text)` if a peer `ClipboardText` payload should be applied to
     /// the local OS clipboard, recording it to suppress echo feedback.
     pub fn accept_remote(&mut self, text: &str) -> Option<String> {
-        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-            return None;
-        }
-        if self.last_synced.as_deref() == Some(text) {
-            return None;
-        }
-        self.last_synced = Some(text.to_string());
-        Some(text.to_string())
+        self.filter_and_record(text)
     }
 }
 
 /// Serializes `value` with a 4-byte little-endian length prefix, enforcing `max_len`.
 pub fn encode_framed<T: Serialize>(value: &T, max_len: usize) -> Result<Vec<u8>, ProtoError> {
-    let payload = bincode::serialize(value)?;
-    if payload.len() > max_len {
+    let payload_len_u64 = bincode::serialized_size(value)?;
+    let payload_len = usize::try_from(payload_len_u64).map_err(|_| ProtoError::FrameTooLarge {
+        len: usize::MAX,
+        max_len,
+    })?;
+    if payload_len > max_len {
         return Err(ProtoError::FrameTooLarge {
-            len: payload.len(),
+            len: payload_len,
             max_len,
         });
     }
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| ProtoError::FrameTooLarge {
-        len: payload.len(),
+    let len_u32 = u32::try_from(payload_len).map_err(|_| ProtoError::FrameTooLarge {
+        len: payload_len,
         max_len,
     })?;
-    let mut out = Vec::with_capacity(4 + payload.len());
+    let mut out = Vec::with_capacity(4 + payload_len);
     out.extend_from_slice(&len_u32.to_le_bytes());
-    out.extend_from_slice(&payload);
+    bincode::serialize_into(&mut out, value)?;
     Ok(out)
 }
 
@@ -488,14 +482,94 @@ pub fn decode_framed<T: DeserializeOwned>(
     if len > max_len {
         return Err(ProtoError::FrameTooLarge { len, max_len });
     }
-    let expected = 4 + len;
+    let expected = 4usize.checked_add(len).ok_or(ProtoError::FrameTooLarge { len, max_len })?;
     if bytes.len() < expected {
         return Err(ProtoError::Truncated {
             expected,
             actual: bytes.len(),
         });
     }
-    Ok(bincode::deserialize(&bytes[4..expected])?)
+    // Enforce bincode allocation limit == `len` so malformed inner varint/vec lengths
+    // cannot cause multi-gigabyte OOM allocation before hitting EOF.
+    let val = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(len as u64)
+        .deserialize(&bytes[4..expected])?;
+    Ok(val)
+}
+
+/// Exact serialized byte size of a framed [`VideoFrameHeader`] (`4` len + `77` payload).
+pub const VIDEO_FRAME_HEADER_FRAMED_LEN: usize = 81;
+
+/// Zero-allocation encoder for [`VideoFrameHeader`] byte-for-byte identical to `encode_framed`.
+#[inline]
+pub fn encode_video_header_fixed(header: &VideoFrameHeader) -> [u8; VIDEO_FRAME_HEADER_FRAMED_LEN] {
+    let mut b = [0u8; VIDEO_FRAME_HEADER_FRAMED_LEN];
+    b[0..4].copy_from_slice(&77u32.to_le_bytes());
+    b[4..12].copy_from_slice(&header.seq.to_le_bytes());
+    b[12..16].copy_from_slice(&header.width.to_le_bytes());
+    b[16..20].copy_from_slice(&header.height.to_le_bytes());
+    b[20..24].copy_from_slice(&(header.codec as u32).to_le_bytes());
+    b[24..28].copy_from_slice(&(header.chroma as u32).to_le_bytes());
+    b[28] = u8::from(header.is_keyframe);
+    b[29..37].copy_from_slice(&header.timestamps.capture_us.to_le_bytes());
+    b[37..45].copy_from_slice(&header.timestamps.encode_done_us.to_le_bytes());
+    b[45..53].copy_from_slice(&header.timestamps.send_us.to_le_bytes());
+    b[53..61].copy_from_slice(&header.timestamps.recv_us.to_le_bytes());
+    b[61..69].copy_from_slice(&header.timestamps.decode_done_us.to_le_bytes());
+    b[69..77].copy_from_slice(&header.timestamps.present_us.to_le_bytes());
+    b[77..81].copy_from_slice(&header.payload_len.to_le_bytes());
+    b
+}
+
+/// Zero-allocation decoder for the 77-byte body of [`VideoFrameHeader`] (after 4-byte length prefix).
+#[inline]
+pub fn decode_video_header_body(body: &[u8; 77]) -> Result<VideoFrameHeader, ProtoError> {
+    let codec = match u32::from_le_bytes([body[16], body[17], body[18], body[19]]) {
+        0 => VideoCodec::H264,
+        1 => VideoCodec::Hevc,
+        other => {
+            return Err(ProtoError::Bincode(Box::new(bincode::ErrorKind::Custom(
+                format!("invalid VideoCodec discriminant {other}"),
+            ))));
+        }
+    };
+    let chroma = match u32::from_le_bytes([body[20], body[21], body[22], body[23]]) {
+        0 => ChromaFormat::Yuv420,
+        1 => ChromaFormat::Yuv444,
+        other => {
+            return Err(ProtoError::Bincode(Box::new(bincode::ErrorKind::Custom(
+                format!("invalid ChromaFormat discriminant {other}"),
+            ))));
+        }
+    };
+    let is_keyframe = match body[24] {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(ProtoError::Bincode(Box::new(bincode::ErrorKind::Custom(
+                format!("invalid bool byte {other}"),
+            ))));
+        }
+    };
+    Ok(VideoFrameHeader {
+        seq: u64::from_le_bytes(body[0..8].try_into().unwrap()),
+        width: u32::from_le_bytes(body[8..12].try_into().unwrap()),
+        height: u32::from_le_bytes(body[12..16].try_into().unwrap()),
+        codec,
+        chroma,
+        is_keyframe,
+        timestamps: FrameTimestamps {
+            capture_us: u64::from_le_bytes(body[25..33].try_into().unwrap()),
+            encode_done_us: u64::from_le_bytes(body[33..41].try_into().unwrap()),
+            send_us: u64::from_le_bytes(body[41..49].try_into().unwrap()),
+            recv_us: u64::from_le_bytes(body[49..57].try_into().unwrap()),
+            decode_done_us: u64::from_le_bytes(body[57..65].try_into().unwrap()),
+            present_us: u64::from_le_bytes(body[65..73].try_into().unwrap()),
+        },
+        payload_len: u32::from_le_bytes(body[73..77].try_into().unwrap()),
+    })
 }
 
 #[cfg(test)]
@@ -821,6 +895,24 @@ mod tests {
         ];
 
         for (expected_idx, msg) in variants.iter().enumerate() {
+            // Exhaustive match forces compile failure if any new variant is added without
+            // updating this discriminant-lock test.
+            let canonical_idx = match msg {
+                ControlMsg::Hello { .. } => 0,
+                ControlMsg::Welcome { .. } => 1,
+                ControlMsg::Reject { .. } => 2,
+                ControlMsg::RequestKeyframe { .. } => 3,
+                ControlMsg::Input(_) => 4,
+                ControlMsg::CursorPos { .. } => 5,
+                ControlMsg::ClipboardText(_) => 6,
+                ControlMsg::Ping { .. } => 7,
+                ControlMsg::Pong { .. } => 8,
+                ControlMsg::HostStatus { .. } => 9,
+                ControlMsg::UnlockRequest { .. } => 10,
+                ControlMsg::UnlockResult { .. } => 11,
+                ControlMsg::CursorShape { .. } => 12,
+            };
+            assert_eq!(canonical_idx, expected_idx);
             let framed = encode_framed(msg, MAX_CONTROL_MSG_LEN).expect("encode variant");
             let wire_idx = u32::from_le_bytes([framed[4], framed[5], framed[6], framed[7]]);
             assert_eq!(
@@ -828,5 +920,276 @@ mod tests {
                 "wire discriminant drifted for {msg:?}"
             );
         }
+    }
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    #[test]
+    fn prop_video_header_fixed_matches_bincode_wire_and_rejects_oom_payloads() {
+        let mut rng = XorShift64(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..500 {
+            let hdr = VideoFrameHeader {
+                seq: rng.next(),
+                width: (rng.next() % 7680) as u32,
+                height: (rng.next() % 4320) as u32,
+                codec: if (rng.next() & 1) == 0 {
+                    VideoCodec::H264
+                } else {
+                    VideoCodec::Hevc
+                },
+                chroma: if (rng.next() & 1) == 0 {
+                    ChromaFormat::Yuv420
+                } else {
+                    ChromaFormat::Yuv444
+                },
+                is_keyframe: (rng.next() & 1) == 1,
+                timestamps: FrameTimestamps {
+                    capture_us: rng.next(),
+                    encode_done_us: rng.next(),
+                    send_us: rng.next(),
+                    recv_us: rng.next(),
+                    decode_done_us: rng.next(),
+                    present_us: rng.next(),
+                },
+                payload_len: (rng.next() % 16_000_000) as u32,
+            };
+            let bincode_framed = encode_framed(&hdr, MAX_CONTROL_MSG_LEN).unwrap();
+            let fixed = encode_video_header_fixed(&hdr);
+            assert_eq!(bincode_framed.as_slice(), &fixed);
+            let body: &[u8; 77] = fixed[4..81].try_into().unwrap();
+            assert_eq!(decode_video_header_body(body).unwrap(), hdr);
+            assert_eq!(
+                decode_framed::<VideoFrameHeader>(&fixed, MAX_CONTROL_MSG_LEN).unwrap(),
+                hdr
+            );
+        }
+
+        // Counterexample: 16-byte crafted frame claiming inner String length u64::MAX must
+        // return Err instead of attempting an OOM allocation.
+        let mut malicious = Vec::new();
+        malicious.extend_from_slice(&12u32.to_le_bytes()); // outer framed len = 12
+        malicious.extend_from_slice(&6u32.to_le_bytes()); // ControlMsg::ClipboardText
+        malicious.extend_from_slice(&u64::MAX.to_le_bytes()); // malicious String len
+        let err = decode_framed::<ControlMsg>(&malicious, MAX_CONTROL_MSG_LEN).unwrap_err();
+        assert!(matches!(err, ProtoError::Bincode(_)));
+    }
+
+    #[test]
+    fn prop_input_state_tracker_and_clipboard_guard_invariants() {
+        let mut rng = XorShift64(0x1234_5678_9abc_def0);
+        let btns = [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::X1,
+            MouseButton::X2,
+        ];
+        for _ in 0..200 {
+            let mut tracker = InputStateTracker::new();
+            for _ in 0..50 {
+                match rng.next() % 5 {
+                    0 | 1 => tracker.apply(&InputEvent::Key {
+                        scancode: (rng.next() % 32) as u32,
+                        pressed: (rng.next() & 1) == 1,
+                    }),
+                    2 => tracker.apply(&InputEvent::MouseButton {
+                        button: btns[(rng.next() as usize) % btns.len()],
+                        pressed: (rng.next() & 1) == 1,
+                    }),
+                    3 => tracker.apply(&InputEvent::MouseMoveAbs { x: 0.5, y: 0.5 }),
+                    _ => {
+                        let _ = tracker.release_all();
+                        assert_eq!(tracker.active_count(), 0);
+                    }
+                }
+            }
+            let expected_count = tracker.active_count();
+            let rel = tracker.release_all();
+            assert_eq!(rel.len(), expected_count);
+            assert_eq!(tracker.active_count(), 0);
+            assert!(tracker.release_all().is_empty());
+        }
+
+        // ClipboardGuard anti-echo & size bounds across random payloads
+        let mut host = ClipboardGuard::new();
+        let mut viewer = ClipboardGuard::new();
+        for i in 0..200u64 {
+            let s = format!("clip-{}-{}", i, rng.next());
+            if let Some(sent) = viewer.should_send_local(&s) {
+                let applied = host.accept_remote(&sent).unwrap();
+                assert!(host.should_send_local(&applied).is_none());
+                assert!(viewer.should_send_local(&s).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_debug_redacts_all_secret_variants() {
+        let tok = "TOK_SECRET_991122".to_string();
+        let clip = "CLIP_SECRET_883344".to_string();
+        let pw = "PW_SECRET_775566".to_string();
+        let scancode = 987_654_321u32;
+        let msgs = [
+            ControlMsg::Hello {
+                pairing_token: tok.clone(),
+                client_name: "c".into(),
+            },
+            ControlMsg::ClipboardText(clip.clone()),
+            ControlMsg::UnlockRequest { password: pw.clone() },
+            ControlMsg::Input(InputEvent::Key {
+                scancode,
+                pressed: true,
+            }),
+        ];
+        for m in msgs {
+            let s = format!("{m:?}");
+            assert!(!s.contains(&tok) && !s.contains(&clip) && !s.contains(&pw));
+            assert!(!s.contains(&scancode.to_string()));
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_framing_and_keymap_honest() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+        }
+        fn print_stats(label: &str, unit: &str, vals: &[f64]) {
+            let mut s = vals.to_vec();
+            s.sort_by(|a, b| a.total_cmp(b));
+            let n = s.len();
+            let med = if n % 2 == 1 { s[n / 2] } else { 0.5 * (s[n / 2 - 1] + s[n / 2]) };
+            let mean = s.iter().sum::<f64>() / (n as f64);
+            println!(
+                "{label:<48} n={n} min={:.3} med={med:.3} mean={mean:.3} max={:.3} {unit}",
+                s[0],
+                s[n - 1]
+            );
+        }
+
+        let mut rng = Rng(0xDEAD_BEEF_9876_5432);
+        let headers: Vec<VideoFrameHeader> = (0..4096)
+            .map(|i| {
+                let r = rng.next_u64();
+                VideoFrameHeader {
+                    seq: i as u64 + 1,
+                    width: if (r & 1) == 0 { 1920 } else { 2560 },
+                    height: if (r & 1) == 0 { 1080 } else { 1440 },
+                    codec: if (r & 2) == 0 { VideoCodec::H264 } else { VideoCodec::Hevc },
+                    chroma: if (r & 4) == 0 { ChromaFormat::Yuv420 } else { ChromaFormat::Yuv444 },
+                    is_keyframe: (r & 8) != 0,
+                    timestamps: FrameTimestamps {
+                        capture_us: 1_700_000_000_000_000 + (i as u64) * 16_667,
+                        encode_done_us: 1_700_000_000_006_500 + (i as u64) * 16_667,
+                        send_us: 1_700_000_000_006_600 + (i as u64) * 16_667,
+                        recv_us: 1_700_000_000_009_000 + (i as u64) * 16_667,
+                        decode_done_us: 1_700_000_000_014_000 + (i as u64) * 16_667,
+                        present_us: 1_700_000_000_014_500 + (i as u64) * 16_667,
+                    },
+                    payload_len: 10_000 + ((r >> 16) as u32 % 90_000),
+                }
+            })
+            .collect();
+
+        let iters = 100_000usize;
+        let mut t_bincode = Vec::with_capacity(30);
+        let mut chk_bin = 0u64;
+        for tr in 0..33 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for i in 0..iters {
+                let hdr = black_box(&headers[i & 4095]);
+                let bytes = black_box(encode_framed(hdr, MAX_CONTROL_MSG_LEN).unwrap());
+                let dec: VideoFrameHeader = decode_framed(&bytes, MAX_CONTROL_MSG_LEN).unwrap();
+                acc = acc
+                    .wrapping_add(dec.seq)
+                    .wrapping_add(dec.payload_len as u64)
+                    .wrapping_add((dec.codec as u64) << 1)
+                    .wrapping_add((dec.chroma as u64) << 2)
+                    .wrapping_add(u64::from(dec.is_keyframe));
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / (iters as f64);
+            chk_bin = black_box(acc);
+            if tr >= 3 {
+                t_bincode.push(ns);
+            }
+        }
+
+        let mut t_fixed = Vec::with_capacity(30);
+        let mut chk_fix = 0u64;
+        for tr in 0..33 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for i in 0..iters {
+                let hdr = black_box(&headers[i & 4095]);
+                let buf = black_box(encode_video_header_fixed(hdr));
+                let body: &[u8; 77] = buf[4..81].try_into().unwrap();
+                let dec = decode_video_header_body(body).unwrap();
+                acc = acc
+                    .wrapping_add(dec.seq)
+                    .wrapping_add(dec.payload_len as u64)
+                    .wrapping_add((dec.codec as u64) << 1)
+                    .wrapping_add((dec.chroma as u64) << 2)
+                    .wrapping_add(u64::from(dec.is_keyframe));
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / (iters as f64);
+            chk_fix = black_box(acc);
+            if tr >= 3 {
+                t_fixed.push(ns);
+            }
+        }
+        assert_eq!(chk_bin, chk_fix);
+        print_stats("FRAMING_BINCODE (encode_framed+decode_framed)", "ns/op", &t_bincode);
+        print_stats("FRAMING_FIXED (encode_fixed+decode_body)", "ns/op", &t_fixed);
+
+        let queries: Vec<(u32, u16, bool)> = (0..16_384)
+            .map(|_| {
+                let r = rng.next_u64();
+                ((r & 0xFF) as u32, ((r >> 8) & 0x7F) as u16, ((r >> 16) & 1) == 1)
+            })
+            .collect();
+        let mut t_key = Vec::with_capacity(30);
+        let mut chk_key = 0u64;
+        for tr in 0..33 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for i in 0..iters {
+                let (hid, sc, ext) = black_box(queries[i & 16_383]);
+                acc = acc.wrapping_add(u64::from(keymap::hid_to_evdev(hid).unwrap_or(0)));
+                acc = acc.wrapping_add(u64::from(
+                    keymap::hid_to_win_scancode(hid)
+                        .map_or(0, |s| s.code as u32 | ((s.extended as u32) << 16)),
+                ));
+                acc = acc.wrapping_add(u64::from(keymap::win_scancode_to_hid(sc, ext).unwrap_or(0)));
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / (iters as f64);
+            chk_key = black_box(acc);
+            if tr >= 3 {
+                t_key.push(ns);
+            }
+        }
+        print_stats("KEYMAP_PROD (random 3 lookups)", "ns/iter", &t_key);
+        println!("CHECKSUMS: framing={chk_fix} keymap={chk_key}");
     }
 }

@@ -279,16 +279,6 @@ async fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         {
             use std::io::BufRead;
-            struct HelperSecret(String);
-            impl Drop for HelperSecret {
-                fn drop(&mut self) {
-                    // Safety: filling UTF-8 string storage with 0x00 keeps valid ASCII bytes before dropping.
-                    unsafe {
-                        self.0.as_bytes_mut().fill(0);
-                    }
-                    std::sync::atomic::compiler_fence(Ordering::SeqCst);
-                }
-            }
             let mut buf = String::new();
             if let Err(err) = std::io::stdin().lock().read_line(&mut buf) {
                 eprintln!("failed to read password from stdin: {err}");
@@ -297,7 +287,7 @@ async fn main() -> Result<()> {
             while buf.ends_with(['\n', '\r']) {
                 buf.pop();
             }
-            let secret = HelperSecret(buf);
+            let secret = host::PasswordScrub(buf);
             match localdesk_capture_linux::unlock_via_gdm_direct(&secret.0).await {
                 Ok(()) => return Ok(()),
                 Err(err) => {
@@ -358,10 +348,7 @@ async fn main() -> Result<()> {
         }
         Commands::Loopback(args) => {
             let chroma: ChromaFormat = args.chroma.into();
-            let chroma_tag = match chroma {
-                ChromaFormat::Yuv420 => "4:2:0",
-                ChromaFormat::Yuv444 => "4:4:4",
-            };
+            let chroma_label = observability::chroma_tag(chroma);
             let prepared = prepare_host(HostOptions {
                 bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 source: args.source.into(),
@@ -380,7 +367,7 @@ async fn main() -> Result<()> {
             let addr = prepared.local_addr()?;
             let fingerprint = prepared.fingerprint().to_string();
             let token = prepared.pairing_token().to_string();
-            let encoder_label = format!("{} {}", prepared.encoder_name(), chroma_tag);
+            let encoder_label = format!("{} {}", prepared.encoder_name(), chroma_label);
             let stop = Arc::new(AtomicBool::new(false));
             let stop_host = Arc::clone(&stop);
 
