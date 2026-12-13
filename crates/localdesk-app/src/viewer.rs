@@ -12,7 +12,7 @@ use localdesk_media::FfmpegH264Decoder;
 use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, FrameTimestamps, InputEvent,
-    InputStateTracker, MouseButton, PixelFormat, VideoCodec, MAX_CURSOR_DIM,
+    InputStateTracker, MonitorInfoMsg, MouseButton, PixelFormat, VideoCodec, MAX_CURSOR_DIM,
     MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
@@ -670,6 +670,8 @@ fn read_password_masked(host_name: &str) -> Result<String> {
 struct ViewerDisplayMeta {
     host_name: String,
     encoder_label: String,
+    monitors: Vec<MonitorInfoMsg>,
+    active_monitor: u32,
 }
 
 #[derive(Clone)]
@@ -738,6 +740,7 @@ struct ViewerUiShared {
     conn_state: Arc<AtomicU8>,
     reconnect_banner: Arc<Mutex<Option<String>>>,
     display_meta: Arc<Mutex<ViewerDisplayMeta>>,
+    monitor_meta_dirty: Arc<AtomicBool>,
     recorder_slot: Arc<Mutex<Option<ViewerTelemetryRecorder>>>,
 }
 
@@ -757,7 +760,10 @@ impl ViewerUiShared {
             display_meta: Arc::new(Mutex::new(ViewerDisplayMeta {
                 host_name,
                 encoder_label,
+                monitors: Vec::new(),
+                active_monitor: 0,
             })),
+            monitor_meta_dirty: Arc::new(AtomicBool::new(false)),
             recorder_slot: Arc::new(Mutex::new(None)),
         }
     }
@@ -835,6 +841,8 @@ fn spawn_session_workers(
     let locked_ctrl_rx = Arc::clone(&shared.host_locked);
     let latest_ctrl_rx = Arc::clone(&shared.latest);
     let cursor_ctrl_rx = Arc::clone(&shared.remote_cursor);
+    let display_meta_ctrl_rx = Arc::clone(&shared.display_meta);
+    let monitor_dirty_ctrl_rx = Arc::clone(&shared.monitor_meta_dirty);
     let ui_closed_ctrl_rx = Arc::clone(&shared.ui_closed);
     let ctrl_recv_task = tokio::spawn(async move {
         let mut estimator = ClockOffsetEstimator::new(16);
@@ -954,6 +962,23 @@ fn spawn_session_workers(
                         }
                         wake_viewer_latest(&latest_ctrl_rx, false);
                     }
+                }
+                ControlMsg::MonitorList {
+                    monitors,
+                    active_index,
+                } => {
+                    let count = monitors.len();
+                    if let Ok(mut meta) = display_meta_ctrl_rx.lock() {
+                        meta.monitors = monitors;
+                        meta.active_monitor = active_index;
+                    }
+                    if let Ok(mut guard) = cursor_ctrl_rx.lock() {
+                        guard.visible = false;
+                        guard.dirty = true;
+                    }
+                    monitor_dirty_ctrl_rx.store(true, Ordering::Release);
+                    info!(count, active_index, "updated remote host monitor list");
+                    wake_viewer_latest(&latest_ctrl_rx, false);
                 }
                 _ => {}
             }
@@ -1687,11 +1712,17 @@ fn refresh_viewer_title(
     last_hud: &mut Instant,
 ) {
     let report = stats.report();
-    let (host_name, encoder_label) = display_meta
+    let (host_name, encoder_label, monitor_badge) = display_meta
         .lock()
-        .map(|g| (g.host_name.clone(), g.encoder_label.clone()))
-        .unwrap_or_else(|_| ("host".to_string(), "video".to_string()));
-    let title = format_viewer_title_with_status(
+        .map(|g| {
+            (
+                g.host_name.clone(),
+                g.encoder_label.clone(),
+                format_monitor_badge(&g.monitors, g.active_monitor),
+            )
+        })
+        .unwrap_or_else(|_| ("host".to_string(), "video".to_string(), None));
+    let title = format_viewer_title_full(
         &host_name,
         stream_w,
         stream_h,
@@ -1701,6 +1732,7 @@ fn refresh_viewer_title(
         grabbed,
         host_locked,
         reconnect_banner,
+        monitor_badge.as_deref(),
         report.as_ref(),
     );
     let _ = canvas.window_mut().set_title(&title);
@@ -1987,6 +2019,16 @@ fn run_sdl_inner(
                                 toggle_one_to_one(&mut canvas, &mut one_to_one, stream_w, stream_h);
                                 redraw_state.request_redraw();
                             }
+                            Some(Keycode::M) if !repeat => {
+                                if let Some(target_idx) =
+                                    next_monitor_from_meta(&shared.display_meta)
+                                {
+                                    send_control_msg(
+                                        ctrl_tx,
+                                        ControlMsg::SwitchMonitor { index: target_idx },
+                                    );
+                                }
+                            }
                             _ => {}
                         }
                         continue;
@@ -2012,6 +2054,18 @@ fn run_sdl_inner(
                                 emit_release_all(ctrl_tx, &mut tracker);
                                 toggle_one_to_one(&mut canvas, &mut one_to_one, stream_w, stream_h);
                                 redraw_state.request_redraw();
+                                continue;
+                            }
+                            Some(Keycode::M) => {
+                                emit_release_all(ctrl_tx, &mut tracker);
+                                if let Some(target_idx) =
+                                    next_monitor_from_meta(&shared.display_meta)
+                                {
+                                    send_control_msg(
+                                        ctrl_tx,
+                                        ControlMsg::SwitchMonitor { index: target_idx },
+                                    );
+                                }
                                 continue;
                             }
                             _ => {}
@@ -2420,7 +2474,11 @@ fn run_sdl_inner(
         if locked_changed {
             last_host_locked = cur_host_locked;
         }
-        if locked_changed || resolution_changed || last_hud.elapsed() >= Duration::from_millis(500)
+        let monitor_meta_changed = shared.monitor_meta_dirty.swap(false, Ordering::AcqRel);
+        if locked_changed
+            || resolution_changed
+            || monitor_meta_changed
+            || last_hud.elapsed() >= Duration::from_millis(500)
         {
             refresh_viewer_title(
                 &mut canvas,
@@ -2490,6 +2548,44 @@ pub(crate) fn format_viewer_title(
     )
 }
 
+pub(crate) fn next_monitor_index(monitors: &[MonitorInfoMsg], active: u32) -> Option<u32> {
+    if monitors.len() <= 1 {
+        return None;
+    }
+    let pos = monitors
+        .iter()
+        .position(|m| m.index == active)
+        .unwrap_or(0);
+    Some(monitors[(pos + 1) % monitors.len()].index)
+}
+
+pub(crate) fn format_monitor_badge(
+    monitors: &[MonitorInfoMsg],
+    active: u32,
+) -> Option<String> {
+    if monitors.len() <= 1 {
+        return None;
+    }
+    let pos = monitors
+        .iter()
+        .position(|m| m.index == active)
+        .unwrap_or(0);
+    let name = monitors[pos].name.trim();
+    let short_name = name.strip_prefix("\\\\.\\").unwrap_or(name);
+    if short_name.is_empty() {
+        Some(format!("Mon {}/{}", pos + 1, monitors.len()))
+    } else {
+        Some(format!("Mon {}/{}: {}", pos + 1, monitors.len(), short_name))
+    }
+}
+
+fn next_monitor_from_meta(display_meta: &Mutex<ViewerDisplayMeta>) -> Option<u32> {
+    display_meta
+        .lock()
+        .ok()
+        .and_then(|g| next_monitor_index(&g.monitors, g.active_monitor))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn format_viewer_title_with_status(
     host_name: &str,
@@ -2501,6 +2597,35 @@ pub(crate) fn format_viewer_title_with_status(
     grabbed: bool,
     host_locked: bool,
     reconnect_banner: Option<&str>,
+    report: Option<&LatencyReport>,
+) -> String {
+    format_viewer_title_full(
+        host_name,
+        stream_w,
+        stream_h,
+        encoder_label,
+        one_to_one,
+        enable_input,
+        grabbed,
+        host_locked,
+        reconnect_banner,
+        None,
+        report,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_viewer_title_full(
+    host_name: &str,
+    stream_w: u32,
+    stream_h: u32,
+    encoder_label: &str,
+    one_to_one: bool,
+    enable_input: bool,
+    grabbed: bool,
+    host_locked: bool,
+    reconnect_banner: Option<&str>,
+    monitor_badge: Option<&str>,
     report: Option<&LatencyReport>,
 ) -> String {
     let scale_mode = if one_to_one { "1:1" } else { "Fit" };
@@ -2519,6 +2644,10 @@ pub(crate) fn format_viewer_title_with_status(
         ),
         None => String::new(),
     };
+    let mon_prefix = match monitor_badge {
+        Some(b) => format!("[{b}] "),
+        None => String::new(),
+    };
     if let Some(banner) = reconnect_banner {
         return format!(
             "[{banner} | Esc=Quit] LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]"
@@ -2526,18 +2655,32 @@ pub(crate) fn format_viewer_title_with_status(
     }
     if host_locked {
         return format!(
-            "[HOST LOCKED | run: localdesk unlock] LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics}"
+            "[HOST LOCKED | run: localdesk unlock] {mon_prefix}LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics}"
         );
     }
     match (enable_input, grabbed) {
-        (false, _) => format!(
-            "LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics} [1=1:1 K=Keyframe]"
-        ),
-        (true, false) => format!(
-            "LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics} [2xRCtrl=Grab | Win=Local | C+S+1=1:1]"
-        ),
+        (false, _) => {
+            let hint = if monitor_badge.is_some() {
+                "1=1:1 K=Keyframe M=Mon"
+            } else {
+                "1=1:1 K=Keyframe"
+            };
+            format!(
+                "{mon_prefix}LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics} [{hint}]"
+            )
+        }
+        (true, false) => {
+            let hint = if monitor_badge.is_some() {
+                "2xRCtrl=Grab | Win=Local | C+S+1=1:1 | C+S+M=Mon"
+            } else {
+                "2xRCtrl=Grab | Win=Local | C+S+1=1:1"
+            };
+            format!(
+                "{mon_prefix}LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics} [{hint}]"
+            )
+        }
         (true, true) => format!(
-            "[GRABBED | 2xRCtrl=Release] LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics}"
+            "[GRABBED | 2xRCtrl=Release] {mon_prefix}LocalDesk | {host_name} ({stream_w}x{stream_h}) [{encoder_label} {scale_mode}]{metrics}"
         ),
     }
 }
@@ -3576,5 +3719,93 @@ mod tests {
         );
         let host_c2 = host_task_c.await.expect("host_task_c");
         host_c2.close();
+    }
+
+    #[test]
+    fn next_monitor_index_cycles_and_ignores_single_monitor() {
+        assert_eq!(next_monitor_index(&[], 0), None);
+        let single = vec![MonitorInfoMsg {
+            index: 0,
+            name: "eDP-1".to_string(),
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+        }];
+        assert_eq!(next_monitor_index(&single, 0), None);
+        assert_eq!(format_monitor_badge(&single, 0), None);
+
+        let dual = vec![
+            MonitorInfoMsg {
+                index: 0,
+                name: "\\\\.\\DISPLAY1".to_string(),
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+            },
+            MonitorInfoMsg {
+                index: 2,
+                name: "\\\\.\\DISPLAY3".to_string(),
+                width: 2560,
+                height: 1440,
+                is_primary: true,
+            },
+        ];
+        assert_eq!(next_monitor_index(&dual, 0), Some(2));
+        assert_eq!(next_monitor_index(&dual, 2), Some(0));
+        assert_eq!(next_monitor_index(&dual, 99), Some(2));
+        assert_eq!(
+            format_monitor_badge(&dual, 2).as_deref(),
+            Some("Mon 2/2: DISPLAY3")
+        );
+    }
+
+    #[test]
+    fn viewer_title_displays_multi_monitor_badge() {
+        let badge = Some("Mon 1/2: HDMI-1");
+        let t_ctrl = format_viewer_title_full(
+            "msi",
+            1920,
+            1080,
+            "hevc_nvenc",
+            false,
+            true,
+            false,
+            false,
+            None,
+            badge,
+            None,
+        );
+        assert!(t_ctrl.starts_with("[Mon 1/2: HDMI-1] LocalDesk | msi (1920x1080)"));
+        assert!(t_ctrl.contains("C+S+M=Mon"));
+
+        let t_view = format_viewer_title_full(
+            "msi",
+            1920,
+            1080,
+            "hevc_nvenc",
+            false,
+            false,
+            false,
+            false,
+            None,
+            badge,
+            None,
+        );
+        assert!(t_view.contains("M=Mon"));
+
+        let t_grab = format_viewer_title_full(
+            "msi",
+            1920,
+            1080,
+            "hevc_nvenc",
+            false,
+            true,
+            true,
+            false,
+            None,
+            badge,
+            None,
+        );
+        assert!(t_grab.starts_with("[GRABBED | 2xRCtrl=Release] [Mon 1/2: HDMI-1]"));
     }
 }

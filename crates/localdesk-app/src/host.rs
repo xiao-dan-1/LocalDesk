@@ -20,7 +20,7 @@ use localdesk_core::{
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, InputEvent, InputStateTracker,
-    VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
+    MonitorInfoMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
@@ -1180,6 +1180,9 @@ async fn serve_sessions_inner(
         std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<ControlMsg>)>>,
     > = Arc::new(std::sync::Mutex::new(None));
     let send_initial_cursor = Arc::new(AtomicBool::new(false));
+    let send_initial_monitors = Arc::new(AtomicBool::new(false));
+    let pending_monitor_switch: Arc<std::sync::Mutex<Option<usize>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let capture_dead = Arc::new(AtomicBool::new(false));
     let max_bitrate_kbps = encoder_cfg.bitrate_kbps;
@@ -1194,6 +1197,8 @@ async fn serve_sessions_inner(
     let tx_slot_cap = Arc::clone(&active_pkt_tx);
     let ctrl_slot_cap = Arc::clone(&active_ctrl_tx);
     let init_cursor_cap = Arc::clone(&send_initial_cursor);
+    let init_monitors_cap = Arc::clone(&send_initial_monitors);
+    let monitor_switch_cap = Arc::clone(&pending_monitor_switch);
     let target_bitrate_cap = Arc::clone(&target_bitrate);
     let input_guard_cap = Arc::clone(&input_guard);
     let quic_host_cap = Arc::clone(&quic_host);
@@ -1218,6 +1223,15 @@ async fn serve_sessions_inner(
                         "capture availability state changed"
                     );
                     prev_state = cur_state;
+                }
+                if init_monitors_cap.swap(false, Ordering::AcqRel) {
+                    if let Some(ctrl_tx) = ctrl_slot_cap
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|(_, tx)| tx.clone()))
+                    {
+                        let _ = ctrl_tx.send(build_monitor_list_msg(&*capturer));
+                    }
                 }
                 if !avail {
                     if was_available {
@@ -1269,6 +1283,52 @@ async fn serve_sessions_inner(
                         }
                     }
                     continue;
+                }
+
+                if let Some(target_idx) = monitor_switch_cap
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                {
+                    let switch_started = Instant::now();
+                    if let Ok(mut guard) = input_guard_cap.lock() {
+                        guard.release_all();
+                    }
+                    match capturer.switch_monitor(target_idx) {
+                        Ok(true) => {
+                            if let Some(prev) = last_raw.take() {
+                                capturer.recycle_frame_buffer(prev.data);
+                            }
+                            redraw_pacer.reset();
+                            fk_cap.store(true, Ordering::Release);
+                            init_cursor_cap.store(true, Ordering::Release);
+                            info!(
+                                target_index = target_idx,
+                                switch_ms = switch_started.elapsed().as_secs_f64() * 1000.0,
+                                "switched capture monitor"
+                            );
+                        }
+                        Ok(false) => {
+                            debug!(
+                                target_index = target_idx,
+                                "monitor switch request matched current active monitor or unsupported"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                target_index = target_idx,
+                                error = %err,
+                                "monitor switch failed; staying on current monitor"
+                            );
+                        }
+                    }
+                    if let Some(ctrl_tx) = ctrl_slot_cap
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|(_, tx)| tx.clone()))
+                    {
+                        let _ = ctrl_tx.send(build_monitor_list_msg(&*capturer));
+                    }
                 }
 
                 // Cap continuous damage-driven redraws (e.g. 144Hz compositor) to
@@ -1472,6 +1532,8 @@ async fn serve_sessions_inner(
                     &active_pkt_tx,
                     &active_ctrl_tx,
                     &send_initial_cursor,
+                    &send_initial_monitors,
+                    &pending_monitor_switch,
                     &force_keyframe,
                     &input_guard,
                     &clipboard_backend,
@@ -1542,6 +1604,23 @@ fn compute_host_status(state: CaptureAvailabilityState, can_unlock_gdm: bool) ->
     (locked, can_unlock)
 }
 
+fn build_monitor_list_msg(capturer: &dyn ScreenCapturer) -> ControlMsg {
+    let (monitors, active_index) = capturer.monitors();
+    ControlMsg::MonitorList {
+        monitors: monitors
+            .into_iter()
+            .map(|m| MonitorInfoMsg {
+                index: m.index as u32,
+                name: m.name,
+                width: m.width,
+                height: m.height,
+                is_primary: m.is_primary,
+            })
+            .collect(),
+        active_index: active_index as u32,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_session_task(
     sid: u64,
@@ -1555,6 +1634,8 @@ fn spawn_session_task(
     >,
     active_ctrl_tx: &Arc<std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<ControlMsg>)>>>,
     send_initial_cursor: &Arc<AtomicBool>,
+    send_initial_monitors: &Arc<AtomicBool>,
+    pending_monitor_switch: &Arc<std::sync::Mutex<Option<usize>>>,
     force_keyframe: &Arc<AtomicBool>,
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
     clipboard_backend: &Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
@@ -1590,6 +1671,7 @@ fn spawn_session_task(
         *slot = Some((sid, ctrl_out_tx.clone()));
     }
     send_initial_cursor.store(true, Ordering::Release);
+    send_initial_monitors.store(true, Ordering::Release);
     let init_state = CaptureAvailabilityState::from_u8(capture_state.load(Ordering::Acquire));
     let (mut last_locked, mut last_can_unlock) =
         compute_host_status(init_state, can_unlock_gdm.load(Ordering::Acquire));
@@ -1676,6 +1758,7 @@ fn spawn_session_task(
     let counters_ctrl = Arc::clone(&counters);
     let pong_tx = ctrl_out_tx;
     let uc_ctrl = Arc::clone(unlock_coord);
+    let monitor_switch_ctrl = Arc::clone(pending_monitor_switch);
     let mut ctrl_task = tokio::spawn(async move {
         let mut pli_throttle = PliThrottle::new(PLI_MIN_INTERVAL);
         loop {
@@ -1725,6 +1808,12 @@ fn spawn_session_task(
                         let reply = uc.unlock(password).await;
                         let _ = tx.send(reply);
                     });
+                }
+                Ok(ControlMsg::SwitchMonitor { index }) => {
+                    info!(target_index = index, "viewer requested monitor switch");
+                    if let Ok(mut slot) = monitor_switch_ctrl.lock() {
+                        *slot = Some(index as usize);
+                    }
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -2112,11 +2201,18 @@ mod tests {
             .send_control(&ControlMsg::Ping { client_us: 42 })
             .await
             .expect("ping v1");
-        let pong = tokio::time::timeout(Duration::from_secs(2), v1.control_rx.recv_control())
-            .await
-            .expect("v1 pong timeout")
-            .expect("v1 pong");
-        assert!(matches!(pong, ControlMsg::Pong { client_us: 42, .. }));
+        let mut got_pong = false;
+        for _ in 0..4 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), v1.control_rx.recv_control())
+                .await
+                .expect("v1 pong timeout")
+                .expect("v1 ctrl msg");
+            if matches!(msg, ControlMsg::Pong { client_us: 42, .. }) {
+                got_pong = true;
+                break;
+            }
+        }
+        assert!(got_pong, "expected Pong(42) on active viewer v1");
 
         drop(unl);
         drop(v1);
@@ -2887,6 +2983,209 @@ mod tests {
             }
         }
         assert!(saw_ready, "viewer did not observe HostStatus locked=false after Ready");
+
+        stop.store(true, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
+
+    struct MockSwitchCapturer {
+        specs: Vec<(String, u32, u32, u8)>,
+        active: usize,
+        seq: u64,
+    }
+
+    impl ScreenCapturer for MockSwitchCapturer {
+        fn resolution(&self) -> (u32, u32) {
+            let s = &self.specs[self.active];
+            (s.1, s.2)
+        }
+
+        fn monitors(&self) -> (Vec<localdesk_core::CaptureMonitor>, usize) {
+            let list = self
+                .specs
+                .iter()
+                .enumerate()
+                .map(|(i, (name, w, h, _))| localdesk_core::CaptureMonitor {
+                    index: i,
+                    name: name.clone(),
+                    width: *w,
+                    height: *h,
+                    is_primary: i == 0,
+                })
+                .collect();
+            (list, self.active)
+        }
+
+        fn switch_monitor(&mut self, index: usize) -> Result<bool> {
+            if index >= self.specs.len() {
+                anyhow::bail!("monitor index {index} out of range");
+            }
+            if index == self.active {
+                return Ok(false);
+            }
+            self.active = index;
+            Ok(true)
+        }
+
+        fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+            let (_, w, h, fill) = self.specs[self.active];
+            let len = (w * h * 4) as usize;
+            let seq = self.seq;
+            self.seq += 1;
+            Ok(Some(RawFrame {
+                seq,
+                width: w,
+                height: h,
+                stride: w * 4,
+                format: PixelFormat::Bgra,
+                data: vec![fill; len],
+                dirty_rects: Vec::new(),
+                capture_us: unix_now_us(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn host_monitor_switch_releases_keys_emits_idr_and_broadcasts_list() {
+        let capturer = MockSwitchCapturer {
+            specs: vec![
+                ("MON-A".to_string(), 160, 120, 30),
+                ("MON-B-SAME".to_string(), 160, 120, 180),
+                ("MON-C-RESIZE".to_string(), 320, 180, 220),
+            ],
+            active: 0,
+            seq: 0,
+        };
+        let inj_state = Arc::new(Mutex::new(MockInjectorState {
+            tracker: InputStateTracker::new(),
+            release_all_calls: 0,
+        }));
+        let injector = MockInjector {
+            state: Arc::clone(&inj_state),
+        };
+        let prepared = prepare_host_with_capturer(
+            "127.0.0.1:0".parse().unwrap(),
+            Box::new(capturer),
+            EncoderPreference::X264,
+            ChromaFormat::Yuv420,
+            2000,
+            60,
+            true,
+        )
+        .expect("prepare host")
+        .with_injector(Some(Box::new(injector)));
+
+        let addr = prepared.local_addr().expect("local addr");
+        let fp = prepared.fingerprint().to_string();
+        let tok = prepared.pairing_token().to_string();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_host = Arc::clone(&stop);
+        let host_task = tokio::spawn(async move {
+            serve_sessions(prepared, stop_host).await.expect("serve host");
+        });
+
+        let (client, _) = QuicClient::connect(addr, &fp, &tok, "mon-viewer")
+            .await
+            .expect("connect");
+        let mut control_tx = client.control_tx;
+        let mut ctrl_rx = client.control_rx;
+        let video_rx = client.video;
+
+        // Wait for initial MonitorList with active_index=0.
+        let mut saw_init = false;
+        for _ in 0..8 {
+            if let Ok(Ok(ControlMsg::MonitorList { monitors, active_index })) =
+                tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv_control()).await
+            {
+                assert_eq!(monitors.len(), 3);
+                assert_eq!(active_index, 0);
+                saw_init = true;
+                break;
+            }
+        }
+        assert!(saw_init, "expected initial MonitorList");
+
+        // Hold a modifier key before switching, then verify ReleaseAll runs on switch.
+        control_tx
+            .send_control(&ControlMsg::Input(InputEvent::Key {
+                scancode: 0xE0,
+                pressed: true,
+            }))
+            .await
+            .expect("send key down");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Same-resolution switch 0 -> 1 must emit fresh IDR and update active_index=1.
+        control_tx
+            .send_control(&ControlMsg::SwitchMonitor { index: 1 })
+            .await
+            .expect("switch to 1");
+        let mut saw_sw1 = false;
+        for _ in 0..10 {
+            if let Ok(Ok(ControlMsg::MonitorList { active_index, .. })) =
+                tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv_control()).await
+            {
+                if active_index == 1 {
+                    saw_sw1 = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_sw1, "expected MonitorList active_index=1");
+
+        // Wait for IDR packet at same resolution 160x120.
+        let mut saw_same_res_idr = false;
+        for _ in 0..40 {
+            let pkt = tokio::time::timeout(Duration::from_secs(2), video_rx.recv_video_frame())
+                .await
+                .expect("video timeout")
+                .expect("video pkt");
+            if pkt.header.is_keyframe && pkt.header.width == 160 && pkt.header.height == 120 {
+                saw_same_res_idr = true;
+                break;
+            }
+        }
+        assert!(saw_same_res_idr, "expected IDR on same-resolution monitor switch");
+        {
+            let mut g = inj_state.lock().unwrap();
+            assert!(
+                g.tracker.release_all().is_empty(),
+                "expected no held keys after ReleaseAll on monitor switch"
+            );
+            assert!(g.release_all_calls >= 1);
+        }
+
+        // Cross-resolution switch 1 -> 2 must rebuild encoder and emit 320x180 IDR.
+        control_tx
+            .send_control(&ControlMsg::SwitchMonitor { index: 2 })
+            .await
+            .expect("switch to 2");
+        let mut saw_sw2 = false;
+        for _ in 0..10 {
+            if let Ok(Ok(ControlMsg::MonitorList { active_index, .. })) =
+                tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv_control()).await
+            {
+                if active_index == 2 {
+                    saw_sw2 = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_sw2, "expected MonitorList active_index=2");
+
+        let mut saw_resized_idr = false;
+        for _ in 0..40 {
+            let pkt = tokio::time::timeout(Duration::from_secs(2), video_rx.recv_video_frame())
+                .await
+                .expect("video timeout")
+                .expect("video pkt");
+            if pkt.header.is_keyframe && pkt.header.width == 320 && pkt.header.height == 180 {
+                saw_resized_idr = true;
+                break;
+            }
+        }
+        assert!(saw_resized_idr, "expected 320x180 IDR on cross-resolution switch");
 
         stop.store(true, Ordering::Release);
         let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
