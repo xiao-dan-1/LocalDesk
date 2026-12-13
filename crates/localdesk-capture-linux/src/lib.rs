@@ -1,14 +1,15 @@
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
@@ -1903,6 +1904,10 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
             push_recycled_frame_buffer(&mut pool, buf, 2);
         }
     }
+
+    fn is_self_paced(&self) -> bool {
+        std::env::var("LOCALDESK_PW_PACER").ok().as_deref() != Some("0")
+    }
 }
 
 impl Drop for WaylandPipeWireCapturer {
@@ -1942,7 +1947,12 @@ struct StreamState {
     negotiated: bool,
     was_active: bool,
     cursor_metadata: bool,
+    enable_dmabuf: bool,
+    enable_pacer: bool,
+    warned_dmabuf: bool,
     seq: u64,
+    pacer: PipeWireFramePacer,
+    dmabuf_maps: DmaBufMapCache,
     ready_tx: Option<oneshot::Sender<Result<(u32, u32)>>>,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
     recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -2000,12 +2010,21 @@ fn run_pipewire_loop(
             None
         };
 
+        let effective_pw_fps = pipewire_max_fps_for_target(runtime.max_fps);
+        let enable_dmabuf = std::env::var("LOCALDESK_PW_DMABUF").ok().as_deref() != Some("0");
+        let enable_pacer = std::env::var("LOCALDESK_PW_PACER").ok().as_deref() != Some("0");
+
         let state = StreamState {
             format: Default::default(),
             negotiated: false,
             was_active: false,
             cursor_metadata,
+            enable_dmabuf,
+            enable_pacer,
+            warned_dmabuf: false,
             seq: 0,
+            pacer: PipeWireFramePacer::new(runtime.max_fps),
+            dmabuf_maps: DmaBufMapCache::default(),
             ready_tx: Some(ready_tx),
             latest,
             recycled_bufs: Arc::clone(&runtime.recycled_bufs),
@@ -2033,6 +2052,27 @@ fn run_pipewire_loop(
                     mainloop_state.quit();
                 }
             })
+            .remove_buffer(|_stream, user_data, pw_buf| {
+                if pw_buf.is_null() {
+                    return;
+                }
+                // SAFETY: PipeWire guarantees `pw_buf` points to a valid `pw_buffer` for the
+                // duration of `remove_buffer`; we only read its descriptor array to unmap cached fds.
+                let spa_buf = unsafe { (*pw_buf).buffer };
+                if spa_buf.is_null() {
+                    return;
+                }
+                let (n_datas, datas_ptr) = unsafe { ((*spa_buf).n_datas as usize, (*spa_buf).datas) };
+                if n_datas == 0 || datas_ptr.is_null() {
+                    return;
+                }
+                let datas = unsafe { std::slice::from_raw_parts(datas_ptr, n_datas) };
+                for d in datas {
+                    if d.type_ == spa::sys::SPA_DATA_DmaBuf {
+                        user_data.dmabuf_maps.remove(d.fd as RawFd);
+                    }
+                }
+            })
             .param_changed(move |stream_ref, user_data, id, param| {
                 let Some(param) = param else {
                     return;
@@ -2051,6 +2091,9 @@ fn run_pipewire_loop(
                 {
                     return;
                 }
+
+                user_data.dmabuf_maps.clear();
+                user_data.pacer.reset();
 
                 if let Err(err) = user_data.format.parse(param) {
                     warn!(?err, "failed to parse PipeWire VideoInfoRaw");
@@ -2071,8 +2114,19 @@ fn run_pipewire_loop(
                 rt_param.width.store(w, Ordering::Release);
                 rt_param.height.store(h, Ordering::Release);
 
+                let has_modifier =
+                    (user_data.format.flags().bits() & spa::sys::SPA_VIDEO_FLAG_MODIFIER) != 0;
+                let modifier = user_data.format.modifier();
+                let allow_dmabuf = user_data.enable_dmabuf && has_modifier && modifier == 0;
+                let buffers_pod_bytes = build_buffers_param_pod(allow_dmabuf).ok();
+
+                let mut pods: Vec<&Pod> = Vec::with_capacity(3);
+                if let Some(ref b) = buffers_pod_bytes {
+                    if let Some(p) = Pod::from_bytes(b) {
+                        pods.push(p);
+                    }
+                }
                 if user_data.cursor_metadata {
-                    let mut pods: Vec<&Pod> = Vec::with_capacity(2);
                     if let Some(ref b) = meta_cursor_pod_bytes {
                         if let Some(p) = Pod::from_bytes(b) {
                             pods.push(p);
@@ -2083,10 +2137,10 @@ fn run_pipewire_loop(
                             pods.push(p);
                         }
                     }
-                    if !pods.is_empty() {
-                        if let Err(err) = stream_ref.update_params(&mut pods) {
-                            warn!(generation = gen, error = ?err, "failed to negotiate PipeWire MetaCursor/VideoDamage params");
-                        }
+                }
+                if !pods.is_empty() {
+                    if let Err(err) = stream_ref.update_params(&mut pods) {
+                        warn!(generation = gen, error = ?err, "failed to negotiate PipeWire Buffers/Meta params");
                     }
                 }
 
@@ -2097,6 +2151,9 @@ fn run_pipewire_loop(
                     width = w,
                     height = h,
                     format = ?user_data.format.format(),
+                    has_modifier,
+                    modifier,
+                    allow_dmabuf,
                     framerate = %format!("{}/{}", fr.num, fr.denom),
                     max_framerate = %format!("{}/{}", max_fr.num, max_fr.denom),
                     cursor_metadata = user_data.cursor_metadata,
@@ -2166,40 +2223,125 @@ fn run_pipewire_loop(
                     return;
                 }
 
+                // Pace BEFORE copying 8.3 MB of frame data so Mutter's 72 Hz / 144 Hz DMA-BUF
+                // stream aligns to the configured target FPS without sitting stale in `latest`.
+                if user_data.enable_pacer {
+                    let now = Instant::now();
+                    if user_data.seq == 0 {
+                        user_data.pacer.reset();
+                        let _ = user_data.pacer.should_emit(now);
+                    } else if !user_data.pacer.should_emit(now) {
+                        if cursor_updated {
+                            user_data.latest.1.notify_one();
+                        }
+                        return;
+                    }
+                }
+
                 let data = &mut datas[0];
+                let data_type = data.type_();
                 let chunk_offset = data.chunk().offset() as usize;
                 let chunk_size = data.chunk().size() as usize;
                 let chunk_stride = data.chunk().stride();
-                let Some(slice) = data.data() else {
-                    if cursor_updated {
-                        user_data.latest.1.notify_one();
-                    }
-                    return;
-                };
                 let width = user_data.format.size().width;
                 let height = user_data.format.size().height;
-                let Some((stride, expected_bytes)) = validate_pipewire_chunk(
-                    width,
-                    height,
-                    chunk_offset,
-                    chunk_size,
-                    chunk_stride,
-                    slice.len(),
-                ) else {
-                    if cursor_updated {
-                        user_data.latest.1.notify_one();
-                    }
-                    return;
-                };
-                let frame_slice = &slice[chunk_offset..chunk_offset + chunk_size];
+                let sample_seq = user_data.seq;
+                let copy_t0 = (sample_seq == 0 || sample_seq == 60).then(Instant::now);
 
-                let mut pixels = user_data
-                    .recycled_bufs
-                    .lock()
-                    .ok()
-                    .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
-                    .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
-                pixels.extend_from_slice(&frame_slice[..expected_bytes]);
+                let (stride, expected_bytes, mut pixels) = if data_type == spa::buffer::DataType::DmaBuf
+                {
+                    let raw_spa = data.as_raw();
+                    let fd = data.fd();
+                    let map_offset = raw_spa.mapoffset as usize;
+                    let maxsize = raw_spa.maxsize as usize;
+                    let eff_chunk_size = if chunk_size == 0 {
+                        maxsize.saturating_sub(chunk_offset)
+                    } else {
+                        chunk_size
+                    };
+                    let buf_limit = maxsize.max(chunk_offset.saturating_add(eff_chunk_size));
+                    let Some((stride, expected_bytes)) = validate_pipewire_chunk(
+                        width,
+                        height,
+                        chunk_offset,
+                        eff_chunk_size,
+                        chunk_stride,
+                        buf_limit,
+                    ) else {
+                        if !user_data.warned_dmabuf {
+                            user_data.warned_dmabuf = true;
+                            warn!(
+                                width,
+                                height,
+                                chunk_offset,
+                                chunk_size,
+                                chunk_stride,
+                                map_offset,
+                                maxsize,
+                                "DMA-BUF PipeWire chunk failed validation"
+                            );
+                        }
+                        if cursor_updated {
+                            user_data.latest.1.notify_one();
+                        }
+                        return;
+                    };
+                    let mut pixels = user_data
+                        .recycled_bufs
+                        .lock()
+                        .ok()
+                        .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
+                        .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
+                    if let Err(err) = read_dmabuf_linear_cached(
+                        &mut user_data.dmabuf_maps,
+                        fd,
+                        map_offset,
+                        chunk_offset,
+                        expected_bytes,
+                        maxsize,
+                        &mut pixels,
+                    ) {
+                        if !user_data.warned_dmabuf {
+                            user_data.warned_dmabuf = true;
+                            warn!(error = %err, fd, map_offset, chunk_offset, maxsize, "failed to read linear DMA-BUF frame");
+                        }
+                        if cursor_updated {
+                            user_data.latest.1.notify_one();
+                        }
+                        return;
+                    }
+                    (stride, expected_bytes, pixels)
+                } else {
+                    let Some(slice) = data.data() else {
+                        if cursor_updated {
+                            user_data.latest.1.notify_one();
+                        }
+                        return;
+                    };
+                    let Some((stride, expected_bytes)) = validate_pipewire_chunk(
+                        width,
+                        height,
+                        chunk_offset,
+                        chunk_size,
+                        chunk_stride,
+                        slice.len(),
+                    ) else {
+                        if cursor_updated {
+                            user_data.latest.1.notify_one();
+                        }
+                        return;
+                    };
+                    let frame_slice = &slice[chunk_offset..chunk_offset + chunk_size];
+                    let mut pixels = user_data
+                        .recycled_bufs
+                        .lock()
+                        .ok()
+                        .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
+                        .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
+                    pixels.extend_from_slice(&frame_slice[..expected_bytes]);
+                    (stride, expected_bytes, pixels)
+                };
+
                 let pw_fmt = user_data.format.format();
                 if pw_fmt == VideoFormat::RGBA || pw_fmt == VideoFormat::RGBx {
                     // Convert RGBA/RGBx -> BGRA in place by swapping R and B channels.
@@ -2211,6 +2353,42 @@ fn run_pipewire_loop(
                 } else if pw_fmt != VideoFormat::BGRA && pw_fmt != VideoFormat::BGRx {
                     warn!(?pw_fmt, "unsupported PipeWire pixel format");
                     return;
+                }
+
+                if let Some(t0) = copy_t0 {
+                    let step = ((expected_bytes / 4) / 64).max(1) * 4;
+                    let mut non_zero_px = 0usize;
+                    let (mut sum_b, mut sum_g, mut sum_r) = (0u64, 0u64, 0u64);
+                    let mut samples = 0u64;
+                    for px in pixels.chunks_exact(4).step_by((step / 4).max(1)).take(64) {
+                        sum_b += u64::from(px[0]);
+                        sum_g += u64::from(px[1]);
+                        sum_r += u64::from(px[2]);
+                        samples += 1;
+                        if px[0] != 0 || px[1] != 0 || px[2] != 0 || px[3] != 0 {
+                            non_zero_px += 1;
+                        }
+                    }
+                    let denom = samples.max(1);
+                    let msg = if sample_seq == 0 {
+                        "captured first PipeWire frame"
+                    } else {
+                        "captured PipeWire frame sample"
+                    };
+                    info!(
+                        seq = sample_seq,
+                        ?data_type,
+                        copy_us = t0.elapsed().as_micros() as u64,
+                        width,
+                        height,
+                        stride,
+                        non_zero_px,
+                        mean_b = sum_b / denom,
+                        mean_g = sum_g / denom,
+                        mean_r = sum_r / denom,
+                        cached_maps = user_data.dmabuf_maps.len(),
+                        "{msg}"
+                    );
                 }
 
                 let frame = RawFrame {
@@ -2230,9 +2408,22 @@ fn run_pipewire_loop(
             .register()
             .context("register PipeWire stream listener")?;
 
-        let format_pod_bytes = build_enum_format_pod(runtime.max_fps)?;
-        let mut params = [Pod::from_bytes(&format_pod_bytes)
-            .ok_or_else(|| anyhow!("failed to build SPA EnumFormat Pod"))?];
+        let shm_pod_bytes = build_enum_format_pod(effective_pw_fps)?;
+        let dmabuf_pod_bytes = if enable_dmabuf {
+            Some(build_enum_format_dmabuf_linear_pod(effective_pw_fps)?)
+        } else {
+            None
+        };
+        let mut params: Vec<&Pod> = Vec::with_capacity(2);
+        if let Some(ref b) = dmabuf_pod_bytes {
+            params.push(
+                Pod::from_bytes(b).ok_or_else(|| anyhow!("failed to build DMA-BUF EnumFormat Pod"))?,
+            );
+        }
+        params.push(
+            Pod::from_bytes(&shm_pod_bytes)
+                .ok_or_else(|| anyhow!("failed to build SPA EnumFormat Pod"))?,
+        );
 
         stream
             .connect(
@@ -2311,78 +2502,123 @@ fn push_latest_frame(
     }
 }
 
+/// Raises the PipeWire `maxFramerate` ceiling slightly above `target_fps` (e.g. `60 -> 75`)
+/// so fractional high-refresh outputs (such as `144.003 Hz`) do not quantize down to `3 vblanks`
+/// (`48 -> 36 fps`) while the host encoder pacer still caps delivery to `target_fps`.
+fn pipewire_max_fps_for_target(target_fps: u32) -> u32 {
+    let target = target_fps.max(1);
+    if std::env::var("LOCALDESK_PW_EXACT_FPS").ok().as_deref() == Some("1") {
+        target
+    } else {
+        (target.saturating_mul(5) / 4).max(target.saturating_add(15))
+    }
+}
+
 fn build_enum_format_pod(max_fps: u32) -> Result<Vec<u8>> {
+    build_enum_format_pod_inner(max_fps, false)
+}
+
+fn build_enum_format_dmabuf_linear_pod(max_fps: u32) -> Result<Vec<u8>> {
+    build_enum_format_pod_inner(max_fps, true)
+}
+
+fn build_enum_format_pod_inner(max_fps: u32, with_linear_modifier: bool) -> Result<Vec<u8>> {
     let max_fps = max_fps.max(1);
-    let obj = spa::pod::object!(
-        spa::utils::SpaTypes::ObjectParamFormat,
-        spa::param::ParamType::EnumFormat,
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaType,
-            Id,
-            spa::param::format::MediaType::Video
+    let mut properties = vec![
+        spa::pod::Property::new(
+            spa::param::format::FormatProperties::MediaType.as_raw(),
+            spa::pod::Value::Id(spa::utils::Id(spa::param::format::MediaType::Video.as_raw())),
         ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaSubtype,
-            Id,
-            spa::param::format::MediaSubtype::Raw
+        spa::pod::Property::new(
+            spa::param::format::FormatProperties::MediaSubtype.as_raw(),
+            spa::pod::Value::Id(spa::utils::Id(
+                spa::param::format::MediaSubtype::Raw.as_raw(),
+            )),
         ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            VideoFormat::BGRx,
-            VideoFormat::BGRx,
-            VideoFormat::BGRA,
-            VideoFormat::RGBx,
-            VideoFormat::RGBA,
+        spa::pod::Property::new(
+            spa::param::format::FormatProperties::VideoFormat.as_raw(),
+            spa::pod::Value::Choice(spa::pod::ChoiceValue::Id(spa::utils::Choice(
+                spa::utils::ChoiceFlags::empty(),
+                spa::utils::ChoiceEnum::Enum {
+                    default: spa::utils::Id(VideoFormat::BGRx.as_raw()),
+                    alternatives: vec![
+                        spa::utils::Id(VideoFormat::BGRx.as_raw()),
+                        spa::utils::Id(VideoFormat::BGRA.as_raw()),
+                        spa::utils::Id(VideoFormat::RGBx.as_raw()),
+                        spa::utils::Id(VideoFormat::RGBA.as_raw()),
+                    ],
+                },
+            ))),
         ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoSize,
-            Choice,
-            Range,
-            Rectangle,
-            spa::utils::Rectangle {
-                width: 1920,
-                height: 1080
-            },
-            spa::utils::Rectangle {
-                width: 1,
-                height: 1
-            },
-            spa::utils::Rectangle {
-                width: 8192,
-                height: 8192
-            }
+        spa::pod::Property::new(
+            spa::param::format::FormatProperties::VideoSize.as_raw(),
+            spa::pod::Value::Choice(spa::pod::ChoiceValue::Rectangle(spa::utils::Choice(
+                spa::utils::ChoiceFlags::empty(),
+                spa::utils::ChoiceEnum::Range {
+                    default: spa::utils::Rectangle {
+                        width: 1920,
+                        height: 1080,
+                    },
+                    min: spa::utils::Rectangle {
+                        width: 1,
+                        height: 1,
+                    },
+                    max: spa::utils::Rectangle {
+                        width: 8192,
+                        height: 8192,
+                    },
+                },
+            ))),
         ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            spa::utils::Fraction { num: 0, denom: 1 },
-            spa::utils::Fraction { num: 0, denom: 1 },
-            spa::utils::Fraction {
-                num: max_fps,
-                denom: 1
-            }
+        spa::pod::Property::new(
+            spa::param::format::FormatProperties::VideoFramerate.as_raw(),
+            spa::pod::Value::Choice(spa::pod::ChoiceValue::Fraction(spa::utils::Choice(
+                spa::utils::ChoiceFlags::empty(),
+                spa::utils::ChoiceEnum::Range {
+                    default: spa::utils::Fraction { num: 0, denom: 1 },
+                    min: spa::utils::Fraction { num: 0, denom: 1 },
+                    max: spa::utils::Fraction {
+                        num: max_fps,
+                        denom: 1,
+                    },
+                },
+            ))),
         ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoMaxFramerate,
-            Choice,
-            Range,
-            Fraction,
-            spa::utils::Fraction {
-                num: max_fps,
-                denom: 1
-            },
-            spa::utils::Fraction { num: 1, denom: 1 },
-            spa::utils::Fraction {
-                num: max_fps,
-                denom: 1
-            }
+        spa::pod::Property::new(
+            spa::param::format::FormatProperties::VideoMaxFramerate.as_raw(),
+            spa::pod::Value::Choice(spa::pod::ChoiceValue::Fraction(spa::utils::Choice(
+                spa::utils::ChoiceFlags::empty(),
+                spa::utils::ChoiceEnum::Range {
+                    default: spa::utils::Fraction {
+                        num: max_fps,
+                        denom: 1,
+                    },
+                    min: spa::utils::Fraction { num: 1, denom: 1 },
+                    max: spa::utils::Fraction {
+                        num: max_fps,
+                        denom: 1,
+                    },
+                },
+            ))),
         ),
-    );
+    ];
+    if with_linear_modifier {
+        properties.push(spa::pod::Property::new(
+            spa::param::format::FormatProperties::VideoModifier.as_raw(),
+            spa::pod::Value::Choice(spa::pod::ChoiceValue::Long(spa::utils::Choice(
+                spa::utils::ChoiceFlags::empty(),
+                spa::utils::ChoiceEnum::Enum {
+                    default: 0,
+                    alternatives: vec![0],
+                },
+            ))),
+        ));
+    }
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties,
+    };
 
     let serialized = spa::pod::serialize::PodSerializer::serialize(
         std::io::Cursor::new(Vec::new()),
@@ -2392,6 +2628,286 @@ fn build_enum_format_pod(max_fps: u32) -> Result<Vec<u8>> {
     .0
     .into_inner();
     Ok(serialized)
+}
+
+fn build_buffers_param_pod(allow_dmabuf: bool) -> Result<Vec<u8>> {
+    let data_types = if allow_dmabuf {
+        (1i32 << spa::sys::SPA_DATA_DmaBuf)
+            | (1i32 << spa::sys::SPA_DATA_MemFd)
+            | (1i32 << spa::sys::SPA_DATA_MemPtr)
+    } else {
+        (1i32 << spa::sys::SPA_DATA_MemFd) | (1i32 << spa::sys::SPA_DATA_MemPtr)
+    };
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+        id: spa::param::ParamType::Buffers.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_BUFFERS_buffers,
+                spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Range {
+                        default: 4,
+                        min: 2,
+                        max: 8,
+                    },
+                ))),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_BUFFERS_dataType,
+                spa::pod::Value::Int(data_types),
+            ),
+        ],
+    };
+    let serialized = spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .map_err(|err| anyhow!("serialize SPA Buffers Pod: {err:?}"))?
+    .0
+    .into_inner();
+    Ok(serialized)
+}
+
+/// Copies potentially write-combining (WC) memory into cached RAM, using AVX2 non-temporal
+/// streaming loads (`vmovntdqa`) over 32-byte-aligned blocks so i915 linear DMA-BUF reads
+/// run at DRAM bandwidth rather than uncached scalar speeds.
+fn copy_from_wc_memory(src: &[u8], dst: &mut Vec<u8>) {
+    dst.clear();
+    dst.reserve(src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability was just checked and all pointer arithmetic stays inside `src`/`dst`.
+            unsafe { copy_from_wc_memory_avx2(src, dst) };
+            return;
+        }
+    }
+    dst.extend_from_slice(src);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_from_wc_memory_avx2(src: &[u8], dst: &mut Vec<u8>) {
+    use std::arch::x86_64::{__m256i, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    let len = src.len();
+    let prefix = (src.as_ptr() as usize).wrapping_neg() & 31;
+    let prefix = prefix.min(len);
+    dst.extend_from_slice(&src[..prefix]);
+
+    let aligned = &src[prefix..];
+    let chunks = aligned.len() / 32;
+    if chunks > 0 {
+        let mut in_ptr = aligned.as_ptr() as *const __m256i;
+        let mut out_ptr = dst.as_mut_ptr().add(prefix) as *mut __m256i;
+        for _ in 0..chunks {
+            let v = _mm256_stream_load_si256(in_ptr);
+            _mm256_storeu_si256(out_ptr, v);
+            in_ptr = in_ptr.add(1);
+            out_ptr = out_ptr.add(1);
+        }
+        dst.set_len(prefix + chunks * 32);
+    }
+
+    let tail = &aligned[chunks * 32..];
+    if !tail.is_empty() {
+        dst.extend_from_slice(tail);
+    }
+}
+
+/// Phase-accumulating pacer run inside PipeWire `process()` BEFORE DMA-BUF copy so
+/// fractional high-refresh streams (e.g. `72.0 Hz` on `144.003 Hz` output) align cleanly
+/// to `target_fps` without sitting stale in `latest`.
+struct PipeWireFramePacer {
+    interval: Duration,
+    early_tolerance: Duration,
+    next_due: Option<Instant>,
+}
+
+impl PipeWireFramePacer {
+    fn new(target_fps: u32) -> Self {
+        let interval = Duration::from_micros(1_000_000 / u64::from(target_fps.max(1)));
+        let early_tolerance = (interval / 10).min(Duration::from_micros(1_500));
+        Self {
+            interval,
+            early_tolerance,
+            next_due: None,
+        }
+    }
+
+    fn should_emit(&mut self, now: Instant) -> bool {
+        let Some(due) = self.next_due else {
+            self.next_due = Some(now + self.interval);
+            return true;
+        };
+        if now + self.early_tolerance < due {
+            return false;
+        }
+        let advanced = due + self.interval;
+        if advanced <= now {
+            // Reset anchor after idle periods or slower sources to avoid burst catch-up.
+            self.next_due = Some(now + self.interval);
+        } else {
+            self.next_due = Some(advanced);
+        }
+        true
+    }
+
+    fn reset(&mut self) {
+        self.next_due = None;
+    }
+}
+
+struct CachedDmaBufMap {
+    ptr: *mut std::ffi::c_void,
+    len: usize,
+}
+
+#[derive(Default)]
+struct DmaBufMapCache {
+    maps: HashMap<RawFd, CachedDmaBufMap>,
+}
+
+impl DmaBufMapCache {
+    fn len(&self) -> usize {
+        self.maps.len()
+    }
+
+    fn get_or_map(&mut self, fd: RawFd, map_len: usize) -> Result<(*const u8, usize)> {
+        const PROT_READ: i32 = 1;
+        const MAP_SHARED: i32 = 1;
+        extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: RawFd,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+        }
+
+        if let Some(entry) = self.maps.get(&fd) {
+            if entry.len >= map_len {
+                return Ok((entry.ptr as *const u8, entry.len));
+            }
+        }
+        self.remove(fd);
+        if self.maps.len() >= 32 {
+            self.clear();
+        }
+        let ptr = unsafe { mmap(std::ptr::null_mut(), map_len, PROT_READ, MAP_SHARED, fd, 0) };
+        if ptr.is_null() || ptr == usize::MAX as *mut std::ffi::c_void {
+            bail!(
+                "mmap(DMA-BUF fd={fd}, len={map_len}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        self.maps.insert(fd, CachedDmaBufMap { ptr, len: map_len });
+        Ok((ptr as *const u8, map_len))
+    }
+
+    fn remove(&mut self, fd: RawFd) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        if let Some(entry) = self.maps.remove(&fd) {
+            if !entry.ptr.is_null() && entry.ptr != usize::MAX as *mut std::ffi::c_void {
+                unsafe {
+                    let _ = munmap(entry.ptr, entry.len);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        for (_, entry) in self.maps.drain() {
+            if !entry.ptr.is_null() && entry.ptr != usize::MAX as *mut std::ffi::c_void {
+                unsafe {
+                    let _ = munmap(entry.ptr, entry.len);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DmaBufMapCache {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn read_dmabuf_linear_cached(
+    cache: &mut DmaBufMapCache,
+    fd: RawFd,
+    map_offset: usize,
+    chunk_offset: usize,
+    expected_bytes: usize,
+    maxsize: usize,
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    #[repr(C)]
+    struct DmaBufSync {
+        flags: u64,
+    }
+    const DMA_BUF_IOCTL_SYNC: usize = 0x4008_6200;
+    const DMA_BUF_SYNC_START_READ: u64 = 1;
+    const DMA_BUF_SYNC_END_READ: u64 = 5;
+
+    extern "C" {
+        fn ioctl(fd: RawFd, request: usize, ...) -> i32;
+    }
+
+    struct SyncGuard {
+        fd: RawFd,
+    }
+    impl Drop for SyncGuard {
+        fn drop(&mut self) {
+            let end = DmaBufSync {
+                flags: DMA_BUF_SYNC_END_READ,
+            };
+            unsafe {
+                let _ = ioctl(self.fd, DMA_BUF_IOCTL_SYNC, &end);
+            }
+        }
+    }
+
+    if fd < 0 {
+        bail!("invalid DMA-BUF fd {fd}");
+    }
+    let total_offset = map_offset
+        .checked_add(chunk_offset)
+        .ok_or_else(|| anyhow!("DMA-BUF offset overflow"))?;
+    let need_len = total_offset
+        .checked_add(expected_bytes)
+        .ok_or_else(|| anyhow!("DMA-BUF byte length overflow"))?;
+    let map_len = maxsize.max(need_len);
+    if map_len == 0 || need_len > map_len {
+        bail!("invalid DMA-BUF map bounds: need={need_len} map_len={map_len}");
+    }
+
+    let (ptr, mapped_len) = cache.get_or_map(fd, map_len)?;
+
+    let start = DmaBufSync {
+        flags: DMA_BUF_SYNC_START_READ,
+    };
+    let sync_rc = unsafe { ioctl(fd, DMA_BUF_IOCTL_SYNC, &start) };
+    if sync_rc < 0 {
+        bail!(
+            "DMA_BUF_IOCTL_SYNC(START|READ) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let _sync_guard = SyncGuard { fd };
+
+    // SAFETY: `ptr` is valid for `mapped_len >= map_len >= need_len` readable bytes while cached.
+    let mapped = unsafe { std::slice::from_raw_parts(ptr, mapped_len) };
+    copy_from_wc_memory(&mapped[total_offset..total_offset + expected_bytes], dst);
+    Ok(())
 }
 
 fn build_meta_cursor_param_pod() -> Result<Vec<u8>> {
@@ -2981,5 +3497,124 @@ mod tests {
         assert_eq!(normalize_pointer_coords(0.5, f32::INFINITY, 1920, 1080), None);
         assert_eq!(normalize_pointer_coords(0.5, 0.5, 1920, 1080), Some((960.0, 540.0)));
         assert_eq!(i32::MIN.saturating_neg(), i32::MAX);
+    }
+
+    #[test]
+    fn copy_from_wc_memory_matches_slice_across_alignments() {
+        let backing: Vec<u8> = (0usize..65_600)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let mut dst = Vec::new();
+        for offset in 0..32usize {
+            for &len in &[0usize, 1, 15, 31, 32, 33, 63, 257, 65_537] {
+                let src = &backing[offset..offset + len];
+                copy_from_wc_memory(src, &mut dst);
+                assert_eq!(dst.as_slice(), src, "mismatch at offset={offset} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn dmabuf_enum_format_and_buffers_pods_serialize_cleanly() {
+        assert_eq!(pipewire_max_fps_for_target(60), 75);
+        assert_eq!(pipewire_max_fps_for_target(120), 150);
+
+        let dmabuf_pod = build_enum_format_dmabuf_linear_pod(75).expect("serialize DMA-BUF EnumFormat");
+        assert!(Pod::from_bytes(&dmabuf_pod).is_some());
+        let (_, val) = spa::pod::deserialize::PodDeserializer::deserialize_any_from(&dmabuf_pod)
+            .expect("deserialize DMA-BUF EnumFormat");
+        let spa::pod::Value::Object(obj) = val else {
+            panic!("expected Pod Object");
+        };
+        assert!(
+            obj.properties
+                .iter()
+                .any(|p| p.key == spa::param::format::FormatProperties::VideoModifier.as_raw()),
+            "DMA-BUF EnumFormat Pod must advertise VideoModifier"
+        );
+
+        for allow_dmabuf in [false, true] {
+            let buf_pod = build_buffers_param_pod(allow_dmabuf).expect("serialize Buffers Pod");
+            assert!(Pod::from_bytes(&buf_pod).is_some());
+        }
+    }
+
+    #[test]
+    fn pipewire_frame_pacer_hits_exact_60fps_across_72hz_144hz_60hz_and_idle() {
+        let base = Instant::now();
+
+        // 72 Hz (13,888 us/frame) over 600 source ticks (~8.33s) -> ~500 emitted (60.0 fps).
+        let mut p72 = PipeWireFramePacer::new(60);
+        let mut t = base;
+        let mut emitted = 0usize;
+        for i in 0..600u64 {
+            t = base + Duration::from_micros(i * 13_888);
+            if p72.should_emit(t) {
+                emitted += 1;
+            }
+        }
+        assert!(
+            (499..=501).contains(&emitted),
+            "expected ~500 emitted at 72Hz->60fps, got {emitted}"
+        );
+
+        // 144 Hz (6,944 us/frame) over 1200 source ticks (~8.33s) -> ~500 emitted (60.0 fps).
+        let mut p144 = PipeWireFramePacer::new(60);
+        emitted = 0;
+        for i in 0..1200u64 {
+            t = base + Duration::from_micros(i * 6_944);
+            if p144.should_emit(t) {
+                emitted += 1;
+            }
+        }
+        assert!(
+            (499..=501).contains(&emitted),
+            "expected ~500 emitted at 144Hz->60fps, got {emitted}"
+        );
+
+        // 60 Hz with deterministic +-1,000 us jitter over 300 ticks -> >= 299 emitted.
+        let mut p60 = PipeWireFramePacer::new(60);
+        emitted = 0;
+        for i in 0..300u64 {
+            let jitter: i64 = match i % 3 {
+                0 => 0,
+                1 => -1_000,
+                _ => 1_000,
+            };
+            let ts_us = (i as i64 * 16_667 + jitter).max(0) as u64;
+            t = base + Duration::from_micros(ts_us);
+            if p60.should_emit(t) {
+                emitted += 1;
+            }
+        }
+        assert!(
+            emitted >= 299,
+            "expected >=299 emitted at jittered 60Hz, got {emitted}"
+        );
+
+        // 48 Hz (20,833 us/frame) -> all 300 emitted.
+        let mut p48 = PipeWireFramePacer::new(60);
+        emitted = 0;
+        for i in 0..300u64 {
+            t = base + Duration::from_micros(i * 20_833);
+            if p48.should_emit(t) {
+                emitted += 1;
+            }
+        }
+        assert_eq!(emitted, 300, "48 Hz stream must never drop frames");
+
+        // After 500ms idle gap, first frame emits immediately and next 60 ticks @ 72Hz emit ~50 (no catch-up burst).
+        let after_idle = t + Duration::from_millis(500);
+        assert!(p48.should_emit(after_idle), "first frame after idle must emit immediately");
+        let mut post_idle = 0usize;
+        for i in 1..=60u64 {
+            if p48.should_emit(after_idle + Duration::from_micros(i * 13_888)) {
+                post_idle += 1;
+            }
+        }
+        assert!(
+            (49..=51).contains(&post_idle),
+            "expected ~50 emitted post-idle at 72Hz->60fps, got {post_idle}"
+        );
     }
 }

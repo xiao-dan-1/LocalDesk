@@ -1223,7 +1223,7 @@ async fn serve_sessions_inner(
                 // while keeping the first frame after an idle period at 0ms delay.
                 if let Some(rem) = redraw_pacer.sleep_duration(
                     Instant::now(),
-                    pace_to_fps,
+                    pace_to_fps || capturer.is_self_paced(),
                     fk_cap.load(Ordering::Acquire),
                 ) {
                     thread::sleep(rem);

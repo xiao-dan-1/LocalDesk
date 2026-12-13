@@ -72,6 +72,12 @@ pub trait ScreenCapturer: Send {
     /// Returns a previously emitted frame's backing buffer to the capturer for reuse,
     /// avoiding per-frame heap allocation / zero-page-fault churn.
     fn recycle_frame_buffer(&mut self, _buf: Vec<u8>) {}
+
+    /// Returns `true` when the capturer paces frame emission to the configured target FPS
+    /// internally so the host encode loop should not add a second pre-capture sleep.
+    fn is_self_paced(&self) -> bool {
+        false
+    }
 }
 
 /// Pops a recycled buffer from `pool` with at least `min_cap` bytes of capacity,
