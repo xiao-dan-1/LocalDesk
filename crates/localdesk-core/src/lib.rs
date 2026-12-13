@@ -134,6 +134,7 @@ pub struct AbrController {
     clean_ticks: u32,
     cooldown_ticks: u32,
     rtt_streak: u32,
+    bp_streak: u8,
     win_cur_min_rtt_us: Option<u64>,
     win_prev_min_rtt_us: Option<u64>,
     win_ticks: u32,
@@ -154,6 +155,7 @@ impl AbrController {
             clean_ticks: 0,
             cooldown_ticks: 0,
             rtt_streak: 0,
+            bp_streak: 0,
             win_cur_min_rtt_us: None,
             win_prev_min_rtt_us: None,
             win_ticks: 0,
@@ -226,18 +228,33 @@ impl AbrController {
             self.clean_ticks = 0;
             self.cooldown_ticks = 2;
             self.rtt_streak = 0;
+            self.bp_streak = 0;
             let next = ((f64::from(current) * 0.70).round() as u32).max(self.min_bitrate_kbps);
             (next, "severe_congestion")
         } else if loss_rate >= 0.005
             || sample.congestion_events >= 1
-            || sample.queue_backpressure >= 1
+            || sample.queue_backpressure >= 4
         {
             self.clean_ticks = 0;
             self.cooldown_ticks = 1;
             self.rtt_streak = 0;
+            self.bp_streak = 0;
             let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
             (next, "mild_congestion")
+        } else if sample.queue_backpressure >= 2 {
+            self.bp_streak = self.bp_streak.saturating_add(1);
+            self.rtt_streak = 0;
+            self.clean_ticks = 0;
+            if self.bp_streak >= 2 {
+                self.cooldown_ticks = 1;
+                self.bp_streak = 0;
+                let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
+                (next, "mild_congestion")
+            } else {
+                return None;
+            }
         } else if sample.active_frames >= 3 && rtt_inflation_us >= 20_000 {
+            self.bp_streak = 0;
             self.rtt_streak = self.rtt_streak.saturating_add(1);
             if self.rtt_streak >= 2 {
                 self.clean_ticks = 0;
@@ -255,6 +272,7 @@ impl AbrController {
             && rtt_inflation_us < 15_000
         {
             self.rtt_streak = 0;
+            self.bp_streak = 0;
             if self.cooldown_ticks > 0 {
                 self.cooldown_ticks -= 1;
                 return None;
@@ -274,6 +292,7 @@ impl AbrController {
             }
         } else {
             self.rtt_streak = 0;
+            self.bp_streak = 0;
             return None;
         };
 
@@ -930,6 +949,104 @@ mod tests {
             .expect("backpressure severe drop");
         assert_eq!(d_qbp.reason, "severe_congestion");
         assert_eq!(d_qbp.new_bitrate_kbps, 8_400);
+    }
+
+    #[test]
+    fn abr_ignores_single_transient_queue_backpressure_and_drops_on_sustained() {
+        let mut abr = AbrController::new(12_000);
+
+        // Single transient queue_backpressure == 1 with 0% loss, 0 congestion_events, and low RTT
+        // must NOT trigger a bitrate step (which would force an unrequested NVENC IDR).
+        assert_eq!(
+            abr.update(AbrSample {
+                rtt_us: 13_000,
+                min_rtt_us: 3_500,
+                sent_packets: 60,
+                queue_backpressure: 1,
+                active_frames: 30,
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
+
+        // Single isolated queue_backpressure == 2 with 0% loss and low RTT is debounced;
+        // 2 consecutive ticks with queue_backpressure == 2 triggers mild 0.85x drop.
+        let bp2 = AbrSample {
+            rtt_us: 13_000,
+            min_rtt_us: 3_500,
+            sent_packets: 60,
+            queue_backpressure: 2,
+            active_frames: 30,
+            ..Default::default()
+        };
+        assert_eq!(abr.update(bp2), None);
+        let d_mild = abr
+            .update(bp2)
+            .expect("sustained backpressure=2 triggers mild drop on tick 2");
+        assert_eq!(d_mild.reason, "mild_congestion");
+        assert_eq!(d_mild.new_bitrate_kbps, 10_200);
+
+        // queue_backpressure == 5 triggers severe 0.70x drop.
+        let d_sev = abr
+            .update(AbrSample {
+                rtt_us: 13_000,
+                min_rtt_us: 3_500,
+                sent_packets: 60,
+                queue_backpressure: 5,
+                active_frames: 30,
+                ..Default::default()
+            })
+            .expect("backpressure=5 triggers severe drop");
+        assert_eq!(d_sev.reason, "severe_congestion");
+        assert_eq!(d_sev.new_bitrate_kbps, 7_140);
+    }
+
+    #[test]
+    fn abr_controller_debounces_transient_mild_backpressure_without_delaying_severe() {
+        let mut abr = AbrController::new(12_000);
+        let clean = AbrSample {
+            rtt_us: 4_000,
+            min_rtt_us: 3_000,
+            sent_packets: 60,
+            active_frames: 30,
+            ..Default::default()
+        };
+        let transient_bp2 = AbrSample {
+            rtt_us: 9_000,
+            min_rtt_us: 3_000,
+            sent_packets: 60,
+            queue_backpressure: 2,
+            active_frames: 30,
+            ..Default::default()
+        };
+
+        // Isolated single-tick bp=2 followed by clean tick must NOT oscillate bitrate.
+        assert_eq!(abr.update(transient_bp2), None);
+        assert_eq!(abr.update(clean), None);
+        assert_eq!(abr.update(transient_bp2), None);
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
+
+        // Clean tick resets streak; queue_backpressure == 4 triggers mild immediately.
+        assert_eq!(abr.update(clean), None);
+        let d4 = abr
+            .update(AbrSample {
+                queue_backpressure: 4,
+                ..transient_bp2
+            })
+            .expect("bp=4 triggers mild immediately");
+        assert_eq!(d4.reason, "mild_congestion");
+        assert_eq!(d4.new_bitrate_kbps, 10_200);
+
+        // queue_backpressure == 5 stays instantaneous severe drop.
+        let d5 = abr
+            .update(AbrSample {
+                queue_backpressure: 5,
+                ..transient_bp2
+            })
+            .expect("bp=5 triggers severe immediately");
+        assert_eq!(d5.reason, "severe_congestion");
+        assert_eq!(d5.new_bitrate_kbps, 7_140);
     }
 
     struct XorShift64(u64);
