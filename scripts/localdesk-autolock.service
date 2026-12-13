@@ -1,0 +1,11 @@
+[Unit]
+Description=LocalDesk Lock Screen Immediately After Graphical Auto-Login
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sleep 1; loginctl lock-session || gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.Lock'
+
+[Install]
+WantedBy=graphical-session.target

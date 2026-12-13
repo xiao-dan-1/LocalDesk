@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 #[cfg(target_os = "linux")]
 use localdesk_capture_linux::{
-    can_unlock_via_gdm, is_gnome_screen_locked, unlock_via_gdm, WaylandPipeWireCapturer,
+    can_unlock_via_gdm, is_gnome_screen_locked, unlock_via_gdm, WaylandConnectOptions,
+    WaylandPipeWireCapturer,
 };
 #[cfg(target_os = "windows")]
 use localdesk_capture_windows::{DxgiCapturer, WindowsClipboard, WindowsInputInjector};
 use localdesk_core::{
-    AbrController, AbrSample, ClipboardBackend, CursorUpdate, EncodedPacket, InputInjector,
-    LatencyStats, RawFrame, ScreenCapturer, StageSummary, SyntheticCapturer, VideoEncoder,
+    AbrController, AbrSample, CaptureAvailabilityState, ClipboardBackend, CursorUpdate,
+    EncodedPacket, InputInjector, LatencyStats, RawFrame, ScreenCapturer, StageSummary,
+    SyntheticCapturer, VideoEncoder,
 };
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
@@ -55,6 +57,7 @@ pub struct HostOptions {
     pub token_override: Option<String>,
     pub ephemeral: bool,
     pub monitor: Option<String>,
+    pub unattended: bool,
 }
 
 impl std::fmt::Debug for HostOptions {
@@ -75,6 +78,7 @@ impl std::fmt::Debug for HostOptions {
             )
             .field("ephemeral", &self.ephemeral)
             .field("monitor", &self.monitor)
+            .field("unattended", &self.unattended)
             .finish()
     }
 }
@@ -175,17 +179,21 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
                         );
                     }
                 }
+                let wl_opts = WaylandConnectOptions {
+                    max_fps: opts.fps.max(1),
+                    unattended: opts.unattended,
+                };
                 if opts.enable_input {
                     let (cap, inj, clip) =
-                        WaylandPipeWireCapturer::connect_remote_desktop_with_clipboard_and_fps_async(
-                            opts.fps.max(1),
+                        WaylandPipeWireCapturer::connect_remote_desktop_with_clipboard_with_options_async(
+                            wl_opts,
                         )
                         .await?;
                     let clip_box = clip.map(|c| Box::new(c) as Box<dyn ClipboardBackend>);
                     (Box::new(cap), Some(Box::new(inj)), clip_box)
                 } else {
                     (
-                        Box::new(WaylandPipeWireCapturer::connect_with_fps_async(opts.fps.max(1)).await?),
+                        Box::new(WaylandPipeWireCapturer::connect_with_options_async(wl_opts).await?),
                         None,
                         None,
                     )
@@ -1153,15 +1161,16 @@ async fn serve_sessions_inner(
     } = prepared;
 
     let quic_host = Arc::new(quic_host);
-    let can_unlock = if single_session {
+    let can_unlock_gdm = Arc::new(AtomicBool::new(if single_session {
         false
     } else {
         compute_can_unlock().await
-    };
+    }));
     let session_mode = if single_session { "single" } else { "persistent" };
     let unlock_coord = Arc::new(UnlockCoordinator::new());
     let init_available = capturer.is_available();
-    let capture_available = Arc::new(AtomicBool::new(init_available));
+    let init_state = capturer.availability_state();
+    let capture_state = Arc::new(AtomicU8::new(init_state as u8));
     let input_guard = Arc::new(std::sync::Mutex::new(InputGuard::new(injector)));
     let clipboard_backend = Arc::new(std::sync::Mutex::new(clipboard));
     let active_pkt_tx: Arc<
@@ -1181,7 +1190,7 @@ async fn serve_sessions_inner(
     let capture_stop_thread = Arc::clone(&capture_stop);
     let fk_cap = Arc::clone(&force_keyframe);
     let dead_cap = Arc::clone(&capture_dead);
-    let avail_cap = Arc::clone(&capture_available);
+    let state_cap = Arc::clone(&capture_state);
     let tx_slot_cap = Arc::clone(&active_pkt_tx);
     let ctrl_slot_cap = Arc::clone(&active_ctrl_tx);
     let init_cursor_cap = Arc::clone(&send_initial_cursor);
@@ -1195,11 +1204,21 @@ async fn serve_sessions_inner(
         .spawn(move || {
             let mut last_raw: Option<RawFrame> = None;
             let mut was_available = init_available;
+            let mut prev_state = init_state;
             let mut redraw_pacer = ContinuousRedrawPacer::new(frame_interval);
             let mut active_bitrate_kbps = max_bitrate_kbps;
             while !stop_cap.load(Ordering::Acquire) && !capture_stop_thread.load(Ordering::Acquire) {
                 let avail = capturer.is_available();
-                avail_cap.store(avail, Ordering::Release);
+                let cur_state = capturer.availability_state();
+                state_cap.store(cur_state as u8, Ordering::Release);
+                if cur_state != prev_state {
+                    info!(
+                        prev_state = prev_state.as_str(),
+                        cur_state = cur_state.as_str(),
+                        "capture availability state changed"
+                    );
+                    prev_state = cur_state;
+                }
                 if !avail {
                     if was_available {
                         was_available = false;
@@ -1212,6 +1231,7 @@ async fn serve_sessions_inner(
                             guard.release_all();
                         }
                         warn!(
+                            state = cur_state.as_str(),
                             "capture backend unavailable; quarantined cached frame and released held inputs"
                         );
                     }
@@ -1455,8 +1475,9 @@ async fn serve_sessions_inner(
                     &force_keyframe,
                     &input_guard,
                     &clipboard_backend,
-                    &capture_available,
-                    can_unlock,
+                    &capture_state,
+                    &can_unlock_gdm,
+                    single_session,
                     &unlock_coord,
                 ));
             }
@@ -1515,6 +1536,12 @@ async fn serve_sessions_inner(
     Ok(())
 }
 
+fn compute_host_status(state: CaptureAvailabilityState, can_unlock_gdm: bool) -> (bool, bool) {
+    let locked = state != CaptureAvailabilityState::Ready;
+    let can_unlock = state == CaptureAvailabilityState::Locked && can_unlock_gdm;
+    (locked, can_unlock)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_session_task(
     sid: u64,
@@ -1531,8 +1558,9 @@ fn spawn_session_task(
     force_keyframe: &Arc<AtomicBool>,
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
     clipboard_backend: &Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
-    capture_available: &Arc<AtomicBool>,
-    can_unlock: bool,
+    capture_state: &Arc<AtomicU8>,
+    can_unlock_gdm: &Arc<AtomicBool>,
+    single_session: bool,
     unlock_coord: &Arc<UnlockCoordinator>,
 ) -> ActiveSession {
     let session_stop = Arc::new(AtomicBool::new(false));
@@ -1562,10 +1590,12 @@ fn spawn_session_task(
         *slot = Some((sid, ctrl_out_tx.clone()));
     }
     send_initial_cursor.store(true, Ordering::Release);
-    let mut last_locked = !capture_available.load(Ordering::Acquire);
+    let init_state = CaptureAvailabilityState::from_u8(capture_state.load(Ordering::Acquire));
+    let (mut last_locked, mut last_can_unlock) =
+        compute_host_status(init_state, can_unlock_gdm.load(Ordering::Acquire));
     let _ = ctrl_out_tx.send(ControlMsg::HostStatus {
         locked: last_locked,
-        can_unlock,
+        can_unlock: last_can_unlock,
     });
     let stop_send = Arc::clone(&session_stop);
     let ctrl_send_task = tokio::spawn(async move {
@@ -1585,19 +1615,35 @@ fn spawn_session_task(
     let clip_backend_poll = Arc::clone(clipboard_backend);
     let clip_guard_poll = Arc::clone(&clip_guard);
     let clip_tx = ctrl_out_tx.clone();
-    let cap_avail_poll = Arc::clone(capture_available);
+    let cap_state_poll = Arc::clone(capture_state);
+    let can_unlock_poll = Arc::clone(can_unlock_gdm);
     let clip_poll_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(200));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_gdm_probe = Instant::now() - Duration::from_secs(5);
         while !stop_clip.load(Ordering::Acquire) {
             interval.tick().await;
-            let cur_locked = !cap_avail_poll.load(Ordering::Acquire);
-            if cur_locked != last_locked {
+            let cur_state =
+                CaptureAvailabilityState::from_u8(cap_state_poll.load(Ordering::Acquire));
+            if !single_session
+                && cur_state == CaptureAvailabilityState::Locked
+                && !can_unlock_poll.load(Ordering::Acquire)
+                && last_gdm_probe.elapsed() >= Duration::from_secs(5)
+            {
+                last_gdm_probe = Instant::now();
+                if compute_can_unlock().await {
+                    can_unlock_poll.store(true, Ordering::Release);
+                }
+            }
+            let (cur_locked, cur_can_unlock) =
+                compute_host_status(cur_state, can_unlock_poll.load(Ordering::Acquire));
+            if cur_locked != last_locked || cur_can_unlock != last_can_unlock {
                 last_locked = cur_locked;
+                last_can_unlock = cur_can_unlock;
                 if clip_tx
                     .send(ControlMsg::HostStatus {
                         locked: cur_locked,
-                        can_unlock,
+                        can_unlock: cur_can_unlock,
                     })
                     .is_err()
                 {
@@ -2708,5 +2754,141 @@ mod tests {
         assert!(!is_host_control_proto_error(&anyhow::anyhow!(
             "connection closed by peer (code 0)"
         )));
+    }
+
+    #[test]
+    fn compute_host_status_maps_unattended_availability_states() {
+        assert_eq!(
+            compute_host_status(CaptureAvailabilityState::Ready, true),
+            (false, false)
+        );
+        assert_eq!(
+            compute_host_status(CaptureAvailabilityState::Locked, true),
+            (true, true)
+        );
+        assert_eq!(
+            compute_host_status(CaptureAvailabilityState::Locked, false),
+            (true, false)
+        );
+        assert_eq!(
+            compute_host_status(CaptureAvailabilityState::PortalNotReady, true),
+            (true, false)
+        );
+        assert_eq!(
+            compute_host_status(CaptureAvailabilityState::ConsentRequired, true),
+            (true, false)
+        );
+    }
+
+    struct StateCapturer {
+        width: u32,
+        height: u32,
+        state: Arc<AtomicU8>,
+        seq: Arc<AtomicU64>,
+    }
+
+    impl ScreenCapturer for StateCapturer {
+        fn resolution(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn is_available(&self) -> bool {
+            self.availability_state() == CaptureAvailabilityState::Ready
+        }
+
+        fn availability_state(&self) -> CaptureAvailabilityState {
+            CaptureAvailabilityState::from_u8(self.state.load(Ordering::Acquire))
+        }
+
+        fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+            if !self.is_available() {
+                return Ok(None);
+            }
+            let seq = self.seq.fetch_add(1, Ordering::AcqRel);
+            if seq > 0 {
+                return Ok(None);
+            }
+            let len = (self.width * self.height * 4) as usize;
+            Ok(Some(RawFrame {
+                seq,
+                width: self.width,
+                height: self.height,
+                stride: self.width * 4,
+                format: PixelFormat::Bgra,
+                data: vec![64; len],
+                dirty_rects: Vec::new(),
+                capture_us: unix_now_us(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn host_status_updates_across_consent_required_and_ready_transitions() {
+        let cap_state = Arc::new(AtomicU8::new(CaptureAvailabilityState::ConsentRequired as u8));
+        let capturer = StateCapturer {
+            width: 320,
+            height: 240,
+            state: Arc::clone(&cap_state),
+            seq: Arc::new(AtomicU64::new(0)),
+        };
+        let prepared = prepare_host_with_capturer(
+            "127.0.0.1:0".parse().unwrap(),
+            Box::new(capturer),
+            EncoderPreference::X264,
+            ChromaFormat::Yuv420,
+            2000,
+            30,
+            true,
+        )
+        .expect("prepare host");
+        let addr = prepared.local_addr().expect("local addr");
+        let fp = prepared.fingerprint().to_string();
+        let tok = prepared.pairing_token().to_string();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_host = Arc::clone(&stop);
+        let host_task = tokio::spawn(async move {
+            serve_sessions(prepared, stop_host).await.expect("serve host");
+        });
+
+        let (client, _) = QuicClient::connect(addr, &fp, &tok, "state-viewer")
+            .await
+            .expect("connect");
+        let mut ctrl_rx = client.control_rx;
+
+        let msg1 = tokio::time::timeout(Duration::from_secs(3), ctrl_rx.recv_control())
+            .await
+            .expect("initial status timeout")
+            .expect("initial status");
+        assert!(matches!(
+            msg1,
+            ControlMsg::HostStatus {
+                locked: true,
+                can_unlock: false
+            }
+        ));
+
+        cap_state.store(CaptureAvailabilityState::Ready as u8, Ordering::Release);
+        let mut saw_ready = false;
+        for _ in 0..10 {
+            if let Ok(Ok(msg)) =
+                tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv_control()).await
+            {
+                if matches!(
+                    msg,
+                    ControlMsg::HostStatus {
+                        locked: false,
+                        can_unlock: false
+                    }
+                ) {
+                    saw_ready = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_ready, "viewer did not observe HostStatus locked=false after Ready");
+
+        stop.store(true, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
     }
 }

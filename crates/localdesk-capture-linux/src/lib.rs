@@ -6,10 +6,10 @@ use std::io::{Read, Write};
 use std::os::fd::{OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
@@ -20,8 +20,8 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, S
 use ashpd::desktop::{PersistMode, Session};
 use futures_util::StreamExt;
 use localdesk_core::{
-    pop_recycled_frame_buffer, push_recycled_frame_buffer, ClipboardBackend, CursorBitmap,
-    CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
+    pop_recycled_frame_buffer, push_recycled_frame_buffer, CaptureAvailabilityState,
+    ClipboardBackend, CursorBitmap, CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
 };
 use localdesk_proto::keymap::{hid_to_evdev, mouse_button_to_evdev};
 use localdesk_proto::{
@@ -212,12 +212,31 @@ struct WaylandCursorState {
     last_hash: Option<u64>,
 }
 
+/// Configuration options for connecting a Wayland capture session.
+#[derive(Debug, Clone, Copy)]
+pub struct WaylandConnectOptions {
+    pub max_fps: u32,
+    pub unattended: bool,
+}
+
+impl WaylandConnectOptions {
+    pub fn new(max_fps: u32) -> Self {
+        Self {
+            max_fps: max_fps.max(1),
+            unattended: false,
+        }
+    }
+}
+
 struct WaylandRuntime {
     width: AtomicU32,
     height: AtomicU32,
     max_fps: u32,
     enable_input: bool,
+    unattended: bool,
     available: AtomicBool,
+    availability_state: AtomicU8,
+    sleeping: AtomicBool,
     shutdown: AtomicBool,
     generation: AtomicU64,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
@@ -236,16 +255,19 @@ struct WaylandRuntime {
 impl WaylandRuntime {
     fn new(
         enable_input: bool,
-        max_fps: u32,
+        opts: WaylandConnectOptions,
         inhibitor: Option<WaylandIdleInhibitor>,
         clip_local_tx: mpsc::UnboundedSender<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
-            max_fps: max_fps.max(1),
+            max_fps: opts.max_fps.max(1),
             enable_input,
+            unattended: opts.unattended,
             available: AtomicBool::new(false),
+            availability_state: AtomicU8::new(CaptureAvailabilityState::PortalNotReady as u8),
+            sleeping: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             latest: Arc::new((Mutex::new(None), Condvar::new())),
@@ -270,7 +292,14 @@ impl WaylandRuntime {
             height: AtomicU32::new(1080),
             max_fps: 60,
             enable_input: true,
+            unattended: false,
             available: AtomicBool::new(available),
+            availability_state: AtomicU8::new(if available {
+                CaptureAvailabilityState::Ready as u8
+            } else {
+                CaptureAvailabilityState::Locked as u8
+            }),
+            sleeping: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(initial_gen),
             latest: Arc::new((Mutex::new(None), Condvar::new())),
@@ -287,6 +316,19 @@ impl WaylandRuntime {
         })
     }
 
+    fn set_availability_state(&self, state: CaptureAvailabilityState) {
+        self.availability_state.store(state as u8, Ordering::Release);
+    }
+
+    fn availability_state(&self) -> CaptureAvailabilityState {
+        CaptureAvailabilityState::from_u8(self.availability_state.load(Ordering::Acquire))
+    }
+
+    fn invalidate_current(&self, reason: &str) -> bool {
+        let gen = self.generation.load(Ordering::Acquire);
+        self.invalidate(gen, reason)
+    }
+
     fn invalidate(&self, gen: u64, reason: &str) -> bool {
         if self.shutdown.load(Ordering::Acquire) {
             return false;
@@ -296,6 +338,9 @@ impl WaylandRuntime {
         }
         if !self.available.swap(false, Ordering::AcqRel) {
             return false;
+        }
+        if self.availability_state() == CaptureAvailabilityState::Ready {
+            self.set_availability_state(CaptureAvailabilityState::PortalNotReady);
         }
 
         warn!(
@@ -342,6 +387,7 @@ impl WaylandRuntime {
         if let Ok(mut clip_slot) = self.active_clip_set_tx.lock() {
             *clip_slot = bundle.clip_set_tx;
         }
+        self.set_availability_state(CaptureAvailabilityState::Ready);
         self.available.store(true, Ordering::Release);
         let (_, cvar) = &*self.latest;
         cvar.notify_all();
@@ -364,6 +410,7 @@ struct PortalBundle {
 pub struct WaylandPipeWireCapturer {
     runtime: Arc<WaylandRuntime>,
     recovery_task: Option<tokio::task::JoinHandle<()>>,
+    sleep_watcher_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Wayland input injector backed by the active `org.freedesktop.portal.RemoteDesktop`
@@ -735,6 +782,17 @@ impl Drop for WaylandInputInjector {
     }
 }
 
+const UNATTENDED_PORTAL_START_TIMEOUT: Duration = Duration::from_secs(12);
+const CONSENT_REQUIRED_RETRY_WAIT: Duration = Duration::from_secs(30);
+const MISSING_TOKEN_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalStartFailureKind {
+    Locked,
+    Transient,
+    ConsentRequired,
+}
+
 fn is_transient_inhibit_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         let msg = cause.to_string().to_ascii_lowercase();
@@ -742,8 +800,143 @@ fn is_transient_inhibit_error(err: &anyhow::Error) -> bool {
     })
 }
 
+fn classify_portal_start_error(err: &anyhow::Error, screen_locked: bool) -> PortalStartFailureKind {
+    if screen_locked || is_transient_inhibit_error(err) {
+        return PortalStartFailureKind::Locked;
+    }
+    let is_transient = err.chain().any(|cause| {
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("serviceunknown")
+            || msg.contains("namehasnoowner")
+            || msg.contains("no reply")
+            || msg.contains("noreply")
+            || msg.contains("failed to connect")
+            || msg.contains("connection refused")
+            || msg.contains("broken pipe")
+            || msg.contains("pipewire")
+            || msg.contains("disconnected")
+            || msg.contains("temporarily unavailable")
+            || msg.contains("not ready")
+            || msg.contains("org.freedesktop.dbus.error.noreply")
+            || msg.contains("org.freedesktop.dbus.error.serviceunknown")
+            || msg.contains("org.freedesktop.dbus.error.namehasnoowner")
+    });
+    if is_transient {
+        return PortalStartFailureKind::Transient;
+    }
+
+    let is_start_consent_phase = err.chain().any(|cause| {
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("missing wayland")
+            || msg.contains("unattended ")
+            || msg.contains("start screencast portal prompt")
+            || msg.contains("read screencast start response")
+            || msg.contains("start remotedesktop portal prompt")
+            || msg.contains("read remotedesktop start response")
+    });
+    if is_start_consent_phase {
+        PortalStartFailureKind::ConsentRequired
+    } else {
+        PortalStartFailureKind::Transient
+    }
+}
+
 fn recovery_backoff_secs(attempt: u32) -> u64 {
     (1u64 << attempt.min(4)).min(15)
+}
+
+fn required_token_filename(enable_input: bool) -> &'static str {
+    if enable_input {
+        "wayland_rd_restore_token"
+    } else {
+        "wayland_restore_token"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TokenFileFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn read_token_fingerprint(path: &Path) -> Option<TokenFileFingerprint> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    let _ = load_restore_token(path)?;
+    Some(TokenFileFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+async fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool) {
+    let deadline = tokio::time::Instant::now() + duration;
+    while tokio::time::Instant::now() < deadline && !shutdown.load(Ordering::Acquire) {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(rem.min(Duration::from_millis(200))).await;
+    }
+}
+
+fn apply_prepare_for_sleep(runtime: &WaylandRuntime, going_to_sleep: bool) {
+    if runtime.shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    if going_to_sleep {
+        runtime.sleeping.store(true, Ordering::Release);
+        runtime.set_availability_state(CaptureAvailabilityState::PortalNotReady);
+        runtime.invalidate_current("systemd-logind PrepareForSleep(true)");
+    } else {
+        runtime.sleeping.store(false, Ordering::Release);
+        if runtime.available.load(Ordering::Acquire) {
+            runtime.invalidate_current("systemd-logind PrepareForSleep(false) resume rebuild");
+        } else {
+            runtime.recovery_notify.notify_one();
+        }
+    }
+}
+
+fn spawn_logind_sleep_watcher(runtime: Arc<WaylandRuntime>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(conn) = zbus::Connection::system().await else {
+            debug!("system D-Bus unavailable; skipping systemd-logind PrepareForSleep watcher");
+            return;
+        };
+        let Ok(proxy) = build_uncached_proxy(
+            &conn,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .await
+        else {
+            debug!("org.freedesktop.login1 unavailable; skipping PrepareForSleep watcher");
+            return;
+        };
+        let Ok(mut stream) = proxy.receive_signal("PrepareForSleep").await else {
+            debug!("failed to subscribe PrepareForSleep signal");
+            return;
+        };
+        debug!("subscribed to systemd-logind PrepareForSleep signal");
+
+        while !runtime.shutdown.load(Ordering::Acquire) {
+            let Some(msg) = stream.next().await else {
+                break;
+            };
+            let Ok(going_to_sleep) = msg.body().deserialize::<bool>() else {
+                continue;
+            };
+            if going_to_sleep {
+                info!("system entering sleep (PrepareForSleep=true); suspending Wayland capture");
+                apply_prepare_for_sleep(&runtime, true);
+            } else {
+                info!("system resumed from sleep (PrepareForSleep=false); settling before Wayland rebuild");
+                sleep_interruptible(Duration::from_millis(600), &runtime.shutdown).await;
+                apply_prepare_for_sleep(&runtime, false);
+            }
+        }
+    })
 }
 
 fn spawn_portal_session_watcher(
@@ -845,9 +1038,33 @@ async fn wait_until_screen_unlocked(shutdown: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+async fn wait_for_token_change_or_timeout(
+    token_path: Option<&Path>,
+    prev_fp: Option<TokenFileFingerprint>,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline && !shutdown.load(Ordering::Acquire) {
+        if let Some(path) = token_path {
+            let cur_fp = read_token_fingerprint(path);
+            if cur_fp.is_some() && cur_fp != prev_fp {
+                info!(path = %path.display(), "detected updated Wayland restore_token; retrying recovery");
+                return;
+            }
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
+    }
+}
+
 async fn run_recovery_loop(runtime: Arc<WaylandRuntime>) {
+    let mut logged_missing_token = false;
     while !runtime.shutdown.load(Ordering::Acquire) {
         runtime.recovery_notify.notified().await;
+        // Give GNOME ScreenSaver / Mutter a short settle window after Session::Closed
+        // so GetActive reflects lock state before probing create_session().
+        sleep_interruptible(Duration::from_millis(300), &runtime.shutdown).await;
         let mut attempt = 0u32;
 
         while !runtime.available.load(Ordering::Acquire)
@@ -865,11 +1082,52 @@ async fn run_recovery_loop(runtime: Arc<WaylandRuntime>) {
                 .await;
             }
 
-            let _ = wait_until_screen_unlocked(&runtime.shutdown).await;
+            while runtime.sleeping.load(Ordering::Acquire)
+                && !runtime.shutdown.load(Ordering::Acquire)
+            {
+                runtime.set_availability_state(CaptureAvailabilityState::PortalNotReady);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
             if runtime.shutdown.load(Ordering::Acquire) {
                 break;
             }
 
+            if is_gnome_screen_locked().await {
+                runtime.set_availability_state(CaptureAvailabilityState::Locked);
+                let _ = wait_until_screen_unlocked(&runtime.shutdown).await;
+                if runtime.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+
+            let token_path = token_path_for(required_token_filename(runtime.enable_input));
+            if runtime.unattended {
+                let has_token = token_path
+                    .as_deref()
+                    .and_then(load_restore_token)
+                    .is_some();
+                if !has_token {
+                    runtime.set_availability_state(CaptureAvailabilityState::ConsentRequired);
+                    if !logged_missing_token {
+                        logged_missing_token = true;
+                        warn!(
+                            token_path = %token_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<unknown>".to_string()),
+                            "unattended Wayland capture waiting for initial restore_token; run `localdesk host` interactively once in the desktop session to grant Portal consent"
+                        );
+                    }
+                    wait_for_token_change_or_timeout(
+                        token_path.as_deref(),
+                        None,
+                        MISSING_TOKEN_WAIT,
+                        &runtime.shutdown,
+                    )
+                    .await;
+                    continue;
+                }
+            }
+            logged_missing_token = false;
+
+            runtime.set_availability_state(CaptureAvailabilityState::PortalNotReady);
             let next_gen = runtime.generation.fetch_add(1, Ordering::AcqRel) + 1;
             match connect_portal_bundle(runtime.enable_input, next_gen, &runtime, false).await {
                 Ok(bundle) => {
@@ -887,19 +1145,48 @@ async fn run_recovery_loop(runtime: Arc<WaylandRuntime>) {
                     break;
                 }
                 Err(err) => {
-                    let backoff_secs = recovery_backoff_secs(attempt);
-                    attempt = attempt.saturating_add(1);
-                    warn!(
-                        generation = next_gen,
-                        error = %err,
-                        backoff_secs,
-                        "Wayland session recovery failed; backing off"
-                    );
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(backoff_secs);
-                    while tokio::time::Instant::now() < deadline
-                        && !runtime.shutdown.load(Ordering::Acquire)
-                    {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    let locked_now = is_gnome_screen_locked().await;
+                    let kind = classify_portal_start_error(&err, locked_now);
+                    let err_chain = format!("{err:#}");
+                    match kind {
+                        PortalStartFailureKind::Locked => {
+                            runtime.set_availability_state(CaptureAvailabilityState::Locked);
+                            warn!(
+                                generation = next_gen,
+                                error = %err_chain,
+                                "Wayland session recovery paused while screen is locked"
+                            );
+                        }
+                        PortalStartFailureKind::ConsentRequired if runtime.unattended => {
+                            runtime.set_availability_state(CaptureAvailabilityState::ConsentRequired);
+                            let fp = token_path.as_deref().and_then(read_token_fingerprint);
+                            warn!(
+                                generation = next_gen,
+                                error = %err_chain,
+                                retry_secs = CONSENT_REQUIRED_RETRY_WAIT.as_secs(),
+                                "Wayland restore_token requires fresh interactive portal consent; holding unattended standby without clearing token"
+                            );
+                            wait_for_token_change_or_timeout(
+                                token_path.as_deref(),
+                                fp,
+                                CONSENT_REQUIRED_RETRY_WAIT,
+                                &runtime.shutdown,
+                            )
+                            .await;
+                        }
+                        PortalStartFailureKind::Transient | PortalStartFailureKind::ConsentRequired => {
+                            runtime.set_availability_state(CaptureAvailabilityState::PortalNotReady);
+                            let backoff_secs = recovery_backoff_secs(attempt);
+                            attempt = attempt.saturating_add(1);
+                            warn!(
+                                generation = next_gen,
+                                error = %err_chain,
+                                backoff_secs,
+                                "Wayland session recovery failed; backing off"
+                            );
+                            sleep_interruptible(Duration::from_secs(backoff_secs), &runtime.shutdown)
+                                .await;
+                        }
                     }
                 }
             }
@@ -960,11 +1247,17 @@ fn handle_portal_token_after_start(
     token_path: Option<&PathBuf>,
     saved_token_present: bool,
     allow_clear_token: bool,
-    start_err: Option<&anyhow::Error>,
+    unattended: bool,
+    failure_kind: Option<PortalStartFailureKind>,
+    start_failed: bool,
     label: &str,
 ) {
-    if let Some(err) = start_err {
-        if allow_clear_token && saved_token_present && !is_transient_inhibit_error(err) {
+    if start_failed {
+        if !unattended
+            && allow_clear_token
+            && saved_token_present
+            && failure_kind == Some(PortalStartFailureKind::ConsentRequired)
+        {
             if let Some(path) = token_path {
                 warn!(path = %path.display(), "clearing stale Wayland {label} restore_token after failed start");
                 clear_restore_token(path);
@@ -978,6 +1271,37 @@ fn handle_portal_token_after_start(
         } else {
             info!(path = %path.display(), "saved Wayland {label} restore_token for silent reconnect");
         }
+    }
+}
+
+async fn run_portal_start_guarded<I, R, F, Fut>(
+    session: &Session<I>,
+    unattended: bool,
+    has_saved_token: bool,
+    label: &str,
+    start_fn: F,
+) -> Result<R>
+where
+    I: ashpd::desktop::SessionPortal,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<R>>,
+{
+    if unattended && !has_saved_token {
+        let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+        bail!("missing Wayland {label} restore_token in unattended mode (interactive consent required)");
+    }
+    if unattended {
+        match tokio::time::timeout(UNATTENDED_PORTAL_START_TIMEOUT, start_fn()).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                bail!(
+                    "unattended {label} portal start timed out waiting for silent restore_token approval"
+                );
+            }
+        }
+    } else {
+        start_fn().await
     }
 }
 
@@ -1035,20 +1359,33 @@ async fn connect_portal_bundle(
         )
         .await?;
 
-        let response = match screencast
-            .start(&session, None, Default::default())
-            .await
-            .context("start ScreenCast portal prompt")
-            .and_then(|req| req.response().context("read ScreenCast start response"))
+        let response = match run_portal_start_guarded(
+            &session,
+            runtime.unattended,
+            saved_token.is_some(),
+            "ScreenCast",
+            || async {
+                screencast
+                    .start(&session, None, Default::default())
+                    .await
+                    .context("start ScreenCast portal prompt")
+                    .and_then(|req| req.response().context("read ScreenCast start response"))
+            },
+        )
+        .await
         {
             Ok(resp) => resp,
             Err(err) => {
+                let locked = is_gnome_screen_locked().await;
+                let kind = classify_portal_start_error(&err, locked);
                 handle_portal_token_after_start(
                     None,
                     token_path.as_ref(),
                     saved_token.is_some(),
                     allow_clear_token,
-                    Some(&err),
+                    runtime.unattended,
+                    Some(kind),
+                    true,
                     "ScreenCast",
                 );
                 return Err(err);
@@ -1059,7 +1396,9 @@ async fn connect_portal_bundle(
             token_path.as_ref(),
             saved_token.is_some(),
             allow_clear_token,
+            runtime.unattended,
             None,
+            false,
             "ScreenCast",
         );
 
@@ -1145,20 +1484,33 @@ async fn connect_portal_bundle(
         }
     };
 
-    let response = match remote_desktop
-        .start(&session, None, Default::default())
-        .await
-        .context("start RemoteDesktop portal prompt")
-        .and_then(|req| req.response().context("read RemoteDesktop start response"))
+    let response = match run_portal_start_guarded(
+        &session,
+        runtime.unattended,
+        saved_token.is_some(),
+        "RemoteDesktop",
+        || async {
+            remote_desktop
+                .start(&session, None, Default::default())
+                .await
+                .context("start RemoteDesktop portal prompt")
+                .and_then(|req| req.response().context("read RemoteDesktop start response"))
+        },
+    )
+    .await
     {
         Ok(resp) => resp,
         Err(err) => {
+            let locked = is_gnome_screen_locked().await;
+            let kind = classify_portal_start_error(&err, locked);
             handle_portal_token_after_start(
                 None,
                 token_path.as_ref(),
                 saved_token.is_some(),
                 allow_clear_token,
-                Some(&err),
+                runtime.unattended,
+                Some(kind),
+                true,
                 "RemoteDesktop",
             );
             return Err(err);
@@ -1169,7 +1521,9 @@ async fn connect_portal_bundle(
         token_path.as_ref(),
         saved_token.is_some(),
         allow_clear_token,
+        runtime.unattended,
         None,
+        false,
         "RemoteDesktop",
     );
 
@@ -1600,6 +1954,216 @@ pub async fn can_unlock_via_gdm() -> bool {
     .is_ok()
 }
 
+/// Parsed `[daemon]` AutomaticLogin settings from `/etc/gdm3/custom.conf` or `/etc/gdm/custom.conf`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GdmAutoLoginConfig {
+    pub enabled: bool,
+    pub user: Option<String>,
+}
+
+/// Parses GDM's `custom.conf` `[daemon]` section for `AutomaticLoginEnable` and `AutomaticLogin`.
+pub fn parse_gdm_autologin_conf(contents: &str) -> GdmAutoLoginConfig {
+    let mut cfg = GdmAutoLoginConfig::default();
+    let mut in_daemon = false;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_daemon = line[1..line.len() - 1].trim().eq_ignore_ascii_case("daemon");
+            continue;
+        }
+        if !in_daemon {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.split('#').next().unwrap_or("").trim();
+        if key.eq_ignore_ascii_case("AutomaticLoginEnable") {
+            cfg.enabled = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
+        } else if key.eq_ignore_ascii_case("AutomaticLogin") && !val.is_empty() {
+            cfg.user = Some(val.to_string());
+        }
+    }
+    cfg
+}
+
+/// Read-only status of a saved Wayland portal `restore_token` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenFileStatus {
+    pub path: Option<PathBuf>,
+    pub exists: bool,
+    pub non_empty: bool,
+    pub mode_0600_ok: bool,
+}
+
+/// Read-only Wayland unattended readiness report used by `localdesk doctor`.
+#[derive(Debug, Clone)]
+pub struct WaylandDoctorReport {
+    pub session_type: Option<String>,
+    pub wayland_display: Option<String>,
+    pub rd_token: TokenFileStatus,
+    pub sc_token: TokenFileStatus,
+    pub portal_reachable: bool,
+    pub screen_locked: Option<bool>,
+    pub can_unlock_gdm: bool,
+    pub monitors: std::result::Result<Vec<WaylandMonitorInfo>, String>,
+    pub gdm_conf_path: Option<PathBuf>,
+    pub gdm_autologin: Option<GdmAutoLoginConfig>,
+    pub current_user: Option<String>,
+    pub host_service_enabled: Option<String>,
+    pub host_service_active: Option<String>,
+    pub autolock_service_enabled: Option<String>,
+}
+
+fn inspect_token_file(filename: &str) -> TokenFileStatus {
+    let path = token_path_for(filename);
+    let Some(ref p) = path else {
+        return TokenFileStatus {
+            path: None,
+            exists: false,
+            non_empty: false,
+            mode_0600_ok: false,
+        };
+    };
+    let exists = p.exists();
+    let non_empty = load_restore_token(p).is_some();
+    #[cfg(unix)]
+    let mode_0600_ok = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p)
+            .map(|m| (m.permissions().mode() & 0o777) == 0o600)
+            .unwrap_or(false)
+    };
+    #[cfg(not(unix))]
+    let mode_0600_ok = exists;
+
+    TokenFileStatus {
+        path,
+        exists,
+        non_empty,
+        mode_0600_ok,
+    }
+}
+
+async fn query_portal_reachable() -> bool {
+    let Ok(conn) = zbus::Connection::session().await else {
+        return false;
+    };
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &("org.freedesktop.portal.Desktop",),
+    )
+    .await
+    .and_then(|msg| msg.body().deserialize::<bool>())
+    .unwrap_or(false)
+}
+
+async fn query_screen_locked_opt() -> Option<bool> {
+    let conn = zbus::Connection::session().await.ok()?;
+    let proxy = build_uncached_proxy(
+        &conn,
+        "org.gnome.ScreenSaver",
+        "/org/gnome/ScreenSaver",
+        "org.gnome.ScreenSaver",
+    )
+    .await
+    .ok()?;
+    proxy.call::<_, _, bool>("GetActive", &()).await.ok()
+}
+
+async fn query_systemctl_user(args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        Some(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            None
+        } else {
+            Some(stderr)
+        }
+    }
+}
+
+/// Inspects the local Linux GNOME Wayland environment for unattended readiness without modifying state.
+pub async fn inspect_wayland_unattended_readiness() -> WaylandDoctorReport {
+    let session_type = std::env::var("XDG_SESSION_TYPE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let wayland_display = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let rd_token = inspect_token_file("wayland_rd_restore_token");
+    let sc_token = inspect_token_file("wayland_restore_token");
+
+    let (
+        portal_reachable,
+        screen_locked,
+        can_unlock_gdm,
+        monitors_res,
+        host_service_enabled,
+        host_service_active,
+        autolock_service_enabled,
+    ) = tokio::join!(
+        query_portal_reachable(),
+        query_screen_locked_opt(),
+        can_unlock_via_gdm(),
+        list_wayland_monitors(),
+        query_systemctl_user(&["is-enabled", "localdesk-host.service"]),
+        query_systemctl_user(&["is-active", "localdesk-host.service"]),
+        query_systemctl_user(&["is-enabled", "localdesk-autolock.service"]),
+    );
+
+    let monitors = monitors_res.map_err(|e| format!("{e:#}"));
+    let mut gdm_conf_path = None;
+    let mut gdm_autologin = None;
+    for candidate in ["/etc/gdm3/custom.conf", "/etc/gdm/custom.conf"] {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            gdm_conf_path = Some(path.clone());
+            if let Ok(contents) = fs::read_to_string(&path) {
+                gdm_autologin = Some(parse_gdm_autologin_conf(&contents));
+            }
+            break;
+        }
+    }
+    let current_user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    WaylandDoctorReport {
+        session_type,
+        wayland_display,
+        rd_token,
+        sc_token,
+        portal_reachable,
+        screen_locked,
+        can_unlock_gdm,
+        monitors,
+        gdm_conf_path,
+        gdm_autologin,
+        current_user,
+        host_service_enabled,
+        host_service_active,
+        autolock_service_enabled,
+    }
+}
+
 fn parse_cgroup_session_id(cgroup_contents: &str) -> Option<String> {
     for line in cgroup_contents.lines() {
         let Some((_, path)) = line.rsplit_once(':') else {
@@ -1953,36 +2517,89 @@ async fn cancel_gdm_verifier(p2p_conn: &zbus::Connection) -> Result<()> {
     Ok(())
 }
 
-async fn init_runtime_locked_standby(runtime: &WaylandRuntime, err: anyhow::Error) -> Result<()> {
-    if !is_gnome_screen_locked().await && !is_transient_inhibit_error(&err) {
-        return Err(err);
+fn enter_standby(runtime: &WaylandRuntime, state: CaptureAvailabilityState, reason: &str) {
+    if runtime.width.load(Ordering::Acquire) == 0 {
+        runtime.width.store(1920, Ordering::Release);
     }
-    warn!(
-        error = %err,
-        "GNOME screen is locked at startup; starting Host in locked standby mode until unlocked"
-    );
-    runtime.width.store(1920, Ordering::Release);
-    runtime.height.store(1080, Ordering::Release);
+    if runtime.height.load(Ordering::Acquire) == 0 {
+        runtime.height.store(1080, Ordering::Release);
+    }
+    runtime.available.store(false, Ordering::Release);
+    runtime.set_availability_state(state);
+    warn!(state = state.as_str(), reason, "starting Wayland Host in standby mode");
     runtime.recovery_notify.notify_one();
-    Ok(())
+}
+
+async fn handle_startup_portal_error(
+    runtime: &WaylandRuntime,
+    unattended: bool,
+    err: anyhow::Error,
+) -> Result<()> {
+    let screen_locked = is_gnome_screen_locked().await;
+    let kind = classify_portal_start_error(&err, screen_locked);
+    let err_chain = format!("{err:#}");
+    match kind {
+        PortalStartFailureKind::Locked => {
+            enter_standby(
+                runtime,
+                CaptureAvailabilityState::Locked,
+                &format!("GNOME screen is locked at startup ({err_chain})"),
+            );
+            Ok(())
+        }
+        PortalStartFailureKind::Transient if unattended => {
+            enter_standby(
+                runtime,
+                CaptureAvailabilityState::PortalNotReady,
+                &format!("Wayland portal/PipeWire not ready in unattended mode ({err_chain})"),
+            );
+            Ok(())
+        }
+        PortalStartFailureKind::ConsentRequired if unattended => {
+            enter_standby(
+                runtime,
+                CaptureAvailabilityState::ConsentRequired,
+                &format!(
+                    "Wayland restore_token missing or requires interactive consent; run `localdesk host` interactively once in the desktop session ({err_chain})"
+                ),
+            );
+            Ok(())
+        }
+        _ => Err(err),
+    }
 }
 
 impl WaylandPipeWireCapturer {
     /// Connects a screen-only Wayland ScreenCast + PipeWire session capped at `max_fps`.
     pub async fn connect_with_fps_async(max_fps: u32) -> Result<Self> {
+        Self::connect_with_options_async(WaylandConnectOptions::new(max_fps)).await
+    }
+
+    /// Connects a screen-only Wayland ScreenCast + PipeWire session with explicit options.
+    pub async fn connect_with_options_async(opts: WaylandConnectOptions) -> Result<Self> {
         let inhibitor = WaylandIdleInhibitor::acquire().await;
         let (clip_local_tx, _clip_local_rx) = mpsc::unbounded_channel();
-        let runtime = WaylandRuntime::new(false, max_fps, inhibitor, clip_local_tx);
+        let runtime = WaylandRuntime::new(false, opts, inhibitor, clip_local_tx);
 
-        match connect_portal_bundle(false, 1, &runtime, true).await {
-            Ok(bundle) => runtime.install_bundle(1, bundle),
-            Err(err) => init_runtime_locked_standby(&runtime, err).await?,
+        if is_gnome_screen_locked().await {
+            enter_standby(
+                &runtime,
+                CaptureAvailabilityState::Locked,
+                "GNOME screen is locked at startup; skipping portal prompt until unlocked",
+            );
+        } else {
+            match connect_portal_bundle(false, 1, &runtime, !opts.unattended).await {
+                Ok(bundle) => runtime.install_bundle(1, bundle),
+                Err(err) => handle_startup_portal_error(&runtime, opts.unattended, err).await?,
+            }
         }
 
         let recovery_task = tokio::spawn(run_recovery_loop(Arc::clone(&runtime)));
+        let sleep_watcher_task = spawn_logind_sleep_watcher(Arc::clone(&runtime));
         Ok(Self {
             runtime,
             recovery_task: Some(recovery_task),
+            sleep_watcher_task: Some(sleep_watcher_task),
         })
     }
 
@@ -1990,26 +2607,47 @@ impl WaylandPipeWireCapturer {
     pub async fn connect_remote_desktop_with_clipboard_and_fps_async(
         max_fps: u32,
     ) -> Result<(Self, WaylandInputInjector, Option<WaylandClipboard>)> {
+        Self::connect_remote_desktop_with_clipboard_with_options_async(WaylandConnectOptions::new(
+            max_fps,
+        ))
+        .await
+    }
+
+    /// Connects a merged `RemoteDesktop + ScreenCast + Clipboard` portal session with explicit options.
+    pub async fn connect_remote_desktop_with_clipboard_with_options_async(
+        opts: WaylandConnectOptions,
+    ) -> Result<(Self, WaylandInputInjector, Option<WaylandClipboard>)> {
         let inhibitor = WaylandIdleInhibitor::acquire().await;
         let (clip_local_tx, clip_local_rx) = mpsc::unbounded_channel();
-        let runtime = WaylandRuntime::new(true, max_fps, inhibitor, clip_local_tx);
+        let runtime = WaylandRuntime::new(true, opts, inhibitor, clip_local_tx);
 
-        let has_clip = match connect_portal_bundle(true, 1, &runtime, true).await {
-            Ok(bundle) => {
-                let clip_active = bundle.clip_set_tx.is_some();
-                runtime.install_bundle(1, bundle);
-                clip_active
-            }
-            Err(err) => {
-                init_runtime_locked_standby(&runtime, err).await?;
-                true
+        let has_clip = if is_gnome_screen_locked().await {
+            enter_standby(
+                &runtime,
+                CaptureAvailabilityState::Locked,
+                "GNOME screen is locked at startup; skipping portal prompt until unlocked",
+            );
+            true
+        } else {
+            match connect_portal_bundle(true, 1, &runtime, !opts.unattended).await {
+                Ok(bundle) => {
+                    let clip_active = bundle.clip_set_tx.is_some();
+                    runtime.install_bundle(1, bundle);
+                    clip_active
+                }
+                Err(err) => {
+                    handle_startup_portal_error(&runtime, opts.unattended, err).await?;
+                    true
+                }
             }
         };
 
         let recovery_task = tokio::spawn(run_recovery_loop(Arc::clone(&runtime)));
+        let sleep_watcher_task = spawn_logind_sleep_watcher(Arc::clone(&runtime));
         let capturer = Self {
             runtime: Arc::clone(&runtime),
             recovery_task: Some(recovery_task),
+            sleep_watcher_task: Some(sleep_watcher_task),
         };
         let injector = WaylandInputInjector {
             runtime: Arc::clone(&runtime),
@@ -2034,6 +2672,10 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
 
     fn is_available(&self) -> bool {
         self.runtime.available.load(Ordering::Acquire)
+    }
+
+    fn availability_state(&self) -> CaptureAvailabilityState {
+        self.runtime.availability_state()
     }
 
     fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
@@ -2107,6 +2749,9 @@ impl Drop for WaylandPipeWireCapturer {
             *guard = None;
         }
         if let Some(task) = self.recovery_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.sleep_watcher_task.take() {
             task.abort();
         }
         self.runtime.recovery_notify.notify_one();
@@ -3921,5 +4566,146 @@ mod tests {
         assert_eq!(parsed[1].connector, "eDP-1");
         assert!((parsed[1].refresh_hz - 144.003).abs() < 0.01);
         assert!(parsed[1].is_primary);
+    }
+
+    #[test]
+    fn classify_portal_start_error_distinguishes_locked_transient_and_consent() {
+        let locked_err = anyhow!("Session creation inhibited");
+        assert_eq!(
+            classify_portal_start_error(&locked_err, false),
+            PortalStartFailureKind::Locked
+        );
+        let generic_while_locked = anyhow!("Portal request was cancelled");
+        assert_eq!(
+            classify_portal_start_error(&generic_while_locked, true),
+            PortalStartFailureKind::Locked
+        );
+
+        let dbus_err = anyhow!("org.freedesktop.DBus.Error.ServiceUnknown: portal not started");
+        assert_eq!(
+            classify_portal_start_error(&dbus_err, false),
+            PortalStartFailureKind::Transient
+        );
+        let pipewire_err = anyhow!("PipeWire stream disconnected before negotiation");
+        assert_eq!(
+            classify_portal_start_error(&pipewire_err, false),
+            PortalStartFailureKind::Transient
+        );
+
+        let timeout_err =
+            anyhow!("unattended RemoteDesktop portal start timed out waiting for silent restore_token approval");
+        assert_eq!(
+            classify_portal_start_error(&timeout_err, false),
+            PortalStartFailureKind::ConsentRequired
+        );
+        let cancelled_err = anyhow!("Portal request was cancelled by user")
+            .context("start RemoteDesktop portal prompt");
+        assert_eq!(
+            classify_portal_start_error(&cancelled_err, false),
+            PortalStartFailureKind::ConsentRequired
+        );
+        let create_session_inhibited = anyhow!("Portal request failed: Other")
+            .context("create RemoteDesktop portal session");
+        assert_eq!(
+            classify_portal_start_error(&create_session_inhibited, false),
+            PortalStartFailureKind::Transient
+        );
+    }
+
+    #[test]
+    fn handle_portal_token_preserves_token_in_unattended_and_transient_cases() {
+        let dir = std::env::temp_dir().join(format!("localdesk-test-preserve-{}", std::process::id()));
+        let path = dir.join("rd_token.txt");
+        save_restore_token(&path, "tok_keep_me").expect("save token");
+
+        // Unattended mode NEVER deletes token even on ConsentRequired failure.
+        handle_portal_token_after_start(
+            None,
+            Some(&path),
+            true,
+            true,
+            true,
+            Some(PortalStartFailureKind::ConsentRequired),
+            true,
+            "RemoteDesktop",
+        );
+        assert_eq!(load_restore_token(&path).as_deref(), Some("tok_keep_me"));
+
+        // Interactive mode with Transient or Locked failure preserves token.
+        handle_portal_token_after_start(
+            None,
+            Some(&path),
+            true,
+            true,
+            false,
+            Some(PortalStartFailureKind::Transient),
+            true,
+            "RemoteDesktop",
+        );
+        assert_eq!(load_restore_token(&path).as_deref(), Some("tok_keep_me"));
+
+        handle_portal_token_after_start(
+            None,
+            Some(&path),
+            true,
+            true,
+            false,
+            Some(PortalStartFailureKind::Locked),
+            true,
+            "RemoteDesktop",
+        );
+        assert_eq!(load_restore_token(&path).as_deref(), Some("tok_keep_me"));
+
+        // Interactive startup with ConsentRequired clears stale token.
+        handle_portal_token_after_start(
+            None,
+            Some(&path),
+            true,
+            true,
+            false,
+            Some(PortalStartFailureKind::ConsentRequired),
+            true,
+            "RemoteDesktop",
+        );
+        assert_eq!(load_restore_token(&path), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_for_sleep_invalidates_active_session_and_resumes() {
+        let rt = WaylandRuntime::new_for_test(3, true);
+        assert_eq!(rt.availability_state(), CaptureAvailabilityState::Ready);
+
+        apply_prepare_for_sleep(&rt, true);
+        assert!(rt.sleeping.load(Ordering::Acquire));
+        assert!(!rt.available.load(Ordering::Acquire));
+        assert_eq!(
+            rt.availability_state(),
+            CaptureAvailabilityState::PortalNotReady
+        );
+
+        apply_prepare_for_sleep(&rt, false);
+        assert!(!rt.sleeping.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn parse_gdm_autologin_conf_handles_comments_and_sections() {
+        let conf = r#"
+# GDM configuration storage
+[daemon]
+# AutomaticLoginEnable = true
+AutomaticLoginEnable=True
+AutomaticLogin = xiaodan # inline comment
+
+[security]
+AutomaticLoginEnable=false
+"#;
+        let parsed = parse_gdm_autologin_conf(conf);
+        assert!(parsed.enabled);
+        assert_eq!(parsed.user.as_deref(), Some("xiaodan"));
+
+        let disabled = parse_gdm_autologin_conf("[daemon]\nAutomaticLoginEnable=false\n");
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.user, None);
     }
 }

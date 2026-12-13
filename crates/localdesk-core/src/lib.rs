@@ -48,6 +48,37 @@ pub struct CursorUpdate {
     pub shape: Option<CursorBitmap>,
 }
 
+/// High-level availability/health state reported by a [`ScreenCapturer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CaptureAvailabilityState {
+    Ready = 0,
+    Locked = 1,
+    PortalNotReady = 2,
+    ConsentRequired = 3,
+}
+
+impl CaptureAvailabilityState {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Ready,
+            1 => Self::Locked,
+            2 => Self::PortalNotReady,
+            3 => Self::ConsentRequired,
+            _ => Self::PortalNotReady,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Locked => "locked",
+            Self::PortalNotReady => "portal_not_ready",
+            Self::ConsentRequired => "consent_required",
+        }
+    }
+}
+
 /// Platform screen capturer abstraction (PipeWire/X11 on Linux, DXGI on Windows).
 pub trait ScreenCapturer: Send {
     fn resolution(&self) -> (u32, u32);
@@ -67,6 +98,15 @@ pub trait ScreenCapturer: Send {
     /// Wayland Portal session invalidated by lock screen and awaiting recovery).
     fn is_available(&self) -> bool {
         true
+    }
+
+    /// Returns the detailed availability state of this capture backend.
+    fn availability_state(&self) -> CaptureAvailabilityState {
+        if self.is_available() {
+            CaptureAvailabilityState::Ready
+        } else {
+            CaptureAvailabilityState::Locked
+        }
     }
 
     /// Returns a previously emitted frame's backing buffer to the capturer for reuse,

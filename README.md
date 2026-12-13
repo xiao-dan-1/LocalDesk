@@ -13,7 +13,7 @@ Low-latency LAN remote desktop for **Linux (Wayland)** and **Windows 10/11**, wr
 - **In-Session Dynamic Resolution & DPI Adaptation**: Handles mid-session capture resolution/DPI transitions seamlessly without restarting Host or disconnecting Viewer: releases held modifiers via `InputGuard`/`ReleaseAll`, rebuilds Host encoder and live `QuicHost` `Welcome` metadata, rebuilds the decoder context (`shared_hw_device_ctx` + `recycled_bufs` preserved), resizes SDL texture/viewport/`1:1` window, and logs recovery latency + live `width`/`height` in `telemetry-*.jsonl`.
 - **Encrypted Transport & Persistent TOFU**: QUIC (`quinn` + `rustls-ring`) with zero-alloc `[u8; 81]` `VideoFrameHeader` framing, persisted Host TLS identity (`host_cert.der`/`host_key.der`/`host_token`, `0700`/`0600` on Unix) and Viewer Trust-On-First-Use (`--tofu`) pinning into `known_hosts`.
 - **Persistent Multi-Session Host, Classified Auto-Reconnect & Unattended Templates**: Host survives disconnects and invalid pairing tokens, supports authenticated session **Takeover** (`CLOSE_CODE_EVICTED_TAKEOVER=3`), emits cached IDR keyframes on static-desktop reconnects, and guarantees full key/button release via `InputGuard`. Viewer keeps its SDL window persistent across recoverable disconnects (`500 ms..5 s` exponential backoff, `--no-reconnect` opt-out, immediate grab/cursor/held-key release on drop) while stopping cleanly without retrying on `Takeover` eviction or auth/cert rejection; opt-in unattended service templates are provided under `scripts/` (`localdesk-host.service`, `install-linux-user-service.sh`, `install-win11-logon-task.ps1`).
-- **Observability & Loop-Safe Clipboard**: Zero-dependency local rotating logs (`localdesk-*.log`) and unified `serde_json`-backed 5s + `session_end` JSONL telemetry (`telemetry-*.jsonl`, 36,000-sample `session_stats` with truncation flags) with `--log-level` / `--log-dir` (default `<config_dir>/logs`, `0700`/`0600` on Unix) and sensitive-field redaction (including live active encoder/decoder backend updates on fallback and live `width`/`height` on resize), `check-telemetry` CLI acceptance gate, NTP-style min-RTT `Ping`/`Pong` clock-offset calibration, `Welcome` capability negotiation, hardware decoder context pre-warming, and 256 KiB-bounded bidirectional plain-text clipboard sync with echo-loop suppression.
+- **Observability & Loop-Safe Clipboard**: Local rotating logs (`localdesk-*.log`) and unified `serde_json`-backed 5s + `session_end` JSONL telemetry (`telemetry-*.jsonl`, 36,000-sample `session_stats` with truncation flags) with `--log-level` / `--log-dir` (default `<config_dir>/logs`, `0700`/`0600` on Unix) and sensitive-field redaction (including live active encoder/decoder backend updates on fallback and live `width`/`height` on resize), `check-telemetry` CLI acceptance gate, NTP-style min-RTT `Ping`/`Pong` clock-offset calibration, `Welcome` capability negotiation, and 256 KiB-bounded bidirectional plain-text clipboard sync with echo-loop suppression.
 
 ## Usage
 
@@ -31,9 +31,9 @@ Global logging/telemetry flags (available on all subcommands): `--log-level <lev
 localdesk host --bind 0.0.0.0:9443
 ```
 
-Optional flags: `--source auto|wayland|dxgi|synthetic`, `--monitor <index|name|primary|reselect>`, `--chroma 444|420`, `--encoder auto|hevc-nvenc|nvenc|x264`, `--fps 60`, `--bitrate 12000`, `--token <6-digit>`, `--ephemeral`, `--no-input`.
+Optional flags: `--source auto|wayland|dxgi|synthetic`, `--monitor <index|name|primary|reselect>`, `--chroma 444|420`, `--encoder auto|hevc-nvenc|nvenc|x264`, `--fps 60`, `--bitrate 12000`, `--token <6-digit>`, `--ephemeral`, `--no-input`, `--unattended`.
 
-List available monitors (`localdesk monitors`) before selecting `--monitor`.
+List available monitors (`localdesk monitors`) before selecting `--monitor`, or check Linux Wayland unattended readiness (`localdesk doctor`).
 
 ### 2. Connect Viewer (controlling machine)
 
@@ -81,6 +81,30 @@ localdesk check-telemetry --role viewer
 
 - `verify` runs 8 suites (29 checks; 31 with `--require-hw`): `4:4:4` text/stroke quality, 180-frame `4:2:0`/`4:4:4` latency & inter-frame jitter P95 (`1080p` / `1440p`), `4:2:0` + `4:4:4` packet-loss PLI recovery, static idle zero-encode + out-of-band `Cursor-Only Out-of-Band`, input ordering + RTT + disconnect anti-stuck-key, multi-session lifecycle + Takeover + static TTFF + clipboard anti-loop, mid-session dynamic resolution adaptation (`<= 500 ms`, IDR, `SSIM >= 0.96`, anti-stuck-key, `Welcome` sync), and `8. Congestion & ABR` (`PLI Storm Throttling` + `Dynamic Bitrate Reconfig`).
 - `check-telemetry` audits real-session `telemetry-*.jsonl` logs offline against HW acceleration, latency `P95`/`P99`, SDL `present`, jitter `P95`, dropped frames, codec errors, and QUIC loss thresholds (supporting `--file`, `--role`, `--last-intervals`, and `--allow-sw`).
+
+### 6. Unattended Host Services (Optional)
+
+- **Linux (`systemd --user`, GNOME Wayland)**:
+
+  1. Run `localdesk host` interactively once in the desktop session and accept the GNOME Portal share prompt to persist `restore_token` (`~/.config/localdesk/wayland_rd_restore_token`).
+  2. Install and enable the `--unattended` user service (add `--with-autolock` when pairing with GDM `AutomaticLogin` for cold-reboot lock-screen standby + `localdesk unlock`):
+
+  ```bash
+  localdesk doctor
+  ./scripts/install-linux-user-service.sh --dry-run --with-autolock
+  ./scripts/install-linux-user-service.sh --install --with-autolock   # optional: --bin <path> --args "<host args>"
+  systemctl --user daemon-reload
+  systemctl --user enable --now localdesk-host.service
+  systemctl --user enable localdesk-autolock.service
+  ```
+
+- **Windows (Session 1 interactive logon)**:
+
+  ```powershell
+  .\scripts\install-win11-logon-task.ps1 -BinaryPath "C:\path\to\localdesk.exe" -DryRun
+  .\scripts\install-win11-logon-task.ps1 -BinaryPath "C:\path\to\localdesk.exe"   # optional: -HostArgs / -TaskName
+  Start-ScheduledTask -TaskName 'LocalDeskHost'
+  ```
 
 ## Platform & Distribution Notes
 

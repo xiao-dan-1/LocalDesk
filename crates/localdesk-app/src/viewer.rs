@@ -936,13 +936,21 @@ fn spawn_session_workers(
                     let prev = locked_ctrl_rx.swap(locked, Ordering::AcqRel);
                     if locked != prev {
                         if locked {
-                            warn!(
-                                addr = %peer_addr,
-                                can_unlock,
-                                "remote host screen is locked; run: localdesk unlock --addr {peer_addr}"
-                            );
+                            if can_unlock {
+                                warn!(
+                                    addr = %peer_addr,
+                                    can_unlock,
+                                    "remote host screen is locked; run: localdesk unlock --addr {peer_addr}"
+                                );
+                            } else {
+                                warn!(
+                                    addr = %peer_addr,
+                                    can_unlock,
+                                    "remote host capture unavailable (locked without GDM unlock, recovering, or awaiting local portal consent); check host logs or run 'localdesk doctor' on host"
+                                );
+                            }
                         } else {
-                            info!("remote host screen unlocked; resuming stream");
+                            info!("remote host screen unlocked/restored; resuming stream");
                         }
                         wake_viewer_latest(&latest_ctrl_rx, false);
                     }

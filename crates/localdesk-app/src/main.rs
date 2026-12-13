@@ -102,6 +102,8 @@ enum Commands {
     Verify(VerifyArgs),
     /// List available capture monitors (DXGI on Windows, Wayland Mutter on Linux).
     Monitors,
+    /// Check Linux Wayland unattended readiness (portal, restore_token, GDM unlock, systemd units).
+    Doctor,
     /// Check real-session telemetry-*.jsonl against latency, HW codec, jitter, and loss gates.
     CheckTelemetry(CheckTelemetryArgs),
 }
@@ -198,6 +200,9 @@ struct HostArgs {
     /// Select capture monitor: Windows index/name/'primary', or Linux Wayland 'reselect'.
     #[arg(long)]
     monitor: Option<String>,
+    /// Run in unattended service mode: never block on interactive portal consent or auto-delete restore_token.
+    #[arg(long, default_value_t = false)]
+    unattended: bool,
 }
 
 #[derive(Args)]
@@ -313,6 +318,9 @@ async fn main() -> Result<()> {
     if matches!(cli.command, Commands::Monitors) {
         return run_monitors().await;
     }
+    if matches!(cli.command, Commands::Doctor) {
+        return run_doctor().await;
+    }
 
     let _obs_guard =
         observability::init_observability(cli.log_level.as_deref(), cli.log_dir.clone())?;
@@ -332,6 +340,7 @@ async fn main() -> Result<()> {
                 token_override: args.token,
                 ephemeral: args.ephemeral,
                 monitor: args.monitor,
+                unattended: args.unattended,
             })
             .await
         }
@@ -375,6 +384,7 @@ async fn main() -> Result<()> {
                 token_override: None,
                 ephemeral: true,
                 monitor: None,
+                unattended: false,
             })
             .await?;
 
@@ -414,6 +424,9 @@ async fn main() -> Result<()> {
         }
         Commands::Monitors => {
             unreachable!("Monitors is handled before observability initialization")
+        }
+        Commands::Doctor => {
+            unreachable!("Doctor is handled before observability initialization")
         }
         Commands::CheckTelemetry(_) => {
             unreachable!("CheckTelemetry is handled before observability initialization")
@@ -490,6 +503,149 @@ async fn run_monitors() -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         println!("Monitor enumeration is only implemented on Linux (Wayland) and Windows (DXGI).");
+        Ok(())
+    }
+}
+
+async fn run_doctor() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let r = localdesk_capture_linux::inspect_wayland_unattended_readiness().await;
+        let mut fail_count = 0usize;
+        let mut warn_count = 0usize;
+
+        println!("LocalDesk Linux Wayland Unattended Doctor");
+        println!("-----------------------------------------");
+
+        let is_wayland = r.session_type.as_deref() == Some("wayland") && r.wayland_display.is_some();
+        if is_wayland {
+            println!(
+                "[PASS] Graphical session: XDG_SESSION_TYPE=wayland, WAYLAND_DISPLAY={}",
+                r.wayland_display.as_deref().unwrap_or("")
+            );
+        } else {
+            fail_count += 1;
+            println!(
+                "[FAIL] Graphical session: XDG_SESSION_TYPE={}, WAYLAND_DISPLAY={} (run inside a GNOME Wayland user session)",
+                r.session_type.as_deref().unwrap_or("<unset>"),
+                r.wayland_display.as_deref().unwrap_or("<unset>")
+            );
+        }
+
+        if r.portal_reachable {
+            println!("[PASS] Desktop portal: org.freedesktop.portal.Desktop reachable on session D-Bus");
+        } else {
+            fail_count += 1;
+            println!("[FAIL] Desktop portal: org.freedesktop.portal.Desktop not reachable on session D-Bus");
+        }
+
+        let rd_path = r
+            .rd_token
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unknown>".to_string());
+        if r.rd_token.non_empty && r.rd_token.mode_0600_ok {
+            println!("[PASS] RemoteDesktop restore_token: present and 0600 ({rd_path})");
+        } else if r.rd_token.non_empty {
+            warn_count += 1;
+            println!("[WARN] RemoteDesktop restore_token: present at {rd_path}, expected mode 0600");
+        } else {
+            fail_count += 1;
+            println!(
+                "[FAIL] RemoteDesktop restore_token missing ({rd_path}); run `localdesk host` interactively once in the desktop session and grant share consent"
+            );
+        }
+
+        if r.sc_token.non_empty {
+            let sc_path = r
+                .sc_token
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            println!("[PASS] ScreenCast restore_token (screen-only fallback): present ({sc_path})");
+        }
+
+        match &r.monitors {
+            Ok(ms) if !ms.is_empty() => {
+                let summary: Vec<String> = ms
+                    .iter()
+                    .map(|m| format!("{} ({}x{})", m.connector, m.width, m.height))
+                    .collect();
+                println!("[PASS] Display outputs: {}", summary.join(", "));
+            }
+            Ok(_) => {
+                fail_count += 1;
+                println!("[FAIL] Display outputs: Mutter DisplayConfig reported 0 active monitors");
+            }
+            Err(err) => {
+                warn_count += 1;
+                println!("[WARN] Display outputs: failed to query Mutter DisplayConfig ({err})");
+            }
+        }
+
+        if r.can_unlock_gdm {
+            let lock_hint = match r.screen_locked {
+                Some(true) => "currently locked",
+                Some(false) => "currently unlocked",
+                None => "lock state unknown",
+            };
+            println!("[PASS] GDM remote unlock: org.gnome.DisplayManager reachable ({lock_hint})");
+        } else {
+            warn_count += 1;
+            println!("[WARN] GDM remote unlock: org.gnome.DisplayManager unavailable on system bus");
+        }
+
+        let host_enabled = r.host_service_enabled.as_deref().unwrap_or("unknown");
+        let host_active = r.host_service_active.as_deref().unwrap_or("unknown");
+        if host_enabled == "enabled" && host_active == "active" {
+            println!("[PASS] systemd --user unit: localdesk-host.service is enabled & active");
+        } else {
+            warn_count += 1;
+            println!(
+                "[WARN] systemd --user unit: localdesk-host.service (enabled={host_enabled}, active={host_active}); install via ./scripts/install-linux-user-service.sh --install"
+            );
+        }
+
+        let autologin_ok = match (&r.gdm_autologin, &r.current_user) {
+            (Some(cfg), Some(user)) => cfg.enabled && cfg.user.as_deref() == Some(user.as_str()),
+            (Some(cfg), None) => cfg.enabled && cfg.user.is_some(),
+            _ => false,
+        };
+        let autolock_enabled = r.autolock_service_enabled.as_deref().unwrap_or("unknown");
+        if autologin_ok && autolock_enabled == "enabled" {
+            println!(
+                "[PASS] Cold-reboot auto-login + lock: GDM AutomaticLogin={} and localdesk-autolock.service enabled",
+                r.gdm_autologin
+                    .as_ref()
+                    .and_then(|c| c.user.as_deref())
+                    .unwrap_or("<user>")
+            );
+        } else {
+            warn_count += 1;
+            let conf_str = r
+                .gdm_conf_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "/etc/gdm3/custom.conf".to_string());
+            println!(
+                "[WARN] Cold-reboot auto-login + lock incomplete (GDM autologin={}, localdesk-autolock.service={autolock_enabled}); for headless reboot recovery, enable AutomaticLogin in {conf_str} and install --with-autolock",
+                if autologin_ok { "ok" } else { "not configured" }
+            );
+        }
+
+        println!("-----------------------------------------");
+        println!("Summary: {fail_count} blocking failure(s), {warn_count} warning(s)");
+        if fail_count > 0 {
+            anyhow::bail!("doctor found {fail_count} blocking issue(s)");
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!("`localdesk doctor` Wayland unattended checks apply only to Linux.");
         Ok(())
     }
 }
