@@ -441,6 +441,15 @@ fn truncate_ascii(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn format_drop_summary(recent: u64, total: u64, gap: u64) -> String {
+    let full = format!("+{recent}/{total} (gap {gap})");
+    if full.chars().count() <= 16 {
+        full
+    } else {
+        truncate_ascii(&format!("+{recent}/{total} (g{gap})"), 16)
+    }
+}
+
 fn compact_monitor_tag(badge: &str) -> String {
     if let Some(rest) = badge.strip_prefix("Mon ") {
         let short = rest.split(':').next().unwrap_or(rest).trim();
@@ -618,15 +627,15 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
     } else {
         OsdColor::Normal
     };
-    let drop_str = truncate_ascii(&format!("{} (gap {})", s.frames_dropped, s.seq_gap_dropped), 11);
-    let pli_str = truncate_ascii(&s.pli_requests.to_string(), 9);
+    let drop_str = format_drop_summary(s.recent_frames_dropped, s.frames_dropped, s.seq_gap_dropped);
+    let pli_str = truncate_ascii(&s.pli_requests.to_string(), 4);
     let err_str = truncate_ascii(&s.codec_errors.to_string(), 6);
     rows.push(OsdRow::Text(vec![
         OsdSpan::new("Media  ", OsdColor::Muted),
         OsdSpan::new("Drop ", OsdColor::Muted),
-        OsdSpan::new(format!("{drop_str:<12}"), drop_col),
+        OsdSpan::new(format!("{drop_str:<17}"), drop_col),
         OsdSpan::new("PLI ", OsdColor::Muted),
-        OsdSpan::new(format!("{pli_str:<10}"), pli_col),
+        OsdSpan::new(format!("{pli_str:<5}"), pli_col),
         OsdSpan::new("Err ", OsdColor::Muted),
         OsdSpan::new(err_str, err_col),
     ]));
@@ -1295,9 +1304,39 @@ mod tests {
         assert!(joined.contains("QUIC"));
         assert!(joined.contains("Min"));
         assert!(!joined.contains("Ping"));
-        assert!(joined.contains("Drop 0 (gap 0)"));
+        assert!(joined.contains("Drop +0/0 (gap 0)"));
         assert!(joined.contains("CUDA-GL (0-copy)"));
         assert!(!joined.to_ascii_lowercase().contains("loss"));
+    }
+
+    #[test]
+    fn media_drop_summary_shows_recent_total_gap_without_truncating_common_counts() {
+        assert_eq!(format_drop_summary(0, 209, 55), "+0/209 (gap 55)");
+        assert_eq!(format_drop_summary(12, 9999, 8888), "+12/9999 (g8888)");
+        let extreme = format_drop_summary(3, 120_000, 50_000);
+        assert!(extreme.chars().count() <= 16);
+
+        let mut snap = sample_snapshot();
+        snap.recent_frames_dropped = 0;
+        snap.frames_dropped = 209;
+        snap.seq_gap_dropped = 55;
+        let rows = format_osd_lines(&snap);
+        let joined = join_rows_text(&rows);
+        assert!(joined.contains("Drop +0/209 (gap 55)"));
+        for row in &rows {
+            if let OsdRow::Text(spans) = row {
+                assert!(row_char_len(spans) <= OSD_FIXED_COLS);
+            }
+        }
+
+        snap.recent_frames_dropped = 3;
+        snap.frames_dropped = 120_000;
+        snap.seq_gap_dropped = 50_000;
+        for row in &format_osd_lines(&snap) {
+            if let OsdRow::Text(spans) = row {
+                assert!(row_char_len(spans) <= OSD_FIXED_COLS);
+            }
+        }
     }
 
     #[test]
