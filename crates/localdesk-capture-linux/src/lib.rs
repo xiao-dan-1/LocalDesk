@@ -295,6 +295,7 @@ struct WaylandRuntime {
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
     recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
     cursor_metadata_active: AtomicBool,
+    cursor_pending: Arc<AtomicBool>,
     cursor_state: Arc<Mutex<WaylandCursorState>>,
     active_input_tx: Mutex<Option<mpsc::UnboundedSender<InputEvent>>>,
     clip_remote: Arc<Mutex<Option<WaylandClipboardPayload>>>,
@@ -333,6 +334,7 @@ impl WaylandRuntime {
             latest: Arc::new((Mutex::new(None), Condvar::new())),
             recycled_bufs: Arc::new(Mutex::new(Vec::with_capacity(2))),
             cursor_metadata_active: AtomicBool::new(false),
+            cursor_pending: Arc::new(AtomicBool::new(false)),
             cursor_state: Arc::new(Mutex::new(WaylandCursorState::default())),
             active_input_tx: Mutex::new(None),
             clip_remote: Arc::new(Mutex::new(None)),
@@ -372,6 +374,7 @@ impl WaylandRuntime {
             latest: Arc::new((Mutex::new(None), Condvar::new())),
             recycled_bufs: Arc::new(Mutex::new(Vec::with_capacity(2))),
             cursor_metadata_active: AtomicBool::new(false),
+            cursor_pending: Arc::new(AtomicBool::new(false)),
             cursor_state: Arc::new(Mutex::new(WaylandCursorState::default())),
             active_input_tx: Mutex::new(None),
             clip_remote: Arc::new(Mutex::new(None)),
@@ -424,6 +427,7 @@ impl WaylandRuntime {
         }
         if let Ok(mut guard) = self.cursor_state.lock() {
             *guard = WaylandCursorState::default();
+            self.cursor_pending.store(false, Ordering::Release);
         }
         self.cursor_metadata_active.store(false, Ordering::Release);
         if let Ok(mut tx) = self.active_input_tx.lock() {
@@ -3316,7 +3320,10 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
             .cursor_state
             .lock()
             .ok()
-            .and_then(|mut g| g.pending.take())
+            .and_then(|mut g| {
+                self.runtime.cursor_pending.store(false, Ordering::Release);
+                g.pending.take()
+            })
     }
 
     fn current_cursor_state(&self) -> Option<CursorUpdate> {
@@ -3340,6 +3347,9 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
             .map_err(|_| anyhow!("PipeWire frame mutex poisoned"))?;
         if let Some(frame) = guard.take() {
             return Ok(Some(frame));
+        }
+        if self.runtime.cursor_pending.load(Ordering::Acquire) {
+            return Ok(None);
         }
 
         let (mut guard, _) = cvar
@@ -3433,6 +3443,7 @@ struct StreamState {
     enable_dmabuf: bool,
     enable_pacer: bool,
     warned_dmabuf: bool,
+    skipped_invalid_frames: u64,
     stream_frames: u64,
     frame_seq: Arc<AtomicU64>,
     pacer: PipeWireFramePacer,
@@ -3441,6 +3452,7 @@ struct StreamState {
     switched_out: Rc<Cell<bool>>,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
     recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
+    cursor_pending: Arc<AtomicBool>,
     cursor_state: Arc<Mutex<WaylandCursorState>>,
 }
 
@@ -3475,6 +3487,7 @@ fn connect_active_stream(
     )
     .context("create PipeWire video stream")?;
 
+    let meta_header_pod_bytes = build_meta_header_param_pod().ok();
     let meta_cursor_pod_bytes = if cursor_metadata {
         Some(build_meta_cursor_param_pod()?)
     } else {
@@ -3499,6 +3512,7 @@ fn connect_active_stream(
         enable_dmabuf,
         enable_pacer,
         warned_dmabuf: false,
+        skipped_invalid_frames: 0,
         stream_frames: 0,
         frame_seq: Arc::clone(&runtime.frame_seq),
         pacer: PipeWireFramePacer::new(runtime.max_fps),
@@ -3507,6 +3521,7 @@ fn connect_active_stream(
         switched_out: Rc::clone(&switched_out),
         latest: Arc::clone(latest),
         recycled_bufs: Arc::clone(&runtime.recycled_bufs),
+        cursor_pending: Arc::clone(&runtime.cursor_pending),
         cursor_state: Arc::clone(&runtime.cursor_state),
     };
 
@@ -3608,8 +3623,13 @@ fn connect_active_stream(
             let allow_dmabuf = user_data.enable_dmabuf && has_modifier && modifier == 0;
             let buffers_pod_bytes = build_buffers_param_pod(allow_dmabuf).ok();
 
-            let mut pods: Vec<&Pod> = Vec::with_capacity(3);
+            let mut pods: Vec<&Pod> = Vec::with_capacity(4);
             if let Some(ref b) = buffers_pod_bytes {
+                if let Some(p) = Pod::from_bytes(b) {
+                    pods.push(p);
+                }
+            }
+            if let Some(ref b) = meta_header_pod_bytes {
                 if let Some(p) = Pod::from_bytes(b) {
                     pods.push(p);
                 }
@@ -3665,7 +3685,8 @@ fn connect_active_stream(
             let mut cursor_updated = false;
             let cur_w = user_data.format.size().width.max(1);
             let cur_h = user_data.format.size().height.max(1);
-            while let Some(buf) = stream.dequeue_buffer() {
+            while let Some(mut buf) = stream.dequeue_buffer() {
+                let mut buf_cursor_updated = false;
                 if user_data.negotiated && user_data.cursor_metadata {
                     if let Some(meta_cursor) = buf.find_meta::<spa::buffer::meta::MetaCursor>() {
                         if let Ok(mut guard) = user_data.cursor_state.lock() {
@@ -3675,43 +3696,65 @@ fn connect_active_stream(
                                 cur_h,
                                 &mut guard,
                             ) {
+                                user_data.cursor_pending.store(true, Ordering::Release);
                                 cursor_updated = true;
+                                buf_cursor_updated = true;
                             }
                         }
                     }
                 }
-                latest_buf = Some(buf);
+                if !user_data.negotiated {
+                    continue;
+                }
+                let validity = inspect_pipewire_video_buffer(
+                    &mut buf,
+                    user_data.stream_frames,
+                    user_data.cursor_metadata,
+                    buf_cursor_updated,
+                );
+                if let Some(skip) = select_latest_valid_video_buffer(&mut latest_buf, buf, validity)
+                {
+                    user_data.skipped_invalid_frames += 1;
+                    let skipped = user_data.skipped_invalid_frames;
+                    if skipped == 1 || skipped == 25 || skipped == 60 {
+                        info!(
+                            reason = ?skip.reason,
+                            data_type = ?skip.data_type,
+                            chunk_size = skip.chunk_size,
+                            chunk_flags = skip.chunk_flags,
+                            header_flags = ?skip.header_flags,
+                            cursor_updated = buf_cursor_updated,
+                            skipped_invalid_frames = skipped,
+                            "skipped invalid/cursor-only PipeWire buffer"
+                        );
+                    } else if skipped.is_multiple_of(1000) {
+                        debug!(
+                            reason = ?skip.reason,
+                            data_type = ?skip.data_type,
+                            chunk_size = skip.chunk_size,
+                            chunk_flags = skip.chunk_flags,
+                            header_flags = ?skip.header_flags,
+                            cursor_updated = buf_cursor_updated,
+                            skipped_invalid_frames = skipped,
+                            "skipped invalid/cursor-only PipeWire buffer"
+                        );
+                    }
+                }
             }
             if !user_data.negotiated {
                 return;
             }
             let Some(mut buffer) = latest_buf else {
                 if cursor_updated {
-                    user_data.latest.1.notify_one();
+                    wake_for_cursor_update(&user_data.latest);
                 }
                 return;
             };
 
-            // Skip empty buffers and zero-damage pure-cursor frames after frame 0.
-            let has_zero_damage = if user_data.stream_frames > 0
-                && user_data.cursor_metadata
-                && cursor_updated
-            {
-                buffer
-                    .find_meta::<spa::buffer::meta::MetaVideoDamage>()
-                    .is_some_and(|damage| damage.iter().next().is_none())
-            } else {
-                false
-            };
-            if has_zero_damage {
-                user_data.latest.1.notify_one();
-                return;
-            }
-
             let datas = buffer.datas_mut();
             if datas.is_empty() {
                 if cursor_updated {
-                    user_data.latest.1.notify_one();
+                    wake_for_cursor_update(&user_data.latest);
                 }
                 return;
             }
@@ -3725,7 +3768,7 @@ fn connect_active_stream(
                     let _ = user_data.pacer.should_emit(now);
                 } else if !user_data.pacer.should_emit(now) {
                     if cursor_updated {
-                        user_data.latest.1.notify_one();
+                        wake_for_cursor_update(&user_data.latest);
                     }
                     return;
                 }
@@ -3747,17 +3790,12 @@ fn connect_active_stream(
                 let fd = data.fd();
                 let map_offset = raw_spa.mapoffset as usize;
                 let maxsize = raw_spa.maxsize as usize;
-                let eff_chunk_size = if chunk_size == 0 {
-                    maxsize.saturating_sub(chunk_offset)
-                } else {
-                    chunk_size
-                };
-                let buf_limit = maxsize.max(chunk_offset.saturating_add(eff_chunk_size));
+                let buf_limit = maxsize.max(chunk_offset.saturating_add(chunk_size));
                 let Some((stride, expected_bytes)) = validate_pipewire_chunk(
                     width,
                     height,
                     chunk_offset,
-                    eff_chunk_size,
+                    chunk_size,
                     chunk_stride,
                     buf_limit,
                 ) else {
@@ -3775,7 +3813,7 @@ fn connect_active_stream(
                         );
                     }
                     if cursor_updated {
-                        user_data.latest.1.notify_one();
+                        wake_for_cursor_update(&user_data.latest);
                     }
                     return;
                 };
@@ -3799,7 +3837,7 @@ fn connect_active_stream(
                         warn!(error = %err, fd, map_offset, chunk_offset, maxsize, "failed to read linear DMA-BUF frame");
                     }
                     if cursor_updated {
-                        user_data.latest.1.notify_one();
+                        wake_for_cursor_update(&user_data.latest);
                     }
                     return;
                 }
@@ -3807,7 +3845,7 @@ fn connect_active_stream(
             } else {
                 let Some(slice) = data.data() else {
                     if cursor_updated {
-                        user_data.latest.1.notify_one();
+                        wake_for_cursor_update(&user_data.latest);
                     }
                     return;
                 };
@@ -3820,7 +3858,7 @@ fn connect_active_stream(
                     slice.len(),
                 ) else {
                     if cursor_updated {
-                        user_data.latest.1.notify_one();
+                        wake_for_cursor_update(&user_data.latest);
                     }
                     return;
                 };
@@ -4024,6 +4062,7 @@ fn run_pipewire_loop(
                     }
                     if let Ok(mut guard) = runtime.cursor_state.lock() {
                         *guard = WaylandCursorState::default();
+                        runtime.cursor_pending.store(false, Ordering::Release);
                     }
                     match connect_active_stream(
                         &core,
@@ -4059,6 +4098,106 @@ fn run_pipewire_loop(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipeWireVideoSkipReason {
+    MissingData,
+    HeaderCorrupted,
+    ChunkCorrupted,
+    ChunkEmpty,
+    ZeroChunkSize,
+    ZeroDamage,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PipeWireSkipInfo {
+    reason: PipeWireVideoSkipReason,
+    data_type: Option<spa::buffer::DataType>,
+    chunk_size: usize,
+    chunk_flags: i32,
+    header_flags: Option<u32>,
+}
+
+fn classify_pipewire_video_buffer(
+    header_flags: Option<u32>,
+    chunk_flags: i32,
+    chunk_size: usize,
+    has_zero_damage: bool,
+) -> std::result::Result<(), PipeWireVideoSkipReason> {
+    if header_flags.is_some_and(|f| (f & spa::sys::SPA_META_HEADER_FLAG_CORRUPTED) != 0) {
+        return Err(PipeWireVideoSkipReason::HeaderCorrupted);
+    }
+    let cflags = chunk_flags as u32;
+    if (cflags & spa::sys::SPA_CHUNK_FLAG_CORRUPTED) != 0 {
+        return Err(PipeWireVideoSkipReason::ChunkCorrupted);
+    }
+    if (cflags & spa::sys::SPA_CHUNK_FLAG_EMPTY) != 0 {
+        return Err(PipeWireVideoSkipReason::ChunkEmpty);
+    }
+    if chunk_size == 0 {
+        return Err(PipeWireVideoSkipReason::ZeroChunkSize);
+    }
+    if has_zero_damage {
+        return Err(PipeWireVideoSkipReason::ZeroDamage);
+    }
+    Ok(())
+}
+
+fn select_latest_valid_video_buffer<T, E>(
+    slot: &mut Option<T>,
+    candidate: T,
+    validity: std::result::Result<(), E>,
+) -> Option<E> {
+    match validity {
+        Ok(()) => {
+            *slot = Some(candidate);
+            None
+        }
+        Err(err) => {
+            drop(candidate);
+            Some(err)
+        }
+    }
+}
+
+fn inspect_pipewire_video_buffer(
+    buf: &mut pw::buffer::Buffer<'_>,
+    stream_frames: u64,
+    cursor_metadata: bool,
+    cursor_updated: bool,
+) -> std::result::Result<(), PipeWireSkipInfo> {
+    let header_flags = buf
+        .find_meta::<spa::buffer::meta::MetaHeader>()
+        .map(|h| h.flags().bits());
+    let has_zero_damage = stream_frames > 0
+        && cursor_metadata
+        && cursor_updated
+        && buf
+            .find_meta::<spa::buffer::meta::MetaVideoDamage>()
+            .is_some_and(|damage| damage.iter().next().is_none());
+    let Some(data) = buf.datas_mut().first() else {
+        return Err(PipeWireSkipInfo {
+            reason: PipeWireVideoSkipReason::MissingData,
+            data_type: None,
+            chunk_size: 0,
+            chunk_flags: 0,
+            header_flags,
+        });
+    };
+    let data_type = data.type_();
+    let chunk = data.chunk();
+    let chunk_flags = chunk.as_raw().flags;
+    let chunk_size = chunk.size() as usize;
+    classify_pipewire_video_buffer(header_flags, chunk_flags, chunk_size, has_zero_damage).map_err(
+        |reason| PipeWireSkipInfo {
+            reason,
+            data_type: Some(data_type),
+            chunk_size,
+            chunk_flags,
+            header_flags,
+        },
+    )
+}
+
 fn validate_pipewire_chunk(
     width: u32,
     height: u32,
@@ -4089,6 +4228,11 @@ fn validate_pipewire_chunk(
         return None;
     }
     Some((u32::try_from(stride).ok()?, expected_bytes))
+}
+
+fn wake_for_cursor_update(latest: &(Mutex<Option<RawFrame>>, Condvar)) {
+    let _guard = latest.0.lock();
+    latest.1.notify_one();
 }
 
 fn push_latest_frame(
@@ -4602,6 +4746,32 @@ fn build_meta_damage_param_pod() -> Result<Vec<u8>> {
         &spa::pod::Value::Object(obj),
     )
     .map_err(|err| anyhow!("serialize SPA MetaVideoDamage Pod: {err:?}"))?
+    .0
+    .into_inner();
+    Ok(serialized)
+}
+
+fn build_meta_header_param_pod() -> Result<Vec<u8>> {
+    let header_sz = std::mem::size_of::<spa::sys::spa_meta_header>() as i32;
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_type,
+                spa::pod::Value::Id(spa::utils::Id(spa::sys::SPA_META_Header)),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_size,
+                spa::pod::Value::Int(header_sz),
+            ),
+        ],
+    };
+    let serialized = spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .map_err(|err| anyhow!("serialize SPA MetaHeader Pod: {err:?}"))?
     .0
     .into_inner();
     Ok(serialized)
@@ -5596,5 +5766,212 @@ AutomaticLoginEnable=false
             select_wayland_text_and_png_mimes(&only_text),
             (Some("TEXT/PLAIN;charset=utf-8"), false)
         );
+    }
+
+    #[test]
+    fn classify_pipewire_video_buffer_rejects_corrupted_empty_zero_size_and_zero_damage() {
+        const FULL_BYTES: usize = 1920 * 1080 * 4;
+        assert_eq!(
+            classify_pipewire_video_buffer(Some(0), 0, FULL_BYTES, false),
+            Ok(())
+        );
+        assert_eq!(
+            classify_pipewire_video_buffer(None, 0, FULL_BYTES, false),
+            Ok(())
+        );
+        assert_eq!(
+            classify_pipewire_video_buffer(
+                Some(spa::sys::SPA_META_HEADER_FLAG_CORRUPTED),
+                0,
+                FULL_BYTES,
+                false,
+            ),
+            Err(PipeWireVideoSkipReason::HeaderCorrupted)
+        );
+        assert_eq!(
+            classify_pipewire_video_buffer(
+                Some(0),
+                spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32,
+                0,
+                false,
+            ),
+            Err(PipeWireVideoSkipReason::ChunkCorrupted)
+        );
+        assert_eq!(
+            classify_pipewire_video_buffer(
+                Some(0),
+                spa::sys::SPA_CHUNK_FLAG_EMPTY as i32,
+                FULL_BYTES,
+                false,
+            ),
+            Err(PipeWireVideoSkipReason::ChunkEmpty)
+        );
+        assert_eq!(
+            classify_pipewire_video_buffer(
+                Some(0),
+                (spa::sys::SPA_CHUNK_FLAG_CORRUPTED | spa::sys::SPA_CHUNK_FLAG_EMPTY) as i32,
+                0,
+                false,
+            ),
+            Err(PipeWireVideoSkipReason::ChunkCorrupted)
+        );
+        assert_eq!(
+            classify_pipewire_video_buffer(Some(0), 0, 0, false),
+            Err(PipeWireVideoSkipReason::ZeroChunkSize)
+        );
+        assert_eq!(
+            classify_pipewire_video_buffer(Some(0), 0, FULL_BYTES, true),
+            Err(PipeWireVideoSkipReason::ZeroDamage)
+        );
+    }
+
+    #[test]
+    fn select_latest_valid_video_buffer_keeps_valid_frame_and_preserves_pacer() {
+        const FULL_BYTES: usize = 1920 * 1080 * 4;
+
+        // Batch: valid frame followed by cursor-only corrupted zero-chunk buffer -> keeps valid frame.
+        let mut slot: Option<u32> = None;
+        assert_eq!(
+            select_latest_valid_video_buffer(
+                &mut slot,
+                101,
+                classify_pipewire_video_buffer(Some(0), 0, FULL_BYTES, false),
+            ),
+            None
+        );
+        assert_eq!(
+            select_latest_valid_video_buffer(
+                &mut slot,
+                102,
+                classify_pipewire_video_buffer(
+                    Some(0),
+                    spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32,
+                    0,
+                    false,
+                ),
+            ),
+            Some(PipeWireVideoSkipReason::ChunkCorrupted)
+        );
+        assert_eq!(slot, Some(101));
+
+        // Batch: newer valid frame replaces older valid frame.
+        assert_eq!(
+            select_latest_valid_video_buffer(
+                &mut slot,
+                103,
+                classify_pipewire_video_buffer(Some(0), 0, FULL_BYTES, false),
+            ),
+            None
+        );
+        assert_eq!(slot, Some(103));
+
+        // Batch containing only invalid/cursor-only buffers leaves `slot == None`
+        // and does NOT advance `PipeWireFramePacer` so an immediately following valid frame emits.
+        let base = Instant::now();
+        let mut pacer = PipeWireFramePacer::new(60);
+        assert!(pacer.should_emit(base));
+
+        let mut cursor_only_slot: Option<u32> = None;
+        for id in [201u32, 202u32] {
+            let skipped = select_latest_valid_video_buffer(
+                &mut cursor_only_slot,
+                id,
+                classify_pipewire_video_buffer(
+                    Some(0),
+                    spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32,
+                    0,
+                    false,
+                ),
+            );
+            assert_eq!(skipped, Some(PipeWireVideoSkipReason::ChunkCorrupted));
+        }
+        assert_eq!(cursor_only_slot, None);
+        // Because `cursor_only_slot` is `None`, `.process()` returns before touching `pacer`;
+        // verify `pacer` still emits at the exact next 60 Hz due tick (base + 16.667 ms).
+        assert!(pacer.should_emit(base + Duration::from_micros(16_667)));
+    }
+
+    #[test]
+    fn meta_header_param_pod_serializes_cleanly() {
+        let header_pod = build_meta_header_param_pod().expect("serialize SPA MetaHeader Pod");
+        assert!(Pod::from_bytes(&header_pod).is_some());
+        let (_, val) = spa::pod::deserialize::PodDeserializer::deserialize_any_from(&header_pod)
+            .expect("deserialize SPA MetaHeader Pod");
+        let spa::pod::Value::Object(obj) = val else {
+            panic!("expected SPA Pod Object");
+        };
+        assert_eq!(obj.id, spa::param::ParamType::Meta.as_raw());
+        let meta_type = obj
+            .properties
+            .iter()
+            .find(|p| p.key == spa::sys::SPA_PARAM_META_type);
+        assert!(matches!(
+            meta_type.map(|p| &p.value),
+            Some(spa::pod::Value::Id(id)) if id.0 == spa::sys::SPA_META_Header
+        ));
+    }
+
+    #[test]
+    fn cursor_pending_prevents_50ms_wait_and_wakes_blocked_next_frame() {
+        let rt = WaylandRuntime::new_for_test(1, true);
+        rt.cursor_metadata_active.store(true, Ordering::Release);
+        let mut cap = WaylandPipeWireCapturer {
+            runtime: Arc::clone(&rt),
+            recovery_task: None,
+            sleep_watcher_task: None,
+        };
+
+        // 1. Pre-notified case: cursor arrives while encoder is busy (no waiter in `next_frame` yet).
+        {
+            let mut g = rt.cursor_state.lock().unwrap();
+            g.pending = Some(CursorUpdate {
+                pos: Some((0.35, 0.70)),
+                visible: true,
+                shape: None,
+            });
+            rt.cursor_pending.store(true, Ordering::Release);
+        }
+        wake_for_cursor_update(&rt.latest);
+
+        let t0 = Instant::now();
+        let res = cap.next_frame().unwrap();
+        let elapsed = t0.elapsed();
+        assert!(res.is_none());
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "pre-notified cursor_pending should return immediately, took {elapsed:?}"
+        );
+        let taken = cap.take_cursor_update();
+        assert!(taken.is_some());
+        assert!(!rt.cursor_pending.load(Ordering::Acquire));
+
+        // 2. Blocked-waiter case: `next_frame()` is already sleeping when cursor arrives.
+        let rt_prod = Arc::clone(&rt);
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            {
+                let mut g = rt_prod.cursor_state.lock().unwrap();
+                g.pending = Some(CursorUpdate {
+                    pos: Some((0.45, 0.70)),
+                    visible: true,
+                    shape: None,
+                });
+                rt_prod.cursor_pending.store(true, Ordering::Release);
+            }
+            wake_for_cursor_update(&rt_prod.latest);
+        });
+
+        let t1 = Instant::now();
+        let res2 = cap.next_frame().unwrap();
+        let elapsed2 = t1.elapsed();
+        producer.join().unwrap();
+        assert!(res2.is_none());
+        assert!(
+            elapsed2 < Duration::from_millis(30),
+            "blocked next_frame() should wake on cursor update well under 30ms, took {elapsed2:?}"
+        );
+        let taken2 = cap.take_cursor_update();
+        assert_eq!(taken2.and_then(|u| u.pos), Some((0.45, 0.70)));
+        assert!(!rt.cursor_pending.load(Ordering::Acquire));
     }
 }
