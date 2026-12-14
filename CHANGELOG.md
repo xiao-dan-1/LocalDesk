@@ -10,10 +10,15 @@ All notable changes to LocalDesk are documented in this file.
 ### Fixed
 - **QUIC congestion control default & Viewer receive/decode decoupling (`16071c6`)**: Restored CUBIC as the default QUIC congestion controller with a `64 KiB` `CUBIC_INITIAL_WINDOW_BYTES` (`LOCALDESK_QUIC_CC=bbr` opt-in) to avoid `quinn-proto` BBR `ProbeRtt` 200 ms Wi-Fi latency spikes (`localdesk-transport`), and split async QUIC video reception (`video_recv_task`) from synchronous `spawn_blocking` decoding (`decode_task`) over a bounded `mpsc::channel(4)` in `viewer.rs`.
 - **OSD `Media` row `Drop` truncation & window/cumulative clarity (`f251d68`)**: Added `format_drop_summary` (`+{recent}/{total} (gap {gap})`, compacting to `+{recent}/{total} (g{gap})` with `truncate_ascii(..., 16)` fallback) and rebalanced `Drop` (`<17`) / `PLI` (`<5`) column widths inside `OSD_FIXED_COLS=48` (`crates/localdesk-app/src/osd.rs`).
+- **Native X11/XWayland Linux Viewer clipboard, image/text priority & Windows `CF_DIBV5` (`6f4972d` + hardening)**:
+  - Added zero-dependency `dlopen(libX11/libXfixes)` X11/XWayland `CLIPBOARD` backend in `crates/localdesk-app/src/linux_clipboard.rs` (supporting `TARGETS`, `TIMESTAMP`, `INCR` chunked transfers, and `wl-clipboard` fallback), replacing `wl-paste`/`wl-copy`-only image handling in `viewer.rs`.
+  - Added `decode_image_to_png` (`BMP`/`JPEG`/`WebP` → PNG via FFmpeg in `localdesk-media`), `should_prefer_clipboard_image_over_text` (`localdesk-proto`) across Windows, Linux Wayland Host, and Linux Viewer, Windows `OpenClipboard` `last_seq` retry fix + `CF_DIBV5` (`17`) fallback (`localdesk-capture-windows`), and `warn!`/`info!` clipboard telemetry logging (`host.rs`, `viewer.rs`, `localdesk-capture-linux`).
+  - Hardened `linux_clipboard.rs` (`X11Fns::load` `lib_xfixes` cleanup on error, ICCCM `XA_INTEGER` for `TIMESTAMP` replies, startup `last_seen_ts` seeding to prevent re-emitting preexisting selection on first focus, and `XSelectInput(..., 0)` cleanup on foreign `INCR` requestor windows).
 
-### Verification Snapshot (`f251d68`)
-- `cargo test --locked --offline --workspace`: **174 passed, 0 failed, 7 ignored** (0 compiler warnings); Linux `--release` & `./scripts/build-win64.sh` (`--locked --offline`) built with 0 warnings.
-- `dist/SHA256SUMS.txt` (`sha256sum -c`: OK): `target/release/localdesk` `0020f043368dc44b7bb69fb543f8d64f84a63d71e0bbbf15d1c896554df91e14`, `dist/localdesk-win64/localdesk.exe` `87699f3574586e4619d88f505db627380bffeb30a5b7effdbe3798d10b7517f3`.
+### Verification Snapshot (`6f4972d` + review hardening)
+- `cargo test --locked --offline --workspace`: **180 passed, 0 failed, 7 ignored** (0 compiler warnings, including both `linux_clipboard::tests` cases on `DISPLAY=:0`); Linux `--release` & `./scripts/build-win64.sh` (`--locked --offline`) built with 0 warnings.
+- `./target/release/localdesk verify --require-hw`: **35/35 checks PASSED** (`4:2:0 [h264_nvenc -> h264-cuda]` `59.7 fps`, `total P50/P95=7.84/8.42 ms`, `jitter=0.60 ms`; `4:4:4 [hevc_nvenc -> hevc-cuda]` `59.7 fps`, `total P50/P95=10.22/10.74 ms`, `jitter=0.93 ms`, `SSIM=0.9999`; Suite 10 `ttff=37.2ms, paused_frames=0, px=true/true, echo=0, rtt=0.27ms`).
+- `dist/SHA256SUMS.txt` (`sha256sum -c`: OK): `target/release/localdesk` `80b717920793f70b2409d5d0f6e86891c4aba1b166b42b7c3c6b063f8562d829`, `dist/localdesk-win64/localdesk.exe` `f914504b712d5fa5512995ce4e5275ca132708931be0e85750af9fa254d7f559`.
 
 ## [1.7.0] - 2026-12-14
 

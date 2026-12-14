@@ -32,6 +32,7 @@ const PROP_MODE_REPLACE: c_int = 0;
 const PROP_MODE_APPEND: c_int = 2;
 const ANY_PROPERTY_TYPE: Atom = 0;
 const XA_ATOM: Atom = 4;
+const XA_INTEGER: Atom = 19;
 const XA_STRING: Atom = 31;
 const XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK: c_ulong = 1;
 const XFIXES_SELECTION_NOTIFY: c_int = 0;
@@ -217,8 +218,8 @@ impl X11Fns {
         if lib_x11.is_null() {
             bail!("dlopen(libX11.so.6) failed");
         }
+        let lib_xfixes = unsafe { dlopen(c"libXfixes.so.3".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
         let res = (|| -> Result<Self> {
-            let lib_xfixes = unsafe { dlopen(c"libXfixes.so.3".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
             let x_extended_max_request_size = unsafe {
                 let p = dlsym(lib_x11, c"XExtendedMaxRequestSize".as_ptr());
                 (!p.is_null())
@@ -380,6 +381,9 @@ impl X11Fns {
         })();
         if res.is_err() {
             unsafe {
+                if !lib_xfixes.is_null() {
+                    dlclose(lib_xfixes);
+                }
                 dlclose(lib_x11);
             }
         }
@@ -531,6 +535,7 @@ struct X11Context {
 
 impl Drop for X11Context {
     fn drop(&mut self) {
+        self.clear_incr_sends();
         unsafe {
             (self.fns.x_destroy_window)(self.dpy, self.win);
             (self.fns.x_close_display)(self.dpy);
@@ -622,7 +627,13 @@ impl X11Context {
                 x_close_display(dpy);
             }
         }
-        res
+        let mut ctx = res?;
+        if ctx.last_seen_owner != 0 {
+            ctx.last_seen_ts = ctx
+                .read_timestamp_timeout(Duration::from_millis(250))
+                .unwrap_or(0);
+        }
+        Ok(ctx)
     }
 
     fn x_fd(&self) -> c_int {
@@ -641,10 +652,37 @@ impl X11Context {
         Some(s)
     }
 
+    fn unwatch_requestor_if_idle(&self, requestor: Window) {
+        if requestor == 0 || requestor == self.win {
+            return;
+        }
+        if !self.incr_sends.iter().any(|tx| tx.requestor == requestor) {
+            unsafe {
+                (self.fns.x_select_input)(self.dpy, requestor, 0);
+            }
+        }
+    }
+
+    fn clear_incr_sends(&mut self) {
+        let cleared = std::mem::take(&mut self.incr_sends);
+        for tx in cleared {
+            self.unwatch_requestor_if_idle(tx.requestor);
+        }
+    }
+
     fn expire_stale_incr_sends(&mut self) {
         let now = Instant::now();
-        self.incr_sends
-            .retain(|tx| now.duration_since(tx.started) <= Duration::from_secs(15));
+        let mut expired = Vec::new();
+        self.incr_sends.retain(|tx| {
+            let keep = now.duration_since(tx.started) <= Duration::from_secs(15);
+            if !keep {
+                expired.push(tx.requestor);
+            }
+            keep
+        });
+        for req in expired {
+            self.unwatch_requestor_if_idle(req);
+        }
     }
 
     fn send_selection_notify(&self, req: &XSelectionRequestEvent, property: Atom) {
@@ -721,7 +759,7 @@ impl X11Context {
                     self.dpy,
                     req.requestor,
                     prop,
-                    self.atoms.timestamp,
+                    XA_INTEGER,
                     32,
                     PROP_MODE_REPLACE,
                     (&ts as *const c_ulong).cast(),
@@ -767,7 +805,8 @@ impl X11Context {
         // Large payload: initiate ICCCM INCR protocol.
         self.expire_stale_incr_sends();
         if self.incr_sends.len() >= 8 {
-            self.incr_sends.remove(0);
+            let evicted = self.incr_sends.remove(0);
+            self.unwatch_requestor_if_idle(evicted.requestor);
         }
         unsafe {
             (self.fns.x_select_input)(self.dpy, req.requestor, PROPERTY_CHANGE_MASK);
@@ -844,7 +883,8 @@ impl X11Context {
             }
         };
         if done {
-            self.incr_sends.remove(idx);
+            let finished = self.incr_sends.remove(idx);
+            self.unwatch_requestor_if_idle(finished.requestor);
         }
     }
 
@@ -878,7 +918,7 @@ impl X11Context {
                 let clr = unsafe { ev.selection_clear };
                 if clr.selection == self.atoms.selection {
                     self.owned = None;
-                    self.incr_sends.clear();
+                    self.clear_incr_sends();
                 }
             }
             PROPERTY_NOTIFY => {
@@ -950,7 +990,7 @@ impl X11Context {
         let ts = self.acquire_server_timestamp();
         self.owned = Some(payload);
         self.owned_ts = ts;
-        self.incr_sends.clear();
+        self.clear_incr_sends();
         unsafe {
             (self.fns.x_set_selection_owner)(self.dpy, self.atoms.selection, self.win, ts);
             (self.fns.x_flush)(self.dpy);
@@ -958,6 +998,15 @@ impl X11Context {
     }
 
     fn convert_and_read(&mut self, target: Atom, max_bytes: usize) -> Option<(Atom, c_int, Vec<u8>)> {
+        self.convert_and_read_timeout(target, max_bytes, Duration::from_millis(1500))
+    }
+
+    fn convert_and_read_timeout(
+        &mut self,
+        target: Atom,
+        max_bytes: usize,
+        notify_timeout: Duration,
+    ) -> Option<(Atom, c_int, Vec<u8>)> {
         unsafe {
             (self.fns.x_delete_property)(self.dpy, self.win, self.atoms.data_prop);
             (self.fns.x_convert_selection)(
@@ -971,7 +1020,7 @@ impl X11Context {
             (self.fns.x_flush)(self.dpy);
         }
 
-        let notify_deadline = Instant::now() + Duration::from_millis(1500);
+        let notify_deadline = Instant::now() + notify_timeout;
         let mut notify_prop: Option<Atom> = None;
         while let Some(ev) = self.wait_next_event_until(notify_deadline) {
             let etype = unsafe { ev.type_ };
@@ -1162,7 +1211,11 @@ impl X11Context {
     }
 
     fn read_timestamp(&mut self) -> Option<Time> {
-        let (_, fmt, bytes) = self.convert_and_read(self.atoms.timestamp, 64)?;
+        self.read_timestamp_timeout(Duration::from_millis(1500))
+    }
+
+    fn read_timestamp_timeout(&mut self, timeout: Duration) -> Option<Time> {
+        let (_, fmt, bytes) = self.convert_and_read_timeout(self.atoms.timestamp, 64, timeout)?;
         if fmt != 32 || bytes.len() < std::mem::size_of::<Time>() {
             return None;
         }
@@ -1790,6 +1843,51 @@ mod tests {
         assert_eq!(got_text, LinuxClipboardEvent::Text(sample_text));
 
         // 4. Clean Drop joins threads without hanging
+        drop(reader);
+        drop(owner);
+    }
+
+    #[test]
+    fn x11_reader_does_not_reemit_preexisting_selection_on_initial_check() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let sel = unique_test_selection();
+        let owner = match X11ClipboardWorker::spawn(&sel) {
+            Ok(w) => w,
+            Err(err) => {
+                eprintln!("skipping X11 preexisting-selection test: {err}");
+                return;
+            }
+        };
+
+        // Populate selection BEFORE spawning the reader (simulating preexisting host clipboard).
+        owner
+            .send_cmd(WorkerCmd::SetText("preexisting clipboard text".to_string()))
+            .expect("set preexisting text");
+        thread::sleep(Duration::from_millis(40));
+
+        let reader = X11ClipboardWorker::spawn(&sel).expect("spawn X11 reader worker");
+        reader
+            .send_cmd(WorkerCmd::CheckChange)
+            .expect("initial focus check");
+        assert!(
+            wait_for_event(&reader.event_rx, Duration::from_millis(250)).is_none(),
+            "reader must not emit preexisting clipboard content on initial CheckChange"
+        );
+
+        // Subsequent new copy MUST still be emitted cleanly.
+        owner
+            .send_cmd(WorkerCmd::SetText("fresh local copy".to_string()))
+            .expect("set fresh text");
+        thread::sleep(Duration::from_millis(40));
+        reader
+            .send_cmd(WorkerCmd::CheckChange)
+            .expect("check fresh copy");
+        let got = wait_for_event(&reader.event_rx, Duration::from_secs(3))
+            .expect("receive fresh text copy");
+        assert_eq!(got, LinuxClipboardEvent::Text("fresh local copy".to_string()));
+
         drop(reader);
         drop(owner);
     }
