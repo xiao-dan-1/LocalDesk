@@ -733,6 +733,10 @@ impl LatencyStats {
         self.samples.clear();
     }
 
+    pub fn pop_front(&mut self) -> Option<LatencySample> {
+        self.samples.pop_front()
+    }
+
     /// Computes P50/P95/P99 latencies (in ms) for each stage, inter-frame jitter, and effective FPS across the window.
     pub fn report(&self) -> Option<LatencyReport> {
         if self.samples.is_empty() {
@@ -1589,6 +1593,42 @@ mod tests {
         assert!(gpu.into_recyclable_buffer().is_none());
         let cpu = CapturedFrame::Cpu(cpu_converted);
         assert_eq!(cpu.into_recyclable_buffer().map(|b| b.len()), Some(16));
+    }
+
+    #[test]
+    fn latency_stats_pop_front_updates_len_and_report() {
+        let mut stats = LatencyStats::new(4);
+        assert!(stats.pop_front().is_none());
+
+        stats.push_timestamps(FrameTimestamps {
+            capture_us: 1_000,
+            encode_done_us: 2_000,
+            send_us: 2_000,
+            recv_us: 3_000,
+            decode_done_us: 4_000,
+            present_us: 5_000,
+        });
+        stats.push_timestamps(FrameTimestamps {
+            capture_us: 20_000,
+            encode_done_us: 23_000,
+            send_us: 23_000,
+            recv_us: 25_000,
+            decode_done_us: 28_000,
+            present_us: 29_000,
+        });
+        assert_eq!(stats.len(), 2);
+
+        let popped = stats.pop_front().expect("first sample");
+        assert_eq!(popped.present_us, 5_000);
+        assert_eq!(stats.len(), 1);
+        let rep = stats.report().expect("remaining sample");
+        assert_eq!(rep.sample_count, 1);
+        assert!((rep.encode.p50_ms - 3.0).abs() < 1e-6);
+
+        let popped2 = stats.pop_front().expect("second sample");
+        assert_eq!(popped2.present_us, 29_000);
+        assert!(stats.is_empty());
+        assert!(stats.report().is_none());
     }
 
     #[test]

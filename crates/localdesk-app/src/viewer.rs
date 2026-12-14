@@ -7,7 +7,11 @@ use anyhow::{anyhow, bail, Context, Result};
 #[cfg(target_os = "windows")]
 use localdesk_core::ClipboardBackend as _;
 #[cfg(target_os = "linux")]
-use crate::cuda_gl::{CudaGlPresenter, GlCursorOverlay};
+use crate::cuda_gl::{CudaGlPresenter, GlCursorOverlay, GlHudOverlay};
+use crate::osd::{
+    choose_osd_scale, compute_osd_rect, format_osd_lines, OsdRasterCache, OsdSampler, OsdSnapshot,
+    OsdSourceSnapshot, OSD_REFRESH_INTERVAL,
+};
 use localdesk_core::{
     push_recycled_frame_buffer, ClockOffsetEstimator, CursorBitmap, LatencyReport, LatencyStats,
     RawFrame, StageSummary, VideoDecoder,
@@ -114,6 +118,7 @@ pub struct ViewerOptions {
     pub enable_input: bool,
     pub auto_reconnect: bool,
     pub fullscreen: bool,
+    pub osd: bool,
 }
 
 impl std::fmt::Debug for ViewerOptions {
@@ -130,6 +135,7 @@ impl std::fmt::Debug for ViewerOptions {
             .field("enable_input", &self.enable_input)
             .field("auto_reconnect", &self.auto_reconnect)
             .field("fullscreen", &self.fullscreen)
+            .field("osd", &self.osd)
             .finish()
     }
 }
@@ -253,6 +259,36 @@ impl ViewerTelemetryRecorder {
     fn update_resolution(&mut self, width: u32, height: u32) {
         self.meta.width = width;
         self.meta.height = height;
+    }
+
+    fn osd_source_snapshot(&self) -> OsdSourceSnapshot {
+        let cur = self.counters.snapshot();
+        let ping_min_rtt_ms = match self.counters.ping_min_rtt_us.load(Ordering::Acquire) {
+            u64::MAX => None,
+            us => Some(us as f64 / 1000.0),
+        };
+        let decoder = self
+            .meta
+            .decoder
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
+        OsdSourceSnapshot {
+            session_id: self.session_id,
+            width: self.meta.width,
+            height: self.meta.height,
+            chroma: chroma_tag(self.meta.chroma),
+            encoder: self.meta.encoder.clone(),
+            decoder,
+            video_bytes: cur.video_bytes,
+            presented_frames: self.tot_presented,
+            seq_gap_dropped: cur.seq_gap_dropped,
+            present_overwritten: cur.present_overwritten,
+            pli_requests: cur.pli_requests,
+            decode_errors: cur.decode_errors,
+            ping_min_rtt_ms,
+            quic: self.conn_handle.stats(),
+        }
     }
 
     fn maybe_emit_interval(&mut self) {
@@ -1591,11 +1627,19 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let (ui_closed_tx, ui_closed_rx) = tokio::sync::watch::channel(false);
     let enable_input = opts.enable_input;
     let initial_fullscreen = opts.fullscreen;
+    let initial_osd = opts.osd;
     let init_w = info.stream_w;
     let init_h = info.stream_h;
     let shared_sdl = Arc::clone(&shared);
     let mut sdl_handle = tokio::task::spawn_blocking(move || {
-        let res = run_sdl_loop(init_w, init_h, enable_input, initial_fullscreen, &shared_sdl);
+        let res = run_sdl_loop(
+            init_w,
+            init_h,
+            enable_input,
+            initial_fullscreen,
+            initial_osd,
+            &shared_sdl,
+        );
         shared_sdl.ui_closed.store(true, Ordering::Release);
         let _ = ui_closed_tx.send(true);
         res
@@ -2346,16 +2390,17 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                                 &mut tex_format,
                                 raw,
                                 None,
+                                None,
                             )?;
                         }
                     }
                     #[cfg(target_os = "linux")]
                     (Some(ViewerDisplay::CudaGl(gl)), DecodedFrame::Cuda(cuda)) => {
-                        gl.present_cuda(cuda, None)?;
+                        gl.present_cuda(cuda, None, None)?;
                     }
                     #[cfg(target_os = "linux")]
                     (Some(ViewerDisplay::CudaGl(gl)), DecodedFrame::Cpu(raw)) => {
-                        gl.present_cpu(raw, None)?;
+                        gl.present_cpu(raw, None, None)?;
                     }
                     (None, _) => {}
                     #[cfg(target_os = "linux")]
@@ -2824,9 +2869,17 @@ fn run_sdl_loop(
     initial_h: u32,
     enable_input: bool,
     initial_fullscreen: bool,
+    initial_osd: bool,
     shared: &ViewerUiShared,
 ) -> Result<()> {
-    run_sdl_inner(initial_w, initial_h, enable_input, initial_fullscreen, shared)
+    run_sdl_inner(
+        initial_w,
+        initial_h,
+        enable_input,
+        initial_fullscreen,
+        initial_osd,
+        shared,
+    )
 }
 
 #[derive(Default)]
@@ -3116,6 +3169,160 @@ struct ViewCursorOverlay<'tex, 'r> {
     norm_y: f32,
 }
 
+struct ViewOsdOverlay<'tex, 'r> {
+    tex: &'r sdl2::render::Texture<'tex>,
+    width: u32,
+    height: u32,
+}
+
+struct CachedOverlayOsd<'a> {
+    version: u64,
+    width: u32,
+    height: u32,
+    texture: sdl2::render::Texture<'a>,
+}
+
+pub(crate) fn is_osd_toggle_shortcut(
+    enable_input: bool,
+    grabbed: bool,
+    repeat: bool,
+    keycode: Option<Keycode>,
+    keymod: Mod,
+) -> bool {
+    if repeat || !matches!(keycode, Some(Keycode::I)) {
+        return false;
+    }
+    if !enable_input {
+        return true;
+    }
+    !grabbed
+        && keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
+        && keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn format_renderer_label(display: &ViewerDisplay, rname: &str, zero_copy: bool) -> String {
+    match display {
+        ViewerDisplay::Sdl(_) => format!("SDL ({rname})"),
+        #[cfg(target_os = "linux")]
+        ViewerDisplay::CudaGl(_) => {
+            if zero_copy {
+                "CUDA-GL (0-copy)".to_string()
+            } else {
+                "CUDA-GL (CPU)".to_string()
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_osd_snapshot(
+    now: Instant,
+    shared: &ViewerUiShared,
+    osd_sampler: &mut OsdSampler,
+    renderer: String,
+    stream_w: u32,
+    stream_h: u32,
+    fullscreen: bool,
+    grabbed: bool,
+    one_to_one: bool,
+    host_locked: bool,
+    reconnect_banner: Option<String>,
+) -> OsdSnapshot {
+    let (host_name, encoder_label, monitor_badge) = shared
+        .display_meta
+        .lock()
+        .map(|g| {
+            (
+                g.host_name.clone(),
+                g.encoder_label.clone(),
+                format_monitor_badge(&g.monitors, g.active_monitor),
+            )
+        })
+        .unwrap_or_else(|_| ("host".to_string(), "video".to_string(), None));
+
+    let src_opt = shared
+        .recorder_slot
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(ViewerTelemetryRecorder::osd_source_snapshot));
+
+    if let Some(src) = src_opt {
+        let total_dropped = src.seq_gap_dropped.saturating_add(src.present_overwritten);
+        let rates = osd_sampler.sample_rates(
+            now,
+            src.session_id,
+            src.video_bytes,
+            src.quic.udp_rx_bytes,
+            src.quic.udp_tx_bytes,
+            src.presented_frames,
+            total_dropped,
+            src.pli_requests,
+            src.decode_errors,
+        );
+        let report = osd_sampler.latency_report(now);
+        OsdSnapshot {
+            width: if stream_w > 0 { stream_w } else { src.width },
+            height: if stream_h > 0 { stream_h } else { src.height },
+            chroma: src.chroma,
+            display_fps: rates.display_fps,
+            video_bitrate_kbps: rates.video_bitrate_kbps,
+            udp_rx_kbps: rates.udp_rx_kbps,
+            udp_tx_kbps: rates.udp_tx_kbps,
+            report,
+            quic_rtt_ms: Some(src.quic.rtt_us as f64 / 1000.0),
+            ping_min_rtt_ms: src.ping_min_rtt_ms,
+            frames_dropped: total_dropped,
+            seq_gap_dropped: src.seq_gap_dropped,
+            pli_requests: src.pli_requests,
+            codec_errors: src.decode_errors,
+            recent_frames_dropped: rates.recent_frames_dropped,
+            recent_pli_requests: rates.recent_pli_requests,
+            recent_codec_errors: rates.recent_codec_errors,
+            encoder: src.encoder,
+            decoder: src.decoder,
+            renderer,
+            host_name,
+            fullscreen,
+            grabbed,
+            one_to_one,
+            host_locked,
+            reconnect_banner,
+            monitor_badge,
+        }
+    } else {
+        OsdSnapshot {
+            width: stream_w,
+            height: stream_h,
+            chroma: "-",
+            display_fps: None,
+            video_bitrate_kbps: None,
+            udp_rx_kbps: None,
+            udp_tx_kbps: None,
+            report: None,
+            quic_rtt_ms: None,
+            ping_min_rtt_ms: None,
+            frames_dropped: 0,
+            seq_gap_dropped: 0,
+            pli_requests: 0,
+            codec_errors: 0,
+            recent_frames_dropped: 0,
+            recent_pli_requests: 0,
+            recent_codec_errors: 0,
+            encoder: encoder_label,
+            decoder: "none".to_string(),
+            renderer,
+            host_name,
+            fullscreen,
+            grabbed,
+            one_to_one,
+            host_locked,
+            reconnect_banner,
+            monitor_badge,
+        }
+    }
+}
+
 struct CachedOverlayCursor<'a> {
     shape_version: u64,
     width: u32,
@@ -3131,14 +3338,16 @@ fn set_viewer_stream_paused(
     shared: &ViewerUiShared,
     is_connected: bool,
     ctrl_tx: &ControlTxSlot,
-) {
+) -> bool {
     if *stream_paused != paused {
         *stream_paused = paused;
         shared.stream_paused.store(paused, Ordering::Release);
         if is_connected {
             send_control_msg(ctrl_tx, ControlMsg::SetStreaming { paused });
         }
+        return true;
     }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3147,6 +3356,7 @@ fn run_sdl_inner(
     initial_h: u32,
     enable_input: bool,
     initial_fullscreen: bool,
+    initial_osd: bool,
     shared: &ViewerUiShared,
 ) -> Result<()> {
     let latest = &shared.latest;
@@ -3192,7 +3402,7 @@ fn run_sdl_inner(
         monitor_badge: None,
         report: None,
     });
-    let (mut display, _vdrv, _rname) = ViewerDisplay::open(
+    let (mut display, _vdrv, rname) = ViewerDisplay::open(
         &video,
         &initial_title,
         win_w,
@@ -3244,6 +3454,13 @@ fn run_sdl_inner(
     let mouse_util = sdl.mouse();
     let mut cursor_ctrl = ViewerCursorController::new(&mouse_util);
     let mut overlay_cursor: Option<CachedOverlayCursor<'_>> = None;
+    let mut osd_enabled = initial_osd;
+    let mut osd_force_refresh = initial_osd;
+    let mut osd_sampler = OsdSampler::new();
+    let mut osd_cache = OsdRasterCache::new();
+    let mut overlay_osd: Option<CachedOverlayOsd<'_>> = None;
+    let mut last_osd_refresh = Instant::now() - OSD_REFRESH_INTERVAL;
+    let mut last_frame_zero_copy = false;
     let mut last_conn_state = shared.conn_state.load(Ordering::Acquire);
     let mut last_banner: Option<String> = None;
 
@@ -3289,9 +3506,17 @@ fn run_sdl_inner(
             let _ = tracker.release_all();
             let _ = coalescer.flush_pending(Instant::now());
             stats.clear();
+            osd_sampler.reset();
+            if osd_enabled {
+                osd_force_refresh = true;
+            }
         } else if cur_conn_state == CONN_CONNECTED && last_conn_state == CONN_RECONNECTING {
             let _ = tracker.release_all();
             stats.clear();
+            osd_sampler.reset();
+            if osd_enabled {
+                osd_force_refresh = true;
+            }
         }
         last_conn_state = cur_conn_state;
         last_banner = cur_banner.clone();
@@ -3313,13 +3538,18 @@ fn run_sdl_inner(
                     WindowEvent::FocusGained => {
                         window_focused = true;
                         if stream_paused {
-                            set_viewer_stream_paused(
+                            if set_viewer_stream_paused(
                                 &mut stream_paused,
                                 false,
                                 shared,
                                 is_connected,
                                 ctrl_tx,
-                            );
+                            ) {
+                                osd_sampler.reset();
+                                if osd_enabled {
+                                    osd_force_refresh = true;
+                                }
+                            }
                             redraw_state.request_redraw();
                         }
                         if should_stop_text_input(enable_input) {
@@ -3330,19 +3560,27 @@ fn run_sdl_inner(
                         }
                     }
                     WindowEvent::Restored | WindowEvent::Shown => {
-                        set_viewer_stream_paused(
+                        if set_viewer_stream_paused(
                             &mut stream_paused,
                             false,
                             shared,
                             is_connected,
                             ctrl_tx,
-                        );
+                        ) {
+                            osd_sampler.reset();
+                            if osd_enabled {
+                                osd_force_refresh = true;
+                            }
+                        }
                         redraw_state.request_redraw();
                     }
                     WindowEvent::Resized(..)
                     | WindowEvent::SizeChanged(..)
                     | WindowEvent::Exposed => {
                         redraw_state.request_redraw();
+                        if osd_enabled {
+                            osd_force_refresh = true;
+                        }
                     }
                     WindowEvent::Leave => {
                         mouse_in_viewport = false;
@@ -3355,6 +3593,7 @@ fn run_sdl_inner(
                         last_rctrl_tap = None;
                         if grabbed {
                             grabbed = false;
+                            osd_force_refresh = true;
                             key_grab.set_grabbed(display.window_mut(), false);
                             info!("viewer keyboard grab released on focus loss");
                             sync_title!(cur_banner.as_deref());
@@ -3377,6 +3616,7 @@ fn run_sdl_inner(
                         );
                         if grabbed {
                             grabbed = false;
+                            osd_force_refresh = true;
                             key_grab.set_grabbed(display.window_mut(), false);
                             info!("viewer keyboard grab released on minimize/hide");
                             sync_title!(cur_banner.as_deref());
@@ -3394,6 +3634,23 @@ fn run_sdl_inner(
                     repeat,
                     ..
                 } => {
+                    if is_osd_toggle_shortcut(enable_input, grabbed, repeat, keycode, keymod) {
+                        if enable_input && is_connected {
+                            emit_release_all(ctrl_tx, &mut tracker);
+                        }
+                        osd_enabled = !osd_enabled;
+                        if osd_enabled {
+                            osd_force_refresh = true;
+                            last_osd_refresh = Instant::now() - OSD_REFRESH_INTERVAL;
+                        } else {
+                            osd_sampler.reset();
+                            osd_cache.clear();
+                            overlay_osd = None;
+                            osd_force_refresh = false;
+                            redraw_state.request_redraw();
+                        }
+                        continue;
+                    }
                     if !is_connected {
                         if matches!(keycode, Some(Keycode::Escape)) {
                             break 'main;
@@ -3420,6 +3677,7 @@ fn run_sdl_inner(
                                     stream_h,
                                 );
                                 redraw_state.request_redraw();
+                                osd_force_refresh = true;
                                 sync_title!(cur_banner.as_deref());
                             }
                             Some(Keycode::F) if !repeat => {
@@ -3429,6 +3687,7 @@ fn run_sdl_inner(
                                     &mut one_to_one,
                                     &mut redraw_state,
                                 );
+                                osd_force_refresh = true;
                                 sync_title!(cur_banner.as_deref());
                             }
                             Some(Keycode::M) if !repeat => {
@@ -3472,6 +3731,7 @@ fn run_sdl_inner(
                                     stream_h,
                                 );
                                 redraw_state.request_redraw();
+                                osd_force_refresh = true;
                                 sync_title!(cur_banner.as_deref());
                                 continue;
                             }
@@ -3483,6 +3743,7 @@ fn run_sdl_inner(
                                     &mut one_to_one,
                                     &mut redraw_state,
                                 );
+                                osd_force_refresh = true;
                                 sync_title!(cur_banner.as_deref());
                                 continue;
                             }
@@ -3509,6 +3770,7 @@ fn run_sdl_inner(
                             if last_rctrl_tap.is_some_and(|t| t.elapsed() <= DOUBLE_TAP_WINDOW) {
                                 last_rctrl_tap = None;
                                 grabbed = !grabbed;
+                                osd_force_refresh = true;
                                 key_grab.set_grabbed(display.window_mut(), grabbed);
                                 emit_release_all(ctrl_tx, &mut tracker);
                                 info!(grabbed, "viewer keyboard grab state changed");
@@ -3660,6 +3922,7 @@ fn run_sdl_inner(
                 last_rctrl_tap = None;
                 if grabbed {
                     grabbed = false;
+                    osd_force_refresh = true;
                     key_grab.set_grabbed(display.window_mut(), false);
                     info!("viewer keyboard grab released on foreground change");
                     sync_title!(cur_banner.as_deref());
@@ -3751,6 +4014,71 @@ fn run_sdl_inner(
             overlay_cursor = None;
         }
 
+        if osd_enabled
+            && !stream_paused
+            && (osd_force_refresh
+                || banner_changed
+                || last_osd_refresh.elapsed() >= OSD_REFRESH_INTERVAL)
+        {
+            osd_force_refresh = false;
+            last_osd_refresh = Instant::now();
+            let (lw, lh) = display.window().size();
+            let (dw, dh) = match &display {
+                ViewerDisplay::Sdl(c) => c.output_size().unwrap_or((lw, lh)),
+                #[cfg(target_os = "linux")]
+                ViewerDisplay::CudaGl(gl) => gl.window().drawable_size(),
+            };
+            let scale = choose_osd_scale(dw, dh, lw, lh);
+            let renderer = format_renderer_label(&display, &rname, last_frame_zero_copy);
+            let snap = collect_osd_snapshot(
+                last_osd_refresh,
+                shared,
+                &mut osd_sampler,
+                renderer,
+                stream_w,
+                stream_h,
+                fullscreen,
+                grabbed,
+                one_to_one,
+                last_host_locked,
+                cur_banner.clone(),
+            );
+            let rows = format_osd_lines(&snap);
+            if osd_cache.update(rows, scale) {
+                if let Some(tc) = texture_creator.as_ref() {
+                    let (ow, oh) = osd_cache.dimensions();
+                    if ow > 0 && oh > 0 {
+                        let reuse = overlay_osd
+                            .as_ref()
+                            .is_some_and(|c| c.width == ow && c.height == oh);
+                        if reuse {
+                            if let Some(c) = overlay_osd.as_mut() {
+                                if c.texture
+                                    .update(None, osd_cache.rgba(), (ow as usize) * 4)
+                                    .is_ok()
+                                {
+                                    c.version = osd_cache.version();
+                                }
+                            }
+                        } else if let Ok(mut tex) =
+                            tc.create_texture_streaming(PixelFormatEnum::RGBA32, ow, oh)
+                        {
+                            if tex.update(None, osd_cache.rgba(), (ow as usize) * 4).is_ok() {
+                                tex.set_blend_mode(sdl2::render::BlendMode::Blend);
+                                overlay_osd = Some(CachedOverlayOsd {
+                                    version: osd_cache.version(),
+                                    width: ow,
+                                    height: oh,
+                                    texture: tex,
+                                });
+                            }
+                        }
+                    }
+                }
+                redraw_state.request_redraw();
+            }
+        }
+
         let maybe_frame = {
             let (lock, cvar) = &**latest;
             let mut guard = lock
@@ -3807,6 +4135,31 @@ fn run_sdl_inner(
             _ => None,
         };
 
+        let osd_overlay_ref = match (osd_enabled, overlay_osd.as_ref()) {
+            (true, Some(c)) if c.width > 0 && c.height > 0 => Some(ViewOsdOverlay {
+                tex: &c.texture,
+                width: c.width,
+                height: c.height,
+            }),
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
+        let gl_hud_overlay = if osd_enabled {
+            let (ow, oh) = osd_cache.dimensions();
+            if ow > 0 && oh > 0 && !osd_cache.rgba().is_empty() {
+                Some(GlHudOverlay {
+                    version: osd_cache.version(),
+                    width: ow,
+                    height: oh,
+                    rgba: osd_cache.rgba(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut resolution_changed = false;
         if let Some((frame, mut ts)) = maybe_frame {
             let fw = frame.width();
@@ -3836,6 +4189,7 @@ fn run_sdl_inner(
             }
             let uploaded = match (&mut display, frame) {
                 (ViewerDisplay::Sdl(canvas), DecodedFrame::Cpu(raw)) => {
+                    last_frame_zero_copy = false;
                     let ok = if let (Some(tc), Some(tex)) =
                         (texture_creator.as_ref(), texture.as_mut())
                     {
@@ -3847,6 +4201,7 @@ fn run_sdl_inner(
                             &mut tex_h,
                             &mut tex_format,
                             &raw,
+                            osd_overlay_ref.as_ref(),
                             overlay_ref.as_ref(),
                         )?
                     } else {
@@ -3859,7 +4214,8 @@ fn run_sdl_inner(
                 }
                 #[cfg(target_os = "linux")]
                 (ViewerDisplay::CudaGl(gl), DecodedFrame::Cuda(cuda)) => {
-                    gl.present_cuda(&cuda, gl_overlay.as_ref())?;
+                    last_frame_zero_copy = true;
+                    gl.present_cuda(&cuda, gl_hud_overlay.as_ref(), gl_overlay.as_ref())?;
                     if let Some(old) = last_frame.take() {
                         push_recycled_frame_buf(recycle_pool, old.data);
                     }
@@ -3867,7 +4223,8 @@ fn run_sdl_inner(
                 }
                 #[cfg(target_os = "linux")]
                 (ViewerDisplay::CudaGl(gl), DecodedFrame::Cpu(raw)) => {
-                    gl.present_cpu(&raw, gl_overlay.as_ref())?;
+                    last_frame_zero_copy = false;
+                    gl.present_cpu(&raw, gl_hud_overlay.as_ref(), gl_overlay.as_ref())?;
                     if let Some(old) = last_frame.replace(raw) {
                         push_recycled_frame_buf(recycle_pool, old.data);
                     }
@@ -3892,6 +4249,9 @@ fn run_sdl_inner(
                 ts.present_us = unix_now_us();
                 let offset = clock_offset_us.load(Ordering::Acquire);
                 stats.push_timestamps_with_offset(ts, offset);
+                if osd_enabled {
+                    osd_sampler.record_presented(Instant::now(), ts, offset);
+                }
                 if let Ok(mut rec) = shared.recorder_slot.lock() {
                     if let Some(r) = rec.as_mut() {
                         r.record_presented(ts, offset);
@@ -3902,7 +4262,7 @@ fn run_sdl_inner(
             match &mut display {
                 #[cfg(target_os = "linux")]
                 ViewerDisplay::CudaGl(gl) => {
-                    gl.redraw_current_surface(gl_overlay.as_ref());
+                    gl.redraw_current_surface(gl_hud_overlay.as_ref(), gl_overlay.as_ref());
                 }
                 ViewerDisplay::Sdl(canvas) => {
                     if let (Some(ref frame), Some(tc), Some(tex)) =
@@ -3917,6 +4277,7 @@ fn run_sdl_inner(
                                 tex,
                                 frame.width,
                                 frame.height,
+                                osd_overlay_ref.as_ref(),
                                 overlay_ref.as_ref(),
                             )?;
                         } else {
@@ -3928,9 +4289,12 @@ fn run_sdl_inner(
                                 &mut tex_h,
                                 &mut tex_format,
                                 frame,
+                                osd_overlay_ref.as_ref(),
                                 overlay_ref.as_ref(),
                             )?;
                         }
+                    } else if let Some(osd) = osd_overlay_ref.as_ref() {
+                        render_osd_only(canvas, osd)?;
                     }
                 }
             }
@@ -3948,6 +4312,9 @@ fn run_sdl_inner(
             last_host_locked = cur_host_locked;
         }
         let monitor_meta_changed = shared.monitor_meta_dirty.swap(false, Ordering::AcqRel);
+        if osd_enabled && (locked_changed || resolution_changed || monitor_meta_changed) {
+            osd_force_refresh = true;
+        }
         if locked_changed
             || resolution_changed
             || monitor_meta_changed
@@ -4073,9 +4440,9 @@ pub(crate) fn format_viewer_title(p: &ViewerTitleParams<'_>) -> String {
     match (p.enable_input, p.grabbed) {
         (false, _) => {
             let hint = if p.monitor_badge.is_some() {
-                "1=1:1 F=FS K=Keyframe M=Mon"
+                "1=1:1 F=FS K=Keyframe M=Mon I=OSD"
             } else {
-                "1=1:1 F=FS K=Keyframe"
+                "1=1:1 F=FS K=Keyframe I=OSD"
             };
             format!(
                 "{fs_prefix}{mon_prefix}LocalDesk | {} ({}x{}) [{} {scale_mode}]{metrics} [{hint}]",
@@ -4084,9 +4451,9 @@ pub(crate) fn format_viewer_title(p: &ViewerTitleParams<'_>) -> String {
         }
         (true, false) => {
             let hint = if p.monitor_badge.is_some() {
-                "2xRCtrl=Grab | Win=Local | C+S+1=1:1 | C+S+F=FS | C+S+M=Mon"
+                "2xRCtrl=Grab | Win=Local | C+S+1=1:1 | C+S+F=FS | C+S+M=Mon | C+S+I=OSD"
             } else {
-                "2xRCtrl=Grab | Win=Local | C+S+1=1:1 | C+S+F=FS"
+                "2xRCtrl=Grab | Win=Local | C+S+1=1:1 | C+S+F=FS | C+S+I=OSD"
             };
             format!(
                 "{fs_prefix}{mon_prefix}LocalDesk | {} ({}x{}) [{} {scale_mode}]{metrics} [{hint}]",
@@ -4251,6 +4618,7 @@ fn present_frame<'a, 'ov>(
     tex_h: &mut u32,
     tex_format: &mut PixelFormat,
     frame: &RawFrame,
+    osd_overlay: Option<&ViewOsdOverlay<'a, 'ov>>,
     cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
 ) -> Result<bool> {
     if frame.width != *tex_w || frame.height != *tex_h || frame.format != *tex_format {
@@ -4342,9 +4710,32 @@ fn present_frame<'a, 'ov>(
     };
 
     if uploaded {
-        render_viewport_with_cursor(canvas, texture, frame.width, frame.height, cursor_overlay)?;
+        render_viewport_with_cursor(
+            canvas,
+            texture,
+            frame.width,
+            frame.height,
+            osd_overlay,
+            cursor_overlay,
+        )?;
     }
     Ok(uploaded)
+}
+
+fn render_osd_only<'a, 'ov>(
+    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+    osd: &ViewOsdOverlay<'a, 'ov>,
+) -> Result<()> {
+    let (out_w, out_h) = canvas
+        .output_size()
+        .unwrap_or_else(|_| canvas.window().size());
+    let (ox, oy, ow, oh) = compute_osd_rect(out_w, out_h, osd.width, osd.height);
+    canvas.clear();
+    canvas
+        .copy(osd.tex, None, Some(Rect::new(ox, oy, ow, oh)))
+        .map_err(|e| anyhow!("SDL2 OSD overlay copy failed: {e}"))?;
+    canvas.present();
+    Ok(())
 }
 
 fn render_viewport_with_cursor<'a, 'ov>(
@@ -4352,6 +4743,7 @@ fn render_viewport_with_cursor<'a, 'ov>(
     texture: &sdl2::render::Texture<'a>,
     frame_w: u32,
     frame_h: u32,
+    osd_overlay: Option<&ViewOsdOverlay<'a, 'ov>>,
     cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
 ) -> Result<()> {
     let (out_w, out_h) = canvas
@@ -4362,6 +4754,12 @@ fn render_viewport_with_cursor<'a, 'ov>(
     canvas
         .copy(texture, None, Some(Rect::new(vx, vy, vw, vh)))
         .map_err(|e| anyhow!("SDL2 canvas copy failed: {e}"))?;
+    if let Some(osd) = osd_overlay {
+        let (ox, oy, ow, oh) = compute_osd_rect(out_w, out_h, osd.width, osd.height);
+        canvas
+            .copy(osd.tex, None, Some(Rect::new(ox, oy, ow, oh)))
+            .map_err(|e| anyhow!("SDL2 OSD overlay copy failed: {e}"))?;
+    }
     if let Some(ov) = cursor_overlay {
         let scale_x = vw as f32 / frame_w.max(1) as f32;
         let scale_y = vh as f32 / frame_h.max(1) as f32;
@@ -5200,6 +5598,7 @@ mod tests {
             enable_input: true,
             auto_reconnect: true,
             fullscreen: false,
+            osd: false,
         };
         let sup_a = tokio::spawn(supervise_session_lifecycle(
             opts_a,
@@ -5314,6 +5713,7 @@ mod tests {
                 enable_input: true,
                 auto_reconnect: true,
                 fullscreen: false,
+                osd: false,
             },
             sess_b,
             parsed_b,
@@ -5413,6 +5813,7 @@ mod tests {
                 enable_input: true,
                 auto_reconnect: true,
                 fullscreen: false,
+                osd: false,
             },
             sess_c,
             parsed_c,
@@ -5538,6 +5939,53 @@ mod tests {
             ..base
         });
         assert!(fs_view.contains("[FS] LocalDesk"));
+    }
+
+    #[test]
+    fn osd_toggle_shortcut_respects_mode_and_grab_isolation() {
+        let ctrl_shift = Mod::LCTRLMOD | Mod::LSHIFTMOD;
+        assert!(is_osd_toggle_shortcut(
+            true,
+            false,
+            false,
+            Some(Keycode::I),
+            ctrl_shift
+        ));
+        assert!(!is_osd_toggle_shortcut(
+            true,
+            true,
+            false,
+            Some(Keycode::I),
+            ctrl_shift
+        ));
+        assert!(!is_osd_toggle_shortcut(
+            true,
+            false,
+            true,
+            Some(Keycode::I),
+            ctrl_shift
+        ));
+        assert!(!is_osd_toggle_shortcut(
+            true,
+            false,
+            false,
+            Some(Keycode::I),
+            Mod::NOMOD
+        ));
+        assert!(is_osd_toggle_shortcut(
+            false,
+            false,
+            false,
+            Some(Keycode::I),
+            Mod::NOMOD
+        ));
+        assert!(!is_osd_toggle_shortcut(
+            false,
+            false,
+            true,
+            Some(Keycode::I),
+            Mod::NOMOD
+        ));
     }
 
     #[test]
@@ -5846,7 +6294,7 @@ mod tests {
                     let tp0 = Instant::now();
                     let _ = classify_center_patch(&raw);
                     let tp1 = Instant::now();
-                    let _ = present_frame(&mut canvas, &tc, &mut tex, &mut tw, &mut th, &mut tfmt, &raw, None).unwrap();
+                    let _ = present_frame(&mut canvas, &tc, &mut tex, &mut tw, &mut th, &mut tfmt, &raw, None, None).unwrap();
                     canvas.present();
                     let t2 = Instant::now();
                     if idx == warmup {
@@ -5901,7 +6349,7 @@ mod tests {
                             let tp0 = Instant::now();
                             let _ = gl.sample_cuda_center_rgb(&cu).unwrap();
                             let tp1 = Instant::now();
-                            gl.present_cuda(&cu, None).unwrap();
+                            gl.present_cuda(&cu, None, None).unwrap();
                             let t2 = Instant::now();
                             if idx >= warmup {
                                 dec_ms.push((t1 - t0).as_secs_f64() * 1000.0);
@@ -5918,7 +6366,7 @@ mod tests {
                 if let Some(sample_cpu) = cached_cpu_frames.first() {
                     for _ in 0..30 {
                         let t0 = Instant::now();
-                        gl.present_cpu(sample_cpu, None).unwrap();
+                        gl.present_cpu(sample_cpu, None, None).unwrap();
                         cpu_via_gl_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
                     }
                 }
@@ -6158,6 +6606,7 @@ mod tests {
                         &mut th,
                         &mut tfmt,
                         &raw,
+                        None,
                         Some(&ov),
                     )
                     .unwrap();
@@ -6225,7 +6674,7 @@ mod tests {
                         norm_x: ((i % 100) as f32) / 100.0,
                         norm_y: (((i * 3) % 100) as f32) / 100.0,
                     };
-                    gl.present_cuda(&cu, Some(&ov)).unwrap();
+                    gl.present_cuda(&cu, None, Some(&ov)).unwrap();
                     let t2 = Instant::now();
                     if let Some(gf) = gl_finish {
                         unsafe { gf() };
@@ -6275,6 +6724,317 @@ mod tests {
                 ts_min, ts_med, ts_max,
                 tf_min, tf_med, tf_max,
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GPU/display"]
+    fn osd_overlay_present_overhead_ab() {
+        use crate::osd::{choose_osd_scale, format_osd_lines, OsdRasterCache, OsdSnapshot};
+        use localdesk_core::{FineTextCapturer, VideoEncoder};
+        use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
+
+        let pct = |sorted: &[f64], q: f64| -> f64 {
+            let idx = localdesk_core::percentile_index(sorted.len(), q);
+            sorted[idx.min(sorted.len() - 1)]
+        };
+
+        let _ = sdl2::hint::set("SDL_HINT_RENDER_VSYNC", "0");
+        let _ = sdl2::hint::set("SDL_HINT_RENDER_DRIVER", "opengl");
+        let sdl = sdl2::init().expect("SDL init (ensure DISPLAY/XAUTHORITY are set)");
+        let video = sdl.video().expect("SDL video");
+        let _ = video.gl_set_swap_interval(sdl2::video::SwapInterval::Immediate);
+
+        let w = 2560u32;
+        let h = 1440u32;
+        let warmup = 30usize;
+        let total_frames = 180usize;
+
+        let base = FineTextCapturer::new(w, h);
+        let base_bytes = base.base_bgra();
+        let stride = (w * 4) as usize;
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: w,
+            height: h,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            chroma: ChromaFormat::Yuv444,
+            preference: EncoderPreference::Auto,
+        })
+        .expect("video encoder");
+        let codec = if enc.name().contains("hevc") {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::H264
+        };
+        let mut packets = Vec::with_capacity(total_frames);
+        for i in 0..total_frames {
+            let split = ((i * 12) % (h as usize)) * stride;
+            let mut data = Vec::with_capacity(base_bytes.len());
+            data.extend_from_slice(&base_bytes[split..]);
+            data.extend_from_slice(&base_bytes[..split]);
+            let raw = RawFrame {
+                seq: i as u64,
+                width: w,
+                height: h,
+                stride: w * 4,
+                format: PixelFormat::Bgra,
+                data,
+                dirty_rects: Vec::new(),
+                capture_us: (i as u64) * 16_666,
+            };
+            packets.push(enc.encode(&raw, i == 0).unwrap());
+        }
+
+        let cursor_rgba = vec![220u8; 32 * 32 * 4];
+        let mk_snap = |tick: usize| OsdSnapshot {
+            width: w,
+            height: h,
+            chroma: "4:4:4",
+            display_fps: Some(59.8 + (tick % 3) as f64 * 0.1),
+            video_bitrate_kbps: Some(12_000.0 + (tick as f64) * 50.0),
+            udp_rx_kbps: Some(12_300.0 + (tick as f64) * 50.0),
+            udp_tx_kbps: Some(32.0),
+            report: None,
+            quic_rtt_ms: Some(1.4),
+            ping_min_rtt_ms: Some(1.3),
+            frames_dropped: 0,
+            seq_gap_dropped: 0,
+            pli_requests: 0,
+            codec_errors: 0,
+            recent_frames_dropped: 0,
+            recent_pli_requests: 0,
+            recent_codec_errors: 0,
+            encoder: enc.name().to_string(),
+            decoder: "hw".to_string(),
+            renderer: "bench".to_string(),
+            host_name: "bench-host".to_string(),
+            fullscreen: false,
+            grabbed: false,
+            one_to_one: false,
+            host_locked: false,
+            reconnect_banner: None,
+            monitor_badge: None,
+        };
+
+        // --- A/B 1: SDL2 Canvas ---
+        {
+            let mut dec = FfmpegH264Decoder::new_for_codec(codec).unwrap();
+            let win = video.window("OSD A/B: SDL", 1280, 720).resizable().build().unwrap();
+            let mut canvas = win.into_canvas().accelerated().build().unwrap();
+            let tc = canvas.texture_creator();
+            let mut tex = tc.create_texture_streaming(PixelFormatEnum::IYUV, w, h).unwrap();
+            let mut cur_tex = tc.create_texture_streaming(PixelFormatEnum::RGBA32, 32, 32).unwrap();
+            cur_tex.update(None, &cursor_rgba, 32 * 4).unwrap();
+            cur_tex.set_blend_mode(sdl2::render::BlendMode::Blend);
+            let mut tw = w;
+            let mut th = h;
+            let mut tfmt = PixelFormat::I420;
+
+            let mut off_prs = Vec::with_capacity(total_frames - warmup);
+            for (i, pkt) in packets.iter().enumerate() {
+                let raw = dec.decode(pkt).unwrap();
+                let ov = ViewCursorOverlay {
+                    tex: &cur_tex,
+                    shape_w: 32,
+                    shape_h: 32,
+                    hotspot_x: 2,
+                    hotspot_y: 2,
+                    norm_x: ((i % 100) as f32) / 100.0,
+                    norm_y: (((i * 3) % 100) as f32) / 100.0,
+                };
+                let t0 = Instant::now();
+                let _ = present_frame(
+                    &mut canvas,
+                    &tc,
+                    &mut tex,
+                    &mut tw,
+                    &mut th,
+                    &mut tfmt,
+                    &raw,
+                    None,
+                    Some(&ov),
+                )
+                .unwrap();
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                if i >= warmup {
+                    off_prs.push(dt);
+                }
+            }
+
+            let mut dec = FfmpegH264Decoder::new_for_codec(codec).unwrap();
+            let mut osd_cache = OsdRasterCache::new();
+            let mut overlay_osd: Option<CachedOverlayOsd<'_>> = None;
+            let mut on_prs = Vec::with_capacity(total_frames - warmup);
+            for (i, pkt) in packets.iter().enumerate() {
+                let raw = dec.decode(pkt).unwrap();
+                let ov = ViewCursorOverlay {
+                    tex: &cur_tex,
+                    shape_w: 32,
+                    shape_h: 32,
+                    hotspot_x: 2,
+                    hotspot_y: 2,
+                    norm_x: ((i % 100) as f32) / 100.0,
+                    norm_y: (((i * 3) % 100) as f32) / 100.0,
+                };
+                let t0 = Instant::now();
+                if i % 30 == 0 {
+                    let (lw, lh) = canvas.window().size();
+                    let (dw, dh) = canvas.output_size().unwrap_or((lw, lh));
+                    let rows = format_osd_lines(&mk_snap(i / 30));
+                    if osd_cache.update(rows, choose_osd_scale(dw, dh, lw, lh)) {
+                        let (ow, oh) = osd_cache.dimensions();
+                        if let Some(c) = overlay_osd.as_mut().filter(|c| c.width == ow && c.height == oh) {
+                            c.texture.update(None, osd_cache.rgba(), (ow as usize) * 4).unwrap();
+                            c.version = osd_cache.version();
+                        } else {
+                            let mut t = tc.create_texture_streaming(PixelFormatEnum::RGBA32, ow, oh).unwrap();
+                            t.update(None, osd_cache.rgba(), (ow as usize) * 4).unwrap();
+                            t.set_blend_mode(sdl2::render::BlendMode::Blend);
+                            overlay_osd = Some(CachedOverlayOsd {
+                                version: osd_cache.version(),
+                                width: ow,
+                                height: oh,
+                                texture: t,
+                            });
+                        }
+                    }
+                }
+                let osd_ref = overlay_osd.as_ref().map(|c| ViewOsdOverlay {
+                    tex: &c.texture,
+                    width: c.width,
+                    height: c.height,
+                });
+                let _ = present_frame(
+                    &mut canvas,
+                    &tc,
+                    &mut tex,
+                    &mut tw,
+                    &mut th,
+                    &mut tfmt,
+                    &raw,
+                    osd_ref.as_ref(),
+                    Some(&ov),
+                )
+                .unwrap();
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                if i >= warmup {
+                    on_prs.push(dt);
+                }
+            }
+            off_prs.sort_by(|a, b| a.total_cmp(b));
+            on_prs.sort_by(|a, b| a.total_cmp(b));
+            let off_p50 = pct(&off_prs, 0.50);
+            let off_p95 = pct(&off_prs, 0.95);
+            let on_p50 = pct(&on_prs, 0.50);
+            let on_p95 = pct(&on_prs, 0.95);
+            eprintln!(
+                "OSD_AB_SDL   (1440p, 2Hz OSD): OFF P50/P95={off_p50:.3}/{off_p95:.3}ms | ON P50/P95={on_p50:.3}/{on_p95:.3}ms | delta P50={:+.3}ms P95={:+.3}ms",
+                on_p50 - off_p50,
+                on_p95 - off_p95,
+            );
+        }
+
+        // --- A/B 2: Linux CUDA-GL zero-copy ---
+        #[cfg(target_os = "linux")]
+        {
+            match crate::cuda_gl::CudaGlPresenter::new(
+                &video,
+                "OSD A/B: CUDA-GL",
+                1280,
+                720,
+                false,
+            ) {
+                Ok(mut gl) => {
+                    let mut dec = FfmpegH264Decoder::new_for_codec(codec).unwrap();
+                    let mut off_prs = Vec::with_capacity(total_frames - warmup);
+                    let mut saw_cuda = false;
+                    for (i, pkt) in packets.iter().enumerate() {
+                        let (frame, _) = dec.decode_frame_with_timestamps(pkt, true).unwrap();
+                        let ov = crate::cuda_gl::GlCursorOverlay {
+                            shape_version: 1,
+                            width: 32,
+                            height: 32,
+                            rgba: &cursor_rgba,
+                            hotspot_x: 2,
+                            hotspot_y: 2,
+                            norm_x: ((i % 100) as f32) / 100.0,
+                            norm_y: (((i * 3) % 100) as f32) / 100.0,
+                        };
+                        let t0 = Instant::now();
+                        match frame {
+                            DecodedFrame::Cuda(cu) => {
+                                saw_cuda = true;
+                                gl.present_cuda(&cu, None, Some(&ov)).unwrap();
+                            }
+                            DecodedFrame::Cpu(raw) => {
+                                gl.present_cpu(&raw, None, Some(&ov)).unwrap();
+                            }
+                        }
+                        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                        if i >= warmup {
+                            off_prs.push(dt);
+                        }
+                    }
+
+                    let mut dec = FfmpegH264Decoder::new_for_codec(codec).unwrap();
+                    let mut osd_cache = OsdRasterCache::new();
+                    let mut on_prs = Vec::with_capacity(total_frames - warmup);
+                    for (i, pkt) in packets.iter().enumerate() {
+                        let (frame, _) = dec.decode_frame_with_timestamps(pkt, true).unwrap();
+                        let ov = crate::cuda_gl::GlCursorOverlay {
+                            shape_version: 1,
+                            width: 32,
+                            height: 32,
+                            rgba: &cursor_rgba,
+                            hotspot_x: 2,
+                            hotspot_y: 2,
+                            norm_x: ((i % 100) as f32) / 100.0,
+                            norm_y: (((i * 3) % 100) as f32) / 100.0,
+                        };
+                        let t0 = Instant::now();
+                        if i % 30 == 0 {
+                            let (lw, lh) = gl.window().size();
+                            let (dw, dh) = gl.window().drawable_size();
+                            let rows = format_osd_lines(&mk_snap(i / 30));
+                            let _ = osd_cache.update(rows, choose_osd_scale(dw, dh, lw, lh));
+                        }
+                        let (ow, oh) = osd_cache.dimensions();
+                        let hud = crate::cuda_gl::GlHudOverlay {
+                            version: osd_cache.version(),
+                            width: ow,
+                            height: oh,
+                            rgba: osd_cache.rgba(),
+                        };
+                        match frame {
+                            DecodedFrame::Cuda(cu) => {
+                                gl.present_cuda(&cu, Some(&hud), Some(&ov)).unwrap();
+                            }
+                            DecodedFrame::Cpu(raw) => {
+                                gl.present_cpu(&raw, Some(&hud), Some(&ov)).unwrap();
+                            }
+                        }
+                        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                        if i >= warmup {
+                            on_prs.push(dt);
+                        }
+                    }
+                    off_prs.sort_by(|a, b| a.total_cmp(b));
+                    on_prs.sort_by(|a, b| a.total_cmp(b));
+                    let off_p50 = pct(&off_prs, 0.50);
+                    let off_p95 = pct(&off_prs, 0.95);
+                    let on_p50 = pct(&on_prs, 0.50);
+                    let on_p95 = pct(&on_prs, 0.95);
+                    eprintln!(
+                        "OSD_AB_CUDAGL(1440p, 2Hz OSD, cuda={saw_cuda}): OFF P50/P95={off_p50:.3}/{off_p95:.3}ms | ON P50/P95={on_p50:.3}/{on_p95:.3}ms | delta P50={:+.3}ms P95={:+.3}ms",
+                        on_p50 - off_p50,
+                        on_p95 - off_p95,
+                    );
+                }
+                Err(err) => {
+                    eprintln!("OSD_AB_CUDAGL skipped: {err}");
+                }
+            }
         }
     }
 }

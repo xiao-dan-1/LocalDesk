@@ -2,6 +2,8 @@
 mod cuda_gl;
 mod host;
 mod observability;
+mod osd;
+mod osd_font;
 mod telemetry_check;
 mod verify;
 mod viewer;
@@ -266,6 +268,9 @@ struct ViewerArgs {
     /// Start Viewer in borderless desktop fullscreen mode (`Ctrl+Shift+F` toggles).
     #[arg(long, default_value_t = false)]
     fullscreen: bool,
+    /// Show the real-time OSD diagnostics overlay on startup (`Ctrl+Shift+I` toggles).
+    #[arg(long, default_value_t = false)]
+    osd: bool,
     #[arg(long)]
     headless_frames: Option<usize>,
     /// Disable local mouse/keyboard capture and forwarding.
@@ -557,6 +562,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 enable_input: !args.no_input,
                 auto_reconnect: !args.no_reconnect && args.headless_frames.is_none(),
                 fullscreen: args.fullscreen,
+                osd: args.osd,
             })
             .await
         }
@@ -622,6 +628,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 enable_input: args.enable_input,
                 auto_reconnect: false,
                 fullscreen: false,
+                osd: false,
             })
             .await
             .context("loopback viewer failed");

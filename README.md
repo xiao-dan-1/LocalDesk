@@ -43,7 +43,7 @@ First connection (Trust-On-First-Use pins Host SHA-256 into `known_hosts`; `--al
 localdesk viewer --addr <HOST_IP>:9443 --tofu --token <PAIRING_TOKEN> --alias msi
 ```
 
-Subsequent connections (by IP:port or saved alias; `--fullscreen` starts in borderless fullscreen; `--no-reconnect` exits on disconnect):
+Subsequent connections (by IP:port or saved alias; `--fullscreen` starts in borderless fullscreen; `--osd` enables the real-time diagnostics overlay on startup; `--no-reconnect` exits on disconnect):
 
 ```bash
 localdesk viewer msi
@@ -80,6 +80,7 @@ Supports positional `<TARGET>` / `--addr`, `--tofu`, `--fingerprint <SHA256_HEX>
 - **`Ctrl+Shift+F`** (ungrabbed; **`F`** in `--no-input` view-only mode): Toggle borderless desktop fullscreen (`[FS]` indicator).
 - **`Ctrl+Shift+M`** (ungrabbed; **`M`** in `--no-input` view-only mode): Cycle active capture monitor on multi-monitor hosts (releases held keys cleanly and emits a fresh IDR).
 - **`Ctrl+Shift+1`** (ungrabbed): Toggle `1:1` native pixel size vs aspect-preserving fit.
+- **`Ctrl+Shift+I`** (ungrabbed; **`I`** in `--no-input` view-only mode): Toggle the low-overhead OSD real-time diagnostics overlay.
 - **`Ctrl+Shift+K`** (ungrabbed): Force IDR keyframe request.
 
 ### 5. Automated Verification, Remote Benchmark & Telemetry Gates

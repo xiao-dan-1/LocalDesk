@@ -30,6 +30,7 @@ const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+const GL_NEAREST: i32 = 0x2600;
 const GL_LINEAR: i32 = 0x2601;
 const GL_CLAMP_TO_EDGE: i32 = 0x812F;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
@@ -266,6 +267,13 @@ pub struct GlCursorOverlay<'a> {
     pub norm_y: f32,
 }
 
+pub struct GlHudOverlay<'a> {
+    pub version: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+}
+
 pub struct CudaGlPresenter {
     window: sdl2::video::Window,
     _gl_ctx: sdl2::video::GLContext,
@@ -287,6 +295,10 @@ pub struct CudaGlPresenter {
     tex_full_range: bool,
     cursor_tex: u32,
     cursor_shape_ver: u64,
+    hud_tex: u32,
+    hud_ver: u64,
+    hud_tex_w: u32,
+    hud_tex_h: u32,
 }
 
 const VIDEO_VERT_SRC: &str = r#"#version 330 core
@@ -506,11 +518,13 @@ impl CudaGlPresenter {
         let mut vao = 0u32;
         let mut planes = [0u32; 3];
         let mut cursor_tex = 0u32;
+        let mut hud_tex = 0u32;
         unsafe {
             (gl.gen_vertex_arrays)(1, &mut vao);
             (gl.bind_vertex_array)(vao);
             (gl.gen_textures)(3, planes.as_mut_ptr());
             (gl.gen_textures)(1, &mut cursor_tex);
+            (gl.gen_textures)(1, &mut hud_tex);
         }
         let video_prog = link_program(&gl, VIDEO_VERT_SRC, VIDEO_FRAG_SRC)?;
         let cursor_prog = match link_program(&gl, CURSOR_VERT_SRC, CURSOR_FRAG_SRC) {
@@ -520,6 +534,7 @@ impl CudaGlPresenter {
                     (gl.delete_program)(video_prog);
                     (gl.delete_textures)(3, planes.as_ptr());
                     (gl.delete_textures)(1, &cursor_tex);
+                    (gl.delete_textures)(1, &hud_tex);
                     (gl.delete_vertex_arrays)(1, &vao);
                 }
                 return Err(err);
@@ -564,6 +579,10 @@ impl CudaGlPresenter {
             tex_full_range: false,
             cursor_tex,
             cursor_shape_ver: 0,
+            hud_tex,
+            hud_ver: 0,
+            hud_tex_w: 0,
+            hud_tex_h: 0,
         })
     }
 
@@ -758,6 +777,7 @@ impl CudaGlPresenter {
     pub fn present_cuda(
         &mut self,
         frame: &DecodedCudaFrame,
+        hud_overlay: Option<&GlHudOverlay<'_>>,
         cursor_overlay: Option<&GlCursorOverlay<'_>>,
     ) -> Result<()> {
         let mode = match frame.sw_pix_fmt {
@@ -853,13 +873,14 @@ impl CudaGlPresenter {
         }
         copy_res?;
 
-        self.draw_current_surface(cursor_overlay);
+        self.draw_current_surface(hud_overlay, cursor_overlay);
         Ok(())
     }
 
     pub fn present_cpu(
         &mut self,
         frame: &RawFrame,
+        hud_overlay: Option<&GlHudOverlay<'_>>,
         cursor_overlay: Option<&GlCursorOverlay<'_>>,
     ) -> Result<()> {
         let mode = match frame.format {
@@ -973,34 +994,36 @@ impl CudaGlPresenter {
             (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
 
-        self.draw_current_surface(cursor_overlay);
+        self.draw_current_surface(hud_overlay, cursor_overlay);
         Ok(())
     }
 
-    pub fn redraw_current_surface(&mut self, cursor_overlay: Option<&GlCursorOverlay<'_>>) {
-        if self.tex_mode.is_none() || self.tex_w == 0 || self.tex_h == 0 {
+    pub fn redraw_current_surface(
+        &mut self,
+        hud_overlay: Option<&GlHudOverlay<'_>>,
+        cursor_overlay: Option<&GlCursorOverlay<'_>>,
+    ) {
+        if (self.tex_mode.is_none() || self.tex_w == 0 || self.tex_h == 0) && hud_overlay.is_none()
+        {
             return;
         }
-        self.draw_current_surface(cursor_overlay);
+        self.draw_current_surface(hud_overlay, cursor_overlay);
     }
 
-    fn draw_current_surface(&mut self, cursor_overlay: Option<&GlCursorOverlay<'_>>) {
-        let Some(mode) = self.tex_mode else {
+    fn draw_current_surface(
+        &mut self,
+        hud_overlay: Option<&GlHudOverlay<'_>>,
+        cursor_overlay: Option<&GlCursorOverlay<'_>>,
+    ) {
+        let has_video = self.tex_mode.is_some() && self.tex_w > 0 && self.tex_h > 0;
+        if !has_video && hud_overlay.is_none() {
             return;
-        };
+        }
         let (dw, dh) = self.window.drawable_size();
-        let (vx, vy, vw, vh) = compute_viewport_rect(dw, dh, self.tex_w, self.tex_h);
-        let gl_vy = dh as i32 - (vy + vh as i32);
-
-        let u_mode_val = match mode {
-            GlSurfaceMode::Yuv444p | GlSurfaceMode::I420 => 0,
-            GlSurfaceMode::Nv12 => 1,
-            GlSurfaceMode::Bgra => 2,
-        };
-        let plane_count = match mode {
-            GlSurfaceMode::Yuv444p | GlSurfaceMode::I420 => 3,
-            GlSurfaceMode::Nv12 => 2,
-            GlSurfaceMode::Bgra => 1,
+        let (vx, vy, vw, vh) = if has_video {
+            compute_viewport_rect(dw, dh, self.tex_w, self.tex_h)
+        } else {
+            (0, 0, dw.max(1), dh.max(1))
         };
 
         unsafe {
@@ -1009,18 +1032,103 @@ impl CudaGlPresenter {
             (self.gl.clear_color)(0.0, 0.0, 0.0, 1.0);
             (self.gl.clear)(GL_COLOR_BUFFER_BIT);
 
-            (self.gl.viewport)(vx, gl_vy, vw as i32, vh as i32);
-            (self.gl.disable)(GL_BLEND);
-            (self.gl.use_program)(self.video_prog);
-            (self.gl.uniform1i)(self.u_mode, u_mode_val);
-            (self.gl.uniform1i)(self.u_full_range, i32::from(self.tex_full_range));
-            for i in 0..plane_count {
-                (self.gl.active_texture)(GL_TEXTURE0 + i as u32);
-                (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[i]);
+            if let Some(mode) = self.tex_mode.filter(|_| has_video) {
+                let gl_vy = dh as i32 - (vy + vh as i32);
+                let u_mode_val = match mode {
+                    GlSurfaceMode::Yuv444p | GlSurfaceMode::I420 => 0,
+                    GlSurfaceMode::Nv12 => 1,
+                    GlSurfaceMode::Bgra => 2,
+                };
+                let plane_count = match mode {
+                    GlSurfaceMode::Yuv444p | GlSurfaceMode::I420 => 3,
+                    GlSurfaceMode::Nv12 => 2,
+                    GlSurfaceMode::Bgra => 1,
+                };
+                (self.gl.viewport)(vx, gl_vy, vw as i32, vh as i32);
+                (self.gl.disable)(GL_BLEND);
+                (self.gl.use_program)(self.video_prog);
+                (self.gl.uniform1i)(self.u_mode, u_mode_val);
+                (self.gl.uniform1i)(self.u_full_range, i32::from(self.tex_full_range));
+                for i in 0..plane_count {
+                    (self.gl.active_texture)(GL_TEXTURE0 + i as u32);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[i]);
+                }
+                (self.gl.draw_arrays)(GL_TRIANGLES, 0, 3);
             }
-            (self.gl.draw_arrays)(GL_TRIANGLES, 0, 3);
 
-            if let Some(ov) = cursor_overlay {
+            if let Some(hud) = hud_overlay {
+                let needed = (hud.width as usize)
+                    .saturating_mul(hud.height as usize)
+                    .saturating_mul(4);
+                if hud.width > 0 && hud.height > 0 && hud.rgba.len() >= needed {
+                    (self.gl.active_texture)(GL_TEXTURE0);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.hud_tex);
+                    if self.hud_ver != hud.version {
+                        (self.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
+                        (self.gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
+                        if self.hud_tex_w != hud.width || self.hud_tex_h != hud.height {
+                            (self.gl.tex_parameteri)(
+                                GL_TEXTURE_2D,
+                                GL_TEXTURE_WRAP_S,
+                                GL_CLAMP_TO_EDGE,
+                            );
+                            (self.gl.tex_parameteri)(
+                                GL_TEXTURE_2D,
+                                GL_TEXTURE_WRAP_T,
+                                GL_CLAMP_TO_EDGE,
+                            );
+                            (self.gl.tex_image_2d)(
+                                GL_TEXTURE_2D,
+                                0,
+                                GL_RGBA8 as i32,
+                                hud.width as i32,
+                                hud.height as i32,
+                                0,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                hud.rgba.as_ptr().cast(),
+                            );
+                            self.hud_tex_w = hud.width;
+                            self.hud_tex_h = hud.height;
+                        } else {
+                            (self.gl.tex_sub_image_2d)(
+                                GL_TEXTURE_2D,
+                                0,
+                                0,
+                                0,
+                                hud.width as i32,
+                                hud.height as i32,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                hud.rgba.as_ptr().cast(),
+                            );
+                        }
+                        self.hud_ver = hud.version;
+                    }
+                    let (hx, hy, dst_w, dst_h) =
+                        crate::osd::compute_osd_rect(dw, dh, hud.width, hud.height);
+                    let filter = if dst_w == hud.width && dst_h == hud.height {
+                        GL_NEAREST
+                    } else {
+                        GL_LINEAR
+                    };
+                    (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                    (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                    (self.gl.viewport)(0, 0, dw as i32, dh as i32);
+                    let x0 = 2.0 * (hx as f32) / (dw.max(1) as f32) - 1.0;
+                    let x1 = 2.0 * ((hx as f32) + (dst_w as f32)) / (dw.max(1) as f32) - 1.0;
+                    let y0 = 1.0 - 2.0 * (hy as f32) / (dh.max(1) as f32);
+                    let y1 = 1.0 - 2.0 * ((hy as f32) + (dst_h as f32)) / (dh.max(1) as f32);
+                    (self.gl.enable)(GL_BLEND);
+                    (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                    (self.gl.use_program)(self.cursor_prog);
+                    (self.gl.uniform4f)(self.u_cursor_rect, x0, y0, x1, y1);
+                    (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                    (self.gl.disable)(GL_BLEND);
+                }
+            }
+
+            if let Some(ov) = cursor_overlay.filter(|_| has_video) {
                 if self.cursor_shape_ver != ov.shape_version && ov.width > 0 && ov.height > 0 {
                     (self.gl.active_texture)(GL_TEXTURE0);
                     (self.gl.bind_texture)(GL_TEXTURE_2D, self.cursor_tex);
@@ -1136,6 +1244,7 @@ impl Drop for CudaGlPresenter {
             (self.gl.delete_program)(self.cursor_prog);
             (self.gl.delete_textures)(3, self.planes.as_ptr());
             (self.gl.delete_textures)(1, &self.cursor_tex);
+            (self.gl.delete_textures)(1, &self.hud_tex);
             (self.gl.delete_vertex_arrays)(1, &self.vao);
         }
     }
