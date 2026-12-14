@@ -1319,8 +1319,12 @@ impl QuicClient {
     }
 }
 
+// Sized to fit 25-30 KiB 1440p frames and startup IDRs without IW10 slow-start stalls,
+// while staying well below the 1 MiB connection send_window.
+const CUBIC_INITIAL_WINDOW_BYTES: u64 = 64 * 1024;
+
 fn quic_use_bbr_from_env(val: Option<&str>) -> bool {
-    !matches!(val.map(str::trim), Some(s) if s.eq_ignore_ascii_case("cubic"))
+    matches!(val.map(str::trim), Some(s) if s.eq_ignore_ascii_case("bbr"))
 }
 
 fn default_transport_config() -> Arc<quinn::TransportConfig> {
@@ -1333,8 +1337,14 @@ fn default_transport_config() -> Arc<quinn::TransportConfig> {
     cfg.receive_window((2u32 * 1024 * 1024).into());
     cfg.stream_receive_window((1024u32 * 1024).into());
     cfg.initial_rtt(Duration::from_millis(15));
+    // Default to CUBIC: quinn-proto's experimental BBR triggers Mode::ProbeRtt (200 ms cwnd clamp)
+    // at startup and every 10 s, causing severe latency spikes over Wi-Fi; allow opt-in via BBR env.
     if quic_use_bbr_from_env(std::env::var("LOCALDESK_QUIC_CC").ok().as_deref()) {
         cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    } else {
+        let mut cubic = quinn::congestion::CubicConfig::default();
+        cubic.initial_window(CUBIC_INITIAL_WINDOW_BYTES);
+        cfg.congestion_controller_factory(Arc::new(cubic));
     }
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     Arc::new(cfg)
@@ -1658,13 +1668,13 @@ mod tests {
     }
 
     #[test]
-    fn quic_use_bbr_from_env_defaults_to_bbr_and_honors_cubic_override() {
-        assert!(quic_use_bbr_from_env(None));
-        assert!(quic_use_bbr_from_env(Some("")));
-        assert!(quic_use_bbr_from_env(Some("bbr")));
-        assert!(quic_use_bbr_from_env(Some("BBR")));
+    fn quic_use_bbr_from_env_defaults_to_cubic_and_honors_bbr_opt_in() {
+        assert!(!quic_use_bbr_from_env(None));
+        assert!(!quic_use_bbr_from_env(Some("")));
         assert!(!quic_use_bbr_from_env(Some("cubic")));
         assert!(!quic_use_bbr_from_env(Some(" CUBIC ")));
+        assert!(quic_use_bbr_from_env(Some("bbr")));
+        assert!(quic_use_bbr_from_env(Some(" BBR ")));
         let _cfg = default_transport_config();
     }
 }

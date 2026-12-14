@@ -13,8 +13,8 @@ use crate::osd::{
     OsdSourceSnapshot, OSD_REFRESH_INTERVAL,
 };
 use localdesk_core::{
-    push_recycled_frame_buffer, ClockOffsetEstimator, CursorBitmap, LatencyReport, LatencyStats,
-    RawFrame, StageSummary, VideoDecoder,
+    push_recycled_frame_buffer, ClockOffsetEstimator, CursorBitmap, EncodedPacket, LatencyReport,
+    LatencyStats, RawFrame, StageSummary, VideoDecoder,
 };
 use localdesk_media::{DecodedFrame, FfmpegH264Decoder};
 use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
@@ -891,6 +891,7 @@ struct SessionWorkers {
     bulk_send_task: tokio::task::JoinHandle<()>,
     bulk_recv_task: tokio::task::JoinHandle<()>,
     ping_task: tokio::task::JoinHandle<()>,
+    video_recv_task: tokio::task::JoinHandle<()>,
     decode_task: tokio::task::JoinHandle<()>,
 }
 
@@ -898,6 +899,7 @@ impl SessionWorkers {
     fn abort_and_close(self, close_reason: &[u8]) {
         self.session_stop.store(true, Ordering::Release);
         self.conn_handle.close(CLOSE_CODE_NORMAL, close_reason);
+        self.video_recv_task.abort();
         self.decode_task.abort();
         self.ping_task.abort();
         self.bulk_send_task.abort();
@@ -1195,18 +1197,15 @@ fn spawn_session_workers(
         }
     });
 
-    let latest_rx = Arc::clone(&shared.latest);
-    let stop_rx = Arc::clone(&session_stop);
-    let ui_closed_rx = Arc::clone(&shared.ui_closed);
-    let ctrl_pli = ctrl_out_tx.clone();
-    let counters_rx = Arc::clone(&telemetry_counters);
-    let recycle_rx = Arc::clone(&shared.recycle_pool);
-    let prefer_cuda_rx = Arc::clone(&shared.prefer_cuda_zero_copy);
-    let decode_task = tokio::spawn(async move {
-        let mut decoder = decoder;
+    let (video_pkt_tx, mut video_pkt_rx) = mpsc::channel::<EncodedPacket>(4);
+    let stop_recv = Arc::clone(&session_stop);
+    let counters_recv = Arc::clone(&telemetry_counters);
+    let video_recv_task = tokio::spawn(async move {
         let mut seq_tracker = VideoSeqTracker::default();
-
         loop {
+            if stop_recv.load(Ordering::Acquire) {
+                break;
+            }
             let pkt = match video_rx.recv_video_frame().await {
                 Ok(p) => p,
                 Err(err) => {
@@ -1218,22 +1217,45 @@ fn spawn_session_workers(
             match seq_tracker.observe(pkt.header.seq) {
                 SeqObserve::Accept { gap_dropped } => {
                     if gap_dropped > 0 {
-                        counters_rx
+                        counters_recv
                             .seq_gap_dropped
                             .fetch_add(gap_dropped, Ordering::Relaxed);
                     }
                 }
                 SeqObserve::StaleOutOfOrder => {
-                    counters_rx.seq_gap_dropped.fetch_add(1, Ordering::Relaxed);
+                    counters_recv.seq_gap_dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             }
-            counters_rx
+            counters_recv
                 .video_bytes
                 .fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
-            counters_rx.frames_received.fetch_add(1, Ordering::Relaxed);
+            counters_recv.frames_received.fetch_add(1, Ordering::Relaxed);
             if pkt.header.is_keyframe {
-                counters_rx.idr_frames.fetch_add(1, Ordering::Relaxed);
+                counters_recv.idr_frames.fetch_add(1, Ordering::Relaxed);
+            }
+
+            if video_pkt_tx.send(pkt).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let latest_rx = Arc::clone(&shared.latest);
+    let stop_rx = Arc::clone(&session_stop);
+    let ui_closed_rx = Arc::clone(&shared.ui_closed);
+    let ctrl_pli = ctrl_out_tx.clone();
+    let counters_rx = Arc::clone(&telemetry_counters);
+    let recycle_rx = Arc::clone(&shared.recycle_pool);
+    let prefer_cuda_rx = Arc::clone(&shared.prefer_cuda_zero_copy);
+    // Run synchronous FFmpeg/CUDA decode off Tokio worker threads so async QUIC
+    // stream accepts keep draining without holding MAX_STREAMS credits or inflating recv_us.
+    let decode_task = tokio::task::spawn_blocking(move || {
+        let mut decoder = decoder;
+
+        while let Some(pkt) = video_pkt_rx.blocking_recv() {
+            if stop_rx.load(Ordering::Acquire) {
+                break;
             }
 
             if pkt.header.codec != decoder.codec() {
@@ -1325,6 +1347,7 @@ fn spawn_session_workers(
         bulk_send_task,
         bulk_recv_task,
         ping_task,
+        video_recv_task,
         decode_task,
     }
 }
