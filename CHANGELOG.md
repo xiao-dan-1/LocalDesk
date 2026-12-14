@@ -2,6 +2,19 @@
 
 All notable changes to LocalDesk are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Low-overhead real-time OSD diagnostics overlay (`0945495`)**: Added `--osd` CLI startup flag (`main.rs`) and `Ctrl+Shift+I` / `I` live toggle (`viewer.rs`) backed by `osd.rs`, `osd_font.rs`, `cuda_gl.rs` GL texture overlay compositing, and `OsdSampler` 2-second sliding-window telemetry snapshots (`osd.rs`, `viewer.rs`, `LatencyStats::pop_front` in `localdesk-core`).
+
+### Fixed
+- **QUIC congestion control default & Viewer receive/decode decoupling (`16071c6`)**: Restored CUBIC as the default QUIC congestion controller with a `64 KiB` `CUBIC_INITIAL_WINDOW_BYTES` (`LOCALDESK_QUIC_CC=bbr` opt-in) to avoid `quinn-proto` BBR `ProbeRtt` 200 ms Wi-Fi latency spikes (`localdesk-transport`), and split async QUIC video reception (`video_recv_task`) from synchronous `spawn_blocking` decoding (`decode_task`) over a bounded `mpsc::channel(4)` in `viewer.rs`.
+- **OSD `Media` row `Drop` truncation & window/cumulative clarity (`f251d68`)**: Added `format_drop_summary` (`+{recent}/{total} (gap {gap})`, compacting to `+{recent}/{total} (g{gap})` with `truncate_ascii(..., 16)` fallback) and rebalanced `Drop` (`<17`) / `PLI` (`<5`) column widths inside `OSD_FIXED_COLS=48` (`crates/localdesk-app/src/osd.rs`).
+
+### Verification Snapshot (`f251d68`)
+- `cargo test --locked --offline --workspace`: **174 passed, 0 failed, 7 ignored** (0 compiler warnings); Linux `--release` & `./scripts/build-win64.sh` (`--locked --offline`) built with 0 warnings.
+- `dist/SHA256SUMS.txt` (`sha256sum -c`: OK): `target/release/localdesk` `0020f043368dc44b7bb69fb543f8d64f84a63d71e0bbbf15d1c896554df91e14`, `dist/localdesk-win64/localdesk.exe` `87699f3574586e4619d88f505db627380bffeb30a5b7effdbe3798d10b7517f3`.
+
 ## [1.7.0] - 2026-12-14
 
 ### Added
