@@ -17,6 +17,17 @@ pub const MAX_VIDEO_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 /// Maximum UTF-8 byte length accepted for clipboard text synchronization (256 KiB).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
 
+/// Maximum encoded PNG byte length accepted for out-of-band clipboard image sync (16 MiB).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Standard 8-byte PNG file signature.
+pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Returns `true` if `bytes` begins with the 8-byte PNG signature and is within `MAX_CLIPBOARD_IMAGE_BYTES`.
+pub fn is_valid_png_header(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES && bytes.starts_with(&PNG_SIGNATURE)
+}
+
 /// Maximum cursor bitmap width or height in pixels.
 pub const MAX_CURSOR_DIM: u32 = 256;
 
@@ -261,6 +272,10 @@ pub enum ControlMsg {
     SwitchMonitor {
         index: u32,
     },
+    /// Pause or resume active video frame streaming (e.g., when Viewer window is minimized).
+    SetStreaming {
+        paused: bool,
+    },
 }
 
 impl std::fmt::Debug for ControlMsg {
@@ -356,6 +371,10 @@ impl std::fmt::Debug for ControlMsg {
             Self::SwitchMonitor { index } => f
                 .debug_struct("SwitchMonitor")
                 .field("index", index)
+                .finish(),
+            Self::SetStreaming { paused } => f
+                .debug_struct("SetStreaming")
+                .field("paused", paused)
                 .finish(),
         }
     }
@@ -472,6 +491,57 @@ impl ClipboardGuard {
     /// the local OS clipboard, recording it to suppress echo feedback.
     pub fn accept_remote(&mut self, text: &str) -> Option<String> {
         self.filter_and_record(text)
+    }
+}
+
+/// Loop-safe, size-bounded PNG clipboard image filter using a compact 128-bit fingerprint.
+///
+/// Stores `(forward_fnv1a, reverse_fnv1a, len)` rather than retaining multi-megabyte image
+/// buffers in memory so echo suppression remains O(1) RAM.
+#[derive(Debug, Default)]
+pub struct ClipboardImageGuard {
+    last_synced: Option<(u64, u64, usize)>,
+}
+
+impl ClipboardImageGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn fingerprint(bytes: &[u8]) -> (u64, u64, usize) {
+        let mut fwd: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            fwd ^= u64::from(b);
+            fwd = fwd.wrapping_mul(0x0100_0000_01b3);
+        }
+        let mut rev: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes.iter().rev() {
+            rev ^= u64::from(b);
+            rev = rev.wrapping_mul(0x0100_0000_01b3);
+        }
+        (fwd, rev, bytes.len())
+    }
+
+    fn filter_and_record(&mut self, png: &[u8]) -> bool {
+        if !is_valid_png_header(png) {
+            return false;
+        }
+        let fp = Self::fingerprint(png);
+        if self.last_synced == Some(fp) {
+            return false;
+        }
+        self.last_synced = Some(fp);
+        true
+    }
+
+    /// Returns `true` if a locally observed PNG image should be sent to the peer.
+    pub fn should_send_local(&mut self, png: &[u8]) -> bool {
+        self.filter_and_record(png)
+    }
+
+    /// Returns `true` if a peer PNG image should be applied locally (recording it to prevent echo).
+    pub fn accept_remote(&mut self, png: &[u8]) -> bool {
+        self.filter_and_record(png)
     }
 }
 
@@ -934,6 +1004,7 @@ mod tests {
                 active_index: 0,
             },
             ControlMsg::SwitchMonitor { index: 1 },
+            ControlMsg::SetStreaming { paused: true },
         ];
 
         for (expected_idx, msg) in variants.iter().enumerate() {
@@ -955,6 +1026,7 @@ mod tests {
                 ControlMsg::CursorShape { .. } => 12,
                 ControlMsg::MonitorList { .. } => 13,
                 ControlMsg::SwitchMonitor { .. } => 14,
+                ControlMsg::SetStreaming { .. } => 15,
             };
             assert_eq!(canonical_idx, expected_idx);
             let framed = encode_framed(msg, MAX_CONTROL_MSG_LEN).expect("encode variant");
@@ -997,6 +1069,44 @@ mod tests {
         let decoded_sw =
             decode_framed::<ControlMsg>(&framed_sw, MAX_CONTROL_MSG_LEN).expect("decode");
         assert_eq!(decoded_sw, sw);
+
+        let st = ControlMsg::SetStreaming { paused: true };
+        let framed_st = encode_framed(&st, MAX_CONTROL_MSG_LEN).expect("encode SetStreaming");
+        let decoded_st =
+            decode_framed::<ControlMsg>(&framed_st, MAX_CONTROL_MSG_LEN).expect("decode");
+        assert_eq!(decoded_st, st);
+    }
+
+    #[test]
+    fn clipboard_image_guard_suppresses_echo_and_enforces_bounds() {
+        let mut png_a = PNG_SIGNATURE.to_vec();
+        png_a.extend_from_slice(&[1, 2, 3, 4]);
+        let mut png_b = PNG_SIGNATURE.to_vec();
+        png_b.extend_from_slice(&[5, 6, 7, 8]);
+
+        let mut host = ClipboardImageGuard::new();
+        let mut viewer = ClipboardImageGuard::new();
+
+        assert!(!is_valid_png_header(b""));
+        assert!(!is_valid_png_header(b"not a png"));
+        assert!(!host.should_send_local(b""));
+        assert!(!host.should_send_local(b"not a png"));
+
+        let mut oversized = PNG_SIGNATURE.to_vec();
+        oversized.resize(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0);
+        assert!(!host.should_send_local(&oversized));
+        assert!(!host.accept_remote(&oversized));
+
+        // Viewer -> Host -> must not echo back
+        assert!(viewer.should_send_local(&png_a));
+        assert!(!viewer.should_send_local(&png_a));
+        assert!(host.accept_remote(&png_a));
+        assert!(!host.should_send_local(&png_a));
+
+        // Host -> Viewer -> must not echo back
+        assert!(host.should_send_local(&png_b));
+        assert!(viewer.accept_remote(&png_b));
+        assert!(!viewer.should_send_local(&png_b));
     }
 
     struct XorShift64(u64);

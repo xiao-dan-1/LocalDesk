@@ -10,7 +10,8 @@ use bytes::Bytes;
 use localdesk_core::EncodedPacket;
 use localdesk_proto::{
     decode_framed, decode_video_header_body, encode_framed, encode_video_header_fixed,
-    unix_now_us, ChromaFormat, ControlMsg, VideoCodec, MAX_CONTROL_MSG_LEN, MAX_VIDEO_PAYLOAD_LEN,
+    is_valid_png_header, unix_now_us, ChromaFormat, ControlMsg, VideoCodec,
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CONTROL_MSG_LEN, MAX_VIDEO_PAYLOAD_LEN,
     VIDEO_FRAME_HEADER_FRAMED_LEN,
 };
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -23,6 +24,9 @@ use sha2::{Digest, Sha256};
 
 const ALPN_LOCALDESK: &[u8] = b"localdesk-v1";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const BULK_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const BULK_MAGIC: [u8; 4] = *b"LDBK";
+const BULK_KIND_CLIPBOARD_IMAGE_PNG: u8 = 1;
 
 #[allow(deprecated)]
 fn ensure_crypto_provider() {
@@ -171,11 +175,54 @@ pub fn default_config_dir() -> Option<PathBuf> {
     }
 }
 
+/// Validates an optional host alias (1..=64 ASCII `[A-Za-z0-9._-]`, not a socket/IP address).
+pub fn validate_host_alias(alias: &str) -> Result<()> {
+    if alias.is_empty() || alias.len() > 64 {
+        bail!("host alias must be 1..=64 characters");
+    }
+    if !alias
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!("host alias '{alias}' may only contain ASCII letters, digits, '.', '_', or '-'");
+    }
+    if alias.parse::<SocketAddr>().is_ok() || alias.parse::<IpAddr>().is_ok() {
+        bail!("host alias '{alias}' must not look like an IP or socket address");
+    }
+    Ok(())
+}
+
+/// Sanitizes an arbitrary host name into a valid `known_hosts` alias, if possible.
+pub fn sanitize_host_alias(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(64));
+    let mut prev_dash = false;
+    for b in raw.trim().bytes() {
+        if out.len() >= 64 {
+            break;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| matches!(c, '.' | '_' | '-'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = trimmed.to_string();
+    validate_host_alias(&candidate).ok()?;
+    Some(candidate)
+}
+
 /// Saved Viewer trust-on-first-use record for a remote Host endpoint.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KnownHostEntry {
     pub fingerprint: String,
     pub token: String,
+    pub alias: Option<String>,
 }
 
 impl std::fmt::Debug for KnownHostEntry {
@@ -183,11 +230,12 @@ impl std::fmt::Debug for KnownHostEntry {
         f.debug_struct("KnownHostEntry")
             .field("fingerprint", &self.fingerprint)
             .field("token", &"<redacted>")
+            .field("alias", &self.alias)
             .finish()
     }
 }
 
-/// Persistent `known_hosts` store (`<addr> <sha256_hex> <token>` per line).
+/// Persistent `known_hosts` store (`<addr> <sha256_hex> <token> [alias]` per line).
 #[derive(Debug, Clone)]
 pub struct KnownHosts {
     path: PathBuf,
@@ -211,11 +259,16 @@ impl KnownHosts {
                     (parts.next(), parts.next(), parts.next())
                 {
                     if hex_decode_32(fp).is_ok() {
+                        let alias = parts
+                            .next()
+                            .filter(|a| validate_host_alias(a).is_ok())
+                            .map(str::to_string);
                         entries.insert(
                             addr.to_string(),
                             KnownHostEntry {
                                 fingerprint: fp.to_ascii_lowercase(),
                                 token: tok.to_string(),
+                                alias,
                             },
                         );
                     }
@@ -229,16 +282,84 @@ impl KnownHosts {
         &self.path
     }
 
+    pub fn entries(&self) -> &BTreeMap<String, KnownHostEntry> {
+        &self.entries
+    }
+
     pub fn get(&self, addr: &SocketAddr) -> Option<&KnownHostEntry> {
         self.entries.get(&addr.to_string())
     }
 
+    pub fn find_by_alias(&self, alias: &str) -> Option<(SocketAddr, &KnownHostEntry)> {
+        let needle = alias.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.entries.iter().find_map(|(addr_str, entry)| {
+            let entry_alias = entry.alias.as_deref()?;
+            if entry_alias.eq_ignore_ascii_case(needle) {
+                addr_str.parse::<SocketAddr>().ok().map(|addr| (addr, entry))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn set_alias(&mut self, addr: SocketAddr, alias: Option<String>) -> Result<()> {
+        let normalized = match alias {
+            Some(a) => {
+                let trimmed = a.trim().to_string();
+                validate_host_alias(&trimmed)?;
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let target_key = addr.to_string();
+        if !self.entries.contains_key(&target_key) {
+            bail!("host {target_key} is not in known_hosts");
+        }
+        if let Some(ref next_alias) = normalized {
+            for (k, entry) in &mut self.entries {
+                if k != &target_key
+                    && entry
+                        .alias
+                        .as_deref()
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(next_alias))
+                {
+                    entry.alias = None;
+                }
+            }
+        }
+        if let Some(entry) = self.entries.get_mut(&target_key) {
+            entry.alias = normalized;
+        }
+        Ok(())
+    }
+
     pub fn upsert(&mut self, addr: SocketAddr, entry: KnownHostEntry) {
+        let alias = entry
+            .alias
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
+        if let Some(ref next_alias) = alias {
+            let target_key = addr.to_string();
+            for (k, existing) in &mut self.entries {
+                if k != &target_key
+                    && existing
+                        .alias
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(next_alias))
+                {
+                    existing.alias = None;
+                }
+            }
+        }
         self.entries.insert(
             addr.to_string(),
             KnownHostEntry {
                 fingerprint: entry.fingerprint.to_ascii_lowercase(),
                 token: entry.token,
+                alias,
             },
         );
     }
@@ -247,11 +368,21 @@ impl KnownHosts {
         if let Some(parent) = self.path.parent() {
             ensure_private_dir(parent)?;
         }
-        let mut buf = String::from("# LocalDesk TOFU known_hosts: <addr> <sha256> <token>\n");
+        let mut buf =
+            String::from("# LocalDesk TOFU known_hosts: <addr> <sha256> <token> [alias]\n");
         for (addr, entry) in &self.entries {
             validate_pairing_token(&entry.token)
                 .with_context(|| format!("invalid token for known_hosts entry {addr}"))?;
-            buf.push_str(&format!("{addr} {} {}\n", entry.fingerprint, entry.token));
+            if let Some(ref alias) = entry.alias {
+                validate_host_alias(alias)
+                    .with_context(|| format!("invalid alias for known_hosts entry {addr}"))?;
+                buf.push_str(&format!(
+                    "{addr} {} {} {alias}\n",
+                    entry.fingerprint, entry.token
+                ));
+            } else {
+                buf.push_str(&format!("{addr} {} {}\n", entry.fingerprint, entry.token));
+            }
         }
         write_private_file(&self.path, buf.as_bytes(), true)
     }
@@ -582,6 +713,132 @@ impl ControlReceiver {
     }
 }
 
+/// Out-of-band bulk payload exchanged over dedicated low-priority bidirectional QUIC streams.
+#[derive(Clone, PartialEq, Eq)]
+pub enum BulkMessage {
+    ClipboardImagePng(Vec<u8>),
+}
+
+impl std::fmt::Debug for BulkMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClipboardImagePng(png) => f
+                .debug_struct("ClipboardImagePng")
+                .field("bytes", &png.len())
+                .finish(),
+        }
+    }
+}
+
+/// Sends out-of-band bulk payloads on dedicated low-priority bidirectional QUIC streams.
+#[derive(Clone)]
+pub struct BulkSender {
+    conn: quinn::Connection,
+}
+
+impl BulkSender {
+    pub async fn send_bulk(&self, msg: &BulkMessage) -> Result<()> {
+        let (kind, payload) = match msg {
+            BulkMessage::ClipboardImagePng(png) => {
+                if !is_valid_png_header(png) {
+                    bail!(
+                        "invalid or oversized PNG clipboard payload ({} bytes)",
+                        png.len()
+                    );
+                }
+                (BULK_KIND_CLIPBOARD_IMAGE_PNG, png.as_slice())
+            }
+        };
+        let payload_len =
+            u32::try_from(payload.len()).context("bulk payload length exceeds u32")?;
+        let mut header = [0u8; 9];
+        header[..4].copy_from_slice(&BULK_MAGIC);
+        header[4] = kind;
+        header[5..9].copy_from_slice(&payload_len.to_le_bytes());
+
+        tokio::time::timeout(BULK_STREAM_TIMEOUT, async {
+            let (mut send, _recv) = self
+                .conn
+                .open_bi()
+                .await
+                .context("open bulk bidirectional stream")?;
+            let _ = send.set_priority(-10);
+            send.write_all(&header)
+                .await
+                .context("write bulk stream header")?;
+            send.write_all(payload)
+                .await
+                .context("write bulk stream payload")?;
+            send.finish().context("finish bulk stream")?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("bulk send timed out")??;
+        Ok(())
+    }
+}
+
+/// Receives out-of-band bulk payloads on dedicated bidirectional QUIC streams.
+#[derive(Clone)]
+pub struct BulkReceiver {
+    conn: quinn::Connection,
+}
+
+impl BulkReceiver {
+    pub async fn recv_bulk(&self) -> Result<BulkMessage> {
+        let (mut send, mut recv) = self
+            .conn
+            .accept_bi()
+            .await
+            .context("accept bulk bidirectional stream")?;
+
+        let read_res = tokio::time::timeout(BULK_STREAM_TIMEOUT, async {
+            let mut header = [0u8; 9];
+            recv.read_exact(&mut header)
+                .await
+                .context("read bulk stream header")?;
+            if header[..4] != BULK_MAGIC {
+                bail!("invalid bulk stream magic");
+            }
+            let kind = header[4];
+            if kind != BULK_KIND_CLIPBOARD_IMAGE_PNG {
+                bail!("unsupported bulk stream message kind {kind}");
+            }
+            let payload_len =
+                u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
+            if payload_len == 0 || payload_len > MAX_CLIPBOARD_IMAGE_BYTES {
+                bail!(
+                    "bulk payload length {payload_len} out of bounds (1..={MAX_CLIPBOARD_IMAGE_BYTES})"
+                );
+            }
+            let payload = read_exact_bounded(&mut recv, payload_len)
+                .await
+                .context("read bulk stream payload")?;
+            if !is_valid_png_header(&payload) {
+                bail!("bulk clipboard image missing PNG signature");
+            }
+            Ok::<BulkMessage, anyhow::Error>(BulkMessage::ClipboardImagePng(payload))
+        })
+        .await;
+
+        let msg = match read_res {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => {
+                let _ = recv.stop(0u32.into());
+                let _ = send.finish();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = recv.stop(0u32.into());
+                let _ = send.finish();
+                bail!("bulk receive timed out");
+            }
+        };
+        let _ = send.finish();
+        Ok(msg)
+    }
+}
+
 /// Point-in-time or interval-delta QUIC transport path and UDP byte counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct QuicStatsSnapshot {
@@ -714,6 +971,18 @@ impl HostSession {
         }
     }
 
+    pub fn bulk_sender(&self) -> BulkSender {
+        BulkSender {
+            conn: self.conn.clone(),
+        }
+    }
+
+    pub fn bulk_receiver(&self) -> BulkReceiver {
+        BulkReceiver {
+            conn: self.conn.clone(),
+        }
+    }
+
     pub fn stats(&self) -> QuicStatsSnapshot {
         QuicStatsSnapshot::from_conn(&self.conn)
     }
@@ -734,6 +1003,18 @@ pub struct ClientSession {
 impl ClientSession {
     pub fn handle(&self) -> SessionHandle {
         SessionHandle {
+            conn: self.conn.clone(),
+        }
+    }
+
+    pub fn bulk_sender(&self) -> BulkSender {
+        BulkSender {
+            conn: self.conn.clone(),
+        }
+    }
+
+    pub fn bulk_receiver(&self) -> BulkReceiver {
+        BulkReceiver {
             conn: self.conn.clone(),
         }
     }
@@ -832,6 +1113,7 @@ impl QuicHost {
                 .accept_bi()
                 .await
                 .context("accept control bidirectional stream")?;
+            let _ = send.set_priority(10);
             let mut control_tx = ControlSender { send };
             let mut control_rx = ControlReceiver { recv };
 
@@ -989,6 +1271,7 @@ impl QuicClient {
                     return Err(err).context("open control bidirectional stream");
                 }
             };
+            let _ = send.set_priority(10);
             let mut control_tx = ControlSender { send };
             let mut control_rx = ControlReceiver { recv };
 
@@ -1036,14 +1319,23 @@ impl QuicClient {
     }
 }
 
+fn quic_use_bbr_from_env(val: Option<&str>) -> bool {
+    !matches!(val.map(str::trim), Some(s) if s.eq_ignore_ascii_case("cubic"))
+}
+
 fn default_transport_config() -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
     // Bound in-flight per-frame unidirectional streams and flow-control windows so
     // sudden congestion cannot build multi-second QUIC stream backlogs.
     cfg.max_concurrent_uni_streams(6u32.into());
+    cfg.max_concurrent_bidi_streams(4u32.into());
     cfg.send_window(1_048_576);
     cfg.receive_window((2u32 * 1024 * 1024).into());
     cfg.stream_receive_window((1024u32 * 1024).into());
+    cfg.initial_rtt(Duration::from_millis(15));
+    if quic_use_bbr_from_env(std::env::var("LOCALDESK_QUIC_CC").ok().as_deref()) {
+        cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     Arc::new(cfg)
 }
@@ -1133,6 +1425,7 @@ mod tests {
             KnownHostEntry {
                 fingerprint: fp.to_uppercase(),
                 token: "123456".to_string(),
+                alias: None,
             },
         );
         kh.save().expect("save known_hosts");
@@ -1141,6 +1434,49 @@ mod tests {
         let entry = reloaded.get(&addr).expect("saved host entry");
         assert_eq!(entry.fingerprint, fp);
         assert_eq!(entry.token, "123456");
+        assert_eq!(entry.alias, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_hosts_aliases_load_legacy_roundtrip_and_uniqueness() {
+        let dir = unique_temp_dir("known_hosts_alias");
+        let path = dir.join("known_hosts");
+        let addr1: SocketAddr = "192.168.10.101:9443".parse().unwrap();
+        let addr2: SocketAddr = "192.168.10.102:9443".parse().unwrap();
+        let fp1 = "ab".repeat(32);
+        let fp2 = "cd".repeat(32);
+
+        // Legacy 3-field format must still parse cleanly.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, format!("{addr1} {fp1} 123456\n")).unwrap();
+        let mut kh = KnownHosts::load(&path).expect("load legacy 3-field known_hosts");
+        assert_eq!(kh.get(&addr1).unwrap().alias, None);
+
+        // Set alias and add second host, then reassign same alias case-insensitively.
+        kh.set_alias(addr1, Some("msi".to_string())).unwrap();
+        assert_eq!(kh.find_by_alias("MSI").unwrap().0, addr1);
+        kh.upsert(
+            addr2,
+            KnownHostEntry {
+                fingerprint: fp2,
+                token: "654321".to_string(),
+                alias: Some("win11".to_string()),
+            },
+        );
+        kh.set_alias(addr2, Some("MSI".to_string())).unwrap();
+        assert_eq!(kh.get(&addr1).unwrap().alias, None);
+        assert_eq!(kh.get(&addr2).unwrap().alias.as_deref(), Some("MSI"));
+        assert_eq!(kh.find_by_alias("msi").unwrap().0, addr2);
+        kh.save().expect("save 4-field known_hosts");
+
+        let reloaded = KnownHosts::load(&path).expect("reload 4-field known_hosts");
+        assert_eq!(reloaded.get(&addr2).unwrap().alias.as_deref(), Some("MSI"));
+        assert!(validate_host_alias("127.0.0.1:9443").is_err());
+        assert!(validate_host_alias("bad alias").is_err());
+        assert!(validate_host_alias("bad\nalias").is_err());
+        assert_eq!(sanitize_host_alias("  My Desk_01.local "), Some("My-Desk_01.local".to_string()));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1157,6 +1493,7 @@ mod tests {
         let kh = KnownHostEntry {
             fingerprint: "ab".repeat(32),
             token: "963852".to_string(),
+            alias: Some("msi".to_string()),
         };
         let kh_dbg = format!("{kh:?}");
         assert!(!kh_dbg.contains("963852"), "leaked known_hosts token in {kh_dbg}");
@@ -1176,6 +1513,7 @@ mod tests {
             KnownHostEntry {
                 fingerprint: "ab".repeat(32),
                 token: "123 456\n0.0.0.0:1 ab".to_string(),
+                alias: None,
             },
         );
         assert!(kh.save().is_err());
@@ -1244,5 +1582,89 @@ mod tests {
         let timed_out = classify_close_reason(Some(quinn::ConnectionError::TimedOut));
         assert!(timed_out.is_retryable());
         assert!(classify_close_reason(None).is_retryable());
+    }
+
+    #[tokio::test]
+    async fn bulk_stream_transfers_png_bidirectionally_and_isolates_control() {
+        let identity = HostIdentity::generate()
+            .unwrap()
+            .with_token("654321".to_string());
+        let host_info = HostInfo {
+            host_name: "bulk-host".to_string(),
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            encoder_name: "hevc_nvenc".to_string(),
+            chroma: ChromaFormat::Yuv444,
+        };
+        let quic_host = QuicHost::bind("127.0.0.1:0".parse().unwrap(), identity.clone(), host_info)
+            .expect("bind QuicHost");
+        let addr = quic_host.local_addr().unwrap();
+
+        let host_task = tokio::spawn(async move { quic_host.accept().await.unwrap() });
+        let (mut client_session, _) =
+            QuicClient::connect(addr, &identity.fingerprint_sha256, "654321", "viewer")
+                .await
+                .unwrap();
+        let mut host_session = host_task.await.unwrap();
+
+        let mut png_h2c = localdesk_proto::PNG_SIGNATURE.to_vec();
+        png_h2c.extend_from_slice(&vec![0x5Au8; 64 * 1024]);
+        let mut png_c2h = localdesk_proto::PNG_SIGNATURE.to_vec();
+        png_c2h.extend_from_slice(&vec![0xA5u8; 64 * 1024]);
+
+        let host_bulk_tx = host_session.bulk_sender();
+        let host_bulk_rx = host_session.bulk_receiver();
+        let client_bulk_tx = client_session.bulk_sender();
+        let client_bulk_rx = client_session.bulk_receiver();
+
+        let msg_h2c = BulkMessage::ClipboardImagePng(png_h2c.clone());
+        let msg_c2h = BulkMessage::ClipboardImagePng(png_c2h.clone());
+        let (r_h2c, r_c2h, _, _) = tokio::try_join!(
+            client_bulk_rx.recv_bulk(),
+            host_bulk_rx.recv_bulk(),
+            host_bulk_tx.send_bulk(&msg_h2c),
+            client_bulk_tx.send_bulk(&msg_c2h),
+        )
+        .expect("bidirectional bulk transfer");
+        assert_eq!(r_h2c, BulkMessage::ClipboardImagePng(png_h2c));
+        assert_eq!(r_c2h, BulkMessage::ClipboardImagePng(png_c2h));
+
+        // Control stream remains responsive alongside bulk sends.
+        client_session
+            .control_tx
+            .send_control(&ControlMsg::Ping { client_us: 42 })
+            .await
+            .unwrap();
+        assert_eq!(
+            host_session.control_rx.recv_control().await.unwrap(),
+            ControlMsg::Ping { client_us: 42 }
+        );
+
+        // Reject invalid magic on bulk stream without crashing connection.
+        let bad_conn = client_session.conn.clone();
+        let (mut bad_send, _bad_recv) = bad_conn.open_bi().await.unwrap();
+        bad_send.write_all(b"BAD!12345").await.unwrap();
+        bad_send.finish().unwrap();
+        assert!(host_bulk_rx.recv_bulk().await.is_err());
+
+        // Reject oversized PNG before sending.
+        let mut oversized = localdesk_proto::PNG_SIGNATURE.to_vec();
+        oversized.resize(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0);
+        assert!(client_bulk_tx
+            .send_bulk(&BulkMessage::ClipboardImagePng(oversized))
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn quic_use_bbr_from_env_defaults_to_bbr_and_honors_cubic_override() {
+        assert!(quic_use_bbr_from_env(None));
+        assert!(quic_use_bbr_from_env(Some("")));
+        assert!(quic_use_bbr_from_env(Some("bbr")));
+        assert!(quic_use_bbr_from_env(Some("BBR")));
+        assert!(!quic_use_bbr_from_env(Some("cubic")));
+        assert!(!quic_use_bbr_from_env(Some(" CUBIC ")));
+        let _cfg = default_transport_config();
     }
 }

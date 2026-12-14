@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,14 +11,16 @@ use localdesk_core::{
     ScreenCapturer, SyntheticCapturer, VideoDecoder, VideoEncoder,
 };
 use localdesk_media::{
-    raw_frame_to_bgra, EncoderConfig, EncoderPreference, FfmpegH264Decoder, FfmpegH264Encoder,
+    decode_png_to_bgra, encode_bgra_to_png, raw_frame_to_bgra, EncoderConfig, EncoderPreference,
+    FfmpegH264Decoder, FfmpegH264Encoder,
 };
 use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
 use localdesk_proto::{
-    cursor_shape_hash, unix_now_us, ChromaFormat, ControlMsg, InputEvent, InputStateTracker,
-    MouseButton, PixelFormat, VideoCodec, MAX_CLIPBOARD_TEXT_BYTES,
+    cursor_shape_hash, unix_now_us, ChromaFormat, ClipboardImageGuard, ControlMsg, InputEvent,
+    InputStateTracker, MouseButton, PixelFormat, VideoCodec, MAX_CLIPBOARD_IMAGE_BYTES,
+    MAX_CLIPBOARD_TEXT_BYTES, PNG_SIGNATURE,
 };
-use localdesk_transport::{ClientSession, QuicClient};
+use localdesk_transport::{BulkMessage, ClientSession, QuicClient};
 
 use crate::host::{
     prepare_host_with_capturer, serve_sessions, serve_single_session, PreparedHost,
@@ -166,6 +168,8 @@ impl InputInjector for RecordingInjector {
 struct MemoryClipboardState {
     remote_applied: Vec<String>,
     pending_local: VecDeque<String>,
+    remote_applied_images: Vec<Vec<u8>>,
+    pending_local_images: VecDeque<Vec<u8>>,
 }
 
 struct MemoryClipboard {
@@ -177,6 +181,8 @@ impl MemoryClipboard {
         let state = Arc::new(Mutex::new(MemoryClipboardState {
             remote_applied: Vec::new(),
             pending_local: VecDeque::new(),
+            remote_applied_images: Vec::new(),
+            pending_local_images: VecDeque::new(),
         }));
         (
             Self {
@@ -200,6 +206,20 @@ impl ClipboardBackend for MemoryClipboard {
     fn poll_local_change(&mut self) -> Option<String> {
         let mut guard = self.state.lock().ok()?;
         guard.pending_local.pop_front()
+    }
+
+    fn set_image_png(&mut self, png: &[u8]) -> Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MemoryClipboard mutex poisoned"))?;
+        guard.remote_applied_images.push(png.to_vec());
+        Ok(())
+    }
+
+    fn poll_local_image_png(&mut self) -> Option<Vec<u8>> {
+        let mut guard = self.state.lock().ok()?;
+        guard.pending_local_images.pop_front()
     }
 }
 
@@ -461,6 +481,12 @@ pub async fn run_verify(
         .await
         .context("Suite 9 (multi-monitor switch)")?;
     rows.append(&mut mon_rows);
+
+    // Suite 10: Idle/minimized capture suspension + out-of-band bulk PNG clipboard & control isolation
+    let mut idle_clip_rows = measure_idle_suspend_and_image_clipboard(encoder, width, height)
+        .await
+        .context("Suite 10 (idle suspend & image clipboard)")?;
+    rows.append(&mut idle_clip_rows);
 
     print_summary_table(width, height, &rows, &codec_notes);
 
@@ -2037,6 +2063,297 @@ async fn measure_multi_monitor_switch(
             measured: format!("held={held_after}/{held_before}, release_all={release_calls}"),
             threshold: "0 stuck keys",
             passed: held_before == 1 && held_after == 0 && release_calls >= 1,
+        },
+    ])
+}
+
+struct IdleSuspendVerifyCapturer {
+    source: FineTextCapturer,
+    transitions: Arc<Mutex<Vec<bool>>>,
+    frames_while_paused: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
+    emitted: u64,
+}
+
+impl ScreenCapturer for IdleSuspendVerifyCapturer {
+    fn resolution(&self) -> (u32, u32) {
+        self.source.resolution()
+    }
+
+    fn set_capture_active(&mut self, active: bool) -> Result<()> {
+        self.paused.store(!active, Ordering::Release);
+        if let Ok(mut guard) = self.transitions.lock() {
+            guard.push(active);
+        }
+        Ok(())
+    }
+
+    fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+        if self.paused.load(Ordering::Acquire) {
+            self.frames_while_paused.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.emitted > 0 {
+            std::thread::sleep(Duration::from_millis(15));
+            return Ok(None);
+        }
+        let frame = self.source.next_frame()?;
+        if frame.is_some() {
+            self.emitted += 1;
+        }
+        Ok(frame)
+    }
+}
+
+async fn measure_idle_suspend_and_image_clipboard(
+    encoder: EncoderPreference,
+    width: u32,
+    height: u32,
+) -> Result<Vec<CheckRow>> {
+    // Part A: Idle & minimized capture suspension + static-desktop resume IDR TTFF <= 200ms.
+    let transitions = Arc::new(Mutex::new(Vec::new()));
+    let frames_while_paused = Arc::new(AtomicU64::new(0));
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let capturer = IdleSuspendVerifyCapturer {
+        source: FineTextCapturer::new(width, height),
+        transitions: Arc::clone(&transitions),
+        frames_while_paused: Arc::clone(&frames_while_paused),
+        paused: Arc::clone(&paused_flag),
+        emitted: 0,
+    };
+    let prepared_a = prepare_host_with_capturer(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Box::new(capturer),
+        encoder,
+        ChromaFormat::Yuv444,
+        12_000,
+        60,
+        true,
+    )?;
+    let vhost_a = VerifyHost::spawn(prepared_a, true)?;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let idle_suspended = transitions.lock().ok().is_some_and(|g| g.as_slice() == [false]);
+
+    let (mut client_a, _) = vhost_a.connect("verify-suspend").await?;
+    let init_pkt = tokio::time::timeout(Duration::from_secs(3), client_a.video.recv_video_frame())
+        .await
+        .context("Suite 10 initial frame timeout")??;
+    let init_seq = init_pkt.header.seq;
+    let connect_resumed = transitions
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_slice() == [false, true]);
+
+    client_a
+        .control_tx
+        .send_control(&ControlMsg::SetStreaming { paused: true })
+        .await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while tokio::time::timeout(Duration::from_millis(30), client_a.video.recv_video_frame())
+        .await
+        .is_ok()
+    {}
+    let pause_suspended = transitions
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_slice() == [false, true, false]);
+    let zero_during_pause =
+        tokio::time::timeout(Duration::from_millis(120), client_a.video.recv_video_frame())
+            .await
+            .is_err();
+
+    let resume_started = Instant::now();
+    client_a
+        .control_tx
+        .send_control(&ControlMsg::SetStreaming { paused: false })
+        .await?;
+    let resume_pkt = tokio::time::timeout(Duration::from_secs(2), client_a.video.recv_video_frame())
+        .await
+        .context("Suite 10 resume IDR timeout")??;
+    let resume_ttff_ms = resume_started.elapsed().as_secs_f64() * 1000.0;
+    let resume_idr_ok = resume_pkt.header.is_keyframe && resume_pkt.header.seq > init_seq;
+
+    let session_a = client_a.handle();
+    drop(client_a);
+    session_a.close(0, b"suite 10 part a done");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let disconnect_suspended = transitions
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_slice() == [false, true, false, true, false]);
+    let paused_cap_frames = frames_while_paused.load(Ordering::Relaxed);
+    vhost_a.shutdown_checked("Suite 10 Part A host").await?;
+
+    let suspend_ok = idle_suspended
+        && connect_resumed
+        && pause_suspended
+        && zero_during_pause
+        && resume_idr_ok
+        && disconnect_suspended
+        && paused_cap_frames == 0
+        && resume_ttff_ms <= 200.0;
+
+    // Part B: 1920x1080 PNG bidirectional QUIC bulk clipboard + anti-loop + concurrent Ping RTT.
+    let mut img_cap = FineTextCapturer::new(1920, 1080);
+    let mut ref_a = img_cap
+        .next_frame()?
+        .ok_or_else(|| anyhow!("FineTextCapturer 1080p returned None"))?
+        .data;
+    // Ensure non-empty alternating alpha variation doesn't affect 24/32-bit exactness check.
+    for px in ref_a.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    let png_v2h = encode_bgra_to_png(1920, 1080, &ref_a)?;
+
+    let mut ref_b = ref_a.clone();
+    for (i, b) in ref_b.iter_mut().step_by(4).enumerate() {
+        *b = b.wrapping_add((i & 0x3f) as u8).wrapping_add(17);
+    }
+    let png_h2v = encode_bgra_to_png(1920, 1080, &ref_b)?;
+
+    let (mem_clip, clip_state) = MemoryClipboard::new();
+    let prepared_b = prepare_host_with_capturer(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Box::new(SyntheticCapturer::new(width, height)),
+        encoder,
+        ChromaFormat::Yuv444,
+        12_000,
+        60,
+        true,
+    )?
+    .with_clipboard(Some(Box::new(mem_clip)));
+    let vhost_b = VerifyHost::spawn(prepared_b, true)?;
+
+    let (mut client_b, _) = vhost_b.connect("verify-img-clip").await?;
+    let _ = tokio::time::timeout(Duration::from_secs(3), client_b.video.recv_video_frame())
+        .await
+        .context("Suite 10 Part B warmup frame timeout")??;
+    let bulk_tx = client_b.bulk_sender();
+    let bulk_rx = client_b.bulk_receiver();
+
+    // Viewer -> Host 1080p PNG alongside concurrent control Ping.
+    let msg_v2h = BulkMessage::ClipboardImagePng(png_v2h.clone());
+    let (send_res, ping_v2h_ms) = tokio::join!(
+        bulk_tx.send_bulk(&msg_v2h),
+        ping_barrier(&mut client_b, "bulk-v2h"),
+    );
+    send_res?;
+    let ping_v2h_ms = ping_v2h_ms?;
+
+    let v2h_deadline = Instant::now() + Duration::from_secs(2);
+    let mut v2h_applied = None;
+    while Instant::now() < v2h_deadline {
+        if let Some(got) = clip_state
+            .lock()
+            .map_err(|_| anyhow!("MemoryClipboard mutex poisoned"))?
+            .remote_applied_images
+            .first()
+            .cloned()
+        {
+            v2h_applied = Some(got);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let v2h_exact = match v2h_applied {
+        Some(got) => {
+            let (dw, dh, dec_bgra) = decode_png_to_bgra(&got)?;
+            dw == 1920 && dh == 1080 && dec_bgra == ref_a
+        }
+        None => false,
+    };
+
+    // Host -> Viewer 1080p PNG alongside concurrent control Ping.
+    {
+        let mut st = clip_state
+            .lock()
+            .map_err(|_| anyhow!("MemoryClipboard mutex poisoned"))?;
+        st.pending_local_images.push_back(png_h2v.clone());
+    }
+    let (recv_res, ping_h2v_ms) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), bulk_rx.recv_bulk()),
+        ping_barrier(&mut client_b, "bulk-h2v"),
+    );
+    let ping_h2v_ms = ping_h2v_ms?;
+    let h2v_msg = recv_res.context("Suite 10 Host->Viewer PNG timeout")??;
+    let h2v_exact = match h2v_msg {
+        BulkMessage::ClipboardImagePng(got) => {
+            let (dw, dh, dec_bgra) = decode_png_to_bgra(&got)?;
+            dw == 1920 && dh == 1080 && dec_bgra == ref_b
+        }
+    };
+
+    // 5 alternating exchanges through ClipboardImageGuard -> 0 echo loops.
+    let mut host_guard = ClipboardImageGuard::new();
+    let mut viewer_guard = ClipboardImageGuard::new();
+    let mut echo_loops = 0usize;
+    let mut alt_ok = true;
+    for step in 0..5u8 {
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&[step, step.wrapping_add(1), 0x55, 0xAA]);
+        if step % 2 == 0 {
+            if !viewer_guard.should_send_local(&png) || !host_guard.accept_remote(&png) {
+                alt_ok = false;
+            }
+            if host_guard.should_send_local(&png) || viewer_guard.should_send_local(&png) {
+                echo_loops += 1;
+            }
+        } else {
+            if !host_guard.should_send_local(&png) || !viewer_guard.accept_remote(&png) {
+                alt_ok = false;
+            }
+            if viewer_guard.should_send_local(&png) || host_guard.should_send_local(&png) {
+                echo_loops += 1;
+            }
+        }
+    }
+
+    // Reject oversized (> MAX_CLIPBOARD_IMAGE_BYTES) & invalid non-PNG payloads.
+    let mut oversized = PNG_SIGNATURE.to_vec();
+    oversized.resize(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0);
+    let invalid_rejected = bulk_tx
+        .send_bulk(&BulkMessage::ClipboardImagePng(oversized.clone()))
+        .await
+        .is_err()
+        && bulk_tx
+            .send_bulk(&BulkMessage::ClipboardImagePng(b"not-a-png".to_vec()))
+            .await
+            .is_err()
+        && !host_guard.should_send_local(&oversized)
+        && !host_guard.accept_remote(b"not-a-png");
+
+    let max_ping_rtt_ms = ping_v2h_ms.max(ping_h2v_ms);
+
+    let session_b = client_b.handle();
+    drop(client_b);
+    session_b.close(0, b"suite 10 part b done");
+    vhost_b.shutdown_checked("Suite 10 Part B host").await?;
+
+    Ok(vec![
+        CheckRow {
+            suite: "10. Idle & ImgClip",
+            metric: "Idle/Paused Suspend & TTFF",
+            measured: format!(
+                "ttff={resume_ttff_ms:.1}ms, paused_frames={paused_cap_frames}, ok={suspend_ok}"
+            ),
+            threshold: "<=200ms & 0 frames",
+            passed: suspend_ok,
+        },
+        CheckRow {
+            suite: "10. Idle & ImgClip",
+            metric: "1080p PNG Sync & Ping RTT",
+            measured: format!(
+                "px={}/{}, echo={echo_loops}, rej={invalid_rejected}, rtt={max_ping_rtt_ms:.2}ms",
+                v2h_exact && h2v_exact,
+                alt_ok
+            ),
+            threshold: "exact,0 echo,<=25ms",
+            passed: v2h_exact
+                && h2v_exact
+                && alt_ok
+                && echo_loops == 0
+                && invalid_rejected
+                && max_ping_rtt_ms <= 25.0,
         },
     ])
 }

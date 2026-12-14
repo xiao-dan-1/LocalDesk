@@ -24,6 +24,7 @@ if ($DryRun) {
     Write-Output "  WorkingDirectory : $WorkDir"
     Write-Output "  Trigger          : AtLogOn (current user)"
     Write-Output "  RestartOnFailure : 3 retries, 1 minute interval"
+    Write-Output "  Priority         : 3 (AboveNormal)"
     Write-Output ""
     Write-Output "Run without -DryRun when ready to register (does not start immediately unless triggered)."
     exit 0
@@ -42,6 +43,7 @@ $Settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit (New-TimeSpan -Days 0) `
     -RestartCount 3 `
     -RestartInterval (New-TimeSpan -Minutes 1)
+$Settings.Priority = 3
 
 Register-ScheduledTask `
     -TaskName $TaskName `

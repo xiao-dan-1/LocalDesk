@@ -11,19 +11,22 @@ use localdesk_capture_linux::{
     WaylandPipeWireCapturer,
 };
 #[cfg(target_os = "windows")]
-use localdesk_capture_windows::{DxgiCapturer, WindowsClipboard, WindowsInputInjector};
+use localdesk_capture_windows::{
+    bgra_to_cf_dib, DxgiCapturer, WinClipboardChange, WindowsClipboard, WindowsInputInjector,
+};
 use localdesk_core::{
-    AbrController, AbrSample, CaptureAvailabilityState, ClipboardBackend, CursorUpdate,
-    EncodedPacket, InputInjector, LatencyStats, RawFrame, ScreenCapturer, StageSummary,
+    AbrController, AbrSample, CaptureAvailabilityState, CapturedFrame, ClipboardBackend,
+    CursorUpdate, EncodedPacket, InputInjector, LatencyStats, ScreenCapturer, StageSummary,
     SyntheticCapturer, VideoEncoder,
 };
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
-    unix_now_us, ChromaFormat, ClipboardGuard, ControlMsg, InputEvent, InputStateTracker,
-    MonitorInfoMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
+    unix_now_us, ChromaFormat, ClipboardGuard, ClipboardImageGuard, ControlMsg, InputEvent,
+    InputStateTracker, MonitorInfoMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES,
+    UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
-    HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
+    BulkMessage, HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
     CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL,
 };
 use tokio::sync::mpsc;
@@ -213,7 +216,8 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
                         Some(Box::new(WindowsInputInjector::new_shared(
                             cap.shared_monitor_bounds(),
                         )) as Box<dyn InputInjector>),
-                        Some(Box::new(WindowsClipboard::new()) as Box<dyn ClipboardBackend>),
+                        Some(Box::new(WindowsImageClipboardAdapter::new())
+                            as Box<dyn ClipboardBackend>),
                     )
                 } else {
                     (None, None)
@@ -931,6 +935,22 @@ impl ContinuousRedrawPacer {
     }
 }
 
+/// Anchors the frame pacer to when the frame was captured so DXGI/PipeWire staging
+/// and copy latency does not add onto `frame_interval` and halve effective FPS.
+fn frame_pace_anchor(
+    encode_start: Instant,
+    tick_start: Instant,
+    capture_us: u64,
+    now_us: u64,
+    frame_interval: Duration,
+) -> Instant {
+    let capture_elapsed =
+        Duration::from_micros(now_us.saturating_sub(capture_us)).min(frame_interval);
+    encode_start
+        .checked_sub(capture_elapsed)
+        .unwrap_or(tick_start)
+}
+
 pub(crate) struct PasswordScrub(pub(crate) String);
 
 impl Drop for PasswordScrub {
@@ -1050,6 +1070,71 @@ impl UnlockCoordinator {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct WindowsImageClipboardAdapter {
+    inner: WindowsClipboard,
+    pending_text: Option<String>,
+    pending_png: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsImageClipboardAdapter {
+    fn new() -> Self {
+        Self {
+            inner: WindowsClipboard::new(),
+            pending_text: None,
+            pending_png: None,
+        }
+    }
+
+    fn poll_once(&mut self) {
+        if let Some(change) = self.inner.poll_local_change_item() {
+            match change {
+                WinClipboardChange::Text(text) => {
+                    self.pending_text = Some(text);
+                }
+                WinClipboardChange::ImagePng(png) => {
+                    self.pending_png = Some(png);
+                }
+                WinClipboardChange::ImageBgra {
+                    width,
+                    height,
+                    bgra,
+                } => match localdesk_media::encode_bgra_to_png(width, height, &bgra) {
+                    Ok(png) => self.pending_png = Some(png),
+                    Err(err) => {
+                        debug!(error = %err, "failed to encode CF_DIB clipboard image to PNG");
+                    }
+                },
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ClipboardBackend for WindowsImageClipboardAdapter {
+    fn set_text(&mut self, text: &str) -> Result<()> {
+        self.inner.set_text(text)
+    }
+
+    fn poll_local_change(&mut self) -> Option<String> {
+        self.poll_once();
+        self.pending_text.take()
+    }
+
+    fn set_image_png(&mut self, png: &[u8]) -> Result<()> {
+        let dib = localdesk_media::decode_png_to_bgra(png)
+            .and_then(|(w, h, bgra)| bgra_to_cf_dib(w, h, &bgra))
+            .ok();
+        self.inner.set_image_png_and_dib(png, dib.as_deref())
+    }
+
+    fn poll_local_image_png(&mut self) -> Option<Vec<u8>> {
+        self.poll_once();
+        self.pending_png.take()
+    }
+}
+
 async fn compute_can_unlock() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1140,13 +1225,15 @@ fn dispatch_encoded_frame(
 /// across monitor switches (where capture streams may reset per-node counters)
 /// and static cached-frame IDR re-encodes so Viewer's `VideoSeqTracker` never
 /// drops post-switch frames as stale.
-fn ensure_monotonic_frame_seq(last_emitted_seq: &mut Option<u64>, raw: &mut RawFrame) {
+fn ensure_monotonic_frame_seq(last_emitted_seq: &mut Option<u64>, frame: &mut CapturedFrame) {
+    let mut seq = frame.seq();
     if let Some(prev) = *last_emitted_seq {
-        if raw.seq <= prev {
-            raw.seq = prev.saturating_add(1);
+        if seq <= prev {
+            seq = prev.saturating_add(1);
+            frame.set_seq(seq);
         }
     }
-    *last_emitted_seq = Some(raw.seq);
+    *last_emitted_seq = Some(seq);
 }
 
 /// Runs a persistent multi-session Host lifecycle: capture, encoder, and input
@@ -1197,6 +1284,7 @@ async fn serve_sessions_inner(
     let pending_monitor_switch: Arc<std::sync::Mutex<Option<usize>>> =
         Arc::new(std::sync::Mutex::new(None));
     let force_keyframe = Arc::new(AtomicBool::new(true));
+    let stream_paused = Arc::new(AtomicBool::new(false));
     let capture_dead = Arc::new(AtomicBool::new(false));
     let max_bitrate_kbps = encoder_cfg.bitrate_kbps;
     let target_bitrate = Arc::new(AtomicU32::new(max_bitrate_kbps));
@@ -1205,6 +1293,7 @@ async fn serve_sessions_inner(
     let capture_stop = Arc::new(AtomicBool::new(false));
     let capture_stop_thread = Arc::clone(&capture_stop);
     let fk_cap = Arc::clone(&force_keyframe);
+    let stream_paused_cap = Arc::clone(&stream_paused);
     let dead_cap = Arc::clone(&capture_dead);
     let state_cap = Arc::clone(&capture_state);
     let tx_slot_cap = Arc::clone(&active_pkt_tx);
@@ -1220,10 +1309,11 @@ async fn serve_sessions_inner(
     let capture_thread = thread::Builder::new()
         .name("localdesk-host-encode".to_string())
         .spawn(move || {
-            let mut last_raw: Option<RawFrame> = None;
+            let mut last_frame: Option<CapturedFrame> = None;
             let mut last_emitted_seq: Option<u64> = None;
             let mut was_available = init_available;
             let mut prev_state = init_state;
+            let mut capture_active = true;
             let mut redraw_pacer = ContinuousRedrawPacer::new(frame_interval);
             let mut active_bitrate_kbps = max_bitrate_kbps;
             while !stop_cap.load(Ordering::Acquire) && !capture_stop_thread.load(Ordering::Acquire) {
@@ -1250,8 +1340,10 @@ async fn serve_sessions_inner(
                 if !avail {
                     if was_available {
                         was_available = false;
-                        if let Some(prev) = last_raw.take() {
-                            capturer.recycle_frame_buffer(prev.data);
+                        if let Some(prev) = last_frame.take() {
+                            if let Some(buf) = prev.into_recyclable_buffer() {
+                                capturer.recycle_frame_buffer(buf);
+                            }
                         }
                         redraw_pacer.reset();
                         fk_cap.store(true, Ordering::Release);
@@ -1276,26 +1368,23 @@ async fn serve_sessions_inner(
                     .lock()
                     .ok()
                     .is_some_and(|g| g.is_some());
-
-                if !has_active {
-                    redraw_pacer.reset();
-                    if pace_to_fps {
-                        thread::sleep(Duration::from_millis(20));
+                let want_capture = has_active && !stream_paused_cap.load(Ordering::Acquire);
+                if want_capture != capture_active {
+                    if let Err(err) = capturer.set_capture_active(want_capture) {
+                        warn!(want_capture, error = %err, "failed to toggle capture active state");
                     } else {
-                        match capturer.next_frame() {
-                            Ok(Some(raw)) => {
-                                if let Some(prev) = last_raw.replace(raw) {
-                                    capturer.recycle_frame_buffer(prev.data);
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                warn!(error = %err, "screen capture failed while idle");
-                                dead_cap.store(true, Ordering::Release);
-                                break;
-                            }
-                        }
+                        info!(active = want_capture, has_active, "updated screen capture active state");
                     }
+                    capture_active = want_capture;
+                    redraw_pacer.reset();
+                    if want_capture {
+                        fk_cap.store(true, Ordering::Release);
+                    }
+                }
+
+                if !want_capture {
+                    redraw_pacer.reset();
+                    thread::sleep(Duration::from_millis(20));
                     continue;
                 }
 
@@ -1310,8 +1399,10 @@ async fn serve_sessions_inner(
                     }
                     match capturer.switch_monitor(target_idx) {
                         Ok(true) => {
-                            if let Some(prev) = last_raw.take() {
-                                capturer.recycle_frame_buffer(prev.data);
+                            if let Some(prev) = last_frame.take() {
+                                if let Some(buf) = prev.into_recyclable_buffer() {
+                                    capturer.recycle_frame_buffer(buf);
+                                }
                             }
                             redraw_pacer.reset();
                             fk_cap.store(true, Ordering::Release);
@@ -1357,13 +1448,13 @@ async fn serve_sessions_inner(
                 }
 
                 let tick_start = Instant::now();
-                let cap_res = capturer.next_frame();
+                let cap_res = capturer.next_captured_frame();
                 let ctrl_tx_opt = ctrl_slot_cap
                     .lock()
                     .ok()
                     .and_then(|g| g.as_ref().map(|(_, tx)| tx.clone()));
                 flush_capturer_cursor(&mut *capturer, ctrl_tx_opt.as_ref(), &init_cursor_cap);
-                // Re-read the active session AFTER `next_frame()` (which may block up
+                // Re-read the active session AFTER `next_captured_frame()` (which may block up
                 // to 50ms in DXGI) so an IDR keyframe is never consumed by an evicted
                 // session and dropped right across a Takeover boundary.
                 let slot_opt = tx_slot_cap
@@ -1373,8 +1464,10 @@ async fn serve_sessions_inner(
 
                 match cap_res {
                     Ok(Some(raw)) => {
-                        let target_w = (raw.width & !1).max(16);
-                        let target_h = (raw.height & !1).max(16);
+                        let raw_w = raw.width();
+                        let raw_h = raw.height();
+                        let target_w = (raw_w & !1).max(16);
+                        let target_h = (raw_h & !1).max(16);
                         if target_w != encoder_cfg.width || target_h != encoder_cfg.height {
                             let old_w = encoder_cfg.width;
                             let old_h = encoder_cfg.height;
@@ -1415,15 +1508,17 @@ async fn serve_sessions_inner(
                                         error = %err,
                                         old_w,
                                         old_h,
-                                        new_w = raw.width,
-                                        new_h = raw.height,
+                                        new_w = raw_w,
+                                        new_h = raw_h,
                                         "failed to rebuild encoder for new capture resolution"
                                     );
                                 }
                             }
                         }
-                        if let Some(prev) = last_raw.replace(raw) {
-                            capturer.recycle_frame_buffer(prev.data);
+                        if let Some(prev) = last_frame.replace(raw) {
+                            if let Some(buf) = prev.into_recyclable_buffer() {
+                                capturer.recycle_frame_buffer(buf);
+                            }
                         }
                         if let Some((tx, counters)) = slot_opt {
                             let key = fk_cap.swap(false, Ordering::AcqRel);
@@ -1435,17 +1530,24 @@ async fn serve_sessions_inner(
                                 );
                             if send_stalled {
                                 counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
-                            } else if let Some(raw_ref) = last_raw.as_mut() {
-                                ensure_monotonic_frame_seq(&mut last_emitted_seq, raw_ref);
+                            } else if let Some(frame_ref) = last_frame.as_mut() {
+                                ensure_monotonic_frame_seq(&mut last_emitted_seq, frame_ref);
                                 let desired_kbps = target_bitrate_cap.load(Ordering::Acquire);
                                 if desired_kbps != active_bitrate_kbps {
                                     encoder.set_bitrate_kbps(desired_kbps);
                                     active_bitrate_kbps = desired_kbps;
                                 }
                                 let encode_start = Instant::now();
-                                let res = encoder.encode(raw_ref, key);
+                                let pace_anchor = frame_pace_anchor(
+                                    encode_start,
+                                    tick_start,
+                                    frame_ref.capture_us(),
+                                    unix_now_us(),
+                                    frame_interval,
+                                );
+                                let res = encoder.encode_captured(frame_ref, key);
                                 if res.is_ok() {
-                                    redraw_pacer.mark_encoded(encode_start);
+                                    redraw_pacer.mark_encoded(pace_anchor);
                                 }
                                 dispatch_encoded_frame(&tx, &counters, &fk_cap, res, key);
                             }
@@ -1454,10 +1556,10 @@ async fn serve_sessions_inner(
                     Ok(None) => {
                         if let Some((tx, counters)) = slot_opt {
                             if fk_cap.swap(false, Ordering::AcqRel) {
-                                if let Some(cached) = last_raw.as_mut() {
+                                if let Some(cached) = last_frame.as_mut() {
                                     ensure_monotonic_frame_seq(&mut last_emitted_seq, cached);
-                                    cached.capture_us = unix_now_us();
-                                    let res = encoder.encode(cached, true);
+                                    cached.set_capture_us(unix_now_us());
+                                    let res = encoder.encode_captured(cached, true);
                                     dispatch_encoded_frame(&tx, &counters, &fk_cap, res, true);
                                 } else {
                                     fk_cap.store(true, Ordering::Release);
@@ -1537,6 +1639,7 @@ async fn serve_sessions_inner(
                     .await;
                 }
                 next_sid += 1;
+                stream_paused.store(false, Ordering::Release);
                 let live_meta = HostTelemetryMeta::from_host_info(&quic_host.host_info());
                 active = Some(spawn_session_task(
                     next_sid,
@@ -1551,6 +1654,7 @@ async fn serve_sessions_inner(
                     &send_initial_monitors,
                     &pending_monitor_switch,
                     &force_keyframe,
+                    &stream_paused,
                     &input_guard,
                     &clipboard_backend,
                     &capture_state,
@@ -1567,6 +1671,7 @@ async fn serve_sessions_inner(
                 }
             }, if active.is_some() => {
                 active = None;
+                stream_paused.store(false, Ordering::Release);
                 if let Ok(mut guard) = input_guard.lock() {
                     guard.release_all();
                 }
@@ -1653,6 +1758,7 @@ fn spawn_session_task(
     send_initial_monitors: &Arc<AtomicBool>,
     pending_monitor_switch: &Arc<std::sync::Mutex<Option<usize>>>,
     force_keyframe: &Arc<AtomicBool>,
+    stream_paused: &Arc<AtomicBool>,
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
     clipboard_backend: &Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
     capture_state: &Arc<AtomicU8>,
@@ -1662,6 +1768,8 @@ fn spawn_session_task(
 ) -> ActiveSession {
     let session_stop = Arc::new(AtomicBool::new(false));
     let conn = session.handle();
+    let bulk_tx = session.bulk_sender();
+    let bulk_rx = session.bulk_receiver();
     let peer = conn.remote_address().to_string();
     let counters = Arc::new(HostSessionCounters::default());
     let mut control_tx = session.control_tx;
@@ -1709,9 +1817,74 @@ fn spawn_session_task(
     });
 
     let clip_guard = Arc::new(std::sync::Mutex::new(ClipboardGuard::new()));
+    let img_guard = Arc::new(std::sync::Mutex::new(ClipboardImageGuard::new()));
+    let latest_out_png: Arc<(std::sync::Mutex<Option<Vec<u8>>>, tokio::sync::Notify)> =
+        Arc::new((std::sync::Mutex::new(None), tokio::sync::Notify::new()));
+
+    let stop_bulk_tx = Arc::clone(&session_stop);
+    let out_png_slot = Arc::clone(&latest_out_png);
+    let bulk_send_task = tokio::spawn(async move {
+        loop {
+            if stop_bulk_tx.load(Ordering::Acquire) {
+                break;
+            }
+            let maybe_png = out_png_slot.0.lock().ok().and_then(|mut g| g.take());
+            if let Some(png) = maybe_png {
+                if let Err(err) = bulk_tx.send_bulk(&BulkMessage::ClipboardImagePng(png)).await {
+                    debug!(error = %err, "host bulk clipboard image send failed");
+                }
+                continue;
+            }
+            tokio::select! {
+                _ = out_png_slot.1.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+    });
+
+    let stop_bulk_rx = Arc::clone(&session_stop);
+    let img_guard_bulk_rx = Arc::clone(&img_guard);
+    let clip_backend_bulk_rx = Arc::clone(clipboard_backend);
+    let bulk_recv_task = tokio::spawn(async move {
+        loop {
+            if stop_bulk_rx.load(Ordering::Acquire) {
+                break;
+            }
+            match bulk_rx.recv_bulk().await {
+                Ok(BulkMessage::ClipboardImagePng(png)) => {
+                    let accepted = img_guard_bulk_rx
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut g| g.accept_remote(&png));
+                    if accepted {
+                        if let Ok(mut cb_slot) = clip_backend_bulk_rx.lock() {
+                            if let Some(cb) = cb_slot.as_mut() {
+                                if let Err(err) = cb.set_image_png(&png) {
+                                    warn!(error = %err, "host clipboard set_image_png failed");
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if stop_bulk_rx.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let msg = err.to_string();
+                    if msg.contains("closed") || msg.contains("connection") || msg.contains("EOF") {
+                        break;
+                    }
+                    debug!(error = %err, "ignored invalid host bulk stream");
+                }
+            }
+        }
+    });
+
     let stop_clip = Arc::clone(&session_stop);
     let clip_backend_poll = Arc::clone(clipboard_backend);
     let clip_guard_poll = Arc::clone(&clip_guard);
+    let img_guard_poll = Arc::clone(&img_guard);
+    let out_png_poll = Arc::clone(&latest_out_png);
     let clip_tx = ctrl_out_tx.clone();
     let cap_state_poll = Arc::clone(capture_state);
     let can_unlock_poll = Arc::clone(can_unlock_gdm);
@@ -1748,11 +1921,16 @@ fn spawn_session_task(
                     break;
                 }
             }
-            let polled = clip_backend_poll
+            let (polled_text, polled_img) = clip_backend_poll
                 .lock()
                 .ok()
-                .and_then(|mut g| g.as_mut().and_then(|cb| cb.poll_local_change()));
-            if let Some(raw_text) = polled {
+                .map(|mut g| {
+                    g.as_mut().map_or((None, None), |cb| {
+                        (cb.poll_local_change(), cb.poll_local_image_png())
+                    })
+                })
+                .unwrap_or((None, None));
+            if let Some(raw_text) = polled_text {
                 let to_send = clip_guard_poll
                     .lock()
                     .ok()
@@ -1763,11 +1941,24 @@ fn spawn_session_task(
                     }
                 }
             }
+            if let Some(raw_png) = polled_img {
+                let send_ok = img_guard_poll
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut g| g.should_send_local(&raw_png));
+                if send_ok {
+                    if let Ok(mut slot) = out_png_poll.0.lock() {
+                        *slot = Some(raw_png);
+                    }
+                    out_png_poll.1.notify_one();
+                }
+            }
         }
     });
 
     let stop_ctrl = Arc::clone(&session_stop);
     let fk_ctrl = Arc::clone(force_keyframe);
+    let stream_paused_ctrl = Arc::clone(stream_paused);
     let guard_ctrl = Arc::clone(input_guard);
     let clip_backend_rx = Arc::clone(clipboard_backend);
     let clip_guard_rx = Arc::clone(&clip_guard);
@@ -1829,6 +2020,15 @@ fn spawn_session_task(
                     info!(target_index = index, "viewer requested monitor switch");
                     if let Ok(mut slot) = monitor_switch_ctrl.lock() {
                         *slot = Some(index as usize);
+                    }
+                }
+                Ok(ControlMsg::SetStreaming { paused }) => {
+                    let prev = stream_paused_ctrl.swap(paused, Ordering::AcqRel);
+                    if prev != paused {
+                        info!(paused, "viewer updated streaming pause state");
+                        if !paused {
+                            fk_ctrl.store(true, Ordering::Release);
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -1901,6 +2101,8 @@ fn spawn_session_task(
         conn_video.close(CLOSE_CODE_NORMAL, b"host session ended");
         let _ = video_send_task.await;
         clip_poll_task.abort();
+        bulk_send_task.abort();
+        bulk_recv_task.abort();
         ctrl_send_task.abort();
         if let Ok(mut slot) = slot_cleanup.lock() {
             if slot.as_ref().is_some_and(|(id, _, _)| *id == sid) {
@@ -1921,6 +2123,8 @@ fn spawn_session_task(
             let _ = ctrl_task.await;
         }
         let _ = clip_poll_task.await;
+        let _ = bulk_send_task.await;
+        let _ = bulk_recv_task.await;
         let _ = ctrl_send_task.await;
         if let Ok(mut guard) = guard_cleanup.lock() {
             guard.release_all();
@@ -1988,6 +2192,7 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Mutex;
+    use localdesk_core::RawFrame;
     use localdesk_proto::PixelFormat;
     use localdesk_transport::QuicClient;
 
@@ -2662,6 +2867,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn frame_pace_anchor_subtracts_capture_overhead_and_clamps() {
+        let interval = Duration::from_micros(16_666);
+        let tick_start = Instant::now();
+        let encode_start = tick_start + Duration::from_millis(5);
+        // Suppose DXGI AcquireNextFrame->Map->memcpy took 4 ms before encode_start.
+        let anchor = frame_pace_anchor(encode_start, tick_start, 1_000_000, 1_004_000, interval);
+        assert_eq!(encode_start.duration_since(anchor), Duration::from_millis(4));
+
+        // With 4 ms capture + 8 ms encode = 12 ms total, residual sleep should be ~4.666 ms
+        // so full cycle stays at 60 fps instead of 5ms + 16.666ms = 46 fps.
+        let mut pacer = ContinuousRedrawPacer::new(interval);
+        pacer.mark_encoded(anchor);
+        let after_encode = encode_start + Duration::from_millis(8);
+        let sleep = pacer
+            .sleep_duration(after_encode, false, false)
+            .expect("expected residual sleep");
+        assert_eq!(
+            Duration::from_millis(4) + Duration::from_millis(8) + sleep,
+            interval
+        );
+
+        // Extreme/skewed timestamps clamp safely to frame_interval (never panic).
+        let clamped = frame_pace_anchor(encode_start, tick_start, 1_000_000, 5_000_000, interval);
+        assert_eq!(encode_start.duration_since(clamped), interval);
+    }
+
     #[tokio::test]
     async fn bug19_mid_session_resize_updates_stream_info_releases_keys_and_emits_idr() {
         struct ResizeCapturer {
@@ -3224,5 +3456,269 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
+
+    struct MockSuspendCapturer {
+        active_transitions: Arc<Mutex<Vec<bool>>>,
+        frames_emitted_while_paused: Arc<AtomicU64>,
+        paused_flag: Arc<AtomicBool>,
+        static_after_first: bool,
+        emitted: u64,
+    }
+
+    impl ScreenCapturer for MockSuspendCapturer {
+        fn resolution(&self) -> (u32, u32) {
+            (160, 120)
+        }
+
+        fn set_capture_active(&mut self, active: bool) -> Result<()> {
+            self.paused_flag.store(!active, Ordering::Release);
+            self.active_transitions.lock().unwrap().push(active);
+            Ok(())
+        }
+
+        fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+            if self.paused_flag.load(Ordering::Acquire) {
+                self.frames_emitted_while_paused
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if self.static_after_first && self.emitted > 0 {
+                std::thread::sleep(Duration::from_millis(15));
+                return Ok(None);
+            }
+            let seq = self.emitted;
+            self.emitted += 1;
+            Ok(Some(RawFrame {
+                seq,
+                width: 160,
+                height: 120,
+                stride: 160 * 4,
+                format: PixelFormat::Bgra,
+                data: vec![0x5Au8; 160 * 120 * 4],
+                dirty_rects: Vec::new(),
+                capture_us: unix_now_us(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn host_suspends_capture_when_idle_or_paused_and_resumes_with_cached_idr() {
+        let active_transitions = Arc::new(Mutex::new(Vec::new()));
+        let frames_emitted_while_paused = Arc::new(AtomicU64::new(0));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let capturer = MockSuspendCapturer {
+            active_transitions: Arc::clone(&active_transitions),
+            frames_emitted_while_paused: Arc::clone(&frames_emitted_while_paused),
+            paused_flag: Arc::clone(&paused_flag),
+            static_after_first: true,
+            emitted: 0,
+        };
+        let prepared = prepare_host_with_capturer(
+            "127.0.0.1:0".parse().unwrap(),
+            Box::new(capturer),
+            EncoderPreference::X264,
+            ChromaFormat::Yuv420,
+            2000,
+            60,
+            true,
+        )
+        .expect("prepare host");
+        let addr = prepared.local_addr().unwrap();
+        let fp = prepared.fingerprint().to_string();
+        let tok = prepared.pairing_token().to_string();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_host = Arc::clone(&stop);
+        let host_task = tokio::spawn(async move {
+            serve_sessions(prepared, stop_host).await.unwrap();
+        });
+
+        // 1. Before any viewer connects, Host must suspend capture (`false`).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(active_transitions.lock().unwrap().as_slice(), &[false]);
+        assert_eq!(frames_emitted_while_paused.load(Ordering::Relaxed), 0);
+
+        // 2. Connect viewer -> must activate capture (`true`) and emit initial IDR.
+        let (mut client, _) = QuicClient::connect(addr, &fp, &tok, "suspend-viewer")
+            .await
+            .unwrap();
+        let pkt1 = tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pkt1.header.is_keyframe);
+        assert_eq!(
+            active_transitions.lock().unwrap().as_slice(),
+            &[false, true]
+        );
+
+        // 3. Send SetStreaming { paused: true } -> must suspend capture (`false`), 0 frames captured.
+        client
+            .control_tx
+            .send_control(&ControlMsg::SetStreaming { paused: true })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert_eq!(
+            active_transitions.lock().unwrap().as_slice(),
+            &[false, true, false]
+        );
+        assert_eq!(frames_emitted_while_paused.load(Ordering::Relaxed), 0);
+
+        // Drain any already in-flight frame, then send SetStreaming { paused: false } ->
+        // even though capturer returns Ok(None) (static desktop), Host must emit cached IDR.
+        while tokio::time::timeout(Duration::from_millis(30), client.video.recv_video_frame())
+            .await
+            .is_ok()
+        {}
+        let resume_started = Instant::now();
+        client
+            .control_tx
+            .send_control(&ControlMsg::SetStreaming { paused: false })
+            .await
+            .unwrap();
+        let resume_pkt =
+            tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(resume_pkt.header.is_keyframe);
+        assert!(resume_pkt.header.seq > pkt1.header.seq);
+        assert!(resume_started.elapsed() < Duration::from_millis(300));
+        assert_eq!(
+            active_transitions.lock().unwrap().as_slice(),
+            &[false, true, false, true]
+        );
+        assert_eq!(frames_emitted_while_paused.load(Ordering::Relaxed), 0);
+
+        // 4. Disconnect -> must return capture to suspended (`false`).
+        client.close("done");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            active_transitions.lock().unwrap().as_slice(),
+            &[false, true, false, true, false]
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    }
+
+    #[test]
+    fn prop_cec4b85_monotonic_seq_and_video_seq_tracker_500_seeds() {
+        use crate::viewer::{SeqObserve, VideoSeqTracker};
+        use localdesk_core::{CapturedFrame, RawFrame};
+        use localdesk_proto::PixelFormat;
+
+        let mut rng: u64 = 0xCEC4_B850_1234_5678;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for _ in 0..500 {
+            let mut last_emitted = None;
+            let mut tracker = VideoSeqTracker::default();
+            let mut prev_observed = 0u64;
+            let steps = 20 + (next_u64() % 40) as usize;
+            for step in 0..steps {
+                // Inject resets (seq = 0/1), duplicate seqs, backward jumps, and forward skips.
+                let raw_seq = match next_u64() % 5 {
+                    0 => 0,
+                    1 => prev_observed,
+                    2 => prev_observed.saturating_sub(next_u64() % 10),
+                    _ => prev_observed.saturating_add((next_u64() % 7) + 1),
+                };
+                let mut frame = CapturedFrame::Cpu(RawFrame {
+                    seq: raw_seq,
+                    width: 64,
+                    height: 64,
+                    stride: 64 * 4,
+                    format: PixelFormat::Bgra,
+                    data: vec![0; 64 * 64 * 4],
+                    dirty_rects: Vec::new(),
+                    capture_us: step as u64 * 16_666,
+                });
+                ensure_monotonic_frame_seq(&mut last_emitted, &mut frame);
+                let emitted = frame.seq();
+                if step > 0 {
+                    assert!(
+                        emitted > prev_observed,
+                        "emitted={emitted} must be strictly > prev={prev_observed} (raw={raw_seq})"
+                    );
+                }
+                match tracker.observe(emitted) {
+                    SeqObserve::Accept { .. } => {}
+                    SeqObserve::StaleOutOfOrder => {
+                        panic!("VideoSeqTracker unexpectedly dropped monotonic seq {emitted} after {prev_observed}");
+                    }
+                }
+                prev_observed = emitted;
+            }
+
+            // Directly test out-of-order rejection invariant.
+            let mut raw_tracker = VideoSeqTracker::default();
+            assert_eq!(raw_tracker.observe(10), SeqObserve::Accept { gap_dropped: 0 });
+            assert_eq!(raw_tracker.observe(10), SeqObserve::StaleOutOfOrder);
+            assert_eq!(raw_tracker.observe(0), SeqObserve::StaleOutOfOrder);
+            assert_eq!(raw_tracker.observe(15), SeqObserve::Accept { gap_dropped: 4 });
+        }
+    }
+
+    #[test]
+    fn prop_frame_pace_anchor_and_redraw_pacer_500_seeds() {
+        let mut rng: u64 = 0xDEAD_BEEF_9876_5432;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let base = Instant::now();
+        for _ in 0..500 {
+            let interval = Duration::from_micros(8_333 + (next_u64() % 33_333));
+            let tick_start = base + Duration::from_millis(next_u64() % 50);
+            let encode_start = tick_start + Duration::from_millis(next_u64() % 50);
+            let now_us = 1_000_000 + (next_u64() % 10_000_000);
+            // Include NTP/clock steps where capture_us > now_us and huge stalls > frame_interval.
+            let capture_us = if next_u64() % 10 == 0 {
+                now_us + (next_u64() % 500_000)
+            } else {
+                now_us.saturating_sub(next_u64() % 200_000)
+            };
+            let anchor = frame_pace_anchor(encode_start, tick_start, capture_us, now_us, interval);
+            assert!(anchor <= encode_start);
+            assert!(
+                encode_start.duration_since(anchor) <= interval,
+                "anchor cannot lag encode_start by more than frame_interval"
+            );
+
+            let mut pacer = ContinuousRedrawPacer::new(interval);
+            assert!(pacer.sleep_duration(base, false, false).is_none());
+            pacer.mark_encoded(encode_start);
+
+            let d0 = pacer.sleep_duration(encode_start, false, false);
+            assert_eq!(d0, Some(interval));
+            assert!(pacer.sleep_duration(encode_start, true, false).is_none());
+            assert!(pacer.sleep_duration(encode_start, false, true).is_none());
+
+            let step_us = next_u64() % (interval.as_micros() as u64 * 2 + 10);
+            let d_step = pacer.sleep_duration(
+                encode_start + Duration::from_micros(step_us),
+                false,
+                false,
+            );
+            if Duration::from_micros(step_us) >= interval {
+                assert!(d_step.is_none());
+            } else {
+                assert!(d_step.unwrap() <= interval);
+            }
+            pacer.reset();
+            assert!(pacer.sleep_duration(encode_start, false, false).is_none());
+        }
     }
 }

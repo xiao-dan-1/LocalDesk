@@ -4,8 +4,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
-[target.'cfg(target_os = "windows")'.dependencies]
+[dependencies]
 anyhow = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
 localdesk-core = { path = "../localdesk-core" }
 localdesk-proto = { path = "../localdesk-proto" }
 tracing = { workspace = true }

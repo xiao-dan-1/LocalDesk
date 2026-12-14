@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::Arc;
 
 pub mod quality;
 pub use quality::{evaluate_bgra_quality, FineTextCapturer, QualityMetrics};
@@ -20,6 +22,119 @@ pub struct RawFrame {
     pub data: Vec<u8>,
     pub dirty_rects: Vec<Rect>,
     pub capture_us: u64,
+}
+
+/// Opaque GPU-resident captured frame handle (e.g., Windows DXGI `ID3D11Texture2D`).
+pub trait GpuCaptureSurface: Send + Sync + std::fmt::Debug {
+    /// Monotonic generation ID incremented whenever the backing GPU device is recreated.
+    fn device_generation(&self) -> u64;
+
+    /// Returns a newly `AddRef`'d raw `ID3D11Device*` whose single COM reference is
+    /// transferred to FFmpeg (`AVD3D11VADeviceContext`), which releases it on teardown.
+    fn addref_d3d11_device(&self) -> Option<*mut c_void> {
+        None
+    }
+
+    /// GPU-to-GPU copy from this captured texture into an FFmpeg D3D11 destination texture
+    /// and subresource index on the same D3D11 device.
+    fn copy_to_d3d11_texture(
+        &self,
+        _dst_texture: *mut c_void,
+        _dst_subresource: u32,
+    ) -> Result<()> {
+        anyhow::bail!("surface does not support D3D11 texture copy")
+    }
+
+    /// Fallback GPU-to-CPU readback returning tightly packed BGRA bytes (`width * height * 4`).
+    fn download_bgra(&self) -> Result<Vec<u8>>;
+}
+
+/// Captured video frame whose pixel payload remains resident in GPU memory.
+#[derive(Debug, Clone)]
+pub struct GpuRawFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: PixelFormat,
+    pub dirty_rects: Vec<Rect>,
+    pub capture_us: u64,
+    pub surface: Arc<dyn GpuCaptureSurface>,
+}
+
+impl GpuRawFrame {
+    /// Downloads the GPU texture into a CPU `RawFrame` for software/upload fallback encoding.
+    pub fn to_cpu_raw_frame(&self) -> Result<RawFrame> {
+        let data = self.surface.download_bgra()?;
+        Ok(RawFrame {
+            seq: self.seq,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            format: self.format,
+            data,
+            dirty_rects: self.dirty_rects.clone(),
+            capture_us: self.capture_us,
+        })
+    }
+}
+
+/// Captured video frame emitted by [`ScreenCapturer::next_captured_frame`].
+#[derive(Debug, Clone)]
+pub enum CapturedFrame {
+    Cpu(RawFrame),
+    Gpu(GpuRawFrame),
+}
+
+impl CapturedFrame {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Cpu(f) => f.seq,
+            Self::Gpu(f) => f.seq,
+        }
+    }
+
+    pub fn set_seq(&mut self, seq: u64) {
+        match self {
+            Self::Cpu(f) => f.seq = seq,
+            Self::Gpu(f) => f.seq = seq,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Cpu(f) => f.width,
+            Self::Gpu(f) => f.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Cpu(f) => f.height,
+            Self::Gpu(f) => f.height,
+        }
+    }
+
+    pub fn capture_us(&self) -> u64 {
+        match self {
+            Self::Cpu(f) => f.capture_us,
+            Self::Gpu(f) => f.capture_us,
+        }
+    }
+
+    pub fn set_capture_us(&mut self, capture_us: u64) {
+        match self {
+            Self::Cpu(f) => f.capture_us = capture_us,
+            Self::Gpu(f) => f.capture_us = capture_us,
+        }
+    }
+
+    pub fn into_recyclable_buffer(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Cpu(f) => Some(f.data),
+            Self::Gpu(_) => None,
+        }
+    }
 }
 
 /// Compressed video frame paired with its wire header.
@@ -94,6 +209,11 @@ pub trait ScreenCapturer: Send {
     fn resolution(&self) -> (u32, u32);
     fn next_frame(&mut self) -> Result<Option<RawFrame>>;
 
+    /// Captures the next frame, preserving GPU residency when supported by the backend.
+    fn next_captured_frame(&mut self) -> Result<Option<CapturedFrame>> {
+        self.next_frame().map(|opt| opt.map(CapturedFrame::Cpu))
+    }
+
     /// Lists available capture monitors and returns `(monitors, active_index)`.
     fn monitors(&self) -> (Vec<CaptureMonitor>, usize) {
         let (width, height) = self.resolution();
@@ -149,6 +269,11 @@ pub trait ScreenCapturer: Send {
     fn is_self_paced(&self) -> bool {
         false
     }
+
+    /// Activates or suspends frame capture when no active Viewer needs frames.
+    fn set_capture_active(&mut self, _active: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Pops a recycled buffer from `pool` with at least `min_cap` bytes of capacity,
@@ -172,6 +297,19 @@ pub fn push_recycled_frame_buffer(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>, max
 pub trait VideoEncoder: Send {
     fn name(&self) -> &'static str;
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket>;
+    fn encode_captured(
+        &mut self,
+        frame: &CapturedFrame,
+        force_keyframe: bool,
+    ) -> Result<EncodedPacket> {
+        match frame {
+            CapturedFrame::Cpu(raw) => self.encode(raw, force_keyframe),
+            CapturedFrame::Gpu(gpu) => {
+                let raw = gpu.to_cpu_raw_frame()?;
+                self.encode(&raw, force_keyframe)
+            }
+        }
+    }
     fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
 }
 
@@ -397,10 +535,18 @@ pub trait InputInjector: Send {
     fn release_all(&mut self) -> Result<()>;
 }
 
-/// Platform text clipboard abstraction for loop-safe Host synchronization.
+/// Platform clipboard abstraction for loop-safe Host synchronization (text + optional PNG images).
 pub trait ClipboardBackend: Send {
     fn set_text(&mut self, text: &str) -> Result<()>;
     fn poll_local_change(&mut self) -> Option<String>;
+
+    fn set_image_png(&mut self, _png: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn poll_local_image_png(&mut self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// NTP-style min-RTT clock offset estimator (`host_clock - client_clock` in microseconds).
@@ -596,11 +742,23 @@ impl LatencyStats {
         let (encode, net, decode, present, total, jitter) = self.exact_summaries();
 
         let fps = if self.samples.len() >= 2 {
-            let first = self.samples.front().unwrap().present_us;
-            let last = self.samples.back().unwrap().present_us;
-            let span_us = last.saturating_sub(first);
-            if span_us > 0 {
-                ((self.samples.len() - 1) as f64) * 1_000_000.0 / (span_us as f64)
+            // Sum valid forward inter-frame intervals so any backward NTP clock jump
+            // (whether smaller or larger than the window span) never inflates or zeroes FPS.
+            let mut sum_dt = 0u64;
+            let mut valid_steps = 0usize;
+            let mut prev = self.samples.front().unwrap().present_us;
+            for s in self.samples.iter().skip(1) {
+                if s.present_us > prev {
+                    let dt = s.present_us - prev;
+                    if dt < 5_000_000 {
+                        sum_dt = sum_dt.saturating_add(dt);
+                        valid_steps += 1;
+                    }
+                }
+                prev = s.present_us;
+            }
+            if valid_steps > 0 && sum_dt > 0 {
+                (valid_steps as f64) * 1_000_000.0 / (sum_dt as f64)
             } else {
                 0.0
             }
@@ -640,13 +798,18 @@ impl LatencyStats {
             let mut jitters = Vec::with_capacity(self.samples.len() - 2);
             let mut iter = self.samples.iter();
             let mut prev_ts = iter.next().unwrap().present_us;
-            let second_ts = iter.next().unwrap().present_us;
-            let mut prev_dt = second_ts.saturating_sub(prev_ts);
-            prev_ts = second_ts;
+            let mut prev_dt: Option<u64> = None;
             for s in iter {
-                let dt = s.present_us.saturating_sub(prev_ts);
-                jitters.push(dt.abs_diff(prev_dt));
-                prev_dt = dt;
+                if s.present_us > prev_ts {
+                    let dt = s.present_us - prev_ts;
+                    if let Some(pdt) = prev_dt {
+                        jitters.push(dt.abs_diff(pdt));
+                    }
+                    prev_dt = Some(dt);
+                } else {
+                    // Reset interval tracking across non-monotonic wall-clock jumps.
+                    prev_dt = None;
+                }
                 prev_ts = s.present_us;
             }
             summarize_stage(jitters.into_iter())
@@ -1290,6 +1453,142 @@ mod tests {
         for s in [rep.encode, rep.net, rep.decode, rep.present, rep.total, rep.jitter] {
             assert!(s.p50_ms <= s.p95_ms && s.p95_ms <= s.p99_ms);
         }
+    }
+
+    #[test]
+    fn counterexample_latency_stats_survives_backward_clock_step() {
+        let mut stats = LatencyStats::new(64);
+        let mut clock = 10_000_000u64;
+        for i in 0..30u64 {
+            if i == 15 {
+                // Backward NTP wall-clock jump larger than remaining window span (14 * 16.67ms = 233ms < 300ms)
+                clock -= 300_000;
+            } else {
+                clock += 16_667;
+            }
+            stats.push_timestamps(FrameTimestamps {
+                capture_us: clock.saturating_sub(5_000),
+                encode_done_us: clock.saturating_sub(3_000),
+                send_us: clock.saturating_sub(2_950),
+                recv_us: clock.saturating_sub(1_500),
+                decode_done_us: clock.saturating_sub(500),
+                present_us: clock,
+            });
+        }
+        let rep = stats.report().unwrap();
+        assert!(
+            (rep.fps - 60.0).abs() < 2.0,
+            "expected ~60fps despite backward clock step, got {}",
+            rep.fps
+        );
+        assert!(
+            rep.jitter.p95_ms < 1.0,
+            "backward clock step polluted jitter p95={}ms",
+            rep.jitter.p95_ms
+        );
+    }
+
+    #[derive(Debug)]
+    struct MockGpuSurface {
+        gen: u64,
+        pixels: Vec<u8>,
+    }
+
+    impl GpuCaptureSurface for MockGpuSurface {
+        fn device_generation(&self) -> u64 {
+            self.gen
+        }
+
+        fn download_bgra(&self) -> Result<Vec<u8>> {
+            Ok(self.pixels.clone())
+        }
+    }
+
+    struct MockVideoEncoder {
+        seen_seq: Option<u64>,
+        seen_bytes: usize,
+        seen_key: bool,
+    }
+
+    impl VideoEncoder for MockVideoEncoder {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket> {
+            self.seen_seq = Some(frame.seq);
+            self.seen_bytes = frame.data.len();
+            self.seen_key = force_keyframe;
+            Ok(EncodedPacket {
+                header: VideoFrameHeader {
+                    seq: frame.seq,
+                    width: frame.width,
+                    height: frame.height,
+                    codec: localdesk_proto::VideoCodec::H264,
+                    chroma: localdesk_proto::ChromaFormat::Yuv444,
+                    is_keyframe: force_keyframe,
+                    timestamps: FrameTimestamps {
+                        capture_us: frame.capture_us,
+                        ..Default::default()
+                    },
+                    payload_len: 1,
+                },
+                payload: Bytes::from_static(&[0x01]),
+            })
+        }
+    }
+
+    #[test]
+    fn captured_frame_accessors_and_gpu_fallback_encode_work() {
+        let pixels = vec![7u8; 4 * 2 * 2];
+        let mut gpu = CapturedFrame::Gpu(GpuRawFrame {
+            seq: 11,
+            width: 2,
+            height: 2,
+            stride: 8,
+            format: PixelFormat::Bgra,
+            dirty_rects: Vec::new(),
+            capture_us: 1234,
+            surface: Arc::new(MockGpuSurface {
+                gen: 5,
+                pixels: pixels.clone(),
+            }),
+        });
+        assert_eq!(gpu.seq(), 11);
+        assert_eq!((gpu.width(), gpu.height()), (2, 2));
+        assert_eq!(gpu.capture_us(), 1234);
+        gpu.set_seq(42);
+        gpu.set_capture_us(5678);
+        assert_eq!(gpu.seq(), 42);
+        assert_eq!(gpu.capture_us(), 5678);
+
+        let CapturedFrame::Gpu(ref g) = gpu else {
+            unreachable!();
+        };
+        assert_eq!(g.surface.device_generation(), 5);
+        assert!(g.surface.addref_d3d11_device().is_none());
+        assert!(g.surface.copy_to_d3d11_texture(std::ptr::null_mut(), 0).is_err());
+
+        let cpu_converted = g.to_cpu_raw_frame().unwrap();
+        assert_eq!(cpu_converted.seq, 42);
+        assert_eq!(cpu_converted.capture_us, 5678);
+        assert_eq!(cpu_converted.data, pixels);
+
+        let mut enc = MockVideoEncoder {
+            seen_seq: None,
+            seen_bytes: 0,
+            seen_key: false,
+        };
+        let pkt = enc.encode_captured(&gpu, true).unwrap();
+        assert_eq!(pkt.header.seq, 42);
+        assert!(pkt.header.is_keyframe);
+        assert_eq!(enc.seen_seq, Some(42));
+        assert_eq!(enc.seen_bytes, 16);
+        assert!(enc.seen_key);
+
+        assert!(gpu.into_recyclable_buffer().is_none());
+        let cpu = CapturedFrame::Cpu(cpu_converted);
+        assert_eq!(cpu.into_recyclable_buffer().map(|b| b.len()), Some(16));
     }
 
     #[test]

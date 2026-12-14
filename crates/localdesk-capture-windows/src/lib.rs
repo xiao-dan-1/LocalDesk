@@ -1,5 +1,284 @@
 //! Windows desktop capture (DXGI Desktop Duplication) and input injection (`SendInput`).
 
+use anyhow::{anyhow, bail, Result};
+
+const MAX_DIB_DIM: u32 = 8192;
+const MAX_DIB_PIXELS: usize = 33_554_432;
+const MAX_CF_DIB_BYTES: usize = MAX_DIB_PIXELS * 4 + 1024;
+const BI_RGB_COMP: u32 = 0;
+const BI_BITFIELDS_COMP: u32 = 3;
+
+#[allow(dead_code)]
+fn parse_d3d11_zerocopy_env(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Encodes tightly packed `BGRA` pixels as a Windows `CF_DIB` (`BITMAPINFOHEADER` + bottom-up 32bpp).
+pub fn bgra_to_cf_dib(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 || width > MAX_DIB_DIM || height > MAX_DIB_DIM {
+        bail!("CF_DIB dimensions {width}x{height} out of bounds (1..={MAX_DIB_DIM})");
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("CF_DIB pixel count overflow"))?;
+    if pixels > MAX_DIB_PIXELS {
+        bail!("CF_DIB pixel count {pixels} exceeds maximum {MAX_DIB_PIXELS}");
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("CF_DIB row bytes overflow"))?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("CF_DIB byte size overflow"))?;
+    if bgra.len() != expected {
+        bail!(
+            "BGRA buffer length {} does not match {}x{}x4 ({expected})",
+            bgra.len(),
+            width,
+            height
+        );
+    }
+
+    let mut out = Vec::with_capacity(40 + expected);
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    out.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&BI_RGB_COMP.to_le_bytes()); // biCompression
+    out.extend_from_slice(&(expected as u32).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    for y in (0..height as usize).rev() {
+        out.extend_from_slice(&bgra[y * row_bytes..(y + 1) * row_bytes]);
+    }
+    Ok(out)
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16> {
+    let slice: [u8; 2] = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| anyhow!("truncated CF_DIB header at offset {off}"))?
+        .try_into()?;
+    Ok(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32> {
+    let slice: [u8; 4] = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| anyhow!("truncated CF_DIB header at offset {off}"))?
+        .try_into()?;
+    Ok(u32::from_le_bytes(slice))
+}
+
+fn read_i32_le(bytes: &[u8], off: usize) -> Result<i32> {
+    let slice: [u8; 4] = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| anyhow!("truncated CF_DIB header at offset {off}"))?
+        .try_into()?;
+    Ok(i32::from_le_bytes(slice))
+}
+
+fn extract_masked_channel(val: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let shifted_mask = mask >> shift;
+    let bits = shifted_mask.count_ones();
+    if bits == 0 || bits > 16 {
+        return 0;
+    }
+    let extracted = (val & mask) >> shift;
+    if bits == 8 {
+        extracted as u8
+    } else {
+        ((extracted.saturating_mul(255) + (shifted_mask / 2)) / shifted_mask).min(255) as u8
+    }
+}
+
+/// Decodes a Windows `CF_DIB` (`BITMAPINFOHEADER` / V4 / V5, 24bpp or 32bpp, bottom-up or top-down)
+/// into tightly packed `(width, height, bgra)`.
+pub fn cf_dib_to_bgra(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if dib.len() < 40 || dib.len() > MAX_CF_DIB_BYTES {
+        bail!("CF_DIB length {} out of bounds", dib.len());
+    }
+    let bi_size = read_u32_le(dib, 0)? as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        bail!("invalid CF_DIB header size {bi_size}");
+    }
+    let raw_w = read_i32_le(dib, 4)?;
+    let raw_h = read_i32_le(dib, 8)?;
+    if raw_w <= 0 || raw_h == 0 || raw_h == i32::MIN {
+        bail!("invalid CF_DIB dimensions {raw_w}x{raw_h}");
+    }
+    let width = raw_w as u32;
+    let top_down = raw_h < 0;
+    let height = raw_h.unsigned_abs();
+    if width > MAX_DIB_DIM || height > MAX_DIB_DIM {
+        bail!("CF_DIB dimensions {width}x{height} exceed {MAX_DIB_DIM}");
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("CF_DIB pixel count overflow"))?;
+    if pixels > MAX_DIB_PIXELS {
+        bail!("CF_DIB pixel count {pixels} exceeds {MAX_DIB_PIXELS}");
+    }
+
+    let planes = read_u16_le(dib, 12)?;
+    if planes != 1 {
+        bail!("unsupported CF_DIB plane count {planes}");
+    }
+    let bpp = read_u16_le(dib, 14)?;
+    if bpp != 24 && bpp != 32 {
+        bail!("unsupported CF_DIB bits-per-pixel {bpp}");
+    }
+    let compression = read_u32_le(dib, 16)?;
+    if compression != BI_RGB_COMP && !(compression == BI_BITFIELDS_COMP && bpp == 32) {
+        bail!("unsupported CF_DIB compression {compression} for {bpp}bpp");
+    }
+
+    let clr_used = read_u32_le(dib, 32)? as usize;
+    let palette_bytes = clr_used
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("CF_DIB palette overflow"))?;
+
+    let (pixel_offset, masks) = if compression == BI_BITFIELDS_COMP {
+        if bi_size == 40 {
+            let mask_end = bi_size
+                .checked_add(12)
+                .ok_or_else(|| anyhow!("CF_DIB mask offset overflow"))?;
+            if mask_end > dib.len() {
+                bail!("truncated CF_DIB BI_BITFIELDS masks");
+            }
+            let r = read_u32_le(dib, 40)?;
+            let g = read_u32_le(dib, 44)?;
+            let b = read_u32_le(dib, 48)?;
+            let off = mask_end
+                .checked_add(palette_bytes)
+                .ok_or_else(|| anyhow!("CF_DIB pixel offset overflow"))?;
+            (off, Some((r, g, b, 0u32)))
+        } else if bi_size >= 56 {
+            let r = read_u32_le(dib, 40)?;
+            let g = read_u32_le(dib, 44)?;
+            let b = read_u32_le(dib, 48)?;
+            let a = read_u32_le(dib, 52)?;
+            let off = bi_size
+                .checked_add(palette_bytes)
+                .ok_or_else(|| anyhow!("CF_DIB pixel offset overflow"))?;
+            (off, Some((r, g, b, a)))
+        } else {
+            bail!("unsupported CF_DIB header size {bi_size} for BI_BITFIELDS");
+        }
+    } else {
+        let off = bi_size
+            .checked_add(palette_bytes)
+            .ok_or_else(|| anyhow!("CF_DIB pixel offset overflow"))?;
+        (off, None)
+    };
+
+    let bytes_per_pixel = (bpp as usize) / 8;
+    let unpadded_row = (width as usize)
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| anyhow!("CF_DIB row bytes overflow"))?;
+    let src_stride = (unpadded_row + 3) & !3;
+    let needed = pixel_offset
+        .checked_add(
+            src_stride
+                .checked_mul(height as usize)
+                .ok_or_else(|| anyhow!("CF_DIB image bytes overflow"))?,
+        )
+        .ok_or_else(|| anyhow!("CF_DIB total length overflow"))?;
+    if dib.len() < needed {
+        bail!(
+            "truncated CF_DIB pixel buffer: got {}, need {needed}",
+            dib.len()
+        );
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let dst_row_bytes = w * 4;
+    let mut out = vec![0u8; h * dst_row_bytes];
+    let mut saw_nonzero_alpha = false;
+
+    for dst_y in 0..h {
+        let src_y = if top_down { dst_y } else { h - 1 - dst_y };
+        let src_row = &dib[pixel_offset + src_y * src_stride..pixel_offset + (src_y + 1) * src_stride];
+        let dst_row = &mut out[dst_y * dst_row_bytes..(dst_y + 1) * dst_row_bytes];
+        match bpp {
+            24 => {
+                for x in 0..w {
+                    let s = x * 3;
+                    let d = x * 4;
+                    dst_row[d] = src_row[s];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s + 2];
+                    dst_row[d + 3] = 255;
+                }
+            }
+            32 => {
+                if let Some((rm, gm, bm, am)) = masks {
+                    for x in 0..w {
+                        let s = x * 4;
+                        let d = x * 4;
+                        let px = u32::from_le_bytes([
+                            src_row[s],
+                            src_row[s + 1],
+                            src_row[s + 2],
+                            src_row[s + 3],
+                        ]);
+                        let a = if am != 0 {
+                            let av = extract_masked_channel(px, am);
+                            if av != 0 {
+                                saw_nonzero_alpha = true;
+                            }
+                            av
+                        } else {
+                            255
+                        };
+                        dst_row[d] = extract_masked_channel(px, bm);
+                        dst_row[d + 1] = extract_masked_channel(px, gm);
+                        dst_row[d + 2] = extract_masked_channel(px, rm);
+                        dst_row[d + 3] = a;
+                    }
+                    if am == 0 {
+                        saw_nonzero_alpha = true;
+                    }
+                } else {
+                    dst_row.copy_from_slice(&src_row[..dst_row_bytes]);
+                    if !saw_nonzero_alpha {
+                        for px in dst_row.chunks_exact(4) {
+                            if px[3] != 0 {
+                                saw_nonzero_alpha = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    if bpp == 32 && !saw_nonzero_alpha {
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+
+    Ok((width, height, out))
+}
+
 /// Virtual-screen rectangle (`left`, `top`, `width`, `height`) of the captured monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorBounds {
@@ -618,33 +897,43 @@ impl WinKeyGrabState {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use std::cell::RefCell;
+    use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
     use anyhow::{anyhow, bail, Context, Result};
     use localdesk_core::{
-        pop_recycled_frame_buffer, push_recycled_frame_buffer, CaptureMonitor, ClipboardBackend,
-        CursorBitmap, CursorUpdate, InputInjector, RawFrame, ScreenCapturer,
+        pop_recycled_frame_buffer, push_recycled_frame_buffer, CaptureMonitor, CapturedFrame,
+        ClipboardBackend, CursorBitmap, CursorUpdate, GpuCaptureSurface, GpuRawFrame,
+        InputInjector, RawFrame, ScreenCapturer,
     };
     use localdesk_proto::keymap::{hid_to_win_scancode, win_kbdll_to_hid};
     use localdesk_proto::{
-        cursor_shape_hash, unix_now_us, InputEvent, InputStateTracker, MouseButton, PixelFormat,
-        MAX_CLIPBOARD_TEXT_BYTES,
+        cursor_shape_hash, is_valid_png_header, unix_now_us, InputEvent, InputStateTracker,
+        MouseButton, PixelFormat, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
     };
     use tracing::{debug, info, warn};
-    use windows::core::Interface;
+    use windows::core::{Interface, PCWSTR};
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(uPeriod: u32) -> u32;
+        fn timeEndPeriod(uPeriod: u32) -> u32;
+    }
     use windows::Win32::Foundation::{
         GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
     };
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
@@ -662,7 +951,7 @@ mod win_impl {
     };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -689,10 +978,161 @@ mod win_impl {
     };
 
     use super::{
-        monitor_norm_to_virtual_abs, pointer_shape_to_rgba, select_monitor_index,
-        DxgiInitialFrameGate, HookKeyAction, MonitorBounds, MonitorInfo, PointerShape,
-        PointerShapeKind, PointerState, RawWinKeyEvent, WinKeyGrabState,
+        cf_dib_to_bgra, monitor_norm_to_virtual_abs, parse_d3d11_zerocopy_env,
+        pointer_shape_to_rgba, select_monitor_index, DxgiInitialFrameGate, HookKeyAction,
+        MonitorBounds, MonitorInfo, PointerShape, PointerShapeKind, PointerState, RawWinKeyEvent,
+        WinKeyGrabState, MAX_CF_DIB_BYTES,
     };
+
+    const GPU_SURFACE_RING_LEN: usize = 3;
+    static NEXT_D3D11_DEVICE_GEN: AtomicU64 = AtomicU64::new(1);
+
+    fn read_texture_via_staging(
+        context: &ID3D11DeviceContext,
+        staging: &ID3D11Texture2D,
+        src: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        dst_buf: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        unsafe {
+            context.CopyResource(staging, src);
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .context("ID3D11DeviceContext::Map(staging) failed")?;
+
+        let w = width as usize;
+        let h = height as usize;
+        let dst_stride = w * 4;
+        let src_pitch = mapped.RowPitch as usize;
+        let expected = dst_stride * h;
+        let mut buf = dst_buf.unwrap_or_else(|| Vec::with_capacity(expected));
+        if buf.capacity() < expected {
+            buf.reserve(expected - buf.capacity());
+        }
+        unsafe {
+            // SAFETY: the copy loop below initializes all `h * dst_stride == expected`
+            // bytes in `0..expected` before `buf` is read.
+            buf.set_len(expected);
+            let src_base = mapped.pData as *const u8;
+            for y in 0..h {
+                ptr::copy_nonoverlapping(
+                    src_base.add(y * src_pitch),
+                    buf.as_mut_ptr().add(y * dst_stride),
+                    dst_stride,
+                );
+            }
+            context.Unmap(staging, 0);
+        }
+        Ok(buf)
+    }
+
+    fn create_gpu_surface_texture(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+            .context("CreateTexture2D(gpu surface) failed")?;
+        tex.ok_or_else(|| anyhow!("CreateTexture2D(gpu surface) returned null"))
+    }
+
+    struct D3D11CapturedSurface {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        texture: ID3D11Texture2D,
+        staging: Arc<Mutex<ID3D11Texture2D>>,
+        width: u32,
+        height: u32,
+        device_gen: u64,
+    }
+
+    // SAFETY: `device` has `ID3D11Multithread::SetMultithreadProtected(true)` enabled on creation,
+    // all D3D11 COM interfaces support multithreaded access under that guard, and `staging` is
+    // serialized by its `Mutex`.
+    unsafe impl Send for D3D11CapturedSurface {}
+    unsafe impl Sync for D3D11CapturedSurface {}
+
+    impl std::fmt::Debug for D3D11CapturedSurface {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("D3D11CapturedSurface")
+                .field("width", &self.width)
+                .field("height", &self.height)
+                .field("device_gen", &self.device_gen)
+                .finish()
+        }
+    }
+
+    impl GpuCaptureSurface for D3D11CapturedSurface {
+        fn device_generation(&self) -> u64 {
+            self.device_gen
+        }
+
+        fn addref_d3d11_device(&self) -> Option<*mut c_void> {
+            // `clone()` AddRefs the COM pointer; `into_raw()` transfers that single reference to
+            // FFmpeg's `AVD3D11VADeviceContext`, which always calls `Release()` on teardown.
+            Some(self.device.clone().into_raw())
+        }
+
+        fn copy_to_d3d11_texture(
+            &self,
+            dst_texture: *mut c_void,
+            dst_subresource: u32,
+        ) -> Result<()> {
+            if dst_texture.is_null() {
+                bail!("destination D3D11 texture pointer is null");
+            }
+            // SAFETY: `dst_texture` is a live `ID3D11Texture2D*` owned by FFmpeg's AVFrame pool
+            // on the same D3D11 device; `from_raw_borrowed` does not take ownership or Release.
+            let dst = unsafe { ID3D11Texture2D::from_raw_borrowed(&dst_texture) }
+                .ok_or_else(|| anyhow!("invalid destination ID3D11Texture2D pointer"))?;
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    dst,
+                    dst_subresource,
+                    0,
+                    0,
+                    0,
+                    &self.texture,
+                    0,
+                    None,
+                );
+            }
+            Ok(())
+        }
+
+        fn download_bgra(&self) -> Result<Vec<u8>> {
+            let staging = self
+                .staging
+                .lock()
+                .map_err(|_| anyhow!("DXGI staging texture mutex poisoned"))?;
+            read_texture_via_staging(
+                &self.context,
+                &staging,
+                &self.texture,
+                self.width,
+                self.height,
+                None,
+            )
+        }
+    }
 
     /// Marks the Windows process as Per-Monitor DPI Aware v2 so DXGI and `SendInput`
     /// operate in unscaled physical pixels.
@@ -707,7 +1147,9 @@ mod win_impl {
         context: ID3D11DeviceContext,
         output1: IDXGIOutput1,
         duplication: IDXGIOutputDuplication,
-        staging: ID3D11Texture2D,
+        staging: Arc<Mutex<ID3D11Texture2D>>,
+        gpu_ring: Vec<Arc<D3D11CapturedSurface>>,
+        device_gen: u64,
         bounds: MonitorBounds,
         clean_bgra: Option<Vec<u8>>,
         monitors: Vec<MonitorInfo>,
@@ -822,24 +1264,54 @@ mod win_impl {
 
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
-        unsafe {
+        let video_flags = D3D11_CREATE_DEVICE_FLAG(
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
+        );
+        let create_res = unsafe {
             D3D11CreateDevice(
                 &chosen.adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                video_flags,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut context),
             )
+        };
+        if let Err(err) = create_res {
+            warn!(
+                error = %err,
+                "D3D11CreateDevice with VIDEO_SUPPORT failed; retrying with BGRA_SUPPORT only"
+            );
+            device = None;
+            context = None;
+            unsafe {
+                D3D11CreateDevice(
+                    &chosen.adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            }
+            .context("D3D11CreateDevice on DXGI adapter failed")?;
         }
-        .context("D3D11CreateDevice on DXGI adapter failed")?;
 
         let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
         let context =
             context.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        let device_gen = NEXT_D3D11_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
         let output1: IDXGIOutput1 = chosen
             .output
             .cast()
@@ -866,7 +1338,27 @@ mod win_impl {
         let mut staging: Option<ID3D11Texture2D> = None;
         unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
             .context("CreateTexture2D(staging) failed")?;
-        let staging = staging.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?;
+        let staging = Arc::new(Mutex::new(
+            staging.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?,
+        ));
+
+        let mut gpu_ring = Vec::with_capacity(GPU_SURFACE_RING_LEN);
+        for _ in 0..GPU_SURFACE_RING_LEN {
+            let texture = create_gpu_surface_texture(
+                &device,
+                chosen.info.bounds.width,
+                chosen.info.bounds.height,
+            )?;
+            gpu_ring.push(Arc::new(D3D11CapturedSurface {
+                device: device.clone(),
+                context: context.clone(),
+                texture,
+                staging: Arc::clone(&staging),
+                width: chosen.info.bounds.width,
+                height: chosen.info.bounds.height,
+                device_gen,
+            }));
+        }
 
         let clean_bgra = match capture_gdi_desktop_bgra(chosen.info.bounds) {
             Ok(buf) => {
@@ -890,6 +1382,8 @@ mod win_impl {
             output1,
             duplication,
             staging,
+            gpu_ring,
+            device_gen,
             bounds: chosen.info.bounds,
             clean_bgra,
             monitors: infos,
@@ -903,7 +1397,10 @@ mod win_impl {
         context: ID3D11DeviceContext,
         output1: IDXGIOutput1,
         duplication: Option<IDXGIOutputDuplication>,
-        staging: ID3D11Texture2D,
+        staging: Arc<Mutex<ID3D11Texture2D>>,
+        gpu_ring: Vec<Arc<D3D11CapturedSurface>>,
+        device_gen: u64,
+        gpu_zerocopy_enabled: bool,
         bounds: MonitorBounds,
         monitors: Vec<MonitorInfo>,
         active_monitor_index: usize,
@@ -920,6 +1417,7 @@ mod win_impl {
         last_recreate_warn: Option<Instant>,
         recycled_bufs: Vec<Vec<u8>>,
         seq: u64,
+        timer_period_1ms: bool,
     }
 
     // D3D11 immediate context and IDXGIOutputDuplication are driven exclusively by the
@@ -930,6 +1428,9 @@ mod win_impl {
         fn drop(&mut self) {
             unsafe {
                 let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                if self.timer_period_1ms {
+                    let _ = timeEndPeriod(1);
+                }
             }
         }
     }
@@ -951,11 +1452,20 @@ mod win_impl {
                 .map(str::to_string);
             let pipe = acquire_dxgi_pipeline(monitor_selector.as_deref(), false)?;
 
-            unsafe {
+            let timer_period_1ms = unsafe {
                 let _ = SetThreadExecutionState(
                     ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
                 );
-            }
+                timeBeginPeriod(1) == 0
+            };
+            let gpu_zerocopy_enabled = parse_d3d11_zerocopy_env(
+                std::env::var("LOCALDESK_WIN_D3D11_ZEROCOPY").ok().as_deref(),
+            );
+            info!(
+                gpu_zerocopy_enabled,
+                device_gen = pipe.device_gen,
+                "initialized DXGI Desktop Duplication capturer"
+            );
 
             let shared_bounds = Arc::new(Mutex::new(pipe.bounds));
             Ok(Self {
@@ -964,6 +1474,9 @@ mod win_impl {
                 output1: pipe.output1,
                 duplication: Some(pipe.duplication),
                 staging: pipe.staging,
+                gpu_ring: pipe.gpu_ring,
+                device_gen: pipe.device_gen,
+                gpu_zerocopy_enabled,
                 bounds: pipe.bounds,
                 monitors: pipe.monitors,
                 active_monitor_index: pipe.active_monitor_index,
@@ -980,6 +1493,7 @@ mod win_impl {
                 last_recreate_warn: None,
                 recycled_bufs: Vec::with_capacity(2),
                 seq: 0,
+                timer_period_1ms,
             })
         }
 
@@ -1007,6 +1521,8 @@ mod win_impl {
                     self.output1 = pipe.output1;
                     self.duplication = Some(pipe.duplication);
                     self.staging = pipe.staging;
+                    self.gpu_ring = pipe.gpu_ring;
+                    self.device_gen = pipe.device_gen;
                     self.bounds = pipe.bounds;
                     self.monitors = pipe.monitors;
                     self.active_monitor_index = pipe.active_monitor_index;
@@ -1206,6 +1722,209 @@ mod win_impl {
                 capture_us,
             }
         }
+
+        fn emit_gpu_frame(
+            &mut self,
+            surface: Arc<D3D11CapturedSurface>,
+            capture_us: u64,
+        ) -> GpuRawFrame {
+            let w = self.bounds.width;
+            let h = self.bounds.height;
+            let seq = self.seq;
+            self.seq += 1;
+            GpuRawFrame {
+                seq,
+                width: w,
+                height: h,
+                stride: w * 4,
+                format: PixelFormat::Bgra,
+                dirty_rects: Vec::new(),
+                capture_us,
+                surface,
+            }
+        }
+
+        fn acquire_gpu_surface_slot(&mut self) -> Result<Arc<D3D11CapturedSurface>> {
+            if let Some(slot) = self
+                .gpu_ring
+                .iter()
+                .find(|slot| Arc::strong_count(slot) == 1)
+            {
+                return Ok(Arc::clone(slot));
+            }
+            let texture = create_gpu_surface_texture(
+                &self.device,
+                self.bounds.width,
+                self.bounds.height,
+            )?;
+            let slot = Arc::new(D3D11CapturedSurface {
+                device: self.device.clone(),
+                context: self.context.clone(),
+                texture,
+                staging: Arc::clone(&self.staging),
+                width: self.bounds.width,
+                height: self.bounds.height,
+                device_gen: self.device_gen,
+            });
+            if self.gpu_ring.len() < GPU_SURFACE_RING_LEN + 2 {
+                self.gpu_ring.push(Arc::clone(&slot));
+            }
+            Ok(slot)
+        }
+
+        fn acquire_frame_inner(&mut self, allow_gpu: bool) -> Result<Option<CapturedFrame>> {
+            if self.duplication.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = self.recreate_duplication("retry_after_loss");
+                return Ok(None);
+            }
+
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+
+            let acquire_res = unsafe {
+                self.duplication
+                    .as_ref()
+                    .unwrap()
+                    .AcquireNextFrame(50, &mut frame_info, &mut resource)
+            };
+
+            match acquire_res {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if let Some(clean) = self.initial_gate.take_fallback_if_pending() {
+                        return Ok(Some(CapturedFrame::Cpu(
+                            self.emit_raw_frame(clean, unix_now_us()),
+                        )));
+                    }
+                    return Ok(None);
+                }
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    warn!(
+                        old_w = self.bounds.width,
+                        old_h = self.bounds.height,
+                        "DXGI_ERROR_ACCESS_LOST (mode/DPI/desktop switch); recreating DXGI pipeline"
+                    );
+                    let _ = self.recreate_duplication("access_lost");
+                    return Ok(None);
+                }
+                Err(e) => return Err(e).context("AcquireNextFrame failed"),
+            }
+
+            // Stamp immediately on AcquireNextFrame return so GPU CopyResource or
+            // CPU staging CopyResource + Map/memcpy and ReleaseFrame are observable in telemetry.
+            let acquired_us = unix_now_us();
+            let mut pixel_data: Option<Vec<u8>> = None;
+            let mut gpu_surface: Option<Arc<D3D11CapturedSurface>> = None;
+
+            if frame_info.LastPresentTime != 0 {
+                if let Some(res) = resource {
+                    let src_tex: ID3D11Texture2D = match res.cast() {
+                        Ok(tex) => tex,
+                        Err(err) => {
+                            if let Some(ref dupl) = self.duplication {
+                                let _ = unsafe { dupl.ReleaseFrame() };
+                            }
+                            return Err(err).context("cast IDXGIResource to ID3D11Texture2D");
+                        }
+                    };
+
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe {
+                        src_tex.GetDesc(&mut src_desc);
+                    }
+                    if src_desc.Width != self.bounds.width || src_desc.Height != self.bounds.height
+                    {
+                        if let Some(ref dupl) = self.duplication {
+                            let _ = unsafe { dupl.ReleaseFrame() };
+                        }
+                        warn!(
+                            old_w = self.bounds.width,
+                            old_h = self.bounds.height,
+                            tex_w = src_desc.Width,
+                            tex_h = src_desc.Height,
+                            "DXGI texture dimensions changed; recreating DXGI pipeline"
+                        );
+                        let _ = self.recreate_duplication("dimension_mismatch");
+                        return Ok(None);
+                    }
+
+                    if allow_gpu && self.gpu_zerocopy_enabled {
+                        match self.acquire_gpu_surface_slot() {
+                            Ok(slot) => {
+                                unsafe {
+                                    self.context.CopyResource(&slot.texture, &src_tex);
+                                }
+                                gpu_surface = Some(slot);
+                                self.initial_gate.on_real_frame();
+                            }
+                            Err(err) => {
+                                if let Some(ref dupl) = self.duplication {
+                                    let _ = unsafe { dupl.ReleaseFrame() };
+                                }
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        let expected =
+                            (self.bounds.width as usize) * (self.bounds.height as usize) * 4;
+                        let dst_buf =
+                            pop_recycled_frame_buffer(&mut self.recycled_bufs, expected);
+                        let read_res = match self.staging.lock() {
+                            Ok(staging_guard) => read_texture_via_staging(
+                                &self.context,
+                                &staging_guard,
+                                &src_tex,
+                                self.bounds.width,
+                                self.bounds.height,
+                                dst_buf,
+                            ),
+                            Err(_) => Err(anyhow!("DXGI staging texture mutex poisoned")),
+                        };
+                        match read_res {
+                            Ok(buf) => {
+                                pixel_data = Some(buf);
+                                self.initial_gate.on_real_frame();
+                            }
+                            Err(err) => {
+                                if let Some(ref dupl) = self.duplication {
+                                    let _ = unsafe { dupl.ReleaseFrame() };
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if frame_info.LastMouseUpdateTime != 0 {
+                self.update_pointer_from_info(&frame_info);
+            }
+
+            if let Some(ref dupl) = self.duplication {
+                let _ = unsafe { dupl.ReleaseFrame() };
+            }
+
+            if let Some(surface) = gpu_surface {
+                self.initial_gate.on_real_frame();
+                return Ok(Some(CapturedFrame::Gpu(
+                    self.emit_gpu_frame(surface, acquired_us),
+                )));
+            }
+            if let Some(buf) = pixel_data {
+                self.initial_gate.on_real_frame();
+                return Ok(Some(CapturedFrame::Cpu(
+                    self.emit_raw_frame(buf, acquired_us),
+                )));
+            }
+            if let Some(clean) = self.initial_gate.take_fallback_if_pending() {
+                return Ok(Some(CapturedFrame::Cpu(
+                    self.emit_raw_frame(clean, acquired_us),
+                )));
+            }
+
+            Ok(None)
+        }
     }
 
     impl ScreenCapturer for DxgiCapturer {
@@ -1276,137 +1995,15 @@ mod win_impl {
         }
 
         fn next_frame(&mut self) -> Result<Option<RawFrame>> {
-            if self.duplication.is_none() {
-                std::thread::sleep(Duration::from_millis(50));
-                let _ = self.recreate_duplication("retry_after_loss");
-                return Ok(None);
+            match self.acquire_frame_inner(false)? {
+                Some(CapturedFrame::Cpu(raw)) => Ok(Some(raw)),
+                Some(CapturedFrame::Gpu(gpu)) => Ok(Some(gpu.to_cpu_raw_frame()?)),
+                None => Ok(None),
             }
+        }
 
-            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource: Option<IDXGIResource> = None;
-
-            let acquire_res = unsafe {
-                self.duplication
-                    .as_ref()
-                    .unwrap()
-                    .AcquireNextFrame(50, &mut frame_info, &mut resource)
-            };
-
-            match acquire_res {
-                Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    if let Some(clean) = self.initial_gate.take_fallback_if_pending() {
-                        return Ok(Some(self.emit_raw_frame(clean, unix_now_us())));
-                    }
-                    return Ok(None);
-                }
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    warn!(
-                        old_w = self.bounds.width,
-                        old_h = self.bounds.height,
-                        "DXGI_ERROR_ACCESS_LOST (mode/DPI/desktop switch); recreating DXGI pipeline"
-                    );
-                    let _ = self.recreate_duplication("access_lost");
-                    return Ok(None);
-                }
-                Err(e) => return Err(e).context("AcquireNextFrame failed"),
-            }
-
-            // Stamp immediately on AcquireNextFrame return so staging CopyResource,
-            // Map/memcpy, and ReleaseFrame are observable in telemetry.
-            let acquired_us = unix_now_us();
-            let mut pixel_data: Option<Vec<u8>> = None;
-
-            if frame_info.LastPresentTime != 0 {
-                if let Some(res) = resource {
-                    let src_tex: ID3D11Texture2D = match res.cast() {
-                        Ok(tex) => tex,
-                        Err(err) => {
-                            if let Some(ref dupl) = self.duplication {
-                                let _ = unsafe { dupl.ReleaseFrame() };
-                            }
-                            return Err(err).context("cast IDXGIResource to ID3D11Texture2D");
-                        }
-                    };
-
-                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-                    unsafe {
-                        src_tex.GetDesc(&mut src_desc);
-                    }
-                    if src_desc.Width != self.bounds.width || src_desc.Height != self.bounds.height
-                    {
-                        if let Some(ref dupl) = self.duplication {
-                            let _ = unsafe { dupl.ReleaseFrame() };
-                        }
-                        warn!(
-                            old_w = self.bounds.width,
-                            old_h = self.bounds.height,
-                            tex_w = src_desc.Width,
-                            tex_h = src_desc.Height,
-                            "DXGI texture dimensions changed; recreating DXGI pipeline"
-                        );
-                        let _ = self.recreate_duplication("dimension_mismatch");
-                        return Ok(None);
-                    }
-
-                    unsafe {
-                        self.context.CopyResource(&self.staging, &src_tex);
-                    }
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    let map_res = unsafe {
-                        self.context
-                            .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    };
-                    if let Err(err) = map_res {
-                        if let Some(ref dupl) = self.duplication {
-                            let _ = unsafe { dupl.ReleaseFrame() };
-                        }
-                        return Err(err).context("ID3D11DeviceContext::Map(staging) failed");
-                    }
-
-                    let w = self.bounds.width as usize;
-                    let h = self.bounds.height as usize;
-                    let dst_stride = w * 4;
-                    let src_pitch = mapped.RowPitch as usize;
-                    let expected = dst_stride * h;
-                    let mut buf = pop_recycled_frame_buffer(&mut self.recycled_bufs, expected)
-                        .unwrap_or_else(|| Vec::with_capacity(expected));
-                    unsafe {
-                        // SAFETY: the copy loop below initializes all `h * dst_stride == expected`
-                        // bytes in `0..expected` before `buf` is read.
-                        buf.set_len(expected);
-                        let src_base = mapped.pData as *const u8;
-                        for y in 0..h {
-                            ptr::copy_nonoverlapping(
-                                src_base.add(y * src_pitch),
-                                buf.as_mut_ptr().add(y * dst_stride),
-                                dst_stride,
-                            );
-                        }
-                        self.context.Unmap(&self.staging, 0);
-                    }
-                    pixel_data = Some(buf);
-                    self.initial_gate.on_real_frame();
-                }
-            }
-
-            if frame_info.LastMouseUpdateTime != 0 {
-                self.update_pointer_from_info(&frame_info);
-            }
-
-            if let Some(ref dupl) = self.duplication {
-                let _ = unsafe { dupl.ReleaseFrame() };
-            }
-
-            if let Some(buf) = pixel_data {
-                self.initial_gate.on_real_frame();
-                return Ok(Some(self.emit_raw_frame(buf, acquired_us)));
-            }
-            if let Some(clean) = self.initial_gate.take_fallback_if_pending() {
-                return Ok(Some(self.emit_raw_frame(clean, acquired_us)));
-            }
-
-            Ok(None)
+        fn next_captured_frame(&mut self) -> Result<Option<CapturedFrame>> {
+            self.acquire_frame_inner(self.gpu_zerocopy_enabled)
         }
     }
 
@@ -1668,9 +2265,31 @@ mod win_impl {
         String::from_utf16_lossy(&buf[..end])
     }
 
+    const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
 
-    /// Windows native `CF_UNICODETEXT` clipboard backend with sequence-number polling.
+    fn registered_png_clipboard_format() -> Option<u32> {
+        static PNG_FMT: OnceLock<u32> = OnceLock::new();
+        const PNG_NAME: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+        let id = *PNG_FMT.get_or_init(|| unsafe {
+            RegisterClipboardFormatW(PCWSTR::from_raw(PNG_NAME.as_ptr()))
+        });
+        (id != 0).then_some(id)
+    }
+
+    /// Item observed on the Windows clipboard when `GetClipboardSequenceNumber()` advances.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum WinClipboardChange {
+        Text(String),
+        ImagePng(Vec<u8>),
+        ImageBgra {
+            width: u32,
+            height: u32,
+            bgra: Vec<u8>,
+        },
+    }
+
+    /// Windows native clipboard backend supporting `CF_UNICODETEXT`, `"PNG"`, and `CF_DIB`.
     pub struct WindowsClipboard {
         last_seq: u32,
     }
@@ -1680,6 +2299,163 @@ mod win_impl {
             Self {
                 last_seq: unsafe { GetClipboardSequenceNumber() },
             }
+        }
+
+        /// Writes both the registered `"PNG"` format and optional `CF_DIB` fallback in a single
+        /// clipboard transaction so modern PNG apps and legacy GDI apps both paste cleanly.
+        pub fn set_image_png_and_dib(&mut self, png: &[u8], dib: Option<&[u8]>) -> Result<()> {
+            if !is_valid_png_header(png) {
+                return Ok(());
+            }
+            let png_fmt = registered_png_clipboard_format();
+            if png_fmt.is_none() && dib.is_none() {
+                return Ok(());
+            }
+
+            let hmem_png = if png_fmt.is_some() {
+                let h = unsafe { GlobalAlloc(GMEM_MOVEABLE, png.len()) }
+                    .context("GlobalAlloc for clipboard PNG")?;
+                let locked = unsafe { GlobalLock(h) } as *mut u8;
+                if locked.is_null() {
+                    unsafe {
+                        let _ = GlobalFree(h);
+                    }
+                    return Err(anyhow!("GlobalLock returned null for clipboard PNG"));
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(png.as_ptr(), locked, png.len());
+                    let _ = GlobalUnlock(h);
+                }
+                Some(h)
+            } else {
+                None
+            };
+
+            let hmem_dib = if let Some(dib_bytes) = dib.filter(|d| !d.is_empty() && d.len() <= MAX_CF_DIB_BYTES) {
+                match unsafe { GlobalAlloc(GMEM_MOVEABLE, dib_bytes.len()) } {
+                    Ok(h) => {
+                        let locked = unsafe { GlobalLock(h) } as *mut u8;
+                        if locked.is_null() {
+                            unsafe {
+                                let _ = GlobalFree(h);
+                            }
+                            None
+                        } else {
+                            unsafe {
+                                ptr::copy_nonoverlapping(dib_bytes.as_ptr(), locked, dib_bytes.len());
+                                let _ = GlobalUnlock(h);
+                            }
+                            Some(h)
+                        }
+                    }
+                    Err(err) => {
+                        debug!(error = %err, "GlobalAlloc for CF_DIB fallback failed");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Err(err) = open_clipboard_retry() {
+                if let Some(h) = hmem_png {
+                    unsafe {
+                        let _ = GlobalFree(h);
+                    }
+                }
+                if let Some(h) = hmem_dib {
+                    unsafe {
+                        let _ = GlobalFree(h);
+                    }
+                }
+                return Err(err);
+            }
+
+            let mut any_ok = false;
+            let mut last_err: Option<windows::core::Error> = None;
+            unsafe {
+                let _ = EmptyClipboard();
+                if let (Some(fmt), Some(h)) = (png_fmt, hmem_png) {
+                    match SetClipboardData(fmt, HANDLE(h.0)) {
+                        Ok(_) => any_ok = true,
+                        Err(err) => {
+                            let _ = GlobalFree(h);
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                if let Some(h) = hmem_dib {
+                    match SetClipboardData(CF_DIB, HANDLE(h.0)) {
+                        Ok(_) => any_ok = true,
+                        Err(err) => {
+                            let _ = GlobalFree(h);
+                            if last_err.is_none() {
+                                last_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                let _ = CloseClipboard();
+            }
+
+            self.last_seq = unsafe { GetClipboardSequenceNumber() };
+            if !any_ok {
+                if let Some(err) = last_err {
+                    return Err(err).context("SetClipboardData(PNG/CF_DIB) failed");
+                }
+            }
+            Ok(())
+        }
+
+        /// Polls for any local clipboard change (preferring text, then `"PNG"`, then `CF_DIB`).
+        pub fn poll_local_change_item(&mut self) -> Option<WinClipboardChange> {
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            if seq == self.last_seq {
+                return None;
+            }
+            self.last_seq = seq;
+
+            let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok();
+            let png_fmt = registered_png_clipboard_format();
+            let has_png = png_fmt.is_some_and(|fmt| unsafe { IsClipboardFormatAvailable(fmt) }.is_ok());
+            let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB) }.is_ok();
+            if !has_text && !has_png && !has_dib {
+                return None;
+            }
+            if open_clipboard_retry().is_err() {
+                return None;
+            }
+
+            let change = unsafe {
+                let res = if has_text {
+                    GetClipboardData(CF_UNICODETEXT)
+                        .ok()
+                        .and_then(|handle| read_unicode_handle(HGLOBAL(handle.0)))
+                        .filter(|s| !s.is_empty() && s.len() <= MAX_CLIPBOARD_TEXT_BYTES)
+                        .map(WinClipboardChange::Text)
+                } else if let (true, Some(fmt)) = (has_png, png_fmt) {
+                    GetClipboardData(fmt)
+                        .ok()
+                        .and_then(|handle| read_hglobal_bytes(HGLOBAL(handle.0), MAX_CLIPBOARD_IMAGE_BYTES))
+                        .filter(|bytes| is_valid_png_header(bytes))
+                        .map(WinClipboardChange::ImagePng)
+                } else if has_dib {
+                    GetClipboardData(CF_DIB)
+                        .ok()
+                        .and_then(|handle| read_hglobal_bytes(HGLOBAL(handle.0), MAX_CF_DIB_BYTES))
+                        .and_then(|dib| cf_dib_to_bgra(&dib).ok())
+                        .map(|(width, height, bgra)| WinClipboardChange::ImageBgra {
+                            width,
+                            height,
+                            bgra,
+                        })
+                } else {
+                    None
+                };
+                let _ = CloseClipboard();
+                res
+            };
+            change
         }
     }
 
@@ -1737,27 +2513,10 @@ mod win_impl {
         }
 
         fn poll_local_change(&mut self) -> Option<String> {
-            let seq = unsafe { GetClipboardSequenceNumber() };
-            if seq == self.last_seq {
-                return None;
+            match self.poll_local_change_item() {
+                Some(WinClipboardChange::Text(text)) => Some(text),
+                _ => None,
             }
-            self.last_seq = seq;
-
-            if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_err() {
-                return None;
-            }
-            if open_clipboard_retry().is_err() {
-                return None;
-            }
-
-            let text = unsafe {
-                let res = GetClipboardData(CF_UNICODETEXT)
-                    .ok()
-                    .and_then(|handle| read_unicode_handle(HGLOBAL(handle.0)));
-                let _ = CloseClipboard();
-                res
-            };
-            text.filter(|s| !s.is_empty() && s.len() <= MAX_CLIPBOARD_TEXT_BYTES)
         }
     }
 
@@ -1771,6 +2530,23 @@ mod win_impl {
             }
         }
         unsafe { OpenClipboard(None) }.context("OpenClipboard failed after retries")
+    }
+
+    unsafe fn read_hglobal_bytes(hmem: HGLOBAL, max_bytes: usize) -> Option<Vec<u8>> {
+        if hmem.is_invalid() {
+            return None;
+        }
+        let byte_len = GlobalSize(hmem);
+        if byte_len == 0 || byte_len > max_bytes {
+            return None;
+        }
+        let ptr = GlobalLock(hmem) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let out = std::slice::from_raw_parts(ptr, byte_len).to_vec();
+        let _ = GlobalUnlock(hmem);
+        Some(out)
     }
 
     unsafe fn read_unicode_handle(hmem: HGLOBAL) -> Option<String> {
@@ -2015,8 +2791,8 @@ mod win_impl {
 
 #[cfg(target_os = "windows")]
 pub use win_impl::{
-    enable_dpi_awareness, list_dxgi_monitors, DxgiCapturer, GrabbedKeyEvent, WindowsClipboard,
-    WindowsInputInjector, WindowsKeyGrabHook,
+    enable_dpi_awareness, list_dxgi_monitors, DxgiCapturer, GrabbedKeyEvent, WinClipboardChange,
+    WindowsClipboard, WindowsInputInjector, WindowsKeyGrabHook,
 };
 
 #[cfg(test)]
@@ -2626,5 +3402,201 @@ mod tests {
             monitors[0].clone(),
         ];
         assert_eq!(select_monitor_index(&no_primary, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn cf_dib_roundtrip_handles_32bpp_24bpp_top_down_bitfields_and_invalid_inputs() {
+        // 32bpp bottom-up roundtrip preserving non-zero alpha
+        let w = 3u32;
+        let h = 2u32;
+        let bgra = vec![
+            1, 2, 3, 255, 4, 5, 6, 128, 7, 8, 9, 64,
+            10, 11, 12, 200, 13, 14, 15, 255, 16, 17, 18, 90,
+        ];
+        let dib = bgra_to_cf_dib(w, h, &bgra).expect("encode bgra to cf_dib");
+        let (dw, dh, decoded) = cf_dib_to_bgra(&dib).expect("decode cf_dib");
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(decoded, bgra);
+
+        // 32bpp all-zero alpha (BGRX GDI screenshot) promotes alpha to 255
+        let bgrx = vec![10, 20, 30, 0, 40, 50, 60, 0];
+        let dib_bgrx = bgra_to_cf_dib(2, 1, &bgrx).unwrap();
+        let (_, _, dec_bgrx) = cf_dib_to_bgra(&dib_bgrx).unwrap();
+        assert_eq!(dec_bgrx, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // 24bpp top-down with DWORD row padding (width=1 -> 3 bytes + 1 pad = 4 stride)
+        let mut dib24 = Vec::new();
+        dib24.extend_from_slice(&40u32.to_le_bytes());
+        dib24.extend_from_slice(&1i32.to_le_bytes());
+        dib24.extend_from_slice(&(-2i32).to_le_bytes()); // top-down
+        dib24.extend_from_slice(&1u16.to_le_bytes());
+        dib24.extend_from_slice(&24u16.to_le_bytes());
+        dib24.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib24.extend_from_slice(&[0u8; 20]);
+        dib24.extend_from_slice(&[11, 22, 33, 0x99]); // row 0 + pad
+        dib24.extend_from_slice(&[44, 55, 66, 0x88]); // row 1 + pad
+        let (w24, h24, dec24) = cf_dib_to_bgra(&dib24).unwrap();
+        assert_eq!((w24, h24), (1, 2));
+        assert_eq!(dec24, vec![11, 22, 33, 255, 44, 55, 66, 255]);
+
+        // 32bpp BI_BITFIELDS (RGBA mask order in 40-byte header + 12-byte masks)
+        let mut dib_bf = Vec::new();
+        dib_bf.extend_from_slice(&40u32.to_le_bytes());
+        dib_bf.extend_from_slice(&1i32.to_le_bytes());
+        dib_bf.extend_from_slice(&(-1i32).to_le_bytes());
+        dib_bf.extend_from_slice(&1u16.to_le_bytes());
+        dib_bf.extend_from_slice(&32u16.to_le_bytes());
+        dib_bf.extend_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib_bf.extend_from_slice(&[0u8; 20]);
+        dib_bf.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // R mask
+        dib_bf.extend_from_slice(&0x0000_FF00u32.to_le_bytes()); // G mask
+        dib_bf.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // B mask
+        dib_bf.extend_from_slice(&[200, 150, 100, 0]); // R=200, G=150, B=100 in memory
+        let (wbf, hbf, dec_bf) = cf_dib_to_bgra(&dib_bf).unwrap();
+        assert_eq!((wbf, hbf), (1, 1));
+        assert_eq!(dec_bf, vec![100, 150, 200, 255]);
+
+        // Truncated / overflow / unsupported rejections
+        assert!(cf_dib_to_bgra(&[]).is_err());
+        assert!(cf_dib_to_bgra(&dib[..dib.len() - 1]).is_err());
+        assert!(bgra_to_cf_dib(0, 1, &[]).is_err());
+        assert!(bgra_to_cf_dib(2, 2, &[0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn parse_d3d11_zerocopy_env_defaults_on_and_disables_explicit_false_values() {
+        assert!(parse_d3d11_zerocopy_env(None));
+        assert!(parse_d3d11_zerocopy_env(Some("1")));
+        assert!(parse_d3d11_zerocopy_env(Some("true")));
+        assert!(!parse_d3d11_zerocopy_env(Some("0")));
+        assert!(!parse_d3d11_zerocopy_env(Some(" false ")));
+        assert!(!parse_d3d11_zerocopy_env(Some("OFF")));
+        assert!(!parse_d3d11_zerocopy_env(Some("No")));
+    }
+
+    #[test]
+    fn prop_cf_dib_and_pointer_shape_adversarial_500_seeds() {
+        let mut rng: u64 = 0xCAFE_BABE_1122_3344;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for seed in 0..500 {
+            if seed < 200 {
+                let w = ((next_u64() % 96) + 1) as u32;
+                let h = ((next_u64() % 96) + 1) as u32;
+                let zero_alpha = seed % 3 == 0;
+                let mut bgra = vec![0u8; (w * h * 4) as usize];
+                for chunk in bgra.chunks_exact_mut(4) {
+                    let px = next_u64();
+                    chunk[0] = (px & 0xFF) as u8;
+                    chunk[1] = ((px >> 8) & 0xFF) as u8;
+                    chunk[2] = ((px >> 16) & 0xFF) as u8;
+                    chunk[3] = if zero_alpha { 0 } else { ((px >> 24) & 0xFF) as u8 };
+                }
+                let any_nonzero_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+                let dib = bgra_to_cf_dib(w, h, &bgra).expect("valid bgra_to_cf_dib");
+                let (rw, rh, dec) = cf_dib_to_bgra(&dib).expect("roundtrip cf_dib_to_bgra");
+                assert_eq!((rw, rh), (w, h));
+                for (src, dst) in bgra.chunks_exact(4).zip(dec.chunks_exact(4)) {
+                    assert_eq!(dst[0], src[0]);
+                    assert_eq!(dst[1], src[1]);
+                    assert_eq!(dst[2], src[2]);
+                    let expected_a = if any_nonzero_alpha { src[3] } else { 255 };
+                    assert_eq!(dst[3], expected_a);
+                }
+            } else {
+                // Adversarial / truncated / malformed DIB buffers must never panic.
+                let mut garbage = vec![0u8; (next_u64() % 128) as usize];
+                for b in &mut garbage {
+                    *b = (next_u64() & 0xFF) as u8;
+                }
+                if garbage.len() >= 16 && seed % 2 == 0 {
+                    // Inject huge dimensions to exercise integer-overflow checks.
+                    let header_size = 40u32;
+                    garbage[0..4].copy_from_slice(&header_size.to_le_bytes());
+                    garbage[4..8].copy_from_slice(&0x7FFF_FFFFi32.to_le_bytes());
+                    garbage[8..12].copy_from_slice(&0x7FFF_FFFFi32.to_le_bytes());
+                }
+                let _ = cf_dib_to_bgra(&garbage);
+            }
+
+            // Adversarial & valid PointerShape conversion tests.
+            let kind = match next_u64() % 3 {
+                0 => PointerShapeKind::Monochrome,
+                1 => PointerShapeKind::Color,
+                _ => PointerShapeKind::MaskedColor,
+            };
+            let w = match next_u64() % 6 {
+                0 => 0,
+                1 => 257,
+                _ => ((next_u64() % 64) + 1) as u32,
+            };
+            let cursor_h = match next_u64() % 6 {
+                0 => 0,
+                1 => 257,
+                _ => ((next_u64() % 64) + 1) as u32,
+            };
+            let raw_h = if kind == PointerShapeKind::Monochrome {
+                cursor_h * 2
+            } else {
+                cursor_h
+            };
+            let min_pitch = if kind == PointerShapeKind::Monochrome {
+                w.div_ceil(8)
+            } else {
+                w * 4
+            };
+            let pitch = match next_u64() % 5 {
+                0 => 0,
+                1 => min_pitch.saturating_sub(1),
+                _ => min_pitch + (next_u64() % 32) as u32,
+            };
+            let expected_rows = if kind == PointerShapeKind::Monochrome {
+                cursor_h * 2
+            } else {
+                cursor_h
+            };
+            let full_len = (pitch as usize).saturating_mul(expected_rows as usize);
+            let actual_len = if next_u64() % 4 == 0 && full_len > 0 {
+                full_len - 1
+            } else {
+                full_len
+            };
+            let mut data = vec![0u8; actual_len];
+            for b in &mut data {
+                *b = (next_u64() & 0xFF) as u8;
+            }
+            let shape = PointerShape {
+                kind,
+                width: w,
+                height: raw_h,
+                pitch,
+                hotspot_x: (next_u64() as i64 - i32::MAX as i64 / 2) as i32,
+                hotspot_y: (next_u64() as i64 - i32::MAX as i64 / 2) as i32,
+                data,
+            };
+            let out = pointer_shape_to_rgba(&shape);
+            if w > 0
+                && w <= 256
+                && cursor_h > 0
+                && cursor_h <= 256
+                && pitch >= min_pitch
+                && pitch > 0
+                && actual_len >= full_len
+            {
+                let bmp = out.expect("valid pointer shape must convert");
+                assert_eq!((bmp.width, bmp.height), (w, cursor_h));
+                assert_eq!(bmp.rgba.len(), (w * cursor_h * 4) as usize);
+                assert!((0..w as i32).contains(&bmp.hotspot_x));
+                assert!((0..cursor_h as i32).contains(&bmp.hotspot_y));
+            } else {
+                assert!(out.is_none());
+            }
+        }
     }
 }

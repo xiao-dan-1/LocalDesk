@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod cuda_gl;
 mod host;
 mod observability;
 mod telemetry_check;
@@ -14,7 +16,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::{prepare_host, run_host, serve_single_session, CaptureSource, HostOptions};
 use localdesk_media::EncoderPreference;
 use localdesk_proto::ChromaFormat;
-use viewer::{run_unlock, run_viewer, UnlockOptions, ViewerOptions};
+use localdesk_transport::{default_config_dir, KnownHosts};
+use viewer::{run_bench_remote, run_unlock, run_viewer, BenchRemoteOptions, UnlockOptions, ViewerOptions};
 
 #[derive(Parser)]
 #[command(
@@ -99,7 +102,9 @@ enum Commands {
     #[command(name = "__gdm-unlock-helper", hide = true)]
     GdmUnlockHelper,
     Loopback(LoopbackArgs),
-    Verify(VerifyArgs),
+        Verify(VerifyArgs),
+    /// Run deterministic quantitative remote benchmark (Cursor-RTT, Motion-to-Photon, 60Hz smoothness).
+    BenchRemote(BenchRemoteArgs),
     /// List available capture monitors (DXGI on Windows, Wayland Mutter on Linux).
     Monitors,
     /// Interactively authorize one or more Wayland monitors and update restore_token cleanly.
@@ -108,6 +113,32 @@ enum Commands {
     Doctor,
     /// Check real-session telemetry-*.jsonl against latency, HW codec, jitter, and loss gates.
     CheckTelemetry(CheckTelemetryArgs),
+    /// Manage saved host profiles and aliases in known_hosts.
+    Hosts(HostsArgs),
+}
+
+#[derive(Args)]
+struct HostsArgs {
+    #[command(subcommand)]
+    action: Option<HostsAction>,
+}
+
+#[derive(Subcommand)]
+enum HostsAction {
+    /// List saved hosts, aliases, and SHA-256 certificate fingerprints (default).
+    List,
+    /// Assign a friendly alias to a saved host (e.g. `localdesk hosts alias 10.1.2.3:9443 msi`).
+    Alias {
+        /// Saved host IP:port or existing alias.
+        target: String,
+        /// Friendly alias (`1..=64` ASCII `[A-Za-z0-9._-]`).
+        alias: String,
+    },
+    /// Remove the alias from a saved host.
+    Unalias {
+        /// Saved host IP:port or alias.
+        target: String,
+    },
 }
 
 #[derive(Args)]
@@ -216,15 +247,25 @@ struct HostArgs {
 
 #[derive(Args)]
 struct ViewerArgs {
-    #[arg(long)]
-    addr: SocketAddr,
+    /// Host IP:port or saved alias from known_hosts (alternative to --addr).
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
+    /// Host IP:port or saved alias.
+    #[arg(long, value_name = "TARGET")]
+    addr: Option<String>,
     #[arg(long)]
     fingerprint: Option<String>,
     #[arg(long)]
     token: Option<String>,
+    /// Assign or update a friendly alias in known_hosts on connect.
+    #[arg(long)]
+    alias: Option<String>,
     /// Trust On First Use: pin and save the host certificate on first connection.
     #[arg(long, default_value_t = false)]
     tofu: bool,
+    /// Start Viewer in borderless desktop fullscreen mode (`Ctrl+Shift+F` toggles).
+    #[arg(long, default_value_t = false)]
+    fullscreen: bool,
     #[arg(long)]
     headless_frames: Option<usize>,
     /// Disable local mouse/keyboard capture and forwarding.
@@ -237,12 +278,19 @@ struct ViewerArgs {
 
 #[derive(Args)]
 struct UnlockArgs {
-    #[arg(long)]
-    addr: SocketAddr,
+    /// Host IP:port or saved alias from known_hosts (alternative to --addr).
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
+    /// Host IP:port or saved alias.
+    #[arg(long, value_name = "TARGET")]
+    addr: Option<String>,
     #[arg(long)]
     fingerprint: Option<String>,
     #[arg(long)]
     token: Option<String>,
+    /// Assign or update a friendly alias in known_hosts on connect.
+    #[arg(long)]
+    alias: Option<String>,
     /// Trust On First Use: pin and save the host certificate on first connection.
     #[arg(long, default_value_t = false)]
     tofu: bool,
@@ -271,12 +319,143 @@ struct LoopbackArgs {
     enable_input: bool,
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<()> {
+#[derive(Args)]
+struct BenchRemoteArgs {
+    /// Host IP:port or saved alias from known_hosts (alternative to --addr).
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
+    /// Host IP:port or saved alias.
+    #[arg(long, value_name = "TARGET")]
+    addr: Option<String>,
+    #[arg(long)]
+    fingerprint: Option<String>,
+    #[arg(long)]
+    token: Option<String>,
+    /// Duration of sustained 60Hz smoothness phase in seconds.
+    #[arg(long, default_value_t = 10)]
+    duration_secs: u64,
+    /// Number of Cursor-RTT round-trip probes.
+    #[arg(long, default_value_t = 60)]
+    cursor_probes: usize,
+    /// Number of Motion-to-Photon color-flip probes.
+    #[arg(long, default_value_t = 30)]
+    mtp_probes: usize,
+    /// Run without SDL2 window/presentation to isolate network+decode from display/upload.
+    #[arg(long, default_value_t = false)]
+    headless: bool,
+    /// Output machine-readable JSON instead of formatted text.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn command_wants_viewer_gpu(cmd: &Commands) -> bool {
+    match cmd {
+        Commands::Viewer(args) => args.headless_frames.is_none(),
+        Commands::BenchRemote(args) => !args.headless,
+        Commands::Loopback(args) => args.headless_frames.is_none(),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn should_enable_linux_optimus_prime(
+    wants_viewer_gpu: bool,
+    render_pref: Option<&str>,
+    optimus_auto: Option<&str>,
+    has_glx_vendor: bool,
+    has_prime_offload: bool,
+    has_nvidia_dev: bool,
+    has_nvidia_glx_lib: bool,
+) -> bool {
+    if !wants_viewer_gpu || !has_nvidia_dev || !has_nvidia_glx_lib {
+        return false;
+    }
+    if has_glx_vendor || has_prime_offload {
+        return false;
+    }
+    if render_pref
+        .map(|s| s.trim().eq_ignore_ascii_case("sdl"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if optimus_auto
+        .map(|s| {
+            let v = s.trim();
+            v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no")
+                || v.eq_ignore_ascii_case("off")
+        })
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn has_nvidia_glx_library() -> bool {
+    use std::ffi::{c_char, c_int, c_void};
+    const RTLD_LAZY: c_int = 0x1;
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+    let h = unsafe { dlopen(c"libGLX_nvidia.so.0".as_ptr(), RTLD_LAZY) };
+    if h.is_null() {
+        return false;
+    }
+    unsafe {
+        dlclose(h);
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_enable_linux_optimus_prime(cmd: &Commands) {
+    let wants_gpu = command_wants_viewer_gpu(cmd);
+    if !wants_gpu {
+        return;
+    }
+    let render_pref = std::env::var("LOCALDESK_VIEWER_RENDER").ok();
+    let optimus_auto = std::env::var("LOCALDESK_OPTIMUS_AUTO").ok();
+    let has_glx_vendor = std::env::var_os("__GLX_VENDOR_LIBRARY_NAME").is_some();
+    let has_prime_offload = std::env::var_os("__NV_PRIME_RENDER_OFFLOAD").is_some();
+    let has_nvidia_dev = std::path::Path::new("/dev/nvidia0").exists();
+    let has_nvidia_glx_lib = has_nvidia_dev && has_nvidia_glx_library();
+
+    if should_enable_linux_optimus_prime(
+        wants_gpu,
+        render_pref.as_deref(),
+        optimus_auto.as_deref(),
+        has_glx_vendor,
+        has_prime_offload,
+        has_nvidia_dev,
+        has_nvidia_glx_lib,
+    ) {
+        std::env::set_var("__NV_PRIME_RENDER_OFFLOAD", "1");
+        std::env::set_var("__GLX_VENDOR_LIBRARY_NAME", "nvidia");
+    }
+}
+
+fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     localdesk_capture_windows::enable_dpi_awareness();
 
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    maybe_enable_linux_optimus_prime(&cli.command);
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build Tokio runtime")?
+        .block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
     if let Commands::CheckTelemetry(args) = cli.command {
         return telemetry_check::run_check_telemetry(telemetry_check::CheckTelemetryOptions {
             file: args.file,
@@ -333,6 +512,9 @@ async fn main() -> Result<()> {
     if matches!(cli.command, Commands::Doctor) {
         return run_doctor().await;
     }
+    if let Commands::Hosts(args) = cli.command {
+        return run_hosts(args);
+    }
 
     let _obs_guard =
         observability::init_observability(cli.log_level.as_deref(), cli.log_dir.clone())?;
@@ -357,24 +539,39 @@ async fn main() -> Result<()> {
             .await
         }
         Commands::Viewer(args) => {
+            let kh = load_default_known_hosts()?;
+            let addr = resolve_host_target(
+                args.target.as_deref(),
+                args.addr.as_deref(),
+                kh.as_ref(),
+            )?;
             run_viewer(ViewerOptions {
-                addr: args.addr,
+                addr,
                 fingerprint: args.fingerprint,
                 token: args.token,
+                alias: args.alias,
                 tofu: args.tofu,
                 persist_known_host: true,
                 headless_frames: args.headless_frames,
                 encoder_label: "h264".to_string(),
                 enable_input: !args.no_input,
                 auto_reconnect: !args.no_reconnect && args.headless_frames.is_none(),
+                fullscreen: args.fullscreen,
             })
             .await
         }
         Commands::Unlock(args) => {
+            let kh = load_default_known_hosts()?;
+            let addr = resolve_host_target(
+                args.target.as_deref(),
+                args.addr.as_deref(),
+                kh.as_ref(),
+            )?;
             run_unlock(UnlockOptions {
-                addr: args.addr,
+                addr,
                 fingerprint: args.fingerprint,
                 token: args.token,
+                alias: args.alias,
                 tofu: args.tofu,
                 persist_known_host: true,
             })
@@ -417,12 +614,14 @@ async fn main() -> Result<()> {
                 addr,
                 fingerprint: Some(fingerprint),
                 token: Some(token),
+                alias: None,
                 tofu: false,
                 persist_known_host: false,
                 headless_frames: args.headless_frames,
                 encoder_label,
                 enable_input: args.enable_input,
                 auto_reconnect: false,
+                fullscreen: false,
             })
             .await
             .context("loopback viewer failed");
@@ -433,6 +632,25 @@ async fn main() -> Result<()> {
         }
         Commands::Verify(args) => {
             verify::run_verify(args.encoder.into(), args.width, args.height, args.require_hw).await
+        }
+        Commands::BenchRemote(args) => {
+            let kh = load_default_known_hosts()?;
+            let addr = resolve_host_target(
+                args.target.as_deref(),
+                args.addr.as_deref(),
+                kh.as_ref(),
+            )?;
+            run_bench_remote(BenchRemoteOptions {
+                addr,
+                fingerprint: args.fingerprint,
+                token: args.token,
+                duration_secs: args.duration_secs,
+                cursor_probes: args.cursor_probes,
+                mtp_probes: args.mtp_probes,
+                headless: args.headless,
+                json: args.json,
+            })
+            .await
         }
         Commands::Monitors => {
             unreachable!("Monitors is handled before observability initialization")
@@ -448,6 +666,91 @@ async fn main() -> Result<()> {
         }
         Commands::GdmUnlockHelper => {
             unreachable!("GdmUnlockHelper is handled before observability initialization")
+        }
+        Commands::Hosts(_) => {
+            unreachable!("Hosts is handled before observability initialization")
+        }
+    }
+}
+
+fn load_default_known_hosts() -> Result<Option<KnownHosts>> {
+    default_config_dir()
+        .map(|dir| KnownHosts::load(dir.join("known_hosts")))
+        .transpose()
+}
+
+pub(crate) fn resolve_host_target(
+    target: Option<&str>,
+    addr: Option<&str>,
+    kh: Option<&KnownHosts>,
+) -> Result<SocketAddr> {
+    let t = target.map(str::trim).filter(|s| !s.is_empty());
+    let a = addr.map(str::trim).filter(|s| !s.is_empty());
+    let raw = match (t, a) {
+        (Some(tv), Some(av)) if !tv.eq_ignore_ascii_case(av) => {
+            anyhow::bail!("conflicting target '{tv}' and --addr '{av}'; pass only one")
+        }
+        (Some(tv), _) => tv,
+        (None, Some(av)) => av,
+        (None, None) => {
+            anyhow::bail!(
+                "missing host target: pass `<ALIAS|IP:PORT>` or `--addr <IP:PORT>` (see `localdesk hosts`)"
+            )
+        }
+    };
+    if let Ok(sock) = raw.parse::<SocketAddr>() {
+        return Ok(sock);
+    }
+    if let Some((sock, _)) = kh.and_then(|k| k.find_by_alias(raw)) {
+        return Ok(sock);
+    }
+    anyhow::bail!(
+        "unknown host alias or invalid socket address '{raw}'; pass `<IP:PORT>` or check `localdesk hosts`"
+    )
+}
+
+fn format_hosts_table(kh: &KnownHosts) -> String {
+    if kh.entries().is_empty() {
+        return format!("No saved hosts in {}.\n", kh.path().display());
+    }
+    let mut out = format!("{:<18} {:<24} {}\n", "ALIAS", "ADDRESS", "FINGERPRINT");
+    for (addr, entry) in kh.entries() {
+        let alias = entry.alias.as_deref().unwrap_or("-");
+        let fp_short = if entry.fingerprint.len() > 24 {
+            format!(
+                "{}...{}",
+                &entry.fingerprint[..12],
+                &entry.fingerprint[entry.fingerprint.len() - 8..]
+            )
+        } else {
+            entry.fingerprint.clone()
+        };
+        out.push_str(&format!("{:<18} {:<24} {}\n", alias, addr, fp_short));
+    }
+    out
+}
+
+fn run_hosts(args: HostsArgs) -> Result<()> {
+    let mut kh = load_default_known_hosts()?
+        .ok_or_else(|| anyhow::anyhow!("unable to determine config directory for known_hosts"))?;
+    match args.action.unwrap_or(HostsAction::List) {
+        HostsAction::List => {
+            print!("{}", format_hosts_table(&kh));
+            Ok(())
+        }
+        HostsAction::Alias { target, alias } => {
+            let addr = resolve_host_target(Some(&target), None, Some(&kh))?;
+            kh.set_alias(addr, Some(alias.clone()))?;
+            kh.save()?;
+            println!("Set alias '{alias}' -> {addr}");
+            Ok(())
+        }
+        HostsAction::Unalias { target } => {
+            let addr = resolve_host_target(Some(&target), None, Some(&kh))?;
+            kh.set_alias(addr, None)?;
+            kh.save()?;
+            println!("Removed alias for {addr}");
+            Ok(())
         }
     }
 }
@@ -691,5 +994,133 @@ async fn run_doctor() -> Result<()> {
     {
         println!("`localdesk doctor` Wayland unattended checks apply only to Linux.");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localdesk_transport::KnownHostEntry;
+
+    #[test]
+    fn resolve_host_target_handles_addr_alias_and_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "localdesk-main-hosts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let kh_path = dir.join("known_hosts");
+        let mut kh = KnownHosts::load(&kh_path).unwrap();
+        let addr: SocketAddr = "10.110.216.46:9443".parse().unwrap();
+        kh.upsert(
+            addr,
+            KnownHostEntry {
+                fingerprint: "ab".repeat(32),
+                token: "SECRET_991122".to_string(),
+                alias: Some("msi".to_string()),
+            },
+        );
+
+        assert_eq!(
+            resolve_host_target(Some("msi"), None, Some(&kh)).unwrap(),
+            addr
+        );
+        assert_eq!(
+            resolve_host_target(None, Some("MSI"), Some(&kh)).unwrap(),
+            addr
+        );
+        assert_eq!(
+            resolve_host_target(None, Some("10.110.216.46:9443"), Some(&kh)).unwrap(),
+            addr
+        );
+        assert_eq!(
+            resolve_host_target(Some("msi"), Some("MSI"), Some(&kh)).unwrap(),
+            addr
+        );
+
+        assert!(resolve_host_target(None, None, Some(&kh)).is_err());
+        assert!(resolve_host_target(Some("msi"), Some("127.0.0.1:9443"), Some(&kh)).is_err());
+        assert!(resolve_host_target(Some("unknown"), None, Some(&kh)).is_err());
+
+        let table = format_hosts_table(&kh);
+        assert!(table.contains("msi"));
+        assert!(table.contains("10.110.216.46:9443"));
+        assert!(!table.contains("SECRET_991122"), "hosts table leaked token");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_optimus_prime_policy_respects_command_overrides_and_hardware() {
+        let viewer_gui = Cli::try_parse_from(["localdesk", "viewer", "127.0.0.1:9443"])
+            .unwrap()
+            .command;
+        let viewer_headless =
+            Cli::try_parse_from(["localdesk", "viewer", "127.0.0.1:9443", "--headless-frames", "10"])
+                .unwrap()
+                .command;
+        let bench_gui = Cli::try_parse_from(["localdesk", "bench-remote", "127.0.0.1:9443"])
+            .unwrap()
+            .command;
+        let bench_headless =
+            Cli::try_parse_from(["localdesk", "bench-remote", "127.0.0.1:9443", "--headless"])
+                .unwrap()
+                .command;
+        let host_cmd = Cli::try_parse_from(["localdesk", "host"]).unwrap().command;
+
+        assert!(command_wants_viewer_gpu(&viewer_gui));
+        assert!(!command_wants_viewer_gpu(&viewer_headless));
+        assert!(command_wants_viewer_gpu(&bench_gui));
+        assert!(!command_wants_viewer_gpu(&bench_headless));
+        assert!(!command_wants_viewer_gpu(&host_cmd));
+
+        assert!(should_enable_linux_optimus_prime(
+            true, None, None, false, false, true, true
+        ));
+        assert!(!should_enable_linux_optimus_prime(
+            false, None, None, false, false, true, true
+        ));
+        assert!(!should_enable_linux_optimus_prime(
+            true,
+            Some("sdl"),
+            None,
+            false,
+            false,
+            true,
+            true
+        ));
+        assert!(should_enable_linux_optimus_prime(
+            true,
+            Some("cuda_gl"),
+            None,
+            false,
+            false,
+            true,
+            true
+        ));
+        for off in ["0", "false", "OFF", "No"] {
+            assert!(!should_enable_linux_optimus_prime(
+                true,
+                None,
+                Some(off),
+                false,
+                false,
+                true,
+                true
+            ));
+        }
+        assert!(!should_enable_linux_optimus_prime(
+            true, None, None, true, false, true, true
+        ));
+        assert!(!should_enable_linux_optimus_prime(
+            true, None, None, false, true, true, true
+        ));
+        assert!(!should_enable_linux_optimus_prime(
+            true, None, None, false, false, false, true
+        ));
+        assert!(!should_enable_linux_optimus_prime(
+            true, None, None, false, false, true, false
+        ));
     }
 }

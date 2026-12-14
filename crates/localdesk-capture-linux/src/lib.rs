@@ -30,8 +30,9 @@ use localdesk_core::{
 };
 use localdesk_proto::keymap::{hid_to_evdev, mouse_button_to_evdev};
 use localdesk_proto::{
-    cursor_shape_hash, unix_now_us, InputEvent, InputStateTracker, PixelFormat,
-    MAX_CLIPBOARD_TEXT_BYTES, MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES,
+    cursor_shape_hash, is_valid_png_header, unix_now_us, InputEvent, InputStateTracker,
+    PixelFormat, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_CURSOR_DIM,
+    MAX_CURSOR_IMAGE_BYTES,
 };
 use pipewire as pw;
 use pw::properties::properties;
@@ -50,6 +51,7 @@ enum PortalSessionGuard {
 
 enum PwCommand {
     Quit,
+    SetActive(bool),
     SwitchNode {
         node_id: u32,
         portal_size: Option<(u32, u32)>,
@@ -285,6 +287,7 @@ struct WaylandRuntime {
     unattended: bool,
     available: AtomicBool,
     availability_state: AtomicU8,
+    capture_active: AtomicBool,
     sleeping: AtomicBool,
     shutdown: AtomicBool,
     generation: AtomicU64,
@@ -294,8 +297,9 @@ struct WaylandRuntime {
     cursor_metadata_active: AtomicBool,
     cursor_state: Arc<Mutex<WaylandCursorState>>,
     active_input_tx: Mutex<Option<mpsc::UnboundedSender<InputEvent>>>,
-    clip_remote_text: Arc<Mutex<Option<String>>>,
+    clip_remote: Arc<Mutex<Option<WaylandClipboardPayload>>>,
     clip_local_tx: mpsc::UnboundedSender<String>,
+    clip_local_img_tx: mpsc::UnboundedSender<Vec<u8>>,
     active_clip_set_tx: Mutex<Option<mpsc::UnboundedSender<()>>>,
     active_pw: Mutex<Option<ActivePipeWireSession>>,
     idle_inhibitor: Mutex<Option<WaylandIdleInhibitor>>,
@@ -308,6 +312,7 @@ impl WaylandRuntime {
         opts: WaylandConnectOptions,
         inhibitor: Option<WaylandIdleInhibitor>,
         clip_local_tx: mpsc::UnboundedSender<String>,
+        clip_local_img_tx: mpsc::UnboundedSender<Vec<u8>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             width: AtomicU32::new(0),
@@ -320,6 +325,7 @@ impl WaylandRuntime {
             unattended: opts.unattended,
             available: AtomicBool::new(false),
             availability_state: AtomicU8::new(CaptureAvailabilityState::PortalNotReady as u8),
+            capture_active: AtomicBool::new(true),
             sleeping: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(1),
@@ -329,8 +335,9 @@ impl WaylandRuntime {
             cursor_metadata_active: AtomicBool::new(false),
             cursor_state: Arc::new(Mutex::new(WaylandCursorState::default())),
             active_input_tx: Mutex::new(None),
-            clip_remote_text: Arc::new(Mutex::new(None)),
+            clip_remote: Arc::new(Mutex::new(None)),
             clip_local_tx,
+            clip_local_img_tx,
             active_clip_set_tx: Mutex::new(None),
             active_pw: Mutex::new(None),
             idle_inhibitor: Mutex::new(inhibitor),
@@ -341,6 +348,7 @@ impl WaylandRuntime {
     #[cfg(test)]
     fn new_for_test(initial_gen: u64, available: bool) -> Arc<Self> {
         let (clip_local_tx, _clip_local_rx) = mpsc::unbounded_channel();
+        let (clip_local_img_tx, _clip_local_img_rx) = mpsc::unbounded_channel();
         Arc::new(Self {
             width: AtomicU32::new(1920),
             height: AtomicU32::new(1080),
@@ -356,6 +364,7 @@ impl WaylandRuntime {
             } else {
                 CaptureAvailabilityState::Locked as u8
             }),
+            capture_active: AtomicBool::new(true),
             sleeping: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(initial_gen),
@@ -365,8 +374,9 @@ impl WaylandRuntime {
             cursor_metadata_active: AtomicBool::new(false),
             cursor_state: Arc::new(Mutex::new(WaylandCursorState::default())),
             active_input_tx: Mutex::new(None),
-            clip_remote_text: Arc::new(Mutex::new(None)),
+            clip_remote: Arc::new(Mutex::new(None)),
             clip_local_tx,
+            clip_local_img_tx,
             active_clip_set_tx: Mutex::new(None),
             active_pw: Mutex::new(None),
             idle_inhibitor: Mutex::new(None),
@@ -490,18 +500,35 @@ pub struct WaylandInputInjector {
     tracker: InputStateTracker,
 }
 
-/// Wayland text clipboard backend backed by `org.freedesktop.portal.Clipboard`
-/// bound to the active `RemoteDesktop` session.
+#[derive(Clone)]
+enum WaylandClipboardPayload {
+    Text(String),
+    ImagePng(Vec<u8>),
+}
+
+impl WaylandClipboardPayload {
+    fn mimes(&self) -> Vec<&'static str> {
+        match self {
+            Self::Text(_) => vec!["text/plain;charset=utf-8", "text/plain"],
+            Self::ImagePng(_) => vec!["image/png"],
+        }
+    }
+}
+
+/// Wayland clipboard backend backed by `org.freedesktop.portal.Clipboard`
+/// bound to the active `RemoteDesktop` session (text + `image/png`).
 pub struct WaylandClipboard {
     runtime: Arc<WaylandRuntime>,
     local_rx: mpsc::UnboundedReceiver<String>,
+    local_img_rx: mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
 async fn spawn_clipboard_worker(
     clipboard: Clipboard,
     session: Arc<PortalSessionGuard>,
-    remote_text: Arc<Mutex<Option<String>>>,
+    remote_payload: Arc<Mutex<Option<WaylandClipboardPayload>>>,
     local_tx: mpsc::UnboundedSender<String>,
+    local_img_tx: mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<mpsc::UnboundedSender<()>> {
     let rd_session = match &*session {
         PortalSessionGuard::RemoteDesktop(s) => s,
@@ -550,12 +577,16 @@ async fn spawn_clipboard_worker(
             tokio::select! {
                 maybe_set = set_rx.recv() => {
                     let Some(()) = maybe_set else { break; };
-                    let mimes = ["text/plain;charset=utf-8", "text/plain"];
+                    let mimes = remote_payload
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(WaylandClipboardPayload::mimes))
+                        .unwrap_or_else(|| vec!["text/plain;charset=utf-8", "text/plain"]);
                     if let Err(err) = clipboard
                         .set_selection(rd_sess, SetSelectionOptions::default().set_mime_types(&mimes))
                         .await
                     {
-                        debug!(error = %err, "Wayland clipboard set_selection failed");
+                        warn!(error = %err, "Wayland clipboard set_selection failed");
                     }
                 }
                 maybe_owner = owner_stream.next() => {
@@ -566,22 +597,43 @@ async fn spawn_clipboard_worker(
                     if changed.session_is_owner() == Some(true) {
                         continue;
                     }
-                    let mime = changed
-                        .mime_types()
+                    let mimes = changed.mime_types();
+                    let text_mime = mimes
                         .iter()
                         .find(|m| m.eq_ignore_ascii_case("text/plain;charset=utf-8"))
-                        .or_else(|| changed.mime_types().iter().find(|m| m.starts_with("text/plain")))
+                        .or_else(|| mimes.iter().find(|m| m.starts_with("text/plain")))
                         .cloned();
-                    let Some(mime) = mime else { continue };
-                    match clipboard.selection_read(rd_sess, &mime).await {
-                        Ok(fd) => {
-                            let std_fd: OwnedFd = fd.into();
-                            if let Ok(Ok(Some(text))) = tokio::task::spawn_blocking(move || read_fd_limited(std_fd)).await {
-                                let _ = local_tx.send(text);
+                    if let Some(mime) = text_mime {
+                        match clipboard.selection_read(rd_sess, &mime).await {
+                            Ok(fd) => {
+                                let std_fd: OwnedFd = fd.into();
+                                if let Ok(Ok(Some(text))) =
+                                    tokio::task::spawn_blocking(move || read_fd_limited(std_fd)).await
+                                {
+                                    let _ = local_tx.send(text);
+                                }
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "Wayland clipboard selection_read failed");
                             }
                         }
-                        Err(err) => {
-                            debug!(error = %err, "Wayland clipboard selection_read failed");
+                    } else if mimes.iter().any(|m| m.eq_ignore_ascii_case("image/png")) {
+                        match clipboard.selection_read(rd_sess, "image/png").await {
+                            Ok(fd) => {
+                                let std_fd: OwnedFd = fd.into();
+                                if let Ok(Ok(Some(bytes))) = tokio::task::spawn_blocking(move || {
+                                    read_fd_bytes_limited(std_fd, MAX_CLIPBOARD_IMAGE_BYTES)
+                                })
+                                .await
+                                {
+                                    if is_valid_png_header(&bytes) {
+                                        let _ = local_img_tx.send(bytes);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "Wayland clipboard image/png selection_read failed");
+                            }
                         }
                     }
                 }
@@ -590,25 +642,34 @@ async fn spawn_clipboard_worker(
                     if format!("{sig_sess:?}") != session_tag {
                         continue;
                     }
-                    let payload = remote_text.lock().ok().and_then(|g| g.clone());
-                    let valid_mime = mime_type.starts_with("text/plain");
+                    let payload = remote_payload.lock().ok().and_then(|g| g.clone());
+                    let bytes_to_write = match payload {
+                        Some(WaylandClipboardPayload::Text(text))
+                            if mime_type.starts_with("text/plain") =>
+                        {
+                            Some(text.into_bytes())
+                        }
+                        Some(WaylandClipboardPayload::ImagePng(png))
+                            if mime_type.eq_ignore_ascii_case("image/png") =>
+                        {
+                            Some(png)
+                        }
+                        _ => None,
+                    };
                     let mut wrote_ok = false;
-                    if valid_mime {
-                        if let Some(text) = payload {
-                            match clipboard.selection_write(rd_sess, serial).await {
-                                Ok(fd) => {
-                                    let bytes = text.into_bytes();
-                                    let std_fd: OwnedFd = fd.into();
-                                    wrote_ok = tokio::task::spawn_blocking(move || {
-                                        let mut f = fs::File::from(std_fd);
-                                        f.write_all(&bytes).is_ok()
-                                    })
-                                    .await
-                                    .unwrap_or(false);
-                                }
-                                Err(err) => {
-                                    debug!(error = %err, "Wayland clipboard selection_write failed");
-                                }
+                    if let Some(bytes) = bytes_to_write {
+                        match clipboard.selection_write(rd_sess, serial).await {
+                            Ok(fd) => {
+                                let std_fd: OwnedFd = fd.into();
+                                wrote_ok = tokio::task::spawn_blocking(move || {
+                                    let mut f = fs::File::from(std_fd);
+                                    f.write_all(&bytes).is_ok()
+                                })
+                                .await
+                                .unwrap_or(false);
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "Wayland clipboard selection_write failed");
                             }
                         }
                     }
@@ -632,8 +693,8 @@ impl ClipboardBackend for WaylandClipboard {
         if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Ok(());
         }
-        if let Ok(mut guard) = self.runtime.clip_remote_text.lock() {
-            *guard = Some(text.to_string());
+        if let Ok(mut guard) = self.runtime.clip_remote.lock() {
+            *guard = Some(WaylandClipboardPayload::Text(text.to_string()));
         }
         let tx_opt = self
             .runtime
@@ -656,18 +717,47 @@ impl ClipboardBackend for WaylandClipboard {
         }
         latest
     }
+
+    fn set_image_png(&mut self, png: &[u8]) -> Result<()> {
+        if !is_valid_png_header(png) {
+            return Ok(());
+        }
+        if let Ok(mut guard) = self.runtime.clip_remote.lock() {
+            *guard = Some(WaylandClipboardPayload::ImagePng(png.to_vec()));
+        }
+        let tx_opt = self
+            .runtime
+            .active_clip_set_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(());
+        }
+        Ok(())
+    }
+
+    fn poll_local_image_png(&mut self) -> Option<Vec<u8>> {
+        let mut latest = None;
+        while let Ok(bytes) = self.local_img_rx.try_recv() {
+            if is_valid_png_header(&bytes) {
+                latest = Some(bytes);
+            }
+        }
+        latest
+    }
 }
 
-fn read_fd_limited(fd: OwnedFd) -> Result<Option<String>> {
+fn read_fd_bytes_limited(fd: OwnedFd, max_bytes: usize) -> Result<Option<Vec<u8>>> {
     let mut file = fs::File::from(fd);
     let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
+    let mut chunk = [0u8; 8192];
     loop {
         let n = file.read(&mut chunk)?;
         if n == 0 {
             break;
         }
-        if buf.len() + n > MAX_CLIPBOARD_TEXT_BYTES {
+        if buf.len().saturating_add(n) > max_bytes {
             return Ok(None);
         }
         buf.extend_from_slice(&chunk[..n]);
@@ -675,6 +765,13 @@ fn read_fd_limited(fd: OwnedFd) -> Result<Option<String>> {
     if buf.is_empty() {
         return Ok(None);
     }
+    Ok(Some(buf))
+}
+
+fn read_fd_limited(fd: OwnedFd) -> Result<Option<String>> {
+    let Some(buf) = read_fd_bytes_limited(fd, MAX_CLIPBOARD_TEXT_BYTES)? else {
+        return Ok(None);
+    };
     Ok(String::from_utf8(buf).ok())
 }
 
@@ -1640,19 +1737,7 @@ async fn connect_portal_bundle(
     )
     .await?;
 
-    let clipboard_portal = match Clipboard::new().await {
-        Ok(cb) => match cb.request(&session, Default::default()).await {
-            Ok(()) => Some(cb),
-            Err(err) => {
-                warn!(error = %err, "org.freedesktop.portal.Clipboard request failed; clipboard sync disabled");
-                None
-            }
-        },
-        Err(err) => {
-            warn!(error = %err, "org.freedesktop.portal.Clipboard unavailable; clipboard sync disabled");
-            None
-        }
-    };
+    let clipboard_portal = request_clipboard_for_session(&session, "connect").await;
 
     let response = match run_portal_start_guarded(
         &session,
@@ -1698,6 +1783,7 @@ async fn connect_portal_bundle(
     );
 
     let granted_devices = response.devices();
+    let clipboard_enabled = response.is_clipboard_enabled();
     let raw_streams = extract_portal_streams(response.streams(), "RemoteDesktop")?;
     let mutter = list_wayland_monitors().await.unwrap_or_default();
     let mut streams = match_portal_streams_to_monitors(&raw_streams, &mutter);
@@ -1746,11 +1832,12 @@ async fn connect_portal_bundle(
         gen,
     );
     let clip_set_tx = match clipboard_portal {
-        Some(cb) => match spawn_clipboard_worker(
+        Some(cb) if clipboard_enabled => match spawn_clipboard_worker(
             cb,
             guard,
-            Arc::clone(&runtime.clip_remote_text),
+            Arc::clone(&runtime.clip_remote),
             runtime.clip_local_tx.clone(),
+            runtime.clip_local_img_tx.clone(),
         )
         .await
         {
@@ -1763,6 +1850,13 @@ async fn connect_portal_bundle(
                 None
             }
         },
+        Some(_) => {
+            warn!(
+                generation = gen,
+                "Wayland RemoteDesktop portal started with clipboard_enabled=false; re-run 'localdesk authorize-monitors' to grant clipboard sync"
+            );
+            None
+        }
         None => None,
     };
 
@@ -1776,6 +1870,25 @@ async fn connect_portal_bundle(
         input_tx: Some(input_tx),
         clip_set_tx,
     })
+}
+
+async fn request_clipboard_for_session(
+    session: &Session<RemoteDesktop>,
+    stage: &str,
+) -> Option<Clipboard> {
+    match Clipboard::new().await {
+        Ok(cb) => match cb.request(session, Default::default()).await {
+            Ok(()) => Some(cb),
+            Err(err) => {
+                warn!(stage, error = %err, "org.freedesktop.portal.Clipboard request failed; clipboard sync disabled");
+                None
+            }
+        },
+        Err(err) => {
+            warn!(stage, error = %err, "org.freedesktop.portal.Clipboard unavailable; clipboard sync disabled");
+            None
+        }
+    }
 }
 
 /// Opens a fresh interactive `xdg-desktop-portal` consent prompt allowing multi-monitor
@@ -1818,12 +1931,26 @@ pub async fn authorize_wayland_monitors(enable_input: bool) -> Result<Vec<Captur
         )
         .await?;
 
+        let _ = request_clipboard_for_session(&session, "authorize").await;
+
         let response = remote_desktop
             .start(&session, None, Default::default())
             .await
             .context("start RemoteDesktop portal prompt")?
             .response()
             .context("read RemoteDesktop start response")?;
+        let clipboard_enabled = response.is_clipboard_enabled();
+        if clipboard_enabled {
+            info!(
+                clipboard_enabled,
+                "Wayland RemoteDesktop authorization granted clipboard access"
+            );
+        } else {
+            warn!(
+                clipboard_enabled,
+                "Wayland RemoteDesktop authorization did not grant clipboard access"
+            );
+        }
 
         let raw_streams = extract_portal_streams(response.streams(), "RemoteDesktop")?;
         let mutter = list_wayland_monitors().await.unwrap_or_default();
@@ -2889,7 +3016,9 @@ impl WaylandPipeWireCapturer {
     pub async fn connect_with_options_async(opts: WaylandConnectOptions) -> Result<Self> {
         let inhibitor = WaylandIdleInhibitor::acquire().await;
         let (clip_local_tx, _clip_local_rx) = mpsc::unbounded_channel();
-        let runtime = WaylandRuntime::new(false, opts, inhibitor, clip_local_tx);
+        let (clip_local_img_tx, _clip_local_img_rx) = mpsc::unbounded_channel();
+        let runtime =
+            WaylandRuntime::new(false, opts, inhibitor, clip_local_tx, clip_local_img_tx);
 
         if is_gnome_screen_locked().await {
             enter_standby(
@@ -2929,7 +3058,9 @@ impl WaylandPipeWireCapturer {
     ) -> Result<(Self, WaylandInputInjector, Option<WaylandClipboard>)> {
         let inhibitor = WaylandIdleInhibitor::acquire().await;
         let (clip_local_tx, clip_local_rx) = mpsc::unbounded_channel();
-        let runtime = WaylandRuntime::new(true, opts, inhibitor, clip_local_tx);
+        let (clip_local_img_tx, clip_local_img_rx) = mpsc::unbounded_channel();
+        let runtime =
+            WaylandRuntime::new(true, opts, inhibitor, clip_local_tx, clip_local_img_tx);
 
         let has_clip = if is_gnome_screen_locked().await {
             enter_standby(
@@ -2964,7 +3095,11 @@ impl WaylandPipeWireCapturer {
             tracker: InputStateTracker::new(),
         };
         let clipboard = if has_clip {
-            Some(WaylandClipboard { runtime, local_rx: clip_local_rx })
+            Some(WaylandClipboard {
+                runtime,
+                local_rx: clip_local_rx,
+                local_img_rx: clip_local_img_rx,
+            })
         } else {
             None
         };
@@ -3197,6 +3332,30 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
     fn is_self_paced(&self) -> bool {
         std::env::var("LOCALDESK_PW_PACER").ok().as_deref() != Some("0")
     }
+
+    fn set_capture_active(&mut self, active: bool) -> Result<()> {
+        let prev = self.runtime.capture_active.swap(active, Ordering::AcqRel);
+        if prev == active {
+            return Ok(());
+        }
+        if !active {
+            let (lock, cvar) = &*self.runtime.latest;
+            if let Ok(mut guard) = lock.lock() {
+                *guard = None;
+                cvar.notify_all();
+            }
+        }
+        if let Some(cmd_tx) = self
+            .runtime
+            .active_pw
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|pw| pw.cmd_tx.clone()))
+        {
+            let _ = cmd_tx.send(PwCommand::SetActive(active));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for WaylandPipeWireCapturer {
@@ -3254,9 +3413,9 @@ struct StreamState {
 }
 
 struct ActiveStream {
-    // Keep `_listener` declared before `_stream` so the listener drops first.
+    // Keep `_listener` declared before `stream` so the listener drops first.
     _listener: pw::stream::StreamListener<StreamState>,
-    _stream: pw::stream::StreamRc,
+    stream: pw::stream::StreamRc,
     switched_out: Rc<Cell<bool>>,
 }
 
@@ -3459,6 +3618,11 @@ fn connect_active_stream(
             );
             if let Some(tx) = user_data.ready_tx.take() {
                 tx.send(Ok((w, h)));
+                if !rt_param.capture_active.load(Ordering::Acquire) {
+                    if let Err(err) = stream_ref.set_active(false) {
+                        warn!(generation = gen, error = ?err, "failed to suspend newly negotiated PipeWire stream");
+                    }
+                }
             }
         })
         .process(|stream, user_data| {
@@ -3737,7 +3901,7 @@ fn connect_active_stream(
 
     Ok(ActiveStream {
         _listener: listener,
-        _stream: stream,
+        stream,
         switched_out,
     })
 }
@@ -3792,6 +3956,25 @@ fn run_pipewire_loop(
                         drop(prev);
                     }
                     mainloop.quit();
+                }
+                PwCommand::SetActive(active) => {
+                    if let Some(ref cur) = *active_stream.borrow() {
+                        match cur.stream.set_active(active) {
+                            Ok(()) => {
+                                info!(generation = gen, active, "updated PipeWire capture stream active state");
+                            }
+                            Err(err) => {
+                                warn!(generation = gen, active, error = ?err, "PipeWire stream set_active failed");
+                            }
+                        }
+                    }
+                    if !active {
+                        let (lock, cvar) = &*latest;
+                        if let Ok(mut guard) = lock.lock() {
+                            *guard = None;
+                            cvar.notify_all();
+                        }
+                    }
                 }
                 PwCommand::SwitchNode {
                     node_id,
@@ -5329,5 +5512,30 @@ AutomaticLoginEnable=false
         assert_eq!(fallback[0].name, "Monitor 1");
         assert!(fallback[0].is_primary);
         assert_eq!(fallback[0].width, 2560);
+    }
+
+    #[test]
+    fn read_fd_bytes_limited_enforces_cap_and_reads_png() {
+        use std::os::unix::io::{FromRawFd, IntoRawFd};
+
+        let make_pipe_with = |data: &[u8]| -> OwnedFd {
+            let (rx, mut tx) = std::io::pipe().unwrap();
+            let data = data.to_vec();
+            std::thread::spawn(move || {
+                let _ = tx.write_all(&data);
+            });
+            unsafe { OwnedFd::from_raw_fd(rx.into_raw_fd()) }
+        };
+
+        let mut png = localdesk_proto::PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        let fd_ok = make_pipe_with(&png);
+        assert_eq!(read_fd_bytes_limited(fd_ok, 1024).unwrap(), Some(png));
+
+        let fd_over = make_pipe_with(&vec![0x42u8; 64]);
+        assert_eq!(read_fd_bytes_limited(fd_over, 32).unwrap(), None);
+
+        let fd_empty = make_pipe_with(&[]);
+        assert_eq!(read_fd_bytes_limited(fd_empty, 32).unwrap(), None);
     }
 }

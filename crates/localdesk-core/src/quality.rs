@@ -52,8 +52,9 @@ pub fn evaluate_bgra_quality(
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 4);
-    let stripe_blocks = (h / 8).div_ceil(threads).max(1);
-    let stripe_rows = stripe_blocks * 8;
+    // Align interior stripe boundaries to 8 rows for 8x8 SSIM blocks AND round up the
+    // per-thread span so `threads * stripe_rows >= h` always covers bottom edge rows `..h`.
+    let stripe_rows = h.div_ceil(threads).div_ceil(8) * 8;
 
     let stripe_stats: Vec<(u64, f64, f64, f64, usize, f64, usize)> = if threads <= 1 || h < 64 {
         vec![eval_stripe(
@@ -639,5 +640,26 @@ mod tests {
         assert!(cap.next_frame().unwrap().is_none());
         cap.set_static_mode(false);
         assert!(cap.next_frame().unwrap().is_some());
+    }
+
+    #[test]
+    fn counterexample_evaluate_bgra_quality_covers_all_bottom_rows_across_heights() {
+        let w = 64u32;
+        for h in 1..=140u32 {
+            let reference = vec![128u8; (w * h * 4) as usize];
+            let mut candidate = reference.clone();
+            // Corrupt ONLY the bottom-most row (`h - 1`); previously heights like 71 on 4
+            // threads truncated `threads * stripe_rows = 64 < 71` and returned 99.0 dB!
+            let row_start = ((h - 1) * w * 4) as usize;
+            candidate[row_start] = 0;
+            candidate[row_start + 1] = 0;
+            candidate[row_start + 2] = 0;
+            let q = evaluate_bgra_quality(&reference, &candidate, w, h);
+            assert!(
+                q.psnr_rgb_db < 99.0,
+                "height {h}: bottom row corruption silently dropped (psnr={})",
+                q.psnr_rgb_db
+            );
+        }
     }
 }

@@ -6,12 +6,15 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::{Bytes, BytesMut};
+#[cfg(any(target_os = "windows", test))]
+use localdesk_core::{CapturedFrame, GpuRawFrame};
 use localdesk_core::{
     pop_recycled_frame_buffer, push_recycled_frame_buffer, EncodedPacket, RawFrame, VideoDecoder,
     VideoEncoder,
 };
 use localdesk_proto::{
-    unix_now_us, ChromaFormat, FrameTimestamps, PixelFormat, VideoCodec, VideoFrameHeader,
+    is_valid_png_header, unix_now_us, ChromaFormat, FrameTimestamps, PixelFormat, VideoCodec,
+    VideoFrameHeader, MAX_CLIPBOARD_IMAGE_BYTES,
 };
 use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVPacket};
 use rsmpeg::avutil::{AVDictionary, AVFrame, AVHWDeviceContext, AVHWDeviceType, AVRational};
@@ -41,17 +44,76 @@ pub struct EncoderConfig {
     pub chroma: ChromaFormat,
 }
 
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct AvD3D11VADeviceContext {
+    device: *mut c_void,
+    device_context: *mut c_void,
+    video_device: *mut c_void,
+    video_context: *mut c_void,
+    lock: Option<unsafe extern "C" fn(*mut c_void)>,
+    unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+    lock_ctx: *mut c_void,
+    bind_flags: u32,
+    misc_flags: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct AvD3D11VAFramesContext {
+    texture: *mut c_void,
+    bind_flags: u32,
+    misc_flags: u32,
+    texture_infos: *mut c_void,
+}
+
+#[cfg(target_os = "windows")]
+const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
+#[cfg(target_os = "windows")]
+const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
+#[cfg(target_os = "windows")]
+const D3D11_HW_POOL_SIZE: i32 = 4;
+
+#[cfg(target_os = "windows")]
+struct D3D11EncoderState {
+    device_gen: u64,
+    hw_device_ctx: *mut ffi::AVBufferRef,
+    hw_frames_ctx: *mut ffi::AVBufferRef,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for D3D11EncoderState {
+    fn drop(&mut self) {
+        // SAFETY: `hw_frames_ctx` and `hw_device_ctx` are owned `AVBufferRef*` handles created
+        // by FFmpeg; `hw_frames_ctx` is released first before the parent device context.
+        unsafe {
+            if !self.hw_frames_ctx.is_null() {
+                ffi::av_buffer_unref(&mut self.hw_frames_ctx);
+            }
+            if !self.hw_device_ctx.is_null() {
+                ffi::av_buffer_unref(&mut self.hw_device_ctx);
+            }
+        }
+    }
+}
+
 /// Low-latency FFmpeg video encoder (`hevc_nvenc` / `h264_nvenc` / `libx264`).
 pub struct FfmpegH264Encoder {
     backend_name: &'static str,
     codec: VideoCodec,
     width: u32,
     height: u32,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fps: u32,
     chroma: ChromaFormat,
     bitrate_kbps: u32,
     max_bitrate_kbps: u32,
     input_pix_fmt: ffi::AVPixelFormat,
     codec_ctx: AVCodecContext,
+    #[cfg(target_os = "windows")]
+    d3d11: Option<D3D11EncoderState>,
+    #[cfg(target_os = "windows")]
+    d3d11_disabled: bool,
     input_frame: AVFrame,
     next_pts: i64,
     sws: Option<SwsContext>,
@@ -96,6 +158,15 @@ impl FfmpegH264Encoder {
         let mut last_err = None;
         let mut opened = None;
         for &(name, c) in candidates {
+            // NVIDIA Turing+ NVENC driver crashes or corrupts heap on teardown when
+            // `avcodec_open2` rejects sub-minimum frame sizes (< 144px for HEVC/H.264).
+            if (name == "hevc_nvenc" || name == "h264_nvenc") && (width < 144 || height < 144) {
+                last_err = Some((
+                    name,
+                    anyhow!("{name} requires dimensions >= 144x144 (got {width}x{height})"),
+                ));
+                continue;
+            }
             match try_open_encoder(name, width, height, fps, bitrate_kbps, chroma) {
                 Ok(ctx) => {
                     opened = Some((name, c, ctx));
@@ -150,11 +221,16 @@ impl FfmpegH264Encoder {
             codec,
             width,
             height,
+            fps,
             chroma,
             bitrate_kbps,
             max_bitrate_kbps: bitrate_kbps,
             input_pix_fmt,
             codec_ctx,
+            #[cfg(target_os = "windows")]
+            d3d11: None,
+            #[cfg(target_os = "windows")]
+            d3d11_disabled: false,
             input_frame,
             next_pts: 0,
             sws: None,
@@ -178,24 +254,235 @@ impl FfmpegH264Encoder {
         if clamped == self.bitrate_kbps {
             return;
         }
-        self.codec_ctx.set_bit_rate(i64::from(clamped) * 1000);
-        // SAFETY: updating VBV `rc_max_rate` and `rc_buffer_size` in place between
-        // synchronous `encode()` calls on this exclusively owned `AVCodecContext`.
-        unsafe {
-            if clamped >= self.max_bitrate_kbps {
-                self.codec_ctx.deref_mut().rc_max_rate = i64::from(clamped) * 1350;
-                self.codec_ctx.deref_mut().rc_buffer_size = i64::from(clamped)
-                    .saturating_mul(750)
-                    .clamp(125_000, i64::from(i32::MAX)) as i32;
-            } else {
-                self.codec_ctx.deref_mut().rc_max_rate = (i64::from(clamped) * 1050)
-                    .min(i64::from(self.max_bitrate_kbps) * 1350);
-                self.codec_ctx.deref_mut().rc_buffer_size = i64::from(clamped)
-                    .saturating_mul(350)
-                    .clamp(100_000, i64::from(i32::MAX)) as i32;
+        apply_bitrate_to_ctx(&mut self.codec_ctx, clamped, self.max_bitrate_kbps);
+        self.bitrate_kbps = clamped;
+    }
+
+    fn encode_avframe_inner(
+        codec_ctx: &mut AVCodecContext,
+        backend_name: &'static str,
+        width: u32,
+        height: u32,
+        codec: VideoCodec,
+        chroma: ChromaFormat,
+        next_pts: &mut i64,
+        av_frame: &mut AVFrame,
+        seq: u64,
+        capture_us: u64,
+        force_keyframe: bool,
+    ) -> Result<EncodedPacket> {
+        // Monotonic encoder PTS independent of `frame.seq` so re-encoding a cached
+        // frame on static-desktop reconnects never produces duplicate FFmpeg PTS.
+        av_frame.set_pts(*next_pts);
+        *next_pts += 1;
+        if force_keyframe || seq == 0 {
+            av_frame.set_pict_type(ffi::AV_PICTURE_TYPE_I);
+        } else {
+            av_frame.set_pict_type(ffi::AV_PICTURE_TYPE_NONE);
+        }
+
+        codec_ctx
+            .send_frame(Some(av_frame))
+            .context("send frame to video encoder")?;
+
+        let mut out = BytesMut::new();
+        let mut is_keyframe = false;
+
+        loop {
+            match codec_ctx.receive_packet() {
+                Ok(pkt) => {
+                    if (pkt.flags & ffi::AV_PKT_FLAG_KEY as i32) != 0 {
+                        is_keyframe = true;
+                    }
+                    if !pkt.data.is_null() && pkt.size > 0 {
+                        // SAFETY: FFmpeg guarantees `pkt.data` is valid for `pkt.size` bytes.
+                        let slice =
+                            unsafe { slice::from_raw_parts(pkt.data, pkt.size as usize) };
+                        out.extend_from_slice(slice);
+                    }
+                }
+                Err(RsmpegError::EncoderDrainError) => break,
+                Err(err) => return Err(err).context("receive packet from video encoder"),
             }
         }
-        self.bitrate_kbps = clamped;
+
+        if out.is_empty() {
+            bail!("encoder {backend_name} produced no packet for seq {seq}");
+        }
+
+        let payload: Bytes = out.freeze();
+        let header = VideoFrameHeader {
+            seq,
+            width,
+            height,
+            codec,
+            chroma,
+            is_keyframe,
+            timestamps: FrameTimestamps {
+                capture_us,
+                encode_done_us: unix_now_us(),
+                ..Default::default()
+            },
+            payload_len: u32::try_from(payload.len())?,
+        };
+
+        Ok(EncodedPacket { header, payload })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn is_nvenc_backend(&self) -> bool {
+        self.backend_name == "hevc_nvenc" || self.backend_name == "h264_nvenc"
+    }
+
+    #[cfg(target_os = "windows")]
+    fn ensure_d3d11_encoder(&mut self, gpu: &GpuRawFrame) -> Result<bool> {
+        let dev_gen = gpu.surface.device_generation();
+        if self
+            .d3d11
+            .as_ref()
+            .is_some_and(|state| state.device_gen == dev_gen)
+        {
+            return Ok(false);
+        }
+
+        // Allocate `AVHWDeviceContext` before asking the surface to AddRef its D3D11 device so
+        // an allocation error never leaks a COM reference, and `D3D11EncoderState::drop` cleans
+        // up on any subsequent failure.
+        let hw_device_ref = unsafe { ffi::av_hwdevice_ctx_alloc(ffi::AV_HWDEVICE_TYPE_D3D11VA) };
+        if hw_device_ref.is_null() {
+            bail!("av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA) returned null");
+        }
+        let mut state = D3D11EncoderState {
+            device_gen: dev_gen,
+            hw_device_ctx: hw_device_ref,
+            hw_frames_ctx: std::ptr::null_mut(),
+        };
+
+        let Some(d3d11_device) = gpu.surface.addref_d3d11_device() else {
+            bail!("GPU capture surface does not provide a D3D11 device");
+        };
+        unsafe {
+            let dev_ctx = &mut *((*state.hw_device_ctx).data as *mut ffi::AVHWDeviceContext);
+            let d3d11_hwctx = &mut *(dev_ctx.hwctx as *mut AvD3D11VADeviceContext);
+            d3d11_hwctx.device = d3d11_device;
+            let rc = ffi::av_hwdevice_ctx_init(state.hw_device_ctx);
+            if rc < 0 {
+                bail!("av_hwdevice_ctx_init(D3D11VA) failed: {rc}");
+            }
+        }
+
+        let hw_frames_ref = unsafe { ffi::av_hwframe_ctx_alloc(state.hw_device_ctx) };
+        if hw_frames_ref.is_null() {
+            bail!("av_hwframe_ctx_alloc(D3D11) returned null");
+        }
+        state.hw_frames_ctx = hw_frames_ref;
+        unsafe {
+            let frames_ctx = &mut *((*state.hw_frames_ctx).data as *mut ffi::AVHWFramesContext);
+            frames_ctx.format = ffi::AV_PIX_FMT_D3D11;
+            frames_ctx.sw_format = ffi::AV_PIX_FMT_BGRA;
+            frames_ctx.width = self.width as i32;
+            frames_ctx.height = self.height as i32;
+            frames_ctx.initial_pool_size = D3D11_HW_POOL_SIZE;
+
+            let d3d11_frames_hwctx = &mut *(frames_ctx.hwctx as *mut AvD3D11VAFramesContext);
+            d3d11_frames_hwctx.bind_flags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+            let rc = ffi::av_hwframe_ctx_init(state.hw_frames_ctx);
+            if rc < 0 {
+                bail!("av_hwframe_ctx_init(D3D11) failed: {rc}");
+            }
+        }
+
+        let mut new_ctx = try_open_encoder_with_hw(
+            self.backend_name,
+            self.width,
+            self.height,
+            self.fps,
+            self.bitrate_kbps,
+            self.chroma,
+            Some(state.hw_frames_ctx),
+        )?;
+        apply_bitrate_to_ctx(&mut new_ctx, self.bitrate_kbps, self.max_bitrate_kbps);
+
+        // Assign `codec_ctx` before `d3d11` so the previous NVENC session closes cleanly before
+        // any prior `AVD3D11VADeviceContext` COM references are dropped.
+        self.codec_ctx = new_ctx;
+        self.d3d11 = Some(state);
+        self.input_pix_fmt = ffi::AV_PIX_FMT_D3D11;
+
+        info!(
+            width = self.width,
+            height = self.height,
+            fps = self.fps,
+            bitrate_kbps = self.bitrate_kbps,
+            chroma = ?self.chroma,
+            codec = ?self.codec,
+            encoder = self.backend_name,
+            device_gen = dev_gen,
+            zero_copy = "d3d11",
+            "switched video encoder to D3D11 zero-copy GPU input"
+        );
+        Ok(true)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn restore_cpu_encoder(&mut self) -> Result<()> {
+        if self.d3d11.is_none() {
+            return Ok(());
+        }
+        let mut new_ctx = try_open_encoder_with_hw(
+            self.backend_name,
+            self.width,
+            self.height,
+            self.fps,
+            self.bitrate_kbps,
+            self.chroma,
+            None,
+        )?;
+        apply_bitrate_to_ctx(&mut new_ctx, self.bitrate_kbps, self.max_bitrate_kbps);
+        self.codec_ctx = new_ctx;
+        self.d3d11 = None;
+        self.input_pix_fmt = ffi::AV_PIX_FMT_BGRA;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn encode_d3d11_gpu(
+        &mut self,
+        gpu: &GpuRawFrame,
+        force_keyframe: bool,
+        fallback_eligible: &mut bool,
+    ) -> Result<EncodedPacket> {
+        let rebuilt = self.ensure_d3d11_encoder(gpu)?;
+        *fallback_eligible = rebuilt;
+        let hw_frames_ctx = self
+            .d3d11
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing D3D11 encoder state"))?
+            .hw_frames_ctx;
+
+        let mut hw_frame = AVFrame::new();
+        let rc = unsafe { ffi::av_hwframe_get_buffer(hw_frames_ctx, hw_frame.as_mut_ptr(), 0) };
+        if rc < 0 {
+            bail!("av_hwframe_get_buffer(D3D11) failed: {rc}");
+        }
+        let dst_texture = hw_frame.data[0] as *mut c_void;
+        let dst_subresource = hw_frame.data[1] as usize as u32;
+        gpu.surface
+            .copy_to_d3d11_texture(dst_texture, dst_subresource)?;
+        Self::encode_avframe_inner(
+            &mut self.codec_ctx,
+            self.backend_name,
+            self.width,
+            self.height,
+            self.codec,
+            self.chroma,
+            &mut self.next_pts,
+            &mut hw_frame,
+            gpu.seq,
+            gpu.capture_us,
+            force_keyframe || rebuilt,
+        )
     }
 
     fn prepare_input_frame(&mut self, frame: &RawFrame) -> Result<()> {
@@ -337,64 +624,85 @@ impl VideoEncoder for FfmpegH264Encoder {
 
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket> {
         self.prepare_input_frame(frame)?;
-        // Monotonic encoder PTS independent of `frame.seq` so re-encoding a cached
-        // frame on static-desktop reconnects never produces duplicate FFmpeg PTS.
-        self.input_frame.set_pts(self.next_pts);
-        self.next_pts += 1;
-        if force_keyframe || frame.seq == 0 {
-            self.input_frame
-                .set_pict_type(ffi::AV_PICTURE_TYPE_I);
-        } else {
-            self.input_frame
-                .set_pict_type(ffi::AV_PICTURE_TYPE_NONE);
-        }
+        Self::encode_avframe_inner(
+            &mut self.codec_ctx,
+            self.backend_name,
+            self.width,
+            self.height,
+            self.codec,
+            self.chroma,
+            &mut self.next_pts,
+            &mut self.input_frame,
+            frame.seq,
+            frame.capture_us,
+            force_keyframe,
+        )
+    }
 
-        self.codec_ctx
-            .send_frame(Some(&self.input_frame))
-            .context("send frame to H.264 encoder")?;
-
-        let mut out = BytesMut::new();
-        let mut is_keyframe = false;
-
-        loop {
-            match self.codec_ctx.receive_packet() {
-                Ok(pkt) => {
-                    if (pkt.flags & ffi::AV_PKT_FLAG_KEY as i32) != 0 {
-                        is_keyframe = true;
-                    }
-                    if !pkt.data.is_null() && pkt.size > 0 {
-                        // SAFETY: FFmpeg guarantees `pkt.data` is valid for `pkt.size` bytes.
-                        let slice =
-                            unsafe { slice::from_raw_parts(pkt.data, pkt.size as usize) };
-                        out.extend_from_slice(slice);
+    #[cfg(target_os = "windows")]
+    fn encode_captured(
+        &mut self,
+        frame: &CapturedFrame,
+        force_keyframe: bool,
+    ) -> Result<EncodedPacket> {
+        match frame {
+            CapturedFrame::Cpu(raw) => {
+                if self.d3d11.is_some() {
+                    self.restore_cpu_encoder()?;
+                    self.encode(raw, true)
+                } else {
+                    self.encode(raw, force_keyframe)
+                }
+            }
+            CapturedFrame::Gpu(gpu) => {
+                if !self.d3d11_disabled
+                    && self.is_nvenc_backend()
+                    && gpu.format == PixelFormat::Bgra
+                    && gpu.width == self.width
+                    && gpu.height == self.height
+                {
+                    let mut fallback_eligible = true;
+                    match self.encode_d3d11_gpu(gpu, force_keyframe, &mut fallback_eligible) {
+                        Ok(pkt) => return Ok(pkt),
+                        Err(err) if fallback_eligible => {
+                            warn!(
+                                error = %err,
+                                encoder = self.backend_name,
+                                zero_copy = "cpu_fallback",
+                                "D3D11 zero-copy encoder path failed; falling back to CPU upload"
+                            );
+                            self.d3d11_disabled = true;
+                            self.restore_cpu_encoder()?;
+                            let raw = gpu.to_cpu_raw_frame()?;
+                            return self.encode(&raw, true);
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
-                Err(RsmpegError::EncoderDrainError) => break,
-                Err(err) => return Err(err).context("receive packet from H.264 encoder"),
+                let raw = gpu.to_cpu_raw_frame()?;
+                self.encode(&raw, force_keyframe)
             }
         }
+    }
+}
 
-        if out.is_empty() {
-            bail!("encoder {} produced no packet for seq {}", self.backend_name, frame.seq);
+fn apply_bitrate_to_ctx(ctx: &mut AVCodecContext, target_kbps: u32, max_bitrate_kbps: u32) {
+    ctx.set_bit_rate(i64::from(target_kbps) * 1000);
+    // SAFETY: updating VBV `rc_max_rate` and `rc_buffer_size` in place between
+    // synchronous `encode()` calls on this exclusively owned `AVCodecContext`.
+    unsafe {
+        if target_kbps >= max_bitrate_kbps {
+            ctx.deref_mut().rc_max_rate = i64::from(target_kbps) * 1350;
+            ctx.deref_mut().rc_buffer_size = i64::from(target_kbps)
+                .saturating_mul(750)
+                .clamp(125_000, i64::from(i32::MAX)) as i32;
+        } else {
+            ctx.deref_mut().rc_max_rate =
+                (i64::from(target_kbps) * 1050).min(i64::from(max_bitrate_kbps) * 1350);
+            ctx.deref_mut().rc_buffer_size = i64::from(target_kbps)
+                .saturating_mul(350)
+                .clamp(100_000, i64::from(i32::MAX)) as i32;
         }
-
-        let payload: Bytes = out.freeze();
-        let header = VideoFrameHeader {
-            seq: frame.seq,
-            width: self.width,
-            height: self.height,
-            codec: self.codec,
-            chroma: self.chroma,
-            is_keyframe,
-            timestamps: FrameTimestamps {
-                capture_us: frame.capture_us,
-                encode_done_us: unix_now_us(),
-                ..Default::default()
-            },
-            payload_len: u32::try_from(payload.len())?,
-        };
-
-        Ok(EncodedPacket { header, payload })
     }
 }
 
@@ -414,20 +722,49 @@ fn try_open_encoder(
     bitrate_kbps: u32,
     chroma: ChromaFormat,
 ) -> Result<AVCodecContext> {
+    try_open_encoder_with_hw(name, width, height, fps, bitrate_kbps, chroma, None)
+}
+
+fn try_open_encoder_with_hw(
+    name: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    chroma: ChromaFormat,
+    hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
+) -> Result<AVCodecContext> {
     let cname = CString::new(name)?;
     let codec = AVCodec::find_encoder_by_name(&cname)
         .ok_or_else(|| anyhow!("FFmpeg encoder '{name}' not found"))?;
     let mut ctx = AVCodecContext::new(&codec);
     ctx.set_width(width as i32);
     ctx.set_height(height as i32);
-    ctx.set_pix_fmt(if name == "h264_nvenc" || name == "hevc_nvenc" {
-        ffi::AV_PIX_FMT_BGRA
-    } else {
-        match chroma {
-            ChromaFormat::Yuv420 => ffi::AV_PIX_FMT_YUV420P,
-            ChromaFormat::Yuv444 => ffi::AV_PIX_FMT_YUV444P,
+    if let Some(hw_frames_ref) = hw_frames_ctx {
+        if hw_frames_ref.is_null() {
+            bail!("null hw_frames_ctx passed to encoder");
         }
-    });
+        ctx.set_pix_fmt(ffi::AV_PIX_FMT_D3D11);
+        // SAFETY: `sw_pix_fmt` declares the underlying D3D11 surface format (`BGRA8888`)
+        // and `av_buffer_ref` grants FFmpeg its own reference-counted handle to `hw_frames_ctx`.
+        unsafe {
+            ctx.deref_mut().sw_pix_fmt = ffi::AV_PIX_FMT_BGRA;
+            let cloned = ffi::av_buffer_ref(hw_frames_ref);
+            if cloned.is_null() {
+                bail!("av_buffer_ref(hw_frames_ctx) returned null");
+            }
+            ctx.deref_mut().hw_frames_ctx = cloned;
+        }
+    } else {
+        ctx.set_pix_fmt(if name == "h264_nvenc" || name == "hevc_nvenc" {
+            ffi::AV_PIX_FMT_BGRA
+        } else {
+            match chroma {
+                ChromaFormat::Yuv420 => ffi::AV_PIX_FMT_YUV420P,
+                ChromaFormat::Yuv444 => ffi::AV_PIX_FMT_YUV444P,
+            }
+        });
+    }
     ctx.set_time_base(AVRational {
         num: 1,
         den: fps as i32,
@@ -447,7 +784,7 @@ fn try_open_encoder(
     }
 
     let opts = if name == "hevc_nvenc" || name == "h264_nvenc" {
-        let preset = if name == "hevc_nvenc" { c"p1" } else { c"p4" };
+        let preset = c"p1";
         let base = AVDictionary::new(c"preset", preset, 0)
             .set(c"tune", c"ull", 0)
             .set(c"zerolatency", c"1", 0)
@@ -689,6 +1026,186 @@ unsafe extern "C" fn select_hw_pix_fmt(
     }
 }
 
+#[cfg(target_os = "linux")]
+/// Underlying pixel format of a zero-copy NVDEC CUDA surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CudaSwPixFmt {
+    Nv12,
+    Yuv444p,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct AvCudaDeviceContext {
+    cuda_ctx: *mut c_void,
+    stream: *mut c_void,
+    internal: *mut c_void,
+}
+
+#[cfg(target_os = "linux")]
+/// Zero-copy NVDEC-decoded CUDA GPU frame keeping its ref-counted `AVFrame` alive until drop.
+pub struct DecodedCudaFrame {
+    frame: AVFrame,
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub sw_pix_fmt: CudaSwPixFmt,
+    pub is_full_range: bool,
+    pub cuda_ctx: *mut c_void,
+    pub cuda_stream: *mut c_void,
+    pub plane_ptrs: [u64; 3],
+    pub plane_pitches: [usize; 3],
+    pub capture_us: u64,
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: `frame` owns a ref-counted FFmpeg `AVBufferRef` keeping the CUDA surfaces and
+// parent `AVHWFramesContext` valid across thread moves until dropped or read on the UI thread.
+unsafe impl Send for DecodedCudaFrame {}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DecodedCudaFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedCudaFrame")
+            .field("seq", &self.seq)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("sw_pix_fmt", &self.sw_pix_fmt)
+            .field("is_full_range", &self.is_full_range)
+            .finish()
+    }
+}
+
+/// Decoded video frame returned by [`FfmpegH264Decoder::decode_frame_with_timestamps`].
+#[derive(Debug)]
+pub enum DecodedFrame {
+    Cpu(RawFrame),
+    #[cfg(target_os = "linux")]
+    Cuda(DecodedCudaFrame),
+}
+
+impl DecodedFrame {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Cpu(f) => f.seq,
+            #[cfg(target_os = "linux")]
+            Self::Cuda(f) => f.seq,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Cpu(f) => f.width,
+            #[cfg(target_os = "linux")]
+            Self::Cuda(f) => f.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Cpu(f) => f.height,
+            #[cfg(target_os = "linux")]
+            Self::Cuda(f) => f.height,
+        }
+    }
+
+    pub fn capture_us(&self) -> u64 {
+        match self {
+            Self::Cpu(f) => f.capture_us,
+            #[cfg(target_os = "linux")]
+            Self::Cuda(f) => f.capture_us,
+        }
+    }
+
+    pub fn into_recyclable_buffer(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Cpu(f) => Some(f.data),
+            #[cfg(target_os = "linux")]
+            Self::Cuda(_) => None,
+        }
+    }
+}
+
+struct DecoderSwsCache {
+    sws: Option<SwsContext>,
+    w: i32,
+    h: i32,
+    src_fmt: ffi::AVPixelFormat,
+    dst_fmt: ffi::AVPixelFormat,
+    full_range: bool,
+}
+
+impl DecoderSwsCache {
+    fn new() -> Self {
+        Self {
+            sws: None,
+            w: 0,
+            h: 0,
+            src_fmt: ffi::AV_PIX_FMT_NONE,
+            dst_fmt: ffi::AV_PIX_FMT_NONE,
+            full_range: false,
+        }
+    }
+
+    fn get_or_init(
+        &mut self,
+        w: i32,
+        h: i32,
+        src_fmt: ffi::AVPixelFormat,
+        dst_fmt: ffi::AVPixelFormat,
+        is_full_range: bool,
+        set_bt601_details: bool,
+        label: &str,
+    ) -> Result<&mut SwsContext> {
+        if self.sws.is_none()
+            || self.w != w
+            || self.h != h
+            || self.src_fmt != src_fmt
+            || self.dst_fmt != dst_fmt
+            || (set_bt601_details && self.full_range != is_full_range)
+        {
+            let mut sws = SwsContext::get_context(
+                w,
+                h,
+                src_fmt,
+                w,
+                h,
+                dst_fmt,
+                ffi::SWS_FAST_BILINEAR as _,
+                None,
+                None,
+                None,
+            )
+            .ok_or_else(|| anyhow!("failed to create {label} decoder SwsContext"))?;
+            if set_bt601_details {
+                // SAFETY: configure BT.601 coefficients and exact source full/limited range.
+                unsafe {
+                    let coeffs = ffi::sws_getCoefficients(ffi::SWS_CS_ITU601 as i32);
+                    ffi::sws_setColorspaceDetails(
+                        sws.as_mut_ptr(),
+                        coeffs,
+                        i32::from(is_full_range),
+                        coeffs,
+                        1,
+                        0,
+                        1 << 16,
+                        1 << 16,
+                    );
+                }
+            }
+            self.sws = Some(sws);
+            self.w = w;
+            self.h = h;
+            self.src_fmt = src_fmt;
+            self.dst_fmt = dst_fmt;
+            self.full_range = is_full_range;
+        }
+        self.sws
+            .as_mut()
+            .ok_or_else(|| anyhow!("missing cached {label} SwsContext"))
+    }
+}
+
 /// Low-latency FFmpeg video decoder with hardware acceleration (`CUDA`/`D3D11VA`/`VA-API`)
 /// and transparent automatic fallback to single-threaded low-delay software decoding.
 pub struct FfmpegH264Decoder {
@@ -700,6 +1217,7 @@ pub struct FfmpegH264Decoder {
     had_decoded_frame: bool,
     last_pkt_w: u32,
     last_pkt_h: u32,
+    next_decode_pts: i64,
     // `codec_ctx` MUST be declared before `_hw_state` so `codec_ctx.opaque` stays valid
     // until `avcodec_free_context` completes on drop.
     codec_ctx: AVCodecContext,
@@ -707,12 +1225,7 @@ pub struct FfmpegH264Decoder {
     sw_frame: AVFrame,
     sw_frame_hw_fmt: ffi::AVPixelFormat,
     recycled_bufs: Vec<Vec<u8>>,
-    sws: Option<SwsContext>,
-    sws_w: i32,
-    sws_h: i32,
-    sws_src_fmt: ffi::AVPixelFormat,
-    sws_dst_fmt: ffi::AVPixelFormat,
-    sws_full_range: bool,
+    sws_cache: DecoderSwsCache,
     i420_frame: AVFrame,
 }
 
@@ -842,17 +1355,13 @@ impl FfmpegH264Decoder {
             had_decoded_frame: false,
             last_pkt_w: 0,
             last_pkt_h: 0,
+            next_decode_pts: 0,
             codec_ctx,
             _hw_state: hw_state,
             sw_frame: AVFrame::new(),
             sw_frame_hw_fmt: ffi::AV_PIX_FMT_NONE,
             recycled_bufs: Vec::with_capacity(2),
-            sws: None,
-            sws_w: 0,
-            sws_h: 0,
-            sws_src_fmt: ffi::AV_PIX_FMT_NONE,
-            sws_dst_fmt: ffi::AV_PIX_FMT_NONE,
-            sws_full_range: false,
+            sws_cache: DecoderSwsCache::new(),
             i420_frame: AVFrame::new(),
         }
     }
@@ -924,17 +1433,42 @@ impl FfmpegH264Decoder {
             .with_context(|| format!("receive decoded frame from {:?} decoder", self.codec))
     }
 
-    /// Decodes `packet` into a tightly packed `RawFrame` (`I420` for 4:2:0 or `Bgra` for 4:4:4)
+    /// Decodes `packet` into a tightly packed `RawFrame` (`Nv12`/`I420` for 4:2:0 or `Bgra` for 4:4:4)
     /// and returns updated `FrameTimestamps` with `decode_done_us` populated.
     pub fn decode_with_timestamps(
         &mut self,
         packet: &EncodedPacket,
     ) -> Result<(RawFrame, FrameTimestamps)> {
+        let (frame, ts) = self.decode_frame_with_timestamps(packet, false)?;
+        match frame {
+            DecodedFrame::Cpu(raw) => Ok((raw, ts)),
+            #[cfg(target_os = "linux")]
+            DecodedFrame::Cuda(cuda) => Ok((self.download_cuda_to_cpu(&cuda)?, ts)),
+        }
+    }
+
+    /// Decodes `packet`, keeping the surface in CUDA device memory (`DecodedFrame::Cuda`)
+    /// when `prefer_cuda_zero_copy` is `true` on Linux NVDEC, or falling back cleanly to CPU.
+    pub fn decode_frame_with_timestamps(
+        &mut self,
+        packet: &EncodedPacket,
+        prefer_cuda_zero_copy: bool,
+    ) -> Result<(DecodedFrame, FrameTimestamps)> {
         if packet.payload.is_empty() {
             bail!("cannot decode empty video packet");
         }
+        if packet.header.codec != self.codec {
+            bail!(
+                "packet codec {:?} does not match decoder codec {:?}",
+                packet.header.codec,
+                self.codec
+            );
+        }
 
+        // Only allow mid-stream resolution rebuild on valid keyframes so corrupted/forged
+        // P-frame headers cannot tear down a healthy hardware decoder context.
         if self.had_decoded_frame
+            && packet.header.is_keyframe
             && packet.header.width > 0
             && packet.header.height > 0
             && (packet.header.width != self.last_pkt_w || packet.header.height != self.last_pkt_h)
@@ -969,8 +1503,12 @@ impl FfmpegH264Decoder {
             slice::from_raw_parts_mut(av_pkt.data, packet.payload.len())
                 .copy_from_slice(&packet.payload);
         }
-        av_pkt.set_pts(packet.header.seq as i64);
-        av_pkt.set_dts(packet.header.seq as i64);
+        // Keep decoder PTS strictly positive and independent of wire `seq` so
+        // `seq == (1 << 63)` never turns into `AV_NOPTS_VALUE` (`i64::MIN`).
+        let dec_pts = self.next_decode_pts;
+        self.next_decode_pts = (self.next_decode_pts + 1) & 0x7FFF_FFFF_FFFF_FFFF;
+        av_pkt.set_pts(dec_pts);
+        av_pkt.set_dts(dec_pts);
 
         let hw_active = self.target_hw_fmt != ffi::AV_PIX_FMT_NONE && !self.hw_fallback_logged;
         let av_frame = match self.try_decode_packet(&av_pkt) {
@@ -990,41 +1528,23 @@ impl FfmpegH264Decoder {
             Err(err) => return Err(err),
         };
 
+        #[cfg(target_os = "linux")]
+        if prefer_cuda_zero_copy && av_frame.format == ffi::AV_PIX_FMT_CUDA {
+            if let Some(cuda_frame) = try_wrap_cuda_frame(&av_frame, &packet.header) {
+                self.had_decoded_frame = true;
+                self.last_pkt_w = cuda_frame.width;
+                self.last_pkt_h = cuda_frame.height;
+                let mut timestamps = packet.header.timestamps;
+                timestamps.decode_done_us = unix_now_us();
+                return Ok((DecodedFrame::Cuda(cuda_frame), timestamps));
+            }
+        }
+        let _ = prefer_cuda_zero_copy;
+
         let mut transferred_to_sw = false;
         if av_frame.format == self.target_hw_fmt && self.target_hw_fmt != ffi::AV_PIX_FMT_NONE {
-            let can_reuse = self.sw_frame_hw_fmt == av_frame.format
-                && self.sw_frame.width == av_frame.width
-                && self.sw_frame.height == av_frame.height
-                && !self.sw_frame.buf[0].is_null();
-            if !can_reuse {
-                // SAFETY: `sw_frame` is owned exclusively by `&mut self`; resetting it
-                // when format/dimensions change lets FFmpeg allocate matching host layout.
-                unsafe {
-                    ffi::av_frame_unref(self.sw_frame.as_mut_ptr());
-                }
-                self.sw_frame_hw_fmt = ffi::AV_PIX_FMT_NONE;
-            }
-            let mut transfer_res = self.sw_frame.hwframe_transfer_data(&av_frame);
-            if transfer_res.is_err() && can_reuse {
-                unsafe {
-                    ffi::av_frame_unref(self.sw_frame.as_mut_ptr());
-                }
-                self.sw_frame_hw_fmt = ffi::AV_PIX_FMT_NONE;
-                transfer_res = self.sw_frame.hwframe_transfer_data(&av_frame);
-            }
-            match transfer_res {
-                Ok(()) => {
-                    self.sw_frame_hw_fmt = av_frame.format;
-                    if av_frame.color_range != ffi::AVCOL_RANGE_UNSPECIFIED
-                        || self.sw_frame.color_range == ffi::AVCOL_RANGE_UNSPECIFIED
-                    {
-                        // SAFETY: `sw_frame` is uniquely owned here and valid after transfer.
-                        unsafe {
-                            self.sw_frame.deref_mut().color_range = av_frame.color_range;
-                        }
-                    }
-                    transferred_to_sw = true;
-                }
+            match self.transfer_hw_frame_to_sw(&av_frame) {
+                Ok(()) => transferred_to_sw = true,
                 Err(err) if !self.had_decoded_frame => {
                     warn!(
                         codec = ?self.codec,
@@ -1039,7 +1559,9 @@ impl FfmpegH264Decoder {
                     self.sw_frame = sw_retry;
                     transferred_to_sw = true;
                 }
-                Err(err) => return Err(err).context("transfer hardware decoded frame to system memory"),
+                Err(err) => {
+                    return Err(err).context("transfer hardware decoded frame to system memory")
+                }
             }
         } else if self.target_hw_fmt != ffi::AV_PIX_FMT_NONE && !self.hw_fallback_logged {
             let get_format_fallback = self
@@ -1058,28 +1580,93 @@ impl FfmpegH264Decoder {
             self.active_backend_name = self.sw_backend_name;
         }
 
-        let decoded_ref: &AVFrame = if transferred_to_sw {
+        let decoded_ptr: *const AVFrame = if transferred_to_sw {
             &self.sw_frame
         } else {
             &av_frame
         };
+        // SAFETY: `decoded_ptr` points to either `self.sw_frame` or local `av_frame`,
+        // neither of which is mutated inside `decoded_avframe_to_raw`.
+        let decoded_ref = unsafe { &*decoded_ptr };
+        let raw = self.decoded_avframe_to_raw(decoded_ref, packet.header.seq, packet.header.timestamps.capture_us)?;
         self.had_decoded_frame = true;
+        self.last_pkt_w = raw.width;
+        self.last_pkt_h = raw.height;
 
+        let mut timestamps = packet.header.timestamps;
+        timestamps.decode_done_us = unix_now_us();
+        Ok((DecodedFrame::Cpu(raw), timestamps))
+    }
+
+    fn transfer_hw_frame_to_sw(&mut self, hw_frame: &AVFrame) -> Result<()> {
+        let can_reuse = self.sw_frame_hw_fmt == hw_frame.format
+            && self.sw_frame.width == hw_frame.width
+            && self.sw_frame.height == hw_frame.height
+            && !self.sw_frame.buf[0].is_null();
+        if !can_reuse {
+            // SAFETY: `sw_frame` is owned exclusively by `&mut self`; resetting it
+            // when format/dimensions change lets FFmpeg allocate matching host layout.
+            unsafe {
+                ffi::av_frame_unref(self.sw_frame.as_mut_ptr());
+            }
+            self.sw_frame_hw_fmt = ffi::AV_PIX_FMT_NONE;
+        }
+        let mut transfer_res = self.sw_frame.hwframe_transfer_data(hw_frame);
+        if transfer_res.is_err() && can_reuse {
+            unsafe {
+                ffi::av_frame_unref(self.sw_frame.as_mut_ptr());
+            }
+            self.sw_frame_hw_fmt = ffi::AV_PIX_FMT_NONE;
+            transfer_res = self.sw_frame.hwframe_transfer_data(hw_frame);
+        }
+        transfer_res?;
+        self.sw_frame_hw_fmt = hw_frame.format;
+        if hw_frame.color_range != ffi::AVCOL_RANGE_UNSPECIFIED
+            || self.sw_frame.color_range == ffi::AVCOL_RANGE_UNSPECIFIED
+        {
+            // SAFETY: `sw_frame` is uniquely owned here and valid after transfer.
+            unsafe {
+                self.sw_frame.deref_mut().color_range = hw_frame.color_range;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    /// Transfers a CUDA-resident decoded frame to system memory and extracts a CPU `RawFrame`.
+    pub fn download_cuda_to_cpu(&mut self, cuda: &DecodedCudaFrame) -> Result<RawFrame> {
+        self.transfer_hw_frame_to_sw(&cuda.frame)
+            .context("download CUDA frame to system memory")?;
+        let sw_ptr: *const AVFrame = &self.sw_frame;
+        // SAFETY: `sw_ptr` aliases `self.sw_frame` only for reading pixel planes while
+        // `decoded_avframe_to_raw` mutates `sws_cache`, `i420_frame`, and `recycled_bufs`.
+        let sw_ref = unsafe { &*sw_ptr };
+        self.decoded_avframe_to_raw(sw_ref, cuda.seq, cuda.capture_us)
+    }
+
+    fn decoded_avframe_to_raw(
+        &mut self,
+        decoded_ref: &AVFrame,
+        seq: u64,
+        capture_us: u64,
+    ) -> Result<RawFrame> {
         let width = u32::try_from(decoded_ref.width).context("invalid decoded width")?;
         let height = u32::try_from(decoded_ref.height).context("invalid decoded height")?;
-        self.last_pkt_w = width;
-        self.last_pkt_h = height;
-        let (format, stride, data) = if decoded_ref.format == ffi::AV_PIX_FMT_YUV420P
+        if width == 0 || height == 0 {
+            bail!("decoded frame has zero dimensions {width}x{height}");
+        }
+        let (format, stride, data) = if decoded_ref.format == ffi::AV_PIX_FMT_NV12
+            && nv12_direct_enabled()
+        {
+            let nv12 =
+                Self::extract_tight_nv12(&mut self.recycled_bufs, decoded_ref, width, height)?;
+            (PixelFormat::Nv12, width, nv12)
+        } else if decoded_ref.format == ffi::AV_PIX_FMT_YUV420P
             || decoded_ref.format == ffi::AV_PIX_FMT_NV12
             || decoded_ref.format == ffi::AV_PIX_FMT_YUVJ420P
         {
             let i420 = Self::extract_tight_i420(
-                &mut self.sws,
-                &mut self.sws_w,
-                &mut self.sws_h,
-                &mut self.sws_src_fmt,
-                &mut self.sws_dst_fmt,
-                &mut self.sws_full_range,
+                &mut self.sws_cache,
                 &mut self.i420_frame,
                 &mut self.recycled_bufs,
                 decoded_ref,
@@ -1089,12 +1676,7 @@ impl FfmpegH264Decoder {
             (PixelFormat::I420, width, i420)
         } else {
             let bgra = Self::extract_tight_bgra(
-                &mut self.sws,
-                &mut self.sws_w,
-                &mut self.sws_h,
-                &mut self.sws_src_fmt,
-                &mut self.sws_dst_fmt,
-                &mut self.sws_full_range,
+                &mut self.sws_cache,
                 &mut self.recycled_bufs,
                 decoded_ref,
                 width,
@@ -1103,22 +1685,102 @@ impl FfmpegH264Decoder {
             (PixelFormat::Bgra, width * 4, bgra)
         };
 
-        let mut timestamps = packet.header.timestamps;
-        timestamps.decode_done_us = unix_now_us();
-
-        let raw = RawFrame {
-            seq: packet.header.seq,
+        Ok(RawFrame {
+            seq,
             width,
             height,
             stride,
             format,
             data,
             dirty_rects: Vec::new(),
-            capture_us: timestamps.capture_us,
-        };
-
-        Ok((raw, timestamps))
+            capture_us,
+        })
     }
+}
+
+fn nv12_direct_enabled() -> bool {
+    !matches!(
+        std::env::var("LOCALDESK_DECODE_NV12_DIRECT")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn try_wrap_cuda_frame(av_frame: &AVFrame, header: &VideoFrameHeader) -> Option<DecodedCudaFrame> {
+    if av_frame.hw_frames_ctx.is_null() || av_frame.width <= 0 || av_frame.height <= 0 {
+        return None;
+    }
+    let width = u32::try_from(av_frame.width).ok()?;
+    let height = u32::try_from(av_frame.height).ok()?;
+    // SAFETY: `av_frame.hw_frames_ctx` is a live `AVBufferRef*` pointing to `AVHWFramesContext`.
+    let (sw_pix_fmt, cuda_ctx, cuda_stream) = unsafe {
+        let frames_ctx = &*((*av_frame.hw_frames_ctx).data as *const ffi::AVHWFramesContext);
+        let sw_fmt = match frames_ctx.sw_format {
+            f if f == ffi::AV_PIX_FMT_NV12 => CudaSwPixFmt::Nv12,
+            f if f == ffi::AV_PIX_FMT_YUV444P => CudaSwPixFmt::Yuv444p,
+            _ => return None,
+        };
+        if frames_ctx.device_ctx.is_null() {
+            return None;
+        }
+        let dev_ctx = &*frames_ctx.device_ctx;
+        if dev_ctx.hwctx.is_null() {
+            return None;
+        }
+        let cuda_hw = &*(dev_ctx.hwctx as *const AvCudaDeviceContext);
+        if cuda_hw.cuda_ctx.is_null() {
+            return None;
+        }
+        (sw_fmt, cuda_hw.cuda_ctx, cuda_hw.stream)
+    };
+
+    let plane_ptrs = [
+        av_frame.data[0] as usize as u64,
+        av_frame.data[1] as usize as u64,
+        av_frame.data[2] as usize as u64,
+    ];
+    let plane_pitches = [
+        usize::try_from(av_frame.linesize[0]).ok()?,
+        usize::try_from(av_frame.linesize[1]).ok()?,
+        usize::try_from(av_frame.linesize[2]).ok()?,
+    ];
+    if plane_ptrs[0] == 0 || plane_ptrs[1] == 0 {
+        return None;
+    }
+    if plane_pitches[0] < width as usize || plane_pitches[1] < width as usize {
+        return None;
+    }
+    if sw_pix_fmt == CudaSwPixFmt::Yuv444p
+        && (plane_ptrs[2] == 0 || plane_pitches[2] < width as usize)
+    {
+        return None;
+    }
+
+    // SAFETY: Clone the `AVFrame` reference so the underlying CUDA surface stays pinned
+    // until `DecodedCudaFrame` is dropped.
+    let mut cloned = AVFrame::new();
+    let rc = unsafe { ffi::av_frame_ref(cloned.as_mut_ptr(), av_frame.as_ptr()) };
+    if rc < 0 {
+        return None;
+    }
+    let is_full_range = av_frame.color_range == ffi::AVCOL_RANGE_JPEG;
+
+    Some(DecodedCudaFrame {
+        frame: cloned,
+        seq: header.seq,
+        width,
+        height,
+        sw_pix_fmt,
+        is_full_range,
+        cuda_ctx,
+        cuda_stream,
+        plane_ptrs,
+        plane_pitches,
+        capture_us: header.timestamps.capture_us,
+    })
 }
 
 fn take_frame_buffer(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
@@ -1131,14 +1793,8 @@ fn take_frame_buffer(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
 }
 
 impl FfmpegH264Decoder {
-    #[allow(clippy::too_many_arguments)]
     fn extract_tight_bgra(
-        sws_slot: &mut Option<SwsContext>,
-        sws_w: &mut i32,
-        sws_h: &mut i32,
-        sws_src_fmt: &mut ffi::AVPixelFormat,
-        sws_dst_fmt: &mut ffi::AVPixelFormat,
-        sws_full_range: &mut bool,
+        sws_cache: &mut DecoderSwsCache,
         recycled_bufs: &mut Vec<Vec<u8>>,
         src: &AVFrame,
         width: u32,
@@ -1193,84 +1849,100 @@ impl FfmpegH264Decoder {
             return Ok(out);
         }
 
-        if sws_slot.is_none()
-            || *sws_w != src.width
-            || *sws_h != src.height
-            || *sws_src_fmt != norm_fmt
-            || *sws_dst_fmt != ffi::AV_PIX_FMT_BGRA
-            || *sws_full_range != is_full_range
-        {
-            let mut sws = SwsContext::get_context(
-                src.width,
-                src.height,
-                norm_fmt,
-                src.width,
-                src.height,
-                ffi::AV_PIX_FMT_BGRA,
-                ffi::SWS_FAST_BILINEAR as _,
-                None,
-                None,
-                None,
-            )
-            .ok_or_else(|| anyhow!("failed to create 444->BGRA decoder SwsContext"))?;
-            // SAFETY: configure BT.601 coefficients and exact source full/limited range.
+        let sws = sws_cache.get_or_init(
+            src.width,
+            src.height,
+            norm_fmt,
+            ffi::AV_PIX_FMT_BGRA,
+            is_full_range,
+            true,
+            "444->BGRA",
+        )?;
+
+        if (w * 4).is_multiple_of(32) {
+            let dst_slices = [
+                out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ];
+            let dst_strides = [row_bytes as i32, 0, 0, 0];
+            // SAFETY: `src` is an FFmpeg-allocated `AVFrame` and `row_bytes` is 32-byte aligned,
+            // so `sws.scale` cannot overshoot `out` (length `h * row_bytes`).
             unsafe {
-                let coeffs = ffi::sws_getCoefficients(ffi::SWS_CS_ITU601 as i32);
-                ffi::sws_setColorspaceDetails(
-                    sws.as_mut_ptr(),
-                    coeffs,
-                    i32::from(is_full_range),
-                    coeffs,
-                    1,
+                sws.scale(
+                    src.data.as_ptr().cast(),
+                    src.linesize.as_ptr(),
                     0,
-                    1 << 16,
-                    1 << 16,
+                    src.height,
+                    dst_slices.as_ptr(),
+                    dst_strides.as_ptr(),
+                )?;
+            }
+        } else {
+            // Unaligned width: scale into an FFmpeg-padded `AVFrame` first so SIMD `sws_scale`
+            // tail writes never overflow tight heap `Vec<u8>`.
+            let mut tmp_dst = AVFrame::new();
+            tmp_dst.set_width(src.width);
+            tmp_dst.set_height(src.height);
+            tmp_dst.set_format(ffi::AV_PIX_FMT_BGRA);
+            tmp_dst.get_buffer(32)?;
+            sws.scale_frame(src, 0, src.height, &mut tmp_dst)?;
+            unsafe {
+                copy_plane_from_avframe(
+                    tmp_dst.data[0],
+                    tmp_dst.linesize[0] as usize,
+                    row_bytes,
+                    h,
+                    &mut out,
                 );
             }
-            *sws_slot = Some(sws);
-            *sws_w = src.width;
-            *sws_h = src.height;
-            *sws_src_fmt = norm_fmt;
-            *sws_dst_fmt = ffi::AV_PIX_FMT_BGRA;
-            *sws_full_range = is_full_range;
-        }
-
-        let dst_slices = [
-            out.as_mut_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        ];
-        let dst_strides = [row_bytes as i32, 0, 0, 0];
-        // SAFETY: `src.data` / `src.linesize` belong to valid decoded `AVFrame` and `out`
-        // holds `h * row_bytes` bytes for `BGRA`.
-        unsafe {
-            sws_slot.as_mut().unwrap().scale(
-                src.data.as_ptr().cast(),
-                src.linesize.as_ptr(),
-                0,
-                src.height,
-                dst_slices.as_ptr(),
-                dst_strides.as_ptr(),
-            )?;
         }
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn extract_tight_nv12(
+        recycled_bufs: &mut Vec<Vec<u8>>,
+        src: &AVFrame,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            bail!("NV12 decoded dimensions {width}x{height} must be even");
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let uv_h = h / 2;
+        if src.data[0].is_null()
+            || src.data[1].is_null()
+            || (src.linesize[0] as usize) < w
+            || (src.linesize[1] as usize) < w
+        {
+            bail!("invalid NV12 AVFrame planes for {w}x{h}");
+        }
+        let y_len = w * h;
+        let total = y_len + w * uv_h;
+        let mut out = take_frame_buffer(recycled_bufs, total);
+        let (y_slice, uv_slice) = out.split_at_mut(y_len);
+        // SAFETY: plane pointers and strides validated above.
+        unsafe {
+            copy_plane_from_avframe(src.data[0], src.linesize[0] as usize, w, h, y_slice);
+            copy_plane_from_avframe(src.data[1], src.linesize[1] as usize, w, uv_h, uv_slice);
+        }
+        Ok(out)
+    }
+
     fn extract_tight_i420(
-        sws_slot: &mut Option<SwsContext>,
-        sws_w: &mut i32,
-        sws_h: &mut i32,
-        sws_src_fmt: &mut ffi::AVPixelFormat,
-        sws_dst_fmt: &mut ffi::AVPixelFormat,
-        sws_full_range: &mut bool,
+        sws_cache: &mut DecoderSwsCache,
         i420_frame: &mut AVFrame,
         recycled_bufs: &mut Vec<Vec<u8>>,
         src: &AVFrame,
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>> {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            bail!("I420 decoded dimensions {width}x{height} must be even");
+        }
         let w = width as usize;
         let h = height as usize;
         let uv_w = w / 2;
@@ -1283,34 +1955,11 @@ impl FfmpegH264Decoder {
             return Ok(out);
         }
 
-        // Convert non-YUV420P decoder output (e.g., NV12 from CUDA/D3D11VA/VA-API) to YUV420P.
-        if sws_slot.is_none()
-            || *sws_w != src.width
-            || *sws_h != src.height
-            || *sws_src_fmt != src.format
-            || *sws_dst_fmt != ffi::AV_PIX_FMT_YUV420P
-        {
-            *sws_slot = Some(
-                SwsContext::get_context(
-                    src.width,
-                    src.height,
-                    src.format,
-                    src.width,
-                    src.height,
-                    ffi::AV_PIX_FMT_YUV420P,
-                    ffi::SWS_FAST_BILINEAR as _,
-                    None,
-                    None,
-                    None,
-                )
-                .ok_or_else(|| anyhow!("failed to create decoder SwsContext"))?,
-            );
-            *sws_w = src.width;
-            *sws_h = src.height;
-            *sws_src_fmt = src.format;
-            *sws_dst_fmt = ffi::AV_PIX_FMT_YUV420P;
-            *sws_full_range = false;
-
+        let need_alloc = i420_frame.width != src.width
+            || i420_frame.height != src.height
+            || i420_frame.format != ffi::AV_PIX_FMT_YUV420P
+            || i420_frame.buf[0].is_null();
+        if need_alloc {
             let mut converted = AVFrame::new();
             converted.set_width(src.width);
             converted.set_height(src.height);
@@ -1318,12 +1967,18 @@ impl FfmpegH264Decoder {
             converted.get_buffer(32)?;
             *i420_frame = converted;
         }
+        let sws = sws_cache.get_or_init(
+            src.width,
+            src.height,
+            src.format,
+            ffi::AV_PIX_FMT_YUV420P,
+            false,
+            false,
+            "nv12->I420",
+        )?;
 
         i420_frame.make_writable()?;
-        sws_slot
-            .as_mut()
-            .unwrap()
-            .scale_frame(src, 0, src.height, i420_frame)?;
+        sws.scale_frame(src, 0, src.height, i420_frame)?;
 
         copy_i420_from_avframe(i420_frame, w, h, &mut out);
         Ok(out)
@@ -1360,6 +2015,12 @@ unsafe fn copy_plane_from_avframe(
     rows: usize,
     dst: &mut [u8],
 ) {
+    if src_stride == row_bytes {
+        let len = row_bytes * rows;
+        let src = unsafe { slice::from_raw_parts(src_ptr, len) };
+        dst[..len].copy_from_slice(src);
+        return;
+    }
     for y in 0..rows {
         let src_row = unsafe { slice::from_raw_parts(src_ptr.add(y * src_stride), row_bytes) };
         dst[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
@@ -1763,49 +2424,103 @@ pub fn raw_frame_to_bgra(frame: &RawFrame) -> Result<Vec<u8>> {
             if frame.data.len() < y_len + 2 * uv_len {
                 bail!("I420 buffer truncated");
             }
-            let sws = SwsContext::get_context(
-                frame.width as i32,
-                frame.height as i32,
-                ffi::AV_PIX_FMT_YUV420P,
-                frame.width as i32,
-                frame.height as i32,
-                ffi::AV_PIX_FMT_BGRA,
-                ffi::SWS_FAST_BILINEAR as _,
-                None,
-                None,
-                None,
-            )
-            .ok_or_else(|| anyhow!("failed to create I420->BGRA SwsContext"))?;
-            let mut sws = sws;
-            let y_ptr = frame.data.as_ptr();
-            let u_ptr = unsafe { y_ptr.add(y_len) };
-            let v_ptr = unsafe { u_ptr.add(uv_len) };
-            let src_slices = [y_ptr, u_ptr, v_ptr, std::ptr::null()];
-            let src_strides = [w as i32, uv_w as i32, uv_w as i32, 0];
-
-            let mut out = vec![0u8; h * row_bytes];
-            let dst_slices = [
-                out.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            ];
-            let dst_strides = [row_bytes as i32, 0, 0, 0];
-            // SAFETY: `src_slices` and `dst_slices` point to valid buffers sized for `w x h`.
+            let mut src_frame = AVFrame::new();
+            src_frame.set_width(frame.width as i32);
+            src_frame.set_height(frame.height as i32);
+            src_frame.set_format(ffi::AV_PIX_FMT_YUV420P);
+            src_frame.get_buffer(32)?;
             unsafe {
-                sws.scale(
-                    src_slices.as_ptr(),
-                    src_strides.as_ptr(),
-                    0,
-                    frame.height as i32,
-                    dst_slices.as_ptr(),
-                    dst_strides.as_ptr(),
-                )?;
+                copy_raw_plane_to_avframe(&frame.data[..y_len], w, h, src_frame.data[0], src_frame.linesize[0] as usize);
+                copy_raw_plane_to_avframe(&frame.data[y_len..y_len + uv_len], uv_w, uv_h, src_frame.data[1], src_frame.linesize[1] as usize);
+                copy_raw_plane_to_avframe(&frame.data[y_len + uv_len..y_len + 2 * uv_len], uv_w, uv_h, src_frame.data[2], src_frame.linesize[2] as usize);
             }
-            Ok(out)
+            scale_avframe_to_tight_bgra(&src_frame, w, h, row_bytes, ffi::AV_PIX_FMT_YUV420P, "I420->BGRA")
+        }
+        PixelFormat::Nv12 => {
+            if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2) {
+                bail!(
+                    "NV12 frame dimensions {}x{} must be even",
+                    frame.width,
+                    frame.height
+                );
+            }
+            let uv_h = h / 2;
+            let y_len = w
+                .checked_mul(h)
+                .ok_or_else(|| anyhow!("NV12 dimension overflow"))?;
+            let uv_len = w
+                .checked_mul(uv_h)
+                .ok_or_else(|| anyhow!("NV12 UV dimension overflow"))?;
+            if frame.data.len() < y_len + uv_len {
+                bail!("NV12 buffer truncated");
+            }
+            let mut src_frame = AVFrame::new();
+            src_frame.set_width(frame.width as i32);
+            src_frame.set_height(frame.height as i32);
+            src_frame.set_format(ffi::AV_PIX_FMT_NV12);
+            src_frame.get_buffer(32)?;
+            unsafe {
+                copy_raw_plane_to_avframe(&frame.data[..y_len], w, h, src_frame.data[0], src_frame.linesize[0] as usize);
+                copy_raw_plane_to_avframe(&frame.data[y_len..y_len + uv_len], w, uv_h, src_frame.data[1], src_frame.linesize[1] as usize);
+            }
+            scale_avframe_to_tight_bgra(&src_frame, w, h, row_bytes, ffi::AV_PIX_FMT_NV12, "NV12->BGRA")
         }
         other => bail!("raw_frame_to_bgra does not support pixel format {other:?}"),
     }
+}
+
+unsafe fn copy_raw_plane_to_avframe(
+    src: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    dst_ptr: *mut u8,
+    dst_stride: usize,
+) {
+    for y in 0..rows {
+        let src_row = &src[y * row_bytes..(y + 1) * row_bytes];
+        let dst_row = unsafe { slice::from_raw_parts_mut(dst_ptr.add(y * dst_stride), row_bytes) };
+        dst_row.copy_from_slice(src_row);
+    }
+}
+
+fn scale_avframe_to_tight_bgra(
+    src_frame: &AVFrame,
+    w: usize,
+    h: usize,
+    row_bytes: usize,
+    src_fmt: ffi::AVPixelFormat,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let mut sws = SwsContext::get_context(
+        w as i32,
+        h as i32,
+        src_fmt,
+        w as i32,
+        h as i32,
+        ffi::AV_PIX_FMT_BGRA,
+        (ffi::SWS_BILINEAR | ffi::SWS_ACCURATE_RND) as _,
+        None,
+        None,
+        None,
+    )
+    .ok_or_else(|| anyhow!("failed to create {label} SwsContext"))?;
+    let mut dst_frame = AVFrame::new();
+    dst_frame.set_width(w as i32);
+    dst_frame.set_height(h as i32);
+    dst_frame.set_format(ffi::AV_PIX_FMT_BGRA);
+    dst_frame.get_buffer(32)?;
+    sws.scale_frame(src_frame, 0, h as i32, &mut dst_frame)?;
+    let mut out = vec![0u8; h * row_bytes];
+    unsafe {
+        copy_plane_from_avframe(
+            dst_frame.data[0],
+            dst_frame.linesize[0] as usize,
+            row_bytes,
+            h,
+            &mut out,
+        );
+    }
+    Ok(out)
 }
 
 /// Lists available hardware/software video encoder names compiled into the linked FFmpeg library.
@@ -1818,6 +2533,209 @@ pub fn available_h264_encoders() -> Vec<String> {
             AVCodec::find_encoder_by_name(&cname as &CStr).map(|_| name.to_string())
         })
         .collect()
+}
+
+const MAX_PNG_DIM: u32 = 8192;
+const MAX_PNG_PIXELS: usize = 33_554_432;
+
+fn validate_png_dimensions(width: u32, height: u32) -> Result<(usize, usize)> {
+    if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
+        bail!("PNG dimensions {width}x{height} out of bounds (1..={MAX_PNG_DIM})");
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("PNG pixel count overflow"))?;
+    if pixels > MAX_PNG_PIXELS {
+        bail!("PNG pixel count {pixels} exceeds maximum {MAX_PNG_PIXELS}");
+    }
+    Ok((width as usize, height as usize))
+}
+
+/// Encodes tightly packed `BGRA` pixels into a standard PNG byte stream via FFmpeg.
+pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>> {
+    let (w, h) = validate_png_dimensions(width, height)?;
+    let row_bytes = w
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("PNG row bytes overflow"))?;
+    let expected = row_bytes
+        .checked_mul(h)
+        .ok_or_else(|| anyhow!("PNG buffer size overflow"))?;
+    if bgra.len() != expected {
+        bail!(
+            "BGRA buffer length {} does not match {}x{}x4 ({expected})",
+            bgra.len(),
+            width,
+            height
+        );
+    }
+
+    let codec = AVCodec::find_encoder(ffi::AV_CODEC_ID_PNG)
+        .ok_or_else(|| anyhow!("FFmpeg PNG encoder not found"))?;
+    let mut ctx = AVCodecContext::new(&codec);
+    let w_i32 = i32::try_from(width)?;
+    let h_i32 = i32::try_from(height)?;
+    ctx.set_width(w_i32);
+    ctx.set_height(h_i32);
+    ctx.set_pix_fmt(ffi::AV_PIX_FMT_RGBA);
+    ctx.set_time_base(AVRational { num: 1, den: 1 });
+    ctx.open(None).context("open FFmpeg PNG encoder")?;
+
+    let mut rgba_frame = AVFrame::new();
+    rgba_frame.set_width(w_i32);
+    rgba_frame.set_height(h_i32);
+    rgba_frame.set_format(ffi::AV_PIX_FMT_RGBA);
+    rgba_frame.set_pts(0);
+    rgba_frame.get_buffer(32).context("allocate PNG RGBA AVFrame")?;
+
+    let mut sws = SwsContext::get_context(
+        w_i32,
+        h_i32,
+        ffi::AV_PIX_FMT_BGRA,
+        w_i32,
+        h_i32,
+        ffi::AV_PIX_FMT_RGBA,
+        ffi::SWS_POINT as _,
+        None,
+        None,
+        None,
+    )
+    .ok_or_else(|| anyhow!("failed to create BGRA->RGBA SwsContext for PNG"))?;
+    let src_slices = [
+        bgra.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+    ];
+    let src_strides = [row_bytes as i32, 0, 0, 0];
+    // SAFETY: `src_slices` points to `expected` BGRA bytes and `rgba_frame` owns valid allocated buffers.
+    unsafe {
+        sws.scale(
+            src_slices.as_ptr(),
+            src_strides.as_ptr(),
+            0,
+            h_i32,
+            rgba_frame.data.as_ptr(),
+            rgba_frame.linesize.as_ptr(),
+        )
+        .context("convert BGRA to RGBA for PNG")?;
+    }
+
+    ctx.send_frame(Some(&rgba_frame))
+        .context("send RGBA frame to PNG encoder")?;
+    ctx.send_frame(None).context("flush PNG encoder")?;
+
+    let mut out = Vec::new();
+    loop {
+        match ctx.receive_packet() {
+            Ok(pkt) => {
+                if !pkt.data.is_null() && pkt.size > 0 {
+                    // SAFETY: FFmpeg guarantees `pkt.data` is valid for `pkt.size` bytes.
+                    let slice = unsafe { slice::from_raw_parts(pkt.data, pkt.size as usize) };
+                    if out.len().saturating_add(slice.len()) > MAX_CLIPBOARD_IMAGE_BYTES {
+                        bail!("encoded PNG exceeds maximum {MAX_CLIPBOARD_IMAGE_BYTES} bytes");
+                    }
+                    out.extend_from_slice(slice);
+                }
+            }
+            Err(RsmpegError::EncoderDrainError) | Err(RsmpegError::EncoderFlushedError) => break,
+            Err(err) => return Err(err).context("receive packet from PNG encoder"),
+        }
+    }
+    if !is_valid_png_header(&out) {
+        bail!("PNG encoder produced invalid output ({} bytes)", out.len());
+    }
+    Ok(out)
+}
+
+/// Decodes a PNG byte stream into tightly packed `(width, height, bgra)` pixels via FFmpeg.
+pub fn decode_png_to_bgra(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if !is_valid_png_header(png_bytes) {
+        bail!(
+            "invalid or oversized PNG input ({} bytes)",
+            png_bytes.len()
+        );
+    }
+
+    let codec = AVCodec::find_decoder(ffi::AV_CODEC_ID_PNG)
+        .ok_or_else(|| anyhow!("FFmpeg PNG decoder not found"))?;
+    let mut ctx = AVCodecContext::new(&codec);
+    ctx.open(None).context("open FFmpeg PNG decoder")?;
+
+    let mut av_pkt = AVPacket::new();
+    let len_i32 = i32::try_from(png_bytes.len()).context("PNG packet too large")?;
+    // SAFETY: `av_new_packet` allocates FFmpeg-padded packet buffer for `len_i32` bytes.
+    let alloc_rc = unsafe { ffi::av_new_packet(av_pkt.as_mut_ptr(), len_i32) };
+    if alloc_rc < 0 {
+        bail!("av_new_packet failed with error {alloc_rc}");
+    }
+    // SAFETY: `av_pkt.data` is valid for `png_bytes.len()` bytes after `av_new_packet`.
+    unsafe {
+        slice::from_raw_parts_mut(av_pkt.data, png_bytes.len()).copy_from_slice(png_bytes);
+    }
+
+    ctx.send_packet(Some(&av_pkt))
+        .context("send PNG packet to decoder")?;
+    ctx.send_packet(None).context("flush PNG decoder")?;
+
+    let frame = ctx
+        .receive_frame()
+        .context("receive decoded PNG frame")?;
+    let width = u32::try_from(frame.width).map_err(|_| anyhow!("negative PNG width"))?;
+    let height = u32::try_from(frame.height).map_err(|_| anyhow!("negative PNG height"))?;
+    let (w, h) = validate_png_dimensions(width, height)?;
+    let row_bytes = w * 4;
+    let mut out = vec![0u8; row_bytes * h];
+
+    if frame.format == ffi::AV_PIX_FMT_BGRA {
+        let src_stride = usize::try_from(frame.linesize[0])
+            .map_err(|_| anyhow!("invalid PNG BGRA linesize"))?;
+        if frame.data[0].is_null() || src_stride < row_bytes {
+            bail!("invalid PNG BGRA frame plane");
+        }
+        for y in 0..h {
+            // SAFETY: `frame.data[0]` holds `h` rows of stride `src_stride`.
+            let row = unsafe {
+                slice::from_raw_parts(frame.data[0].add(y * src_stride), row_bytes)
+            };
+            out[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(row);
+        }
+        return Ok((width, height, out));
+    }
+
+    let mut sws = SwsContext::get_context(
+        frame.width,
+        frame.height,
+        frame.format,
+        frame.width,
+        frame.height,
+        ffi::AV_PIX_FMT_BGRA,
+        ffi::SWS_POINT as _,
+        None,
+        None,
+        None,
+    )
+    .ok_or_else(|| anyhow!("failed to create PNG->BGRA SwsContext"))?;
+    let dst_slices = [
+        out.as_mut_ptr(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    ];
+    let dst_strides = [row_bytes as i32, 0, 0, 0];
+    // SAFETY: `frame.data`/`linesize` belong to valid decoded `AVFrame` and `out` holds `h * row_bytes`.
+    unsafe {
+        sws.scale(
+            frame.data.as_ptr().cast(),
+            frame.linesize.as_ptr(),
+            0,
+            frame.height,
+            dst_slices.as_ptr(),
+            dst_strides.as_ptr(),
+        )
+        .context("convert decoded PNG frame to BGRA")?;
+    }
+
+    Ok((width, height, out))
 }
 
 #[cfg(test)]
@@ -1859,7 +2777,11 @@ mod tests {
 
             assert_eq!(decoded.width, 640);
             assert_eq!(decoded.height, 360);
-            assert_eq!(decoded.format, PixelFormat::I420);
+            assert!(
+                matches!(decoded.format, PixelFormat::I420 | PixelFormat::Nv12),
+                "unexpected 4:2:0 decoded format {:?}",
+                decoded.format
+            );
             assert_eq!(decoded.data.len(), 640 * 360 * 3 / 2);
             assert_eq!(decoded.seq, raw.seq);
         }
@@ -2372,6 +3294,35 @@ mod tests {
     }
 
     #[test]
+    fn png_bgra_roundtrip_preserves_alpha_and_rejects_invalid_inputs() {
+        let w = 13u32;
+        let h = 7u32;
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                bgra.push(((x * 19 + y * 7) & 0xff) as u8);
+                bgra.push(((x * 11 + y * 23) & 0xff) as u8);
+                bgra.push(((x * 31 + y * 5) & 0xff) as u8);
+                bgra.push(if (x + y) % 2 == 0 { 255 } else { 128 });
+            }
+        }
+        let png = encode_bgra_to_png(w, h, &bgra).expect("encode BGRA to PNG");
+        assert!(is_valid_png_header(&png));
+        let (dw, dh, decoded) = decode_png_to_bgra(&png).expect("decode PNG to BGRA");
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(decoded, bgra);
+
+        assert!(encode_bgra_to_png(0, 10, &[]).is_err());
+        assert!(encode_bgra_to_png(8193, 1, &vec![0u8; 8193 * 4]).is_err());
+        assert!(encode_bgra_to_png(8192, 4097, &[]).is_err());
+        assert!(encode_bgra_to_png(4, 4, &[0u8; 16]).is_err());
+        assert!(decode_png_to_bgra(b"not a png").is_err());
+        let mut corrupt = localdesk_proto::PNG_SIGNATURE.to_vec();
+        corrupt.extend_from_slice(&[0u8; 12]);
+        assert!(decode_png_to_bgra(&corrupt).is_err());
+    }
+
+    #[test]
     fn counterexamples_invalid_stride_odd_i420_and_extreme_bitrate_rejected_cleanly() {
         let bad_bgra = RawFrame {
             seq: 0,
@@ -2412,6 +3363,65 @@ mod tests {
         assert!(raw_frame_to_bgra(&odd_i420).is_err());
     }
 
+    #[derive(Debug)]
+    struct MockMediaGpuSurface {
+        bgra: Vec<u8>,
+    }
+
+    impl localdesk_core::GpuCaptureSurface for MockMediaGpuSurface {
+        fn device_generation(&self) -> u64 {
+            1
+        }
+
+        fn download_bgra(&self) -> Result<Vec<u8>> {
+            Ok(self.bgra.clone())
+        }
+    }
+
+    #[test]
+    fn encode_captured_supports_cpu_and_gpu_fallback_on_x264() {
+        let w = 64u32;
+        let h = 64u32;
+        let pixels = vec![120u8; (w * h * 4) as usize];
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: w,
+            height: h,
+            fps: 60,
+            bitrate_kbps: 2000,
+            preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
+        })
+        .unwrap();
+
+        let cpu = CapturedFrame::Cpu(RawFrame {
+            seq: 0,
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: PixelFormat::Bgra,
+            data: pixels.clone(),
+            dirty_rects: Vec::new(),
+            capture_us: 100,
+        });
+        let p0 = enc.encode_captured(&cpu, true).unwrap();
+        assert!(p0.header.is_keyframe);
+        assert_eq!(p0.header.seq, 0);
+
+        let gpu = CapturedFrame::Gpu(GpuRawFrame {
+            seq: 1,
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: PixelFormat::Bgra,
+            dirty_rects: Vec::new(),
+            capture_us: 200,
+            surface: Arc::new(MockMediaGpuSurface { bgra: pixels }),
+        });
+        let p1 = enc.encode_captured(&gpu, false).unwrap();
+        assert_eq!(p1.header.seq, 1);
+        assert!(!p1.payload.is_empty());
+    }
+
     #[test]
     fn prop_yuv444p_to_bgra_avx2_matches_scalar_200_random_dims() {
         let mut seed = 0x1357_9bdf_2468_ace0u64;
@@ -2444,6 +3454,187 @@ mod tests {
             let mut actual = vec![0u8; w * h * 4];
             yuv444p_to_bgra_bt601(&y, ys, &u, us, &v, vs, w, h, full, &mut actual);
             assert_eq!(actual, expected, "mismatch w={w} h={h} full={full}");
+        }
+    }
+
+    #[test]
+    fn counterexamples_decoder_codec_mismatch_spoofed_resize_and_nopts_seq() {
+        let mut cap = SyntheticCapturer::new(128, 128);
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 128,
+            height: 128,
+            fps: 60,
+            bitrate_kbps: 2000,
+            preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
+        })
+        .unwrap();
+        let mut dec = FfmpegH264Decoder::new_software(VideoCodec::H264).unwrap();
+
+        let p0 = enc.encode(&cap.next_frame().unwrap().unwrap(), true).unwrap();
+        assert!(dec.decode_with_timestamps(&p0).is_ok());
+
+        // 1. Codec mismatch counterexample: feeding Hevc packet header to H264 decoder must error.
+        let mut wrong_codec = p0.clone();
+        wrong_codec.header.codec = VideoCodec::Hevc;
+        assert!(dec.decode_with_timestamps(&wrong_codec).is_err());
+
+        // 2. Spoofed non-keyframe resize counterexample: must NOT rebuild decoder or poison stream.
+        let mut p1 = enc.encode(&cap.next_frame().unwrap().unwrap(), false).unwrap();
+        p1.header.is_keyframe = false;
+        p1.header.width = 1920;
+        p1.header.height = 1080;
+        let (f1, _) = dec.decode_with_timestamps(&p1).expect("P-frame with spoofed header still decodes");
+        assert_eq!((f1.width, f1.height), (128, 128));
+        assert_eq!(dec.last_pkt_w, 128);
+
+        // 3. `seq == (1 << 63)` (`i64::MIN == AV_NOPTS_VALUE` when cast) must NOT confuse PTS.
+        let mut p2 = enc.encode(&cap.next_frame().unwrap().unwrap(), false).unwrap();
+        p2.header.seq = 1u64 << 63;
+        let (f2, _) = dec.decode_with_timestamps(&p2).expect("high-bit seq decodes cleanly");
+        assert_eq!(f2.seq, 1u64 << 63);
+    }
+
+    #[test]
+    fn prop_nv12_and_i420_to_bgra_match_across_50_random_even_dims() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for iter in 0..50 {
+            let w = 2 * (8 + (next() % 40) as usize);
+            let h = 2 * (8 + (next() % 24) as usize);
+            let _ = iter;
+            let uv_w = w / 2;
+            let uv_h = h / 2;
+            let y_len = w * h;
+            let uv_len = uv_w * uv_h;
+
+            let y: Vec<u8> = (0..y_len).map(|i| (16 + ((i * 7 + next() as usize) % 210)) as u8).collect();
+            let u: Vec<u8> = (0..uv_len).map(|i| (16 + ((i * 11 + next() as usize) % 210)) as u8).collect();
+            let v: Vec<u8> = (0..uv_len).map(|i| (16 + ((i * 13 + next() as usize) % 210)) as u8).collect();
+
+            let mut i420_data = Vec::with_capacity(y_len + 2 * uv_len);
+            i420_data.extend_from_slice(&y);
+            i420_data.extend_from_slice(&u);
+            i420_data.extend_from_slice(&v);
+
+            let mut nv12_data = Vec::with_capacity(y_len + w * uv_h);
+            nv12_data.extend_from_slice(&y);
+            for i in 0..uv_len {
+                nv12_data.push(u[i]);
+                nv12_data.push(v[i]);
+            }
+
+            let bgra_i420 = raw_frame_to_bgra(&RawFrame {
+                seq: 0,
+                width: w as u32,
+                height: h as u32,
+                stride: w as u32,
+                format: PixelFormat::I420,
+                data: i420_data,
+                dirty_rects: Vec::new(),
+                capture_us: 0,
+            })
+            .unwrap();
+            let bgra_nv12 = raw_frame_to_bgra(&RawFrame {
+                seq: 0,
+                width: w as u32,
+                height: h as u32,
+                stride: w as u32,
+                format: PixelFormat::Nv12,
+                data: nv12_data,
+                dirty_rects: Vec::new(),
+                capture_us: 0,
+            })
+            .unwrap();
+            assert_eq!(bgra_i420.len(), bgra_nv12.len());
+            let mut max_diff = 0u8;
+            let mut worst = (0usize, 0usize, [0u8; 4], [0u8; 4]);
+            for py in 0..h {
+                for px in 0..w {
+                    let off = (py * w + px) * 4;
+                    for ch in 0..4 {
+                        let d = bgra_i420[off + ch].abs_diff(bgra_nv12[off + ch]);
+                        if d > max_diff {
+                            max_diff = d;
+                            worst = (
+                                px,
+                                py,
+                                bgra_i420[off..off + 4].try_into().unwrap(),
+                                bgra_nv12[off..off + 4].try_into().unwrap(),
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_diff <= 2,
+                "NV12 vs I420 max diff {max_diff} > 2 at {w}x{h}: worst px=({}, {}) i420={:?} nv12={:?}",
+                worst.0, worst.1, worst.2, worst.3
+            );
+        }
+    }
+
+    #[test]
+    fn nvenc_color_accuracy_and_cuda_zerocopy_probe() {
+        // Test primary colors on Solid 256x256 tiles (Turing HEVC NVENC min supported dim is >=144)
+        let (w, h) = (256u32, 256u32);
+        let primaries: [(&str, [u8; 4]); 4] = [
+            ("green", [0, 220, 0, 255]),
+            ("magenta", [220, 0, 220, 255]),
+            ("red", [0, 0, 220, 255]),
+            ("blue", [220, 0, 0, 255]),
+        ];
+        for &(cname, bgra_px) in &primaries {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for px in buf.chunks_exact_mut(4) {
+                px.copy_from_slice(&bgra_px);
+            }
+            let raw = RawFrame {
+                seq: 0,
+                width: w,
+                height: h,
+                stride: w * 4,
+                format: PixelFormat::Bgra,
+                data: buf,
+                dirty_rects: Vec::new(),
+                capture_us: 100,
+            };
+            let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+                width: w,
+                height: h,
+                fps: 60,
+                bitrate_kbps: 8000,
+                preference: EncoderPreference::Auto,
+                chroma: ChromaFormat::Yuv444,
+            })
+            .unwrap();
+            let pkt = enc.encode(&raw, true).unwrap();
+            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).unwrap();
+            let (d, _) = dec.decode_frame_with_timestamps(&pkt, cfg!(target_os = "linux")).unwrap();
+            let cpu = match d {
+                DecodedFrame::Cpu(r) => r,
+                #[cfg(target_os = "linux")]
+                DecodedFrame::Cuda(c) => {
+                    assert_eq!((c.width, c.height), (w, h));
+                    dec.download_cuda_to_cpu(&c).unwrap()
+                }
+            };
+            let out_bgra = raw_frame_to_bgra(&cpu).unwrap();
+            let mid = ((h as usize / 2) * w as usize + (w as usize / 2)) * 4;
+            let got = &out_bgra[mid..mid + 4];
+            for ch in 0..3 {
+                assert!(
+                    got[ch].abs_diff(bgra_px[ch]) <= 24,
+                    "{cname} ch {ch}: expected ~{}, got {:?}",
+                    bgra_px[ch],
+                    got
+                );
+            }
         }
     }
 
@@ -2579,12 +3770,7 @@ mod tests {
 
         let t_csc_start = std::time::Instant::now();
         let bgra = FfmpegH264Decoder::extract_tight_bgra(
-            &mut dec.sws,
-            &mut dec.sws_w,
-            &mut dec.sws_h,
-            &mut dec.sws_src_fmt,
-            &mut dec.sws_dst_fmt,
-            &mut dec.sws_full_range,
+            &mut dec.sws_cache,
             &mut dec.recycled_bufs,
             decoded_ref,
             width,
