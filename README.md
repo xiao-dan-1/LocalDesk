@@ -2,18 +2,18 @@
 
 Low-latency LAN remote desktop for **Linux (Wayland)** and **Windows 10/11**, written in Rust over QUIC + H.264 / HEVC.
 
-## Core Capabilities (v1.6.0)
+## Core Capabilities (v1.7.0)
 
 - **Cross-platform Capture & Input**:
-  - **Linux Host**: `xdg-desktop-portal` (`RemoteDesktop + ScreenCast + Clipboard`) + PipeWire capture with persistent `restore_token` reuse, PipeWire linear DMA-BUF (`modifier=0`) with cached `mmap` + `DMA_BUF_IOCTL_SYNC` + AVX2 write-combining copy and pre-copy `PipeWireFramePacer` (default integer-divisor `max_framerate = target_fps`, e.g. `48 Hz` on `144 Hz` displays and `60 Hz` on `60/120 Hz`, overridable via `LOCALDESK_PW_MAX_FPS`), `localdesk monitors` (Mutter `DisplayConfig`) + `localdesk authorize-monitors` (interactive multi-monitor portal consent with atomic `0600` token preservation) + `--monitor reselect`, multi-stream single-active-node `StreamRc` hot-switch (`PwCommand::SwitchNode` with monotonic `frame_seq` and live `active_node_id` pointer routing), recycled frame buffer pool, `CursorMode::Metadata` + `Meta::Cursor` / `Meta::VideoDamage` out-of-band cursor separation (with automatic `Embedded` fallback and zero-damage pure-cursor frame suppression), Wayland unattended/lock-screen/sleep resilience (`--unattended` 12s consent guard + `CaptureAvailabilityState`, `org.gnome.SessionManager.Inhibit`, `systemd-logind PrepareForSleep` watcher, `localdesk doctor` readiness audit, `localdesk-autolock.service`, Unix `SIGTERM` clean release), and out-of-band GNOME/GDM remote unlock (`localdesk unlock`).
-  - **Windows Host**: DXGI Desktop Duplication with explicit multi-monitor enumeration & runtime hot-switching (`localdesk monitors`, `host --monitor <index|name|primary>`, live `ScreenCapturer::switch_monitor` with automatic rollback and dynamic `shared_bounds` mouse remapping), recycled frame buffer pool, Per-Monitor DPI v2 coordinate normalization, `SendInput` scancode injection (via compile-time keymap LUT), display sleep inhibit (`SetThreadExecutionState`), GDI `BitBlt` initial static-desktop fallback, out-of-band DXGI cursor extraction (`GetFramePointerShape` + `PointerPosition`, eliminating per-frame CPU cursor cloning/compositing and emitting 0 video frames on cursor-only motion), early `AcquireNextFrame` `capture_us` telemetry stamping, and automatic DXGI pipeline/staging/shared-`MonitorBounds` recreation on `DXGI_ERROR_ACCESS_LOST` or display mode changes.
-- **Unified Remote Ground-Truth Cursor Overlay**: Inside an active control viewport (`enable_input && mouse_in_viewport && window_focused && !host_locked && remote_cursor_active`), the Viewer hides the local OS pointer via an RAII `LocalCursorGuard` and renders the remote cursor bitmap + hotspot directly on the GPU canvas at the remote host's ground-truth coordinates (immediately restoring the local OS pointer on letterbox black bars, focus loss, window leave, lock overlay, or exit, and skipping video texture re-upload on cursor-only redraws).
-- **Sharp `4:4:4` Text & Low Latency (`1080p` / `1440p`)**: Defaults to `--chroma 444` (full chroma resolution for crisp colored text) with `--encoder auto` selecting **HEVC RExt `4:4:4`** (`hevc_nvenc`, capped VBR CQ18 with `1.35x` maxrate / `0.75s` bufsize, zero-latency `p1`, direct BGRA input, logged automatic fallback `h264_nvenc → libx264`); `4:2:0` uses `h264_nvenc` → `libx264`. Decoder pre-warms its shared GPU hardware decode device (`CUDA` / `D3D11VA` / `VA-API`) before QUIC handshake (eliminating cold-start frame-1 `P99` spikes), uses persistent 4-stripe AVX2 `YUV444P→BGRA`, `sw_frame` reuse, and a recycled frame buffer pool with logged automatic fallback to single-threaded software decoding, plus 10-second periodic GOP (`fps * 10`) and on-demand IDR.
+  - **Linux Host**: `xdg-desktop-portal` (`RemoteDesktop + ScreenCast + Clipboard`) + PipeWire capture with persistent `restore_token` reuse, PipeWire linear DMA-BUF (`modifier=0`) with cached `mmap` + `DMA_BUF_IOCTL_SYNC` + AVX2 write-combining copy and pre-copy `PipeWireFramePacer` (default integer-divisor `max_framerate = target_fps`, e.g. `48 Hz` on `144 Hz` displays and `60 Hz` on `60/120 Hz`, overridable via `LOCALDESK_PW_MAX_FPS`), `localdesk monitors` (Mutter `DisplayConfig`) + `localdesk authorize-monitors` (interactive multi-monitor + clipboard portal consent with atomic `0600` token preservation) + `--monitor reselect`, multi-stream single-active-node `StreamRc` hot-switch (`PwCommand::SwitchNode` with monotonic `frame_seq` and live `active_node_id` pointer routing), idle/minimized PipeWire suspension (`StreamRc::set_active`), recycled frame buffer pool, `CursorMode::Metadata` + `Meta::Cursor` / `Meta::VideoDamage` out-of-band cursor separation (with automatic `Embedded` fallback and zero-damage pure-cursor frame suppression), Wayland unattended/lock-screen/sleep resilience (`--unattended` 12s consent guard + `CaptureAvailabilityState`, `org.gnome.SessionManager.Inhibit`, `systemd-logind PrepareForSleep` watcher, `localdesk doctor` readiness audit, `localdesk-autolock.service`, Unix `SIGTERM` clean release), and out-of-band GNOME/GDM remote unlock (`localdesk unlock`).
+  - **Windows Host**: DXGI Desktop Duplication with D3D11 zero-copy capture→NVENC GPU surface encoding (`D3D11CapturedSurface`), explicit multi-monitor enumeration & runtime hot-switching (`localdesk monitors`, `host --monitor <index|name|primary>`, live `ScreenCapturer::switch_monitor` with automatic rollback and dynamic `shared_bounds` mouse remapping), recycled frame buffer pool, Per-Monitor DPI v2 coordinate normalization, `SendInput` scancode injection (via compile-time keymap LUT), display sleep inhibit (`SetThreadExecutionState`), GDI `BitBlt` initial static-desktop fallback, out-of-band DXGI cursor extraction (`GetFramePointerShape` + `PointerPosition`, eliminating per-frame CPU cursor cloning/compositing and emitting 0 video frames on cursor-only motion), early `AcquireNextFrame` `capture_us` telemetry stamping, and automatic DXGI pipeline/staging/shared-`MonitorBounds` recreation on `DXGI_ERROR_ACCESS_LOST` or display mode changes.
+- **Unified Remote Ground-Truth Cursor Overlay & Zero-Copy Viewer**: Inside an active control viewport (`enable_input && mouse_in_viewport && window_focused && !host_locked && remote_cursor_active`), the Viewer hides the local OS pointer via an RAII `LocalCursorGuard` and renders the remote cursor bitmap + hotspot directly on the GPU canvas at the remote host's ground-truth coordinates (immediately restoring the local OS pointer on letterbox black bars, focus loss, window leave, lock overlay, or exit, and skipping video texture re-upload on cursor-only redraws); on Linux NVIDIA/Optimus systems, decoded `CUDA` surfaces can present directly via CUDA↔OpenGL interop (`cuda_gl.rs`) without CPU readback.
+- **Sharp `4:4:4` Text & Low Latency (`1080p` / `1440p`)**: Defaults to `--chroma 444` (full chroma resolution for crisp colored text) with `--encoder auto` selecting **HEVC RExt `4:4:4`** (`hevc_nvenc`, capped VBR CQ18 with `1.35x` maxrate / `0.75s` bufsize, zero-latency `p1`, direct BGRA/D3D11 input, logged automatic fallback `h264_nvenc → libx264`); `4:2:0` uses `h264_nvenc` → `libx264`. Decoder pre-warms its shared GPU hardware decode device (`CUDA` / `D3D11VA` / `VA-API`) before QUIC handshake (eliminating cold-start frame-1 `P99` spikes), uses persistent 4-stripe AVX2 `YUV444P→BGRA`, `sw_frame` reuse, and a recycled frame buffer pool with logged automatic fallback to single-threaded software decoding, plus 10-second periodic GOP (`fps * 10`) and on-demand IDR.
 - **Closed-Loop ABR & Congestion Resilience**: Decoupled QUIC video send path (`spawn_video_send_task`) with bounded concurrent uni streams (`6`) and flow-control windows, 500 ms QUIC-driven fast-drop / slow-ramp bitrate controller (`AbrController` with sliding-window min-RTT, `bp_streak` 2-tick transient mild-backpressure debounce, coarse recovery, backpressure `>=5` `severe_congestion` trigger, and idle immunity against power-save RTT jitter), in-place encoder `bit_rate` / VBV `rc_max_rate` / `rc_buffer_size` reconfiguration (tightening to `1.05x`/`0.35s` when throttled, zero encoder rebuild), 25 ms send-stall pre-encode non-IDR shedding (`STALE_SEND_STALL_US`), and 250 ms PLI storm throttling (`PliThrottle`, bypassing manual `"user "` requests).
-- **In-Session Monitor Hot-Switch & Dynamic Resolution Adaptation**: Supports mid-session multi-monitor switching (`Ctrl+Shift+M` in ungrabbed control mode; `M` in `--no-input` view-only mode) with `[Mon X/N: <name>]` title-bar indicators, live `MonitorList` sync, monotonic frame sequence preservation (`ensure_monotonic_frame_seq`), and zero-stuck-key `InputGuard`/`ReleaseAll`; also handles mid-session resolution/DPI transitions seamlessly without restarting Host or disconnecting Viewer (rebuilding Host encoder, live `QuicHost` `Welcome` metadata, GPU decoder context, and SDL texture/viewport while logging recovery latency and live `width`/`height` in `telemetry-*.jsonl`).
-- **Encrypted Transport & Persistent TOFU**: QUIC (`quinn` + `rustls-ring`) with zero-alloc `[u8; 81]` `VideoFrameHeader` framing, persisted Host TLS identity (`host_cert.der`/`host_key.der`/`host_token`, `0700`/`0600` on Unix) and Viewer Trust-On-First-Use (`--tofu`) pinning into `known_hosts`.
+- **Idle Suspension, Borderless Fullscreen, Monitor Hot-Switch & Dynamic Resize**: Suspends capture when idle or minimized (`ControlMsg::SetStreaming { paused }`, keeping `last_raw` cached IDR ready for instant wake); toggles borderless desktop fullscreen via `--fullscreen` or `Ctrl+Shift+F` (`F` in `--no-input`); switches monitors mid-session (`Ctrl+Shift+M` in ungrabbed control mode; `M` in `--no-input` view-only mode) with `[Mon X/N: <name>]` title-bar indicators, live `MonitorList` sync, monotonic frame sequence preservation (`ensure_monotonic_frame_seq`), and zero-stuck-key `InputGuard`/`ReleaseAll`; and handles mid-session resolution/DPI transitions seamlessly without restarting Host or disconnecting Viewer.
+- **Encrypted Transport, Host Aliases & Persistent TOFU**: QUIC (`quinn` + `rustls-ring`) with zero-alloc `[u8; 81]` `VideoFrameHeader` framing, persisted Host TLS identity (`host_cert.der`/`host_key.der`/`host_token`, `0700`/`0600` on Unix), and Viewer Trust-On-First-Use (`--tofu`) pinning with friendly `known_hosts` aliases (`localdesk hosts [list|alias|unalias]`, `--alias`, and positional `<TARGET>` lookup).
 - **Persistent Multi-Session Host, Classified Auto-Reconnect & Unattended Templates**: Host survives disconnects and invalid pairing tokens, supports authenticated session **Takeover** (`CLOSE_CODE_EVICTED_TAKEOVER=3`), emits cached IDR keyframes on static-desktop reconnects, and guarantees full key/button release via `InputGuard`. Viewer keeps its SDL window persistent across recoverable disconnects (`500 ms..5 s` exponential backoff, `--no-reconnect` opt-out, immediate grab/cursor/held-key release on drop) while stopping cleanly without retrying on `Takeover` eviction or auth/cert rejection; opt-in unattended service templates are provided under `scripts/` (`localdesk-host.service`, `install-linux-user-service.sh`, `install-win11-logon-task.ps1`).
-- **Observability & Loop-Safe Clipboard**: Local rotating logs (`localdesk-*.log`) and unified `serde_json`-backed 5s + `session_end` JSONL telemetry (`telemetry-*.jsonl`, 36,000-sample `session_stats` with truncation flags) with `--log-level` / `--log-dir` (default `<config_dir>/logs`, `0700`/`0600` on Unix) and sensitive-field redaction (including live active encoder/decoder backend updates on fallback and live `width`/`height` on resize), `check-telemetry` CLI acceptance gate, NTP-style min-RTT `Ping`/`Pong` clock-offset calibration, `Welcome` capability negotiation, and 256 KiB-bounded bidirectional plain-text clipboard sync with echo-loop suppression.
+- **Observability & Bidirectional Text + Image Clipboard**: Local rotating logs (`localdesk-*.log`) and unified `serde_json`-backed 5s + `session_end` JSONL telemetry (`telemetry-*.jsonl`, 36,000-sample `session_stats` with truncation flags) with `--log-level` / `--log-dir` (default `<config_dir>/logs`, `0700`/`0600` on Unix) and sensitive-field redaction (including live active encoder/decoder backend updates on fallback and live `width`/`height` on resize), `check-telemetry` & `bench-remote` quantitative checks, NTP-style min-RTT `Ping`/`Pong` clock-offset calibration, `Welcome` capability negotiation, 256 KiB-bounded bidirectional plain-text clipboard sync, and out-of-band `16 MiB`-bounded PNG/`CF_DIB` bidirectional image clipboard over dedicated low-priority bidirectional QUIC streams with echo-loop suppression.
 
 ## Usage
 
@@ -37,16 +37,25 @@ List available monitors (`localdesk monitors`) before selecting `--monitor`, or 
 
 ### 2. Connect Viewer (controlling machine)
 
-First connection (Trust-On-First-Use pins Host SHA-256 into `known_hosts`):
+First connection (Trust-On-First-Use pins Host SHA-256 into `known_hosts`; `--alias` optionally saves a friendly name):
 
 ```bash
-localdesk viewer --addr <HOST_IP>:9443 --tofu --token <PAIRING_TOKEN>
+localdesk viewer --addr <HOST_IP>:9443 --tofu --token <PAIRING_TOKEN> --alias msi
 ```
 
-Subsequent connections (reuses pinned fingerprint and saved token; pass `--no-reconnect` to exit on disconnect instead of auto-reconnecting):
+Subsequent connections (by IP:port or saved alias; `--fullscreen` starts in borderless fullscreen; `--no-reconnect` exits on disconnect):
 
 ```bash
-localdesk viewer --addr <HOST_IP>:9443
+localdesk viewer msi
+localdesk viewer --addr <HOST_IP>:9443 --fullscreen
+```
+
+Manage saved host profiles & aliases (pairing tokens are never printed):
+
+```bash
+localdesk hosts
+localdesk hosts alias <HOST_IP>:9443 msi
+localdesk hosts unalias msi
 ```
 
 For explicit fingerprint pinning:
@@ -60,28 +69,31 @@ localdesk viewer --addr <HOST_IP>:9443 --fingerprint <SHA256_HEX> --token <PAIRI
 Unlock a locked GNOME Wayland Host (or one started while locked in standby) out-of-band without evicting an active Viewer, with masked password input and automatic `systemd-run --user` routing when the Host was launched inside an SSH session:
 
 ```bash
-localdesk unlock --addr <HOST_IP>:9443
+localdesk unlock msi
 ```
 
-Supports `--tofu`, `--fingerprint <SHA256_HEX>`, and `--token <PAIRING_TOKEN>` (or reuses saved `known_hosts` credentials).
+Supports positional `<TARGET>` / `--addr`, `--tofu`, `--fingerprint <SHA256_HEX>`, `--token <PAIRING_TOKEN>`, and `--alias` (or reuses saved `known_hosts` credentials).
 
 ### 4. Viewer Shortcuts
 
 - **Double-tap Right Ctrl**: Toggle full keyboard grab (forwards solo `Win`/`Super` and `Win+<Key>` system combos while grabbed — using a Viewer-scoped Win32 `WH_KEYBOARD_LL` hook on Windows — while Non-Grab keeps `Win` local; automatically releases held inputs on focus loss).
+- **`Ctrl+Shift+F`** (ungrabbed; **`F`** in `--no-input` view-only mode): Toggle borderless desktop fullscreen (`[FS]` indicator).
 - **`Ctrl+Shift+M`** (ungrabbed; **`M`** in `--no-input` view-only mode): Cycle active capture monitor on multi-monitor hosts (releases held keys cleanly and emits a fresh IDR).
 - **`Ctrl+Shift+1`** (ungrabbed): Toggle `1:1` native pixel size vs aspect-preserving fit.
 - **`Ctrl+Shift+K`** (ungrabbed): Force IDR keyframe request.
 
-### 5. Automated Verification & Telemetry Gates
+### 5. Automated Verification, Remote Benchmark & Telemetry Gates
 
 ```bash
 cargo run --release --offline -p localdesk-app -- verify --require-hw
 cargo run --release --offline -p localdesk-app -- verify --require-hw --width 2560 --height 1440
 localdesk check-telemetry --role viewer
+localdesk bench-remote msi --duration-secs 10 --cursor-probes 60 --mtp-probes 30
 ```
 
-- `verify` runs 9 suites (31 checks; 33 with `--require-hw`): `4:4:4` text/stroke quality, 180-frame `4:2:0`/`4:4:4` latency & inter-frame jitter P95 (`1080p` / `1440p`), `4:2:0` + `4:4:4` packet-loss PLI recovery, static idle zero-encode + out-of-band `Cursor-Only Out-of-Band`, input ordering + RTT + disconnect anti-stuck-key, multi-session lifecycle + Takeover + static TTFF + clipboard anti-loop, mid-session dynamic resolution adaptation (`<= 500 ms`, IDR, `SSIM >= 0.96`, anti-stuck-key, `Welcome` sync), `8. Congestion & ABR` (`PLI Storm Throttling` + `Dynamic Bitrate Reconfig`), and `9. Multi-Monitor Switch` (`Same/Cross-Res Switch` `<= 500 ms` + `SSIM >= 0.96` + monotonic `seq` + `Switch Key Release Safety`).
+- `verify` runs 10 suites (33 checks; 35 with `--require-hw`): `4:4:4` text/stroke quality, 180-frame `4:2:0`/`4:4:4` latency & inter-frame jitter P95 (`1080p` / `1440p`), `4:2:0` + `4:4:4` packet-loss PLI recovery, static idle zero-encode + out-of-band `Cursor-Only Out-of-Band`, input ordering + RTT + disconnect anti-stuck-key, multi-session lifecycle + Takeover + static TTFF + clipboard anti-loop, mid-session dynamic resolution adaptation (`<= 500 ms`, IDR, `SSIM >= 0.96`, anti-stuck-key, `Welcome` sync), `8. Congestion & ABR` (`PLI Storm Throttling` + `Dynamic Bitrate Reconfig`), `9. Multi-Monitor Switch` (`Same/Cross-Res Switch` `<= 500 ms` + `SSIM >= 0.96` + monotonic `seq` + `Switch Key Release Safety`), and `10. Idle & ImgClip` (`Idle/Paused Suspend & TTFF` + `1080p PNG Sync & Ping RTT`).
 - `check-telemetry` audits real-session `telemetry-*.jsonl` logs offline against HW acceleration, latency `P95`/`P99`, SDL `present`, jitter `P95`, dropped frames, codec errors, and QUIC loss thresholds (supporting `--file`, `--role`, `--last-intervals`, and `--allow-sw`).
+- `bench-remote` measures live remote Cursor-RTT, Motion-to-Photon latency, and 60 Hz frame pacing (`--headless`, `--json`).
 
 ### 6. Unattended Host Services (Optional)
 
