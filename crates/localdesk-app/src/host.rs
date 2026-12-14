@@ -1103,7 +1103,7 @@ impl WindowsImageClipboardAdapter {
                 } => match localdesk_media::encode_bgra_to_png(width, height, &bgra) {
                     Ok(png) => self.pending_png = Some(png),
                     Err(err) => {
-                        debug!(error = %err, "failed to encode CF_DIB clipboard image to PNG");
+                        warn!(error = %err, "failed to encode CF_DIB clipboard image to PNG");
                     }
                 },
             }
@@ -1830,8 +1830,11 @@ fn spawn_session_task(
             }
             let maybe_png = out_png_slot.0.lock().ok().and_then(|mut g| g.take());
             if let Some(png) = maybe_png {
+                let png_len = png.len();
                 if let Err(err) = bulk_tx.send_bulk(&BulkMessage::ClipboardImagePng(png)).await {
-                    debug!(error = %err, "host bulk clipboard image send failed");
+                    warn!(bytes = png_len, error = %err, "host bulk clipboard image send failed");
+                } else {
+                    info!(bytes = png_len, direction = "host->viewer", "sent clipboard image sync");
                 }
                 continue;
             }
@@ -1857,10 +1860,17 @@ fn spawn_session_task(
                         .ok()
                         .is_some_and(|mut g| g.accept_remote(&png));
                     if accepted {
+                        let png_len = png.len();
                         if let Ok(mut cb_slot) = clip_backend_bulk_rx.lock() {
                             if let Some(cb) = cb_slot.as_mut() {
                                 if let Err(err) = cb.set_image_png(&png) {
                                     warn!(error = %err, "host clipboard set_image_png failed");
+                                } else {
+                                    info!(
+                                        bytes = png_len,
+                                        direction = "viewer->host",
+                                        "applied remote clipboard image"
+                                    );
                                 }
                             }
                         }
@@ -1874,7 +1884,7 @@ fn spawn_session_task(
                     if msg.contains("closed") || msg.contains("connection") || msg.contains("EOF") {
                         break;
                     }
-                    debug!(error = %err, "ignored invalid host bulk stream");
+                    warn!(error = %err, "ignored invalid host bulk stream");
                 }
             }
         }

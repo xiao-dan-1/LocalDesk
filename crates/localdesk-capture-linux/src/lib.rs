@@ -30,9 +30,9 @@ use localdesk_core::{
 };
 use localdesk_proto::keymap::{hid_to_evdev, mouse_button_to_evdev};
 use localdesk_proto::{
-    cursor_shape_hash, is_valid_png_header, unix_now_us, InputEvent, InputStateTracker,
-    PixelFormat, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_CURSOR_DIM,
-    MAX_CURSOR_IMAGE_BYTES,
+    cursor_shape_hash, is_valid_png_header, should_prefer_clipboard_image_over_text, unix_now_us,
+    InputEvent, InputStateTracker, PixelFormat, MAX_CLIPBOARD_IMAGE_BYTES,
+    MAX_CLIPBOARD_TEXT_BYTES, MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES,
 };
 use pipewire as pw;
 use pw::properties::properties;
@@ -515,6 +515,20 @@ impl WaylandClipboardPayload {
     }
 }
 
+fn select_wayland_text_and_png_mimes(mimes: &[String]) -> (Option<&str>, bool) {
+    let text_mime = mimes
+        .iter()
+        .find(|m| m.eq_ignore_ascii_case("text/plain;charset=utf-8"))
+        .or_else(|| {
+            mimes
+                .iter()
+                .find(|m| m.to_ascii_lowercase().starts_with("text/plain"))
+        })
+        .map(String::as_str);
+    let has_png = mimes.iter().any(|m| m.eq_ignore_ascii_case("image/png"));
+    (text_mime, has_png)
+}
+
 /// Wayland clipboard backend backed by `org.freedesktop.portal.Clipboard`
 /// bound to the active `RemoteDesktop` session (text + `image/png`).
 pub struct WaylandClipboard {
@@ -598,26 +612,29 @@ async fn spawn_clipboard_worker(
                         continue;
                     }
                     let mimes = changed.mime_types();
-                    let text_mime = mimes
-                        .iter()
-                        .find(|m| m.eq_ignore_ascii_case("text/plain;charset=utf-8"))
-                        .or_else(|| mimes.iter().find(|m| m.starts_with("text/plain")))
-                        .cloned();
-                    if let Some(mime) = text_mime {
+                    let (text_mime, has_png) = select_wayland_text_and_png_mimes(mimes);
+                    let text_mime = text_mime.map(str::to_owned);
+                    let text_opt = if let Some(mime) = text_mime {
                         match clipboard.selection_read(rd_sess, &mime).await {
                             Ok(fd) => {
                                 let std_fd: OwnedFd = fd.into();
-                                if let Ok(Ok(Some(text))) =
-                                    tokio::task::spawn_blocking(move || read_fd_limited(std_fd)).await
-                                {
-                                    let _ = local_tx.send(text);
-                                }
+                                tokio::task::spawn_blocking(move || read_fd_limited(std_fd))
+                                    .await
+                                    .ok()
+                                    .and_then(|r| r.ok())
+                                    .flatten()
                             }
                             Err(err) => {
-                                debug!(error = %err, "Wayland clipboard selection_read failed");
+                                debug!(error = %err, "Wayland clipboard text selection_read failed");
+                                None
                             }
                         }
-                    } else if mimes.iter().any(|m| m.eq_ignore_ascii_case("image/png")) {
+                    } else {
+                        None
+                    };
+
+                    let mut sent_img = false;
+                    if has_png && should_prefer_clipboard_image_over_text(text_opt.as_deref()) {
                         match clipboard.selection_read(rd_sess, "image/png").await {
                             Ok(fd) => {
                                 let std_fd: OwnedFd = fd.into();
@@ -628,12 +645,23 @@ async fn spawn_clipboard_worker(
                                 {
                                     if is_valid_png_header(&bytes) {
                                         let _ = local_img_tx.send(bytes);
+                                        sent_img = true;
+                                    } else {
+                                        warn!(
+                                            bytes = bytes.len(),
+                                            "Wayland clipboard image/png payload failed PNG signature check"
+                                        );
                                     }
                                 }
                             }
                             Err(err) => {
-                                debug!(error = %err, "Wayland clipboard image/png selection_read failed");
+                                warn!(error = %err, "Wayland clipboard image/png selection_read failed");
                             }
+                        }
+                    }
+                    if !sent_img {
+                        if let Some(text) = text_opt {
+                            let _ = local_tx.send(text);
                         }
                     }
                 }
@@ -669,7 +697,11 @@ async fn spawn_clipboard_worker(
                                 .unwrap_or(false);
                             }
                             Err(err) => {
-                                debug!(error = %err, "Wayland clipboard selection_write failed");
+                                if mime_type.eq_ignore_ascii_case("image/png") {
+                                    warn!(error = %err, "Wayland clipboard image/png selection_write failed");
+                                } else {
+                                    debug!(error = %err, "Wayland clipboard selection_write failed");
+                                }
                             }
                         }
                     }
@@ -5537,5 +5569,32 @@ AutomaticLoginEnable=false
 
         let fd_empty = make_pipe_with(&[]);
         assert_eq!(read_fd_bytes_limited(fd_empty, 32).unwrap(), None);
+    }
+
+    #[test]
+    fn wayland_mime_selection_and_image_preference_work_together() {
+        let mimes = vec![
+            "text/html".to_string(),
+            "text/plain".to_string(),
+            "text/plain;charset=utf-8".to_string(),
+            "IMAGE/PNG".to_string(),
+        ];
+        let (text_mime, has_png) = select_wayland_text_and_png_mimes(&mimes);
+        assert_eq!(text_mime, Some("text/plain;charset=utf-8"));
+        assert!(has_png);
+        assert!(should_prefer_clipboard_image_over_text(Some(
+            "https://example.com/pic.png"
+        )));
+        assert!(!should_prefer_clipboard_image_over_text(Some(
+            "normal copied paragraph"
+        )));
+
+        let only_img = vec!["image/png".to_string()];
+        assert_eq!(select_wayland_text_and_png_mimes(&only_img), (None, true));
+        let only_text = vec!["TEXT/PLAIN;charset=utf-8".to_string()];
+        assert_eq!(
+            select_wayland_text_and_png_mimes(&only_text),
+            (Some("TEXT/PLAIN;charset=utf-8"), false)
+        );
     }
 }

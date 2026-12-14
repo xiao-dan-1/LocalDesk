@@ -913,8 +913,9 @@ mod win_impl {
     };
     use localdesk_proto::keymap::{hid_to_win_scancode, win_kbdll_to_hid};
     use localdesk_proto::{
-        cursor_shape_hash, is_valid_png_header, unix_now_us, InputEvent, InputStateTracker,
-        MouseButton, PixelFormat, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
+        cursor_shape_hash, is_valid_png_header, should_prefer_clipboard_image_over_text,
+        unix_now_us, InputEvent, InputStateTracker, MouseButton, PixelFormat,
+        MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
     };
     use tracing::{debug, info, warn};
     use windows::core::{Interface, PCWSTR};
@@ -2267,6 +2268,7 @@ mod win_impl {
 
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
+    const CF_DIBV5: u32 = 17;
 
     fn registered_png_clipboard_format() -> Option<u32> {
         static PNG_FMT: OnceLock<u32> = OnceLock::new();
@@ -2407,51 +2409,82 @@ mod win_impl {
             Ok(())
         }
 
-        /// Polls for any local clipboard change (preferring text, then `"PNG"`, then `CF_DIB`).
+        /// Polls for any local clipboard change (preferring `"PNG"`, `CF_DIBV5`, `CF_DIB` when
+        /// text is absent or merely an image URI/path, otherwise `CF_UNICODETEXT`).
         pub fn poll_local_change_item(&mut self) -> Option<WinClipboardChange> {
             let seq = unsafe { GetClipboardSequenceNumber() };
             if seq == self.last_seq {
                 return None;
             }
-            self.last_seq = seq;
 
             let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok();
             let png_fmt = registered_png_clipboard_format();
             let has_png = png_fmt.is_some_and(|fmt| unsafe { IsClipboardFormatAvailable(fmt) }.is_ok());
+            let has_dibv5 = unsafe { IsClipboardFormatAvailable(CF_DIBV5) }.is_ok();
             let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB) }.is_ok();
-            if !has_text && !has_png && !has_dib {
+            if !has_text && !has_png && !has_dibv5 && !has_dib {
+                self.last_seq = seq;
                 return None;
             }
             if open_clipboard_retry().is_err() {
+                // Keep `self.last_seq` unchanged so the next tick retries instead of dropping this copy.
                 return None;
             }
+            self.last_seq = seq;
 
             let change = unsafe {
-                let res = if has_text {
+                let text_opt = if has_text {
                     GetClipboardData(CF_UNICODETEXT)
                         .ok()
                         .and_then(|handle| read_unicode_handle(HGLOBAL(handle.0)))
                         .filter(|s| !s.is_empty() && s.len() <= MAX_CLIPBOARD_TEXT_BYTES)
-                        .map(WinClipboardChange::Text)
-                } else if let (true, Some(fmt)) = (has_png, png_fmt) {
-                    GetClipboardData(fmt)
-                        .ok()
-                        .and_then(|handle| read_hglobal_bytes(HGLOBAL(handle.0), MAX_CLIPBOARD_IMAGE_BYTES))
-                        .filter(|bytes| is_valid_png_header(bytes))
-                        .map(WinClipboardChange::ImagePng)
-                } else if has_dib {
-                    GetClipboardData(CF_DIB)
-                        .ok()
-                        .and_then(|handle| read_hglobal_bytes(HGLOBAL(handle.0), MAX_CF_DIB_BYTES))
-                        .and_then(|dib| cf_dib_to_bgra(&dib).ok())
-                        .map(|(width, height, bgra)| WinClipboardChange::ImageBgra {
-                            width,
-                            height,
-                            bgra,
-                        })
                 } else {
                     None
                 };
+
+                let mut res: Option<WinClipboardChange> = None;
+                if (has_png || has_dibv5 || has_dib)
+                    && should_prefer_clipboard_image_over_text(text_opt.as_deref())
+                {
+                    if let (true, Some(fmt)) = (has_png, png_fmt) {
+                        res = GetClipboardData(fmt)
+                            .ok()
+                            .and_then(|handle| {
+                                read_hglobal_bytes(HGLOBAL(handle.0), MAX_CLIPBOARD_IMAGE_BYTES)
+                            })
+                            .filter(|bytes| is_valid_png_header(bytes))
+                            .map(WinClipboardChange::ImagePng);
+                    }
+                    if res.is_none() && has_dibv5 {
+                        res = GetClipboardData(CF_DIBV5)
+                            .ok()
+                            .and_then(|handle| {
+                                read_hglobal_bytes(HGLOBAL(handle.0), MAX_CF_DIB_BYTES)
+                            })
+                            .and_then(|dib| cf_dib_to_bgra(&dib).ok())
+                            .map(|(width, height, bgra)| WinClipboardChange::ImageBgra {
+                                width,
+                                height,
+                                bgra,
+                            });
+                    }
+                    if res.is_none() && has_dib {
+                        res = GetClipboardData(CF_DIB)
+                            .ok()
+                            .and_then(|handle| {
+                                read_hglobal_bytes(HGLOBAL(handle.0), MAX_CF_DIB_BYTES)
+                            })
+                            .and_then(|dib| cf_dib_to_bgra(&dib).ok())
+                            .map(|(width, height, bgra)| WinClipboardChange::ImageBgra {
+                                width,
+                                height,
+                                bgra,
+                            });
+                    }
+                }
+                if res.is_none() {
+                    res = text_opt.map(WinClipboardChange::Text);
+                }
                 let _ = CloseClipboard();
                 res
             };
@@ -3461,6 +3494,26 @@ mod tests {
         assert!(cf_dib_to_bgra(&dib[..dib.len() - 1]).is_err());
         assert!(bgra_to_cf_dib(0, 1, &[]).is_err());
         assert!(bgra_to_cf_dib(2, 2, &[0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn cf_dibv5_bitmapv5header_decodes_cleanly() {
+        // 124-byte BITMAPV5HEADER with 32bpp BI_BITFIELDS (BGRA masks)
+        let mut v5 = vec![0u8; 124];
+        v5[0..4].copy_from_slice(&124u32.to_le_bytes()); // bV5Size
+        v5[4..8].copy_from_slice(&2i32.to_le_bytes()); // width
+        v5[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down height = 1
+        v5[12..14].copy_from_slice(&1u16.to_le_bytes()); // planes
+        v5[14..16].copy_from_slice(&32u16.to_le_bytes()); // bpp
+        v5[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        v5[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
+        v5[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        v5[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+        v5[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // A
+        v5.extend_from_slice(&[10, 20, 30, 255, 40, 50, 60, 128]);
+        let (w, h, bgra) = cf_dib_to_bgra(&v5).expect("decode 124-byte CF_DIBV5");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(bgra, vec![10, 20, 30, 255, 40, 50, 60, 128]);
     }
 
     #[test]

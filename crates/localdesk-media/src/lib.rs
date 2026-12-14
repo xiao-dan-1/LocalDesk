@@ -2647,50 +2647,49 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Decodes a PNG byte stream into tightly packed `(width, height, bgra)` pixels via FFmpeg.
-pub fn decode_png_to_bgra(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    if !is_valid_png_header(png_bytes) {
+fn decode_codec_image_to_bgra(codec_id: ffi::AVCodecID, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
         bail!(
-            "invalid or oversized PNG input ({} bytes)",
-            png_bytes.len()
+            "invalid or oversized clipboard image input ({} bytes)",
+            bytes.len()
         );
     }
 
-    let codec = AVCodec::find_decoder(ffi::AV_CODEC_ID_PNG)
-        .ok_or_else(|| anyhow!("FFmpeg PNG decoder not found"))?;
+    let codec = AVCodec::find_decoder(codec_id)
+        .ok_or_else(|| anyhow!("FFmpeg image decoder {codec_id} not found"))?;
     let mut ctx = AVCodecContext::new(&codec);
-    ctx.open(None).context("open FFmpeg PNG decoder")?;
+    ctx.open(None).context("open FFmpeg image decoder")?;
 
     let mut av_pkt = AVPacket::new();
-    let len_i32 = i32::try_from(png_bytes.len()).context("PNG packet too large")?;
+    let len_i32 = i32::try_from(bytes.len()).context("image packet too large")?;
     // SAFETY: `av_new_packet` allocates FFmpeg-padded packet buffer for `len_i32` bytes.
     let alloc_rc = unsafe { ffi::av_new_packet(av_pkt.as_mut_ptr(), len_i32) };
     if alloc_rc < 0 {
         bail!("av_new_packet failed with error {alloc_rc}");
     }
-    // SAFETY: `av_pkt.data` is valid for `png_bytes.len()` bytes after `av_new_packet`.
+    // SAFETY: `av_pkt.data` is valid for `bytes.len()` bytes after `av_new_packet`.
     unsafe {
-        slice::from_raw_parts_mut(av_pkt.data, png_bytes.len()).copy_from_slice(png_bytes);
+        slice::from_raw_parts_mut(av_pkt.data, bytes.len()).copy_from_slice(bytes);
     }
 
     ctx.send_packet(Some(&av_pkt))
-        .context("send PNG packet to decoder")?;
-    ctx.send_packet(None).context("flush PNG decoder")?;
+        .context("send image packet to decoder")?;
+    ctx.send_packet(None).context("flush image decoder")?;
 
     let frame = ctx
         .receive_frame()
-        .context("receive decoded PNG frame")?;
-    let width = u32::try_from(frame.width).map_err(|_| anyhow!("negative PNG width"))?;
-    let height = u32::try_from(frame.height).map_err(|_| anyhow!("negative PNG height"))?;
+        .context("receive decoded image frame")?;
+    let width = u32::try_from(frame.width).map_err(|_| anyhow!("negative image width"))?;
+    let height = u32::try_from(frame.height).map_err(|_| anyhow!("negative image height"))?;
     let (w, h) = validate_png_dimensions(width, height)?;
     let row_bytes = w * 4;
     let mut out = vec![0u8; row_bytes * h];
 
     if frame.format == ffi::AV_PIX_FMT_BGRA {
         let src_stride = usize::try_from(frame.linesize[0])
-            .map_err(|_| anyhow!("invalid PNG BGRA linesize"))?;
+            .map_err(|_| anyhow!("invalid image BGRA linesize"))?;
         if frame.data[0].is_null() || src_stride < row_bytes {
-            bail!("invalid PNG BGRA frame plane");
+            bail!("invalid image BGRA frame plane");
         }
         for y in 0..h {
             // SAFETY: `frame.data[0]` holds `h` rows of stride `src_stride`.
@@ -2714,7 +2713,7 @@ pub fn decode_png_to_bgra(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         None,
         None,
     )
-    .ok_or_else(|| anyhow!("failed to create PNG->BGRA SwsContext"))?;
+    .ok_or_else(|| anyhow!("failed to create image->BGRA SwsContext"))?;
     let dst_slices = [
         out.as_mut_ptr(),
         std::ptr::null_mut(),
@@ -2732,10 +2731,51 @@ pub fn decode_png_to_bgra(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
             dst_slices.as_ptr(),
             dst_strides.as_ptr(),
         )
-        .context("convert decoded PNG frame to BGRA")?;
+        .context("convert decoded image frame to BGRA")?;
     }
 
     Ok((width, height, out))
+}
+
+/// Decodes a PNG byte stream into tightly packed `(width, height, bgra)` pixels via FFmpeg.
+pub fn decode_png_to_bgra(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if !is_valid_png_header(png_bytes) {
+        bail!(
+            "invalid or oversized PNG input ({} bytes)",
+            png_bytes.len()
+        );
+    }
+    decode_codec_image_to_bgra(ffi::AV_CODEC_ID_PNG, png_bytes)
+}
+
+/// Validates PNG bytes or transcodes supported clipboard image MIMEs (`image/bmp`, `image/jpeg`, `image/webp`) to PNG.
+pub fn decode_image_to_png(mime: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        bail!(
+            "invalid or oversized clipboard image ({} bytes)",
+            bytes.len()
+        );
+    }
+    let norm = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    let codec_id = match norm.as_str() {
+        "image/png" => {
+            if !is_valid_png_header(bytes) {
+                bail!("clipboard image/png payload missing valid PNG signature");
+            }
+            return Ok(bytes.to_vec());
+        }
+        "image/bmp" | "image/x-bmp" | "image/x-ms-bmp" => ffi::AV_CODEC_ID_BMP,
+        "image/jpeg" | "image/jpg" => ffi::AV_CODEC_ID_MJPEG,
+        "image/webp" => ffi::AV_CODEC_ID_WEBP,
+        _ => bail!("unsupported clipboard image mime '{mime}'"),
+    };
+    let (w, h, bgra) = decode_codec_image_to_bgra(codec_id, bytes)?;
+    encode_bgra_to_png(w, h, &bgra)
 }
 
 #[cfg(test)]
@@ -3320,6 +3360,51 @@ mod tests {
         let mut corrupt = localdesk_proto::PNG_SIGNATURE.to_vec();
         corrupt.extend_from_slice(&[0u8; 12]);
         assert!(decode_png_to_bgra(&corrupt).is_err());
+    }
+
+    #[test]
+    fn decode_image_to_png_passthrough_and_bmp_conversion() {
+        // 2x2 24-bit bottom-up BMP: bottom row = [(0,0,255), (0,255,0)], top row = [(255,0,0), (255,255,255)]
+        // Each row is 6 bytes + 2 bytes padding = 8 bytes, total pixel data = 16 bytes, file size = 54 + 16 = 70.
+        let mut bmp = Vec::with_capacity(70);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&70u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        // BITMAPINFOHEADER (40 bytes)
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&16u32.to_le_bytes());
+        bmp.extend_from_slice(&0i32.to_le_bytes());
+        bmp.extend_from_slice(&0i32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        // Bottom row (y=1 in top-down)
+        bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        // Top row (y=0 in top-down)
+        bmp.extend_from_slice(&[255, 0, 0, 255, 255, 255, 0, 0]);
+
+        let png = decode_image_to_png("image/bmp", &bmp).expect("transcode 24-bit BMP to PNG");
+        assert!(is_valid_png_header(&png));
+        let (dw, dh, bgra) = decode_png_to_bgra(&png).expect("decode transcoded PNG");
+        assert_eq!((dw, dh), (2, 2));
+        assert_eq!(
+            bgra,
+            vec![
+                255, 0, 0, 255, 255, 255, 255, 255,
+                0, 0, 255, 255, 0, 255, 0, 255,
+            ]
+        );
+
+        let passthrough = decode_image_to_png("image/png; charset=binary", &png).expect("passthrough png");
+        assert_eq!(passthrough, png);
+        assert!(decode_image_to_png("image/png", b"not-png").is_err());
+        assert!(decode_image_to_png("image/tiff", &bmp).is_err());
+        assert!(decode_image_to_png("image/bmp", b"BMcorrupt").is_err());
     }
 
     #[test]

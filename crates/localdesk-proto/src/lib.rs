@@ -28,6 +28,41 @@ pub fn is_valid_png_header(bytes: &[u8]) -> bool {
     bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES && bytes.starts_with(&PNG_SIGNATURE)
 }
 
+/// Returns `true` when clipboard text is absent, empty, or merely an accompanying image URI/path
+/// (e.g. browser/chat/file-manager metadata placed alongside a bitmap), so image sync takes priority.
+pub fn should_prefer_clipboard_image_over_text(text: Option<&str>) -> bool {
+    let Some(raw) = text else {
+        return true;
+    };
+    let s = raw.trim();
+    if s.is_empty() {
+        return true;
+    }
+    if s.contains('\n') || s.contains('\r') {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("file://") || lower.starts_with("data:image/") {
+        return true;
+    }
+    if (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !s.chars().any(char::is_whitespace)
+    {
+        return true;
+    }
+    let path_part = lower
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&lower);
+    let has_img_ext = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"]
+        .iter()
+        .any(|ext| path_part.ends_with(ext));
+    if has_img_ext && (!s.chars().any(char::is_whitespace) || s.contains('/') || s.contains('\\')) {
+        return true;
+    }
+    false
+}
+
 /// Maximum cursor bitmap width or height in pixels.
 pub const MAX_CURSOR_DIM: u32 = 256;
 
@@ -1107,6 +1142,37 @@ mod tests {
         assert!(host.should_send_local(&png_b));
         assert!(viewer.accept_remote(&png_b));
         assert!(!viewer.should_send_local(&png_b));
+    }
+
+    #[test]
+    fn clipboard_image_vs_text_preference_handles_common_apps() {
+        assert!(should_prefer_clipboard_image_over_text(None));
+        assert!(should_prefer_clipboard_image_over_text(Some("")));
+        assert!(should_prefer_clipboard_image_over_text(Some("   \t  ")));
+        assert!(should_prefer_clipboard_image_over_text(Some(
+            "file:///tmp/screenshot.png"
+        )));
+        assert!(should_prefer_clipboard_image_over_text(Some(
+            "https://cdn.example/img.png?w=800"
+        )));
+        assert!(should_prefer_clipboard_image_over_text(Some(
+            "data:image/png;base64,iVBORw0KGgo="
+        )));
+        assert!(should_prefer_clipboard_image_over_text(Some(
+            r"C:\Users\a\pic.jpg"
+        )));
+        assert!(should_prefer_clipboard_image_over_text(Some(
+            "/home/u/My Photo.png"
+        )));
+
+        assert!(!should_prefer_clipboard_image_over_text(Some("hello world")));
+        assert!(!should_prefer_clipboard_image_over_text(Some("a\tb\nc\td")));
+        assert!(!should_prefer_clipboard_image_over_text(Some(
+            "fn main() {}"
+        )));
+        assert!(!should_prefer_clipboard_image_over_text(Some(
+            "check https://example.com/a.png please"
+        )));
     }
 
     struct XorShift64(u64);

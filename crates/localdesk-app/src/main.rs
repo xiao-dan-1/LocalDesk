@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod cuda_gl;
 mod host;
+#[cfg(target_os = "linux")]
+mod linux_clipboard;
 mod observability;
 mod osd;
 mod osd_font;

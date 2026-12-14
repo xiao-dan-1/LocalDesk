@@ -8,6 +8,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::ClipboardBackend as _;
 #[cfg(target_os = "linux")]
 use crate::cuda_gl::{CudaGlPresenter, GlCursorOverlay, GlHudOverlay};
+#[cfg(target_os = "linux")]
+use crate::linux_clipboard::{LinuxClipboard, LinuxClipboardEvent};
 use crate::osd::{
     choose_osd_scale, compute_osd_rect, format_osd_lines, OsdRasterCache, OsdSampler, OsdSnapshot,
     OsdSourceSnapshot, OSD_REFRESH_INTERVAL,
@@ -962,8 +964,11 @@ fn spawn_session_workers(
             }
             let maybe_png = out_png_slot.0.lock().ok().and_then(|mut g| g.take());
             if let Some(png) = maybe_png {
+                let png_len = png.len();
                 if let Err(err) = bulk_tx.send_bulk(&BulkMessage::ClipboardImagePng(png)).await {
-                    debug!(error = %err, "viewer bulk clipboard image send failed");
+                    warn!(bytes = png_len, error = %err, "viewer bulk clipboard image send failed");
+                } else {
+                    info!(bytes = png_len, direction = "viewer->host", "sent clipboard image sync");
                 }
                 continue;
             }
@@ -997,7 +1002,7 @@ fn spawn_session_workers(
                     if msg.contains("closed") || msg.contains("connection") || msg.contains("EOF") {
                         break;
                     }
-                    debug!(error = %err, "ignored invalid viewer bulk stream");
+                    warn!(error = %err, "ignored invalid viewer bulk stream");
                 }
             }
         }
@@ -3579,6 +3584,7 @@ fn run_sdl_inner(
                             video.text_input().stop();
                         }
                         if enable_input && is_connected {
+                            clip_sync.on_focus_gained();
                             clip_sync.poll_local(&video, ctrl_tx, outgoing_clip_png_slot);
                         }
                     }
@@ -3917,6 +3923,7 @@ fn run_sdl_inner(
                     }
                 }
                 Event::ClipboardUpdate { .. } if enable_input && is_connected => {
+                    clip_sync.on_clipboard_update();
                     clip_sync.poll_local(&video, ctrl_tx, outgoing_clip_png_slot);
                 }
                 _ => {}
@@ -3957,7 +3964,9 @@ fn run_sdl_inner(
                 emit_input(ctrl_tx, &mut tracker, ev);
             }
             clip_sync.apply_remote(&video, incoming_clip, incoming_clip_png);
-            if window_focused && last_clip_poll.elapsed() >= Duration::from_millis(250) {
+            if (window_focused || clip_sync.should_poll_unfocused())
+                && last_clip_poll.elapsed() >= Duration::from_millis(250)
+            {
                 clip_sync.poll_local(&video, ctrl_tx, outgoing_clip_png_slot);
                 last_clip_poll = Instant::now();
             }
@@ -4875,79 +4884,6 @@ fn enqueue_outgoing_png(slot: &(Mutex<Option<Vec<u8>>>, tokio::sync::Notify), pn
     slot.1.notify_one();
 }
 
-#[cfg(target_os = "linux")]
-fn has_wl_clipboard() -> bool {
-    use std::process::{Command, Stdio};
-    use std::sync::OnceLock;
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let paste_ok = Command::new("wl-paste")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        let copy_ok = Command::new("wl-copy")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        paste_ok && copy_ok
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn poll_wl_paste_image_png() -> Option<Vec<u8>> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let types_out = Command::new("wl-paste")
-        .arg("--list-types")
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !types_out.status.success() {
-        return None;
-    }
-    let types = String::from_utf8_lossy(&types_out.stdout);
-    let has_text = types.lines().any(|l| l.trim().starts_with("text/plain"));
-    let has_png = types
-        .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case("image/png"));
-    if has_text || !has_png {
-        return None;
-    }
-    let mut child = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "image/png"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.as_mut() {
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = stdout.read(&mut chunk).ok()?;
-            if n == 0 {
-                break;
-            }
-            if out.len().saturating_add(n) > localdesk_proto::MAX_CLIPBOARD_IMAGE_BYTES {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            out.extend_from_slice(&chunk[..n]);
-        }
-    }
-    let status = child.wait().ok()?;
-    if status.success() && localdesk_proto::is_valid_png_header(&out) {
-        Some(out)
-    } else {
-        None
-    }
-}
-
 struct ViewerClipboardSync {
     clip_guard: ClipboardGuard,
     img_guard: ClipboardImageGuard,
@@ -4955,19 +4891,50 @@ struct ViewerClipboardSync {
     #[cfg(target_os = "windows")]
     win_clip: localdesk_capture_windows::WindowsClipboard,
     #[cfg(target_os = "linux")]
-    last_wl_img_poll: Instant,
+    linux_clip: LinuxClipboard,
 }
 
 impl ViewerClipboardSync {
     fn new(video: &sdl2::VideoSubsystem) -> Self {
+        #[cfg(target_os = "linux")]
+        let linux_clip = LinuxClipboard::new(video.current_video_driver());
+        #[cfg(target_os = "linux")]
+        let last_local_clip = if linux_clip.handles_text_natively() {
+            None
+        } else {
+            video.clipboard().clipboard_text().ok()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let last_local_clip = video.clipboard().clipboard_text().ok();
         Self {
             clip_guard: ClipboardGuard::new(),
             img_guard: ClipboardImageGuard::new(),
-            last_local_clip: video.clipboard().clipboard_text().ok(),
+            last_local_clip,
             #[cfg(target_os = "windows")]
             win_clip: localdesk_capture_windows::WindowsClipboard::new(),
             #[cfg(target_os = "linux")]
-            last_wl_img_poll: Instant::now(),
+            linux_clip,
+        }
+    }
+
+    fn on_focus_gained(&self) {
+        #[cfg(target_os = "linux")]
+        self.linux_clip.notify_focus_gained();
+    }
+
+    fn on_clipboard_update(&self) {
+        #[cfg(target_os = "linux")]
+        self.linux_clip.notify_clipboard_update();
+    }
+
+    fn should_poll_unfocused(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_clip.handles_text_natively()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 
@@ -4992,6 +4959,11 @@ impl ViewerClipboardSync {
                     }
                     localdesk_capture_windows::WinClipboardChange::ImagePng(png) => {
                         if self.img_guard.should_send_local(&png) {
+                            info!(
+                                bytes = png.len(),
+                                direction = "viewer->host",
+                                "queued clipboard image sync"
+                            );
                             enqueue_outgoing_png(outgoing_png, png);
                         }
                     }
@@ -4999,18 +4971,63 @@ impl ViewerClipboardSync {
                         width,
                         height,
                         bgra,
-                    } => {
-                        if let Ok(png) = localdesk_media::encode_bgra_to_png(width, height, &bgra) {
+                    } => match localdesk_media::encode_bgra_to_png(width, height, &bgra) {
+                        Ok(png) => {
                             if self.img_guard.should_send_local(&png) {
+                                info!(
+                                    bytes = png.len(),
+                                    direction = "viewer->host",
+                                    "queued clipboard image sync"
+                                );
                                 enqueue_outgoing_png(outgoing_png, png);
                             }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "viewer failed to encode CF_DIB clipboard image to PNG");
+                        }
+                    },
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            for ev in self.linux_clip.poll_local() {
+                match ev {
+                    LinuxClipboardEvent::Text(text) => {
+                        if self.last_local_clip.as_deref() != Some(text.as_str()) {
+                            self.last_local_clip = Some(text.clone());
+                            if let Some(to_send) = self.clip_guard.should_send_local(&text) {
+                                send_control_msg(ctrl_slot, ControlMsg::ClipboardText(to_send));
+                            }
+                        }
+                    }
+                    LinuxClipboardEvent::ImagePng(png) => {
+                        if self.img_guard.should_send_local(&png) {
+                            info!(
+                                bytes = png.len(),
+                                direction = "viewer->host",
+                                backend = self.linux_clip.backend_name(),
+                                "queued clipboard image sync"
+                            );
+                            enqueue_outgoing_png(outgoing_png, png);
+                        }
+                    }
+                }
+            }
+            if !self.linux_clip.handles_text_natively() {
+                if let Ok(text) = video.clipboard().clipboard_text() {
+                    if self.last_local_clip.as_deref() != Some(text.as_str()) {
+                        self.last_local_clip = Some(text.clone());
+                        if let Some(to_send) = self.clip_guard.should_send_local(&text) {
+                            send_control_msg(ctrl_slot, ControlMsg::ClipboardText(to_send));
                         }
                     }
                 }
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
         {
+            let _ = outgoing_png;
             if let Ok(text) = video.clipboard().clipboard_text() {
                 if self.last_local_clip.as_deref() != Some(text.as_str()) {
                     self.last_local_clip = Some(text.clone());
@@ -5019,17 +5036,6 @@ impl ViewerClipboardSync {
                     }
                 }
             }
-            #[cfg(target_os = "linux")]
-            if has_wl_clipboard() && self.last_wl_img_poll.elapsed() >= Duration::from_millis(500) {
-                self.last_wl_img_poll = Instant::now();
-                if let Some(png) = poll_wl_paste_image_png() {
-                    if self.img_guard.should_send_local(&png) {
-                        enqueue_outgoing_png(outgoing_png, png);
-                    }
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = outgoing_png;
         }
     }
 
@@ -5048,7 +5054,20 @@ impl ViewerClipboardSync {
                         self.last_local_clip = Some(clean_text);
                     }
                 }
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(target_os = "linux")]
+                {
+                    if self.linux_clip.handles_text_natively() {
+                        match self.linux_clip.set_text(&clean_text) {
+                            Ok(()) => self.last_local_clip = Some(clean_text),
+                            Err(err) => {
+                                warn!(error = %err, "viewer linux clipboard set_text failed");
+                            }
+                        }
+                    } else if video.clipboard().set_clipboard_text(&clean_text).is_ok() {
+                        self.last_local_clip = Some(clean_text);
+                    }
+                }
+                #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
                 {
                     if video.clipboard().set_clipboard_text(&clean_text).is_ok() {
                         self.last_local_clip = Some(clean_text);
@@ -5067,27 +5086,31 @@ impl ViewerClipboardSync {
                         .win_clip
                         .set_image_png_and_dib(&remote_png, dib.as_deref())
                     {
-                        debug!(error = %err, "viewer windows clipboard image apply failed");
+                        warn!(error = %err, "viewer windows clipboard image apply failed");
+                    } else {
+                        info!(
+                            bytes = remote_png.len(),
+                            direction = "host->viewer",
+                            "applied remote clipboard image"
+                        );
                     }
                 }
                 #[cfg(target_os = "linux")]
-                if has_wl_clipboard() {
-                    std::thread::spawn(move || {
-                        use std::io::Write;
-                        use std::process::{Command, Stdio};
-                        if let Ok(mut child) = Command::new("wl-copy")
-                            .args(["--type", "image/png"])
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
-                            if let Some(mut stdin) = child.stdin.take() {
-                                let _ = stdin.write_all(&remote_png);
-                            }
-                            let _ = child.wait();
-                        }
-                    });
+                {
+                    let bytes = remote_png.len();
+                    match self.linux_clip.set_image_png(&remote_png) {
+                        Ok(()) => info!(
+                            bytes,
+                            direction = "host->viewer",
+                            backend = self.linux_clip.backend_name(),
+                            "applied remote clipboard image"
+                        ),
+                        Err(err) => warn!(
+                            error = %err,
+                            backend = self.linux_clip.backend_name(),
+                            "viewer linux clipboard set_image_png failed"
+                        ),
+                    }
                 }
             }
         }
