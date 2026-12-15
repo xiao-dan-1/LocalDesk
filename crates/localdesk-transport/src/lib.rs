@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -9,12 +10,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
 use localdesk_core::EncodedPacket;
 use localdesk_proto::{
-    decode_framed, decode_video_header_body, encode_framed, encode_video_header_fixed,
-    is_valid_png_header, unix_now_us, ChromaFormat, ControlMsg, VideoCodec,
-    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CONTROL_MSG_LEN, MAX_VIDEO_PAYLOAD_LEN,
-    VIDEO_FRAME_HEADER_FRAMED_LEN,
+    decode_datagram, decode_framed, decode_video_header_body, encode_datagram, encode_framed,
+    encode_video_header_fixed, is_valid_png_header, unix_now_us, ChromaFormat, ControlMsg,
+    DatagramMsg, VideoCodec, DATAGRAM_MAX_WIRE_LEN, MAX_CLIPBOARD_IMAGE_BYTES,
+    MAX_CONTROL_MSG_LEN, MAX_VIDEO_PAYLOAD_LEN, VIDEO_FRAME_HEADER_FRAMED_LEN,
 };
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
 use rand::Rng;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
@@ -23,6 +24,7 @@ use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
 
 const ALPN_LOCALDESK: &[u8] = b"localdesk-v1";
+const ALPN_LOCALDESK_V2: &[u8] = b"localdesk-v2";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const BULK_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const BULK_MAGIC: [u8; 4] = *b"LDBK";
@@ -881,6 +883,86 @@ impl BulkReceiver {
     }
 }
 
+fn negotiated_datagrams(conn: &quinn::Connection) -> bool {
+    let alpn_v2 = conn
+        .handshake_data()
+        .and_then(|hs| hs.downcast::<HandshakeData>().ok())
+        .and_then(|hs| hs.protocol)
+        .is_some_and(|proto| proto.as_slice() == ALPN_LOCALDESK_V2);
+    alpn_v2
+        && conn
+            .max_datagram_size()
+            .is_some_and(|sz| sz >= DATAGRAM_MAX_WIRE_LEN)
+}
+
+/// Unreliable QUIC datagram sender for ephemeral cursor position and motion updates.
+#[derive(Clone)]
+pub struct DatagramSender {
+    conn: quinn::Connection,
+    next_seq: Arc<AtomicU32>,
+}
+
+impl DatagramSender {
+    fn send_msg(&self, msg: DatagramMsg) -> Result<()> {
+        let (buf, len) = encode_datagram(msg);
+        self.conn
+            .send_datagram(Bytes::copy_from_slice(&buf[..len]))
+            .context("send unreliable QUIC datagram")?;
+        Ok(())
+    }
+
+    pub fn send_mouse_move(&self, x: f32, y: f32) -> Result<u32> {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.send_msg(DatagramMsg::MouseMoveAbs { seq, x, y })?;
+        Ok(seq)
+    }
+
+    pub fn resend_mouse_move(&self, seq: u32, x: f32, y: f32) -> Result<()> {
+        self.send_msg(DatagramMsg::MouseMoveAbs { seq, x, y })
+    }
+
+    pub fn send_cursor_pos(&self, x: f32, y: f32, visible: bool) -> Result<u32> {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.send_msg(DatagramMsg::CursorPos {
+            seq,
+            x,
+            y,
+            visible,
+        })?;
+        Ok(seq)
+    }
+
+    pub fn resend_cursor_pos(&self, seq: u32, x: f32, y: f32, visible: bool) -> Result<()> {
+        self.send_msg(DatagramMsg::CursorPos {
+            seq,
+            x,
+            y,
+            visible,
+        })
+    }
+}
+
+/// Unreliable QUIC datagram receiver for ephemeral cursor position and motion updates.
+#[derive(Clone)]
+pub struct DatagramReceiver {
+    conn: quinn::Connection,
+}
+
+impl DatagramReceiver {
+    pub async fn recv_datagram(&self) -> Result<DatagramMsg> {
+        loop {
+            let raw = self
+                .conn
+                .read_datagram()
+                .await
+                .context("receive unreliable QUIC datagram")?;
+            if let Some(msg) = decode_datagram(&raw) {
+                return Ok(msg);
+            }
+        }
+    }
+}
+
 /// Point-in-time or interval-delta QUIC transport path and UDP byte counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct QuicStatsSnapshot {
@@ -1025,6 +1107,23 @@ impl HostSession {
         }
     }
 
+    pub fn datagrams_enabled(&self) -> bool {
+        negotiated_datagrams(&self.conn)
+    }
+
+    pub fn datagram_sender(&self) -> Option<DatagramSender> {
+        self.datagrams_enabled().then(|| DatagramSender {
+            conn: self.conn.clone(),
+            next_seq: Arc::new(AtomicU32::new(0)),
+        })
+    }
+
+    pub fn datagram_receiver(&self) -> Option<DatagramReceiver> {
+        self.datagrams_enabled().then(|| DatagramReceiver {
+            conn: self.conn.clone(),
+        })
+    }
+
     pub fn stats(&self) -> QuicStatsSnapshot {
         QuicStatsSnapshot::from_conn(&self.conn)
     }
@@ -1061,6 +1160,23 @@ impl ClientSession {
         }
     }
 
+    pub fn datagrams_enabled(&self) -> bool {
+        negotiated_datagrams(&self.conn)
+    }
+
+    pub fn datagram_sender(&self) -> Option<DatagramSender> {
+        self.datagrams_enabled().then(|| DatagramSender {
+            conn: self.conn.clone(),
+            next_seq: Arc::new(AtomicU32::new(0)),
+        })
+    }
+
+    pub fn datagram_receiver(&self) -> Option<DatagramReceiver> {
+        self.datagrams_enabled().then(|| DatagramReceiver {
+            conn: self.conn.clone(),
+        })
+    }
+
     pub fn stats(&self) -> QuicStatsSnapshot {
         QuicStatsSnapshot::from_conn(&self.conn)
     }
@@ -1086,7 +1202,7 @@ impl QuicHost {
             .with_no_client_auth()
             .with_single_cert(vec![identity.cert_der.clone()], key_der)
             .context("build rustls server config")?;
-        server_crypto.alpn_protocols = vec![ALPN_LOCALDESK.to_vec()];
+        server_crypto.alpn_protocols = vec![ALPN_LOCALDESK_V2.to_vec(), ALPN_LOCALDESK.to_vec()];
 
         let quic_crypto = QuicServerConfig::try_from(server_crypto)
             .context("build quinn server crypto config")?;
@@ -1285,7 +1401,7 @@ impl QuicClient {
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth();
-            client_crypto.alpn_protocols = vec![ALPN_LOCALDESK.to_vec()];
+            client_crypto.alpn_protocols = vec![ALPN_LOCALDESK_V2.to_vec(), ALPN_LOCALDESK.to_vec()];
 
             let quic_crypto = QuicClientConfig::try_from(client_crypto)
                 .context("build quinn client crypto config")?;
@@ -1378,6 +1494,8 @@ fn default_transport_config() -> Arc<quinn::TransportConfig> {
     cfg.send_window(1_048_576);
     cfg.receive_window((2u32 * 1024 * 1024).into());
     cfg.stream_receive_window((1024u32 * 1024).into());
+    cfg.datagram_receive_buffer_size(Some(64 * 1024));
+    cfg.datagram_send_buffer_size(64 * 1024);
     cfg.initial_rtt(Duration::from_millis(15));
     // Default to CUBIC: quinn-proto's experimental BBR triggers Mode::ProbeRtt (200 ms cwnd clamp)
     // at startup and every 10 s, causing severe latency spikes over Wi-Fi; allow opt-in via BBR env.
@@ -1718,5 +1836,103 @@ mod tests {
         assert!(quic_use_bbr_from_env(Some("bbr")));
         assert!(quic_use_bbr_from_env(Some(" BBR ")));
         let _cfg = default_transport_config();
+    }
+
+    #[tokio::test]
+    async fn datagram_negotiates_on_v2_and_disables_on_v1_peer() {
+        let identity = HostIdentity::generate()
+            .unwrap()
+            .with_token("246810".to_string());
+        let host_info = HostInfo {
+            host_name: "dgram-host".to_string(),
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::Hevc,
+            encoder_name: "hevc_nvenc".to_string(),
+            chroma: ChromaFormat::Yuv444,
+        };
+        let quic_host = Arc::new(
+            QuicHost::bind("127.0.0.1:0".parse().unwrap(), identity.clone(), host_info)
+                .expect("bind QuicHost"),
+        );
+        let addr = quic_host.local_addr().unwrap();
+
+        // 1. P2 <-> P2 negotiates ALPN localdesk-v2 and round-trips datagrams.
+        let host_task = tokio::spawn({
+            let quic_host = Arc::clone(&quic_host);
+            async move { quic_host.accept().await.unwrap() }
+        });
+        let (client_v2, _) =
+            QuicClient::connect(addr, &identity.fingerprint_sha256, "246810", "viewer-v2")
+                .await
+                .unwrap();
+        let host_v2 = host_task.await.unwrap();
+
+        assert!(client_v2.datagrams_enabled());
+        assert!(host_v2.datagrams_enabled());
+        let c_tx = client_v2.datagram_sender().expect("client datagram_sender");
+        let c_rx = client_v2
+            .datagram_receiver()
+            .expect("client datagram_receiver");
+        let h_tx = host_v2.datagram_sender().expect("host datagram_sender");
+        let h_rx = host_v2.datagram_receiver().expect("host datagram_receiver");
+
+        let seq_m = c_tx.send_mouse_move(0.35, 0.70).expect("send mouse move");
+        assert_eq!(
+            h_rx.recv_datagram().await.unwrap(),
+            DatagramMsg::MouseMoveAbs {
+                seq: seq_m,
+                x: 0.35,
+                y: 0.70,
+            }
+        );
+
+        let seq_c = h_tx
+            .send_cursor_pos(0.65, 0.40, true)
+            .expect("send cursor pos");
+        assert_eq!(
+            c_rx.recv_datagram().await.unwrap(),
+            DatagramMsg::CursorPos {
+                seq: seq_c,
+                x: 0.65,
+                y: 0.40,
+                visible: true,
+            }
+        );
+
+        client_v2.close("v2 done");
+        drop(host_v2);
+
+        // 2. Legacy localdesk-v1-only client falls back cleanly with datagrams disabled.
+        let host_v1_task = tokio::spawn(async move { quic_host.accept().await.unwrap() });
+        let verifier = Arc::new(LocalDeskCertVerifier::pinned(&identity.fingerprint_sha256).unwrap());
+        let mut client_crypto = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        client_crypto.alpn_protocols = vec![ALPN_LOCALDESK.to_vec()];
+        let quic_crypto = QuicClientConfig::try_from(client_crypto).unwrap();
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        client_cfg.transport_config(default_transport_config());
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(client_cfg);
+        let conn_v1 = ep.connect(addr, "localdesk.local").unwrap().await.unwrap();
+        let (send, recv) = conn_v1.open_bi().await.unwrap();
+        let mut ctrl_tx = ControlSender { send };
+        let mut ctrl_rx = ControlReceiver { recv };
+        ctrl_tx
+            .send_control(&ControlMsg::Hello {
+                pairing_token: "246810".to_string(),
+                client_name: "viewer-v1".to_string(),
+            })
+            .await
+            .unwrap();
+        let _ = ctrl_rx.recv_control().await.unwrap();
+
+        let host_v1 = host_v1_task.await.unwrap();
+        assert!(!negotiated_datagrams(&conn_v1));
+        assert!(!host_v1.datagrams_enabled());
+        assert!(host_v1.datagram_sender().is_none());
+        assert!(host_v1.datagram_receiver().is_none());
     }
 }

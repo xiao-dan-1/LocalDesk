@@ -22,9 +22,9 @@ use localdesk_core::{
 use localdesk_media::{DecodedFrame, FfmpegH264Decoder};
 use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
-    unix_now_us, ChromaFormat, ClipboardGuard, ClipboardImageGuard, ControlMsg, FrameTimestamps,
-    InputEvent, InputStateTracker, MonitorInfoMsg, MouseButton, PixelFormat, VideoCodec,
-    MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
+    unix_now_us, ChromaFormat, ClipboardGuard, ClipboardImageGuard, ControlMsg, DatagramMsg,
+    DatagramSeqGuard, FrameTimestamps, InputEvent, InputStateTracker, MonitorInfoMsg, MouseButton,
+    PixelFormat, VideoCodec, MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     default_config_dir, sanitize_host_alias, validate_host_alias, BulkMessage, ClientSession,
@@ -60,6 +60,7 @@ const CONN_CONNECTED: u8 = 0;
 const CONN_RECONNECTING: u8 = 1;
 
 pub(crate) type ControlTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<ControlMsg>>>>;
+pub(crate) type DatagramTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<(f32, f32)>>>>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReconnectPolicy {
@@ -997,6 +998,7 @@ struct ViewerUiShared {
     outgoing_clip_png_slot: Arc<(Mutex<Option<Vec<u8>>>, tokio::sync::Notify)>,
     remote_cursor: Arc<Mutex<RemoteCursorState>>,
     ctrl_slot: ControlTxSlot,
+    dgram_slot: DatagramTxSlot,
     conn_state: Arc<AtomicU8>,
     reconnect_banner: Arc<Mutex<Option<String>>>,
     display_meta: Arc<Mutex<ViewerDisplayMeta>>,
@@ -1020,6 +1022,7 @@ impl ViewerUiShared {
             outgoing_clip_png_slot: Arc::new((Mutex::new(None), tokio::sync::Notify::new())),
             remote_cursor: Arc::new(Mutex::new(RemoteCursorState::default())),
             ctrl_slot: Arc::new(Mutex::new(None)),
+            dgram_slot: Arc::new(Mutex::new(None)),
             conn_state: Arc::new(AtomicU8::new(CONN_CONNECTED)),
             reconnect_banner: Arc::new(Mutex::new(None)),
             display_meta: Arc::new(Mutex::new(ViewerDisplayMeta {
@@ -1037,11 +1040,15 @@ impl ViewerUiShared {
 struct SessionWorkers {
     conn_handle: SessionHandle,
     ctrl_out_tx: mpsc::UnboundedSender<ControlMsg>,
+    dgram_out_tx: Option<mpsc::UnboundedSender<(f32, f32)>>,
+    datagrams_enabled: bool,
     telemetry_meta: ViewerTelemetryMeta,
     telemetry_counters: Arc<ViewerTelemetryCounters>,
     session_stop: Arc<AtomicBool>,
     ctrl_send_task: tokio::task::JoinHandle<()>,
     ctrl_recv_task: tokio::task::JoinHandle<()>,
+    dgram_send_task: Option<tokio::task::JoinHandle<()>>,
+    dgram_recv_task: Option<tokio::task::JoinHandle<()>>,
     bulk_send_task: tokio::task::JoinHandle<()>,
     bulk_recv_task: tokio::task::JoinHandle<()>,
     ping_task: tokio::task::JoinHandle<()>,
@@ -1056,10 +1063,40 @@ impl SessionWorkers {
         self.video_recv_task.abort();
         self.decode_task.abort();
         self.ping_task.abort();
+        if let Some(ref t) = self.dgram_send_task {
+            t.abort();
+        }
+        if let Some(ref t) = self.dgram_recv_task {
+            t.abort();
+        }
         self.bulk_send_task.abort();
         self.bulk_recv_task.abort();
         self.ctrl_send_task.abort();
         self.ctrl_recv_task.abort();
+    }
+}
+
+fn apply_remote_cursor_pos(
+    remote_cursor: &Mutex<RemoteCursorState>,
+    latest: &ViewerLatest,
+    x: f32,
+    y: f32,
+    visible: bool,
+) {
+    if let Some(pos) = normalize_cursor_pos(x, y) {
+        let mut should_wake = false;
+        if let Ok(mut guard) = remote_cursor.lock() {
+            guard.pos = Some(pos);
+            guard.pos_version = guard.pos_version.wrapping_add(1);
+            guard.visible = visible;
+            if guard.active {
+                guard.dirty = true;
+                should_wake = true;
+            }
+        }
+        if should_wake {
+            wake_viewer_latest(latest, false);
+        }
     }
 }
 
@@ -1073,6 +1110,9 @@ fn spawn_session_workers(
 ) -> SessionWorkers {
     let mut decoder_name = decoder.name().to_string();
     let conn_handle = session.handle();
+    let dgram_tx = session.datagram_sender();
+    let dgram_rx = session.datagram_receiver();
+    let datagrams_enabled = dgram_tx.is_some();
     let bulk_tx = session.bulk_sender();
     let bulk_rx = session.bulk_receiver();
     let decoder_slot = Arc::new(Mutex::new(decoder_name.clone()));
@@ -1092,6 +1132,93 @@ fn spawn_session_workers(
     let video_rx = session.video;
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
+
+    let (dgram_out_tx, dgram_send_task) = if let Some(tx) = dgram_tx {
+        let (dtx, mut drx) = mpsc::unbounded_channel::<(f32, f32)>();
+        let stop_dgram_tx = Arc::clone(&session_stop);
+        let ctrl_fallback = ctrl_out_tx.clone();
+        let task = tokio::spawn(async move {
+            const MOUSE_SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
+            let mut pending_settle: Option<(u32, f32, f32, tokio::time::Instant)> = None;
+            loop {
+                if stop_dgram_tx.load(Ordering::Relaxed) {
+                    break;
+                }
+                let settle_sleep = tokio::time::sleep_until(
+                    pending_settle
+                        .map(|(_, _, _, deadline)| deadline)
+                        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
+                );
+                tokio::pin!(settle_sleep);
+
+                tokio::select! {
+                    maybe_pos = drx.recv() => {
+                        let Some((x, y)) = maybe_pos else { break; };
+                        if stop_dgram_tx.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match tx.send_mouse_move(x, y) {
+                            Ok(seq) => {
+                                pending_settle = Some((
+                                    seq,
+                                    x,
+                                    y,
+                                    tokio::time::Instant::now() + MOUSE_SETTLE_ECHO_DELAY,
+                                ));
+                            }
+                            Err(_) => {
+                                pending_settle = None;
+                                let _ = ctrl_fallback
+                                    .send(ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }));
+                            }
+                        }
+                    }
+                    _ = &mut settle_sleep, if pending_settle.is_some() => {
+                        if let Some((seq, x, y, _)) = pending_settle.take() {
+                            let _ = tx.resend_mouse_move(seq, x, y);
+                        }
+                    }
+                }
+            }
+        });
+        (Some(dtx), Some(task))
+    } else {
+        (None, None)
+    };
+
+    let stop_dgram_rx = Arc::clone(&session_stop);
+    let cursor_dgram_rx = Arc::clone(&shared.remote_cursor);
+    let latest_dgram_rx = Arc::clone(&shared.latest);
+    let dgram_recv_task = dgram_rx.map(|rx| {
+        tokio::spawn(async move {
+            let mut seq_guard = DatagramSeqGuard::default();
+            loop {
+                if stop_dgram_rx.load(Ordering::Relaxed) {
+                    break;
+                }
+                match rx.recv_datagram().await {
+                    Ok(DatagramMsg::CursorPos {
+                        seq,
+                        x,
+                        y,
+                        visible,
+                    }) => {
+                        if seq_guard.accept(seq) {
+                            apply_remote_cursor_pos(
+                                &cursor_dgram_rx,
+                                &latest_dgram_rx,
+                                x,
+                                y,
+                                visible,
+                            );
+                        }
+                    }
+                    Ok(DatagramMsg::MouseMoveAbs { .. }) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+    });
 
     let stop_ctrl_tx = Arc::clone(&session_stop);
     let counters_ctrl_tx = Arc::clone(&telemetry_counters);
@@ -1252,21 +1379,7 @@ fn spawn_session_workers(
                     }
                 }
                 ControlMsg::CursorPos { x, y, visible } => {
-                    if let Some(pos) = normalize_cursor_pos(x, y) {
-                        let mut should_wake = false;
-                        if let Ok(mut guard) = cursor_ctrl_rx.lock() {
-                            guard.pos = Some(pos);
-                            guard.pos_version = guard.pos_version.wrapping_add(1);
-                            guard.visible = visible;
-                            if guard.active {
-                                guard.dirty = true;
-                                should_wake = true;
-                            }
-                        }
-                        if should_wake {
-                            wake_viewer_latest(&latest_ctrl_rx, false);
-                        }
-                    }
+                    apply_remote_cursor_pos(&cursor_ctrl_rx, &latest_ctrl_rx, x, y, visible);
                 }
                 ControlMsg::HostStatus { locked, can_unlock } => {
                     let prev = locked_ctrl_rx.swap(locked, Ordering::AcqRel);
@@ -1591,11 +1704,15 @@ fn spawn_session_workers(
     SessionWorkers {
         conn_handle,
         ctrl_out_tx,
+        dgram_out_tx,
+        datagrams_enabled,
         telemetry_meta,
         telemetry_counters,
         session_stop,
         ctrl_send_task,
         ctrl_recv_task,
+        dgram_send_task,
+        dgram_recv_task,
         bulk_send_task,
         bulk_recv_task,
         ping_task,
@@ -1670,6 +1787,9 @@ async fn supervise_session_lifecycle(
         if let Ok(mut slot) = shared.ctrl_slot.lock() {
             *slot = Some(workers.ctrl_out_tx.clone());
         }
+        if let Ok(mut slot) = shared.dgram_slot.lock() {
+            *slot = workers.dgram_out_tx.clone();
+        }
         if shared.stream_paused.load(Ordering::Acquire) {
             let _ = workers
                 .ctrl_out_tx
@@ -1703,6 +1823,9 @@ async fn supervise_session_lifecycle(
         let kind = workers.conn_handle.disconnect_kind();
         workers.abort_and_close(b"viewer session ended");
         if let Ok(mut slot) = shared.ctrl_slot.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = shared.dgram_slot.lock() {
             *slot = None;
         }
         if let Ok(mut rec) = shared.recorder_slot.lock() {
@@ -2594,6 +2717,7 @@ struct BenchRemoteReport {
     chroma: String,
     encoder: String,
     decoder: String,
+    datagrams_enabled: bool,
     mode: String,
     video_driver: String,
     renderer: String,
@@ -2795,6 +2919,8 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
     ));
     let workers = spawn_session_workers(session, &info, decoder, opts.addr, &shared, true);
     let ctrl_tx = workers.ctrl_out_tx.clone();
+    let dgram_tx = workers.dgram_out_tx.clone();
+    let datagrams_enabled = workers.datagrams_enabled;
     let conn_handle = workers.conn_handle.clone();
     let counters = Arc::clone(&workers.telemetry_counters);
     let meta = workers.telemetry_meta.clone();
@@ -2938,8 +3064,17 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                 },
             )?;
 
+            let send_probe_move = |x: f32, y: f32| {
+                if let Some(ref tx) = dgram_tx {
+                    if tx.send((x, y)).is_ok() {
+                        return;
+                    }
+                }
+                let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }));
+            };
+
             // Phase A: Cursor-RTT (single-machine monotonic clock).
-            let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::MouseMoveAbs { x: 0.25, y: 0.70 }));
+            send_probe_move(0.25, 0.70);
             drain_bench_frames_until(
                 Instant::now() + Duration::from_millis(120),
                 Duration::from_millis(5),
@@ -2958,10 +3093,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                 let target_x = if i % 2 == 0 { 0.35 } else { 0.45 };
                 let (before_ver, _) = bench_cursor_snapshot(&shared_run.remote_cursor);
                 let t_send = Instant::now();
-                let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::MouseMoveAbs {
-                    x: target_x,
-                    y: 0.70,
-                }));
+                send_probe_move(target_x, 0.70);
                 let probe_deadline = t_send + Duration::from_millis(500);
                 let mut matched = false;
                 while Instant::now() < probe_deadline {
@@ -3007,7 +3139,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
             // Phase B: Motion-to-Photon via center Green/Magenta patch detection.
             let mut stimulus_detected = last_patch_color.get() == Some(PatchColor::Green);
             if !stimulus_detected {
-                let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::MouseMoveAbs { x: 0.35, y: 0.50 }));
+                send_probe_move(0.35, 0.50);
                 let detect_deadline = Instant::now() + Duration::from_millis(1500);
                 while Instant::now() < detect_deadline && !stimulus_detected {
                     drain_bench_frames_until(
@@ -3055,10 +3187,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                     }
                     let t_send = Instant::now();
                     let t_send_us = unix_now_us();
-                    let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::MouseMoveAbs {
-                        x: target_x,
-                        y: 0.50,
-                    }));
+                    send_probe_move(target_x, 0.50);
                     let mtp_deadline = t_send + Duration::from_millis(600);
                     let mut flipped = false;
                     while Instant::now() < mtp_deadline {
@@ -3128,7 +3257,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
             }
 
             // Phase C: Sustained 60 Hz animation smoothness.
-            let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::MouseMoveAbs { x: 0.50, y: 0.20 }));
+            send_probe_move(0.50, 0.20);
             drain_bench_frames_until(
                 Instant::now() + Duration::from_millis(600),
                 Duration::from_millis(4),
@@ -3206,6 +3335,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                 chroma: chroma_tag(meta.chroma).to_string(),
                 encoder: meta.encoder.clone(),
                 decoder: meta.decoder.lock().map(|g| g.clone()).unwrap_or_default(),
+                datagrams_enabled,
                 mode: if opts_run.headless {
                     "headless".to_string()
                 } else {
@@ -3266,7 +3396,7 @@ fn print_bench_remote_report(r: &BenchRemoteReport, json_out: bool) {
 
     println!("\n=== LocalDesk Remote Quantitative Benchmark ===");
     println!(
-        "Target: {} ({}) | {} {} [{} -> {}] | mode={} (driver={}, renderer={})",
+        "Target: {} ({}) | {} {} [{} -> {}] | mode={} (driver={}, renderer={}, datagrams={})",
         r.host_name,
         r.peer,
         r.resolution,
@@ -3275,7 +3405,8 @@ fn print_bench_remote_report(r: &BenchRemoteReport, json_out: bool) {
         r.decoder,
         r.mode,
         r.video_driver,
-        r.renderer
+        r.renderer,
+        r.datagrams_enabled
     );
     println!("--------------------------------------------------------------------------------------");
     if let Some(ref c) = r.cursor_rtt {
@@ -3890,6 +4021,7 @@ fn run_sdl_inner(
     let closed = &shared.ui_closed;
     let host_locked = &shared.host_locked;
     let ctrl_tx = &shared.ctrl_slot;
+    let dgram_tx = &shared.dgram_slot;
     let clock_offset_us = &shared.clock_offset_us;
     let incoming_clip = &shared.incoming_clip;
     let incoming_clip_png = &shared.incoming_clip_png;
@@ -4378,8 +4510,10 @@ fn run_sdl_inner(
                         {
                             redraw_state.request_redraw();
                         }
-                        if let Some(ev) = coalescer.push_move(nx, ny, now) {
-                            emit_input(ctrl_tx, &mut tracker, ev);
+                        if let Some(InputEvent::MouseMoveAbs { x: mx, y: my }) =
+                            coalescer.push_move(nx, ny, now)
+                        {
+                            emit_ephemeral_mouse_move(ctrl_tx, dgram_tx, &mut tracker, mx, my);
                         }
                     } else {
                         mouse_in_viewport = false;
@@ -4485,8 +4619,10 @@ fn run_sdl_inner(
                 emit_release_all(ctrl_tx, &mut tracker);
             }
 
-            if let Some(ev) = coalescer.poll_due(Instant::now()) {
-                emit_input(ctrl_tx, &mut tracker, ev);
+            if let Some(InputEvent::MouseMoveAbs { x: mx, y: my }) =
+                coalescer.poll_due(Instant::now())
+            {
+                emit_ephemeral_mouse_move(ctrl_tx, dgram_tx, &mut tracker, mx, my);
             }
             clip_sync.apply_remote(&video, incoming_clip, incoming_clip_png);
             if (window_focused || clip_sync.should_poll_unfocused())
@@ -5418,6 +5554,25 @@ fn send_control_msg(ctrl_slot: &ControlTxSlot, msg: ControlMsg) {
 fn emit_input(ctrl_slot: &ControlTxSlot, tracker: &mut InputStateTracker, event: InputEvent) {
     tracker.apply(&event);
     send_control_msg(ctrl_slot, ControlMsg::Input(event));
+}
+
+fn emit_ephemeral_mouse_move(
+    ctrl_slot: &ControlTxSlot,
+    dgram_slot: &DatagramTxSlot,
+    tracker: &mut InputStateTracker,
+    x: f32,
+    y: f32,
+) {
+    let ev = InputEvent::MouseMoveAbs { x, y };
+    tracker.apply(&ev);
+    if let Ok(guard) = dgram_slot.lock() {
+        if let Some(ref tx) = *guard {
+            if tx.send((x, y)).is_ok() {
+                return;
+            }
+        }
+    }
+    send_control_msg(ctrl_slot, ControlMsg::Input(ev));
 }
 
 fn emit_release_all(ctrl_slot: &ControlTxSlot, tracker: &mut InputStateTracker) {

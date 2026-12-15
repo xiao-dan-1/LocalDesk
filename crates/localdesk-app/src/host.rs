@@ -21,9 +21,9 @@ use localdesk_core::{
 };
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
-    unix_now_us, ChromaFormat, ClipboardGuard, ClipboardImageGuard, ControlMsg, InputEvent,
-    InputStateTracker, MonitorInfoMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES,
-    UNLOCK_CLIENT_NAME,
+    unix_now_us, ChromaFormat, ClipboardGuard, ClipboardImageGuard, ControlMsg, DatagramMsg,
+    DatagramSeqGuard, InputEvent, InputStateTracker, MonitorInfoMsg, VideoFrameHeader,
+    MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     BulkMessage, HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
@@ -1831,6 +1831,8 @@ fn spawn_session_task(
 ) -> ActiveSession {
     let session_stop = Arc::new(AtomicBool::new(false));
     let conn = session.handle();
+    let dgram_tx = session.datagram_sender();
+    let dgram_rx = session.datagram_receiver();
     let bulk_tx = session.bulk_sender();
     let bulk_rx = session.bulk_receiver();
     let peer = conn.remote_address().to_string();
@@ -1851,7 +1853,33 @@ fn spawn_session_task(
     if let Ok(mut slot) = active_pkt_tx.lock() {
         *slot = Some((sid, pkt_tx, Arc::clone(&counters)));
     }
-    info!(sid, "viewer authenticated and connected");
+    info!(sid, datagrams = dgram_tx.is_some(), "viewer authenticated and connected");
+
+    let stop_dgram_rx = Arc::clone(&session_stop);
+    let guard_dgram_rx = Arc::clone(input_guard);
+    let dgram_recv_task = dgram_rx.map(|rx| {
+        tokio::spawn(async move {
+            let mut seq_guard = DatagramSeqGuard::default();
+            loop {
+                if stop_dgram_rx.load(Ordering::Relaxed) {
+                    break;
+                }
+                match rx.recv_datagram().await {
+                    Ok(DatagramMsg::MouseMoveAbs { seq, x, y }) => {
+                        if x.is_finite() && y.is_finite() && seq_guard.accept(seq) {
+                            let cx = x.clamp(0.0, 1.0);
+                            let cy = y.clamp(0.0, 1.0);
+                            if let Ok(mut guard) = guard_dgram_rx.lock() {
+                                guard.handle(&InputEvent::MouseMoveAbs { x: cx, y: cy });
+                            }
+                        }
+                    }
+                    Ok(DatagramMsg::CursorPos { .. }) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+    });
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
     if let Ok(mut slot) = active_ctrl_tx.lock() {
@@ -1868,13 +1896,56 @@ fn spawn_session_task(
     });
     let stop_send = Arc::clone(&session_stop);
     let ctrl_send_task = tokio::spawn(async move {
-        while let Some(msg) = ctrl_out_rx.recv().await {
+        const CURSOR_SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
+        let mut last_cursor_visible: Option<bool> = None;
+        let mut pending_settle: Option<(u32, f32, f32, bool, tokio::time::Instant)> = None;
+        loop {
             if stop_send.load(Ordering::Relaxed) {
                 break;
             }
-            if control_tx.send_control(&msg).await.is_err() {
-                stop_send.store(true, Ordering::Release);
-                break;
+            let settle_sleep = tokio::time::sleep_until(
+                pending_settle
+                    .map(|(_, _, _, _, deadline)| deadline)
+                    .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
+            );
+            tokio::pin!(settle_sleep);
+
+            tokio::select! {
+                maybe_msg = ctrl_out_rx.recv() => {
+                    let Some(msg) = maybe_msg else { break; };
+                    if stop_send.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let ControlMsg::CursorPos { x, y, visible } = msg {
+                        if let Some(ref tx) = dgram_tx {
+                            if last_cursor_visible == Some(visible) {
+                                if let Ok(seq) = tx.send_cursor_pos(x, y, visible) {
+                                    pending_settle = Some((
+                                        seq,
+                                        x,
+                                        y,
+                                        visible,
+                                        tokio::time::Instant::now() + CURSOR_SETTLE_ECHO_DELAY,
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        last_cursor_visible = Some(visible);
+                        pending_settle = None;
+                    }
+                    if control_tx.send_control(&msg).await.is_err() {
+                        stop_send.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                _ = &mut settle_sleep, if pending_settle.is_some() => {
+                    if let Some((seq, x, y, visible, _)) = pending_settle.take() {
+                        if let Some(ref tx) = dgram_tx {
+                            let _ = tx.resend_cursor_pos(seq, x, y, visible);
+                        }
+                    }
+                }
             }
         }
     });
@@ -2208,6 +2279,9 @@ fn spawn_session_task(
         bulk_send_task.abort();
         bulk_recv_task.abort();
         ctrl_send_task.abort();
+        if let Some(ref t) = dgram_recv_task {
+            t.abort();
+        }
         if let Ok(mut slot) = slot_cleanup.lock() {
             if slot.as_ref().is_some_and(|(id, _, _)| *id == sid) {
                 *slot = None;
@@ -2230,6 +2304,9 @@ fn spawn_session_task(
         let _ = bulk_send_task.await;
         let _ = bulk_recv_task.await;
         let _ = ctrl_send_task.await;
+        if let Some(t) = dgram_recv_task {
+            let _ = t.await;
+        }
         if let Ok(mut guard) = guard_cleanup.lock() {
             guard.release_all();
         }

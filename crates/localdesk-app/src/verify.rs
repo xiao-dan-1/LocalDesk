@@ -16,9 +16,9 @@ use localdesk_media::{
 };
 use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
 use localdesk_proto::{
-    cursor_shape_hash, unix_now_us, ChromaFormat, ClipboardImageGuard, ControlMsg, InputEvent,
-    InputStateTracker, MouseButton, PixelFormat, VideoCodec, MAX_CLIPBOARD_IMAGE_BYTES,
-    MAX_CLIPBOARD_TEXT_BYTES, PNG_SIGNATURE,
+    cursor_shape_hash, unix_now_us, ChromaFormat, ClipboardImageGuard, ControlMsg, DatagramMsg,
+    DatagramSeqGuard, InputEvent, InputStateTracker, MouseButton, PixelFormat, VideoCodec,
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, PNG_SIGNATURE,
 };
 use localdesk_transport::{BulkMessage, ClientSession, QuicClient};
 
@@ -762,9 +762,13 @@ async fn measure_static_idle_frames(
         }
     }
 
+    let dgram_rx = client.datagram_receiver();
+    let datagrams_enabled = client.datagrams_enabled();
+    let mut dgram_seq = DatagramSeqGuard::default();
     let mut idle_count = 0usize;
     let mut cursor_shapes = 0usize;
     let mut cursor_pos = 0usize;
+    let mut dgram_cursor_pos = 0usize;
     let mut cursor_hash_ok = false;
     let idle_deadline = Instant::now() + Duration::from_millis(550);
     loop {
@@ -796,11 +800,30 @@ async fn measure_static_idle_frames(
                     }
                 }
             }
+            d = async {
+                match dgram_rx.as_ref() {
+                    Some(rx) => rx.recv_datagram().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok(DatagramMsg::CursorPos { seq, .. }) = d {
+                    if dgram_seq.accept(seq) {
+                        cursor_pos += 1;
+                        dgram_cursor_pos += 1;
+                    }
+                }
+            }
         }
     }
 
     client.close("verify done");
     vhost.shutdown().await;
+
+    if !datagrams_enabled || dgram_cursor_pos == 0 {
+        bail!(
+            "Suite 4 expected QUIC datagrams for out-of-band cursor updates (enabled={datagrams_enabled}, dgram_pos={dgram_cursor_pos})"
+        );
+    }
 
     Ok((idle_count, cursor_shapes, cursor_pos, cursor_hash_ok))
 }

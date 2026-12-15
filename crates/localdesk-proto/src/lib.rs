@@ -718,6 +718,117 @@ pub fn decode_video_header_body(body: &[u8; 77]) -> Result<VideoFrameHeader, Pro
     })
 }
 
+/// Magic prefix for unreliable QUIC datagrams (`"LD"`).
+pub const DATAGRAM_MAGIC: [u8; 2] = *b"LD";
+/// Wire kind byte for [`DatagramMsg::MouseMoveAbs`].
+pub const DATAGRAM_KIND_MOUSE_MOVE: u8 = 1;
+/// Wire kind byte for [`DatagramMsg::CursorPos`].
+pub const DATAGRAM_KIND_CURSOR_POS: u8 = 2;
+/// Maximum fixed wire byte length across all [`DatagramMsg`] variants.
+pub const DATAGRAM_MAX_WIRE_LEN: usize = 16;
+
+/// Compact fixed-layout messages sent over unreliable QUIC datagrams (RFC 9221).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DatagramMsg {
+    MouseMoveAbs {
+        seq: u32,
+        x: f32,
+        y: f32,
+    },
+    CursorPos {
+        seq: u32,
+        x: f32,
+        y: f32,
+        visible: bool,
+    },
+}
+
+/// Encodes `msg` into a fixed zero-allocation stack buffer and returns `(buf, wire_len)`.
+pub fn encode_datagram(msg: DatagramMsg) -> ([u8; DATAGRAM_MAX_WIRE_LEN], usize) {
+    let mut buf = [0u8; DATAGRAM_MAX_WIRE_LEN];
+    buf[0..2].copy_from_slice(&DATAGRAM_MAGIC);
+    match msg {
+        DatagramMsg::MouseMoveAbs { seq, x, y } => {
+            buf[2] = DATAGRAM_KIND_MOUSE_MOVE;
+            buf[3..7].copy_from_slice(&seq.to_le_bytes());
+            buf[7..11].copy_from_slice(&x.to_le_bytes());
+            buf[11..15].copy_from_slice(&y.to_le_bytes());
+            (buf, 15)
+        }
+        DatagramMsg::CursorPos {
+            seq,
+            x,
+            y,
+            visible,
+        } => {
+            buf[2] = DATAGRAM_KIND_CURSOR_POS;
+            buf[3..7].copy_from_slice(&seq.to_le_bytes());
+            buf[7..11].copy_from_slice(&x.to_le_bytes());
+            buf[11..15].copy_from_slice(&y.to_le_bytes());
+            buf[15] = u8::from(visible);
+            (buf, 16)
+        }
+    }
+}
+
+/// Decodes a [`DatagramMsg`] from raw QUIC datagram bytes, rejecting malformed or non-finite inputs.
+pub fn decode_datagram(bytes: &[u8]) -> Option<DatagramMsg> {
+    if bytes.len() < 3 || bytes[0..2] != DATAGRAM_MAGIC {
+        return None;
+    }
+    match bytes[2] {
+        DATAGRAM_KIND_MOUSE_MOVE if bytes.len() == 15 => {
+            let seq = u32::from_le_bytes(bytes[3..7].try_into().ok()?);
+            let x = f32::from_le_bytes(bytes[7..11].try_into().ok()?);
+            let y = f32::from_le_bytes(bytes[11..15].try_into().ok()?);
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            Some(DatagramMsg::MouseMoveAbs { seq, x, y })
+        }
+        DATAGRAM_KIND_CURSOR_POS if bytes.len() == 16 => {
+            let seq = u32::from_le_bytes(bytes[3..7].try_into().ok()?);
+            let x = f32::from_le_bytes(bytes[7..11].try_into().ok()?);
+            let y = f32::from_le_bytes(bytes[11..15].try_into().ok()?);
+            let visible = match bytes[15] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            Some(DatagramMsg::CursorPos {
+                seq,
+                x,
+                y,
+                visible,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Monotonic sequence filter for out-of-order unreliable datagrams (RFC 1982 signed delta).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DatagramSeqGuard {
+    last: Option<u32>,
+}
+
+impl DatagramSeqGuard {
+    /// Returns `true` and advances the watermark only when `seq` is strictly newer than `last`.
+    pub fn accept(&mut self, seq: u32) -> bool {
+        let newer = match self.last {
+            None => true,
+            Some(prev) => (seq.wrapping_sub(prev) as i32) > 0,
+        };
+        if newer {
+            self.last = Some(seq);
+        }
+        newer
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,6 +1309,66 @@ mod tests {
         assert!(!should_prefer_clipboard_image_over_text(Some(
             "check https://example.com/a.png please"
         )));
+    }
+
+    #[test]
+    fn datagram_wire_roundtrip_validation_and_seq_guard() {
+        let mv = DatagramMsg::MouseMoveAbs {
+            seq: 42,
+            x: 0.25,
+            y: 0.75,
+        };
+        let (buf, len) = encode_datagram(mv);
+        assert_eq!(len, 15);
+        assert_eq!(decode_datagram(&buf[..len]), Some(mv));
+
+        let cp = DatagramMsg::CursorPos {
+            seq: u32::MAX,
+            x: 0.5,
+            y: 0.125,
+            visible: true,
+        };
+        let (buf2, len2) = encode_datagram(cp);
+        assert_eq!(len2, 16);
+        assert_eq!(decode_datagram(&buf2[..len2]), Some(cp));
+
+        // Reject invalid magic, truncated/oversized lengths, bad bool, and NaN/Inf.
+        let mut bad_magic = buf;
+        bad_magic[0] = b'X';
+        assert_eq!(decode_datagram(&bad_magic[..len]), None);
+        assert_eq!(decode_datagram(&buf[..len - 1]), None);
+        assert_eq!(decode_datagram(&buf), None);
+
+        let mut bad_bool = buf2;
+        bad_bool[15] = 2;
+        assert_eq!(decode_datagram(&bad_bool[..len2]), None);
+
+        let (nan_buf, nan_len) = encode_datagram(DatagramMsg::MouseMoveAbs {
+            seq: 1,
+            x: f32::NAN,
+            y: 0.5,
+        });
+        assert_eq!(decode_datagram(&nan_buf[..nan_len]), None);
+        let (inf_buf, inf_len) = encode_datagram(DatagramMsg::CursorPos {
+            seq: 1,
+            x: 0.5,
+            y: f32::INFINITY,
+            visible: false,
+        });
+        assert_eq!(decode_datagram(&inf_buf[..inf_len]), None);
+
+        // RFC 1982 monotonic sequence guard including u32::MAX -> 0 wrap-around.
+        let mut guard = DatagramSeqGuard::default();
+        assert!(guard.accept(10));
+        assert!(!guard.accept(10));
+        assert!(!guard.accept(9));
+
+        let mut wrap_guard = DatagramSeqGuard::default();
+        assert!(wrap_guard.accept(u32::MAX - 1));
+        assert!(wrap_guard.accept(u32::MAX));
+        assert!(wrap_guard.accept(0));
+        assert!(!wrap_guard.accept(u32::MAX));
+        assert!(wrap_guard.accept(1));
     }
 
     struct XorShift64(u64);
