@@ -86,8 +86,11 @@ impl LosslessBenchCodec for HevcNvencCq18Bench {
     }
 
     fn encode_frame(&mut self, bgra: &[u8], frame_idx: usize) -> Result<EncodedBenchFrame> {
-        let t0 = Instant::now();
         self.scratch_buf.copy_from_slice(bgra);
+        // `RawFrame` takes an owned Vec, while `FfmpegH264Encoder::encode` ->
+        // `prepare_input_frame` already copies BGRA into the encoder's `AVFrame`
+        // inside `t0`; starting `t0` here avoids timing a double CPU copy.
+        let t0 = Instant::now();
         let data = std::mem::take(&mut self.scratch_buf);
         let raw = RawFrame {
             seq: frame_idx as u64,

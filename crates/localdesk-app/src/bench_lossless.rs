@@ -1017,6 +1017,7 @@ fn run_zero_copy_windows(opts: &BenchLosslessOptions) -> Result<Vec<ZeroCopyBenc
 
 #[cfg(target_os = "linux")]
 fn run_zero_copy_linux(opts: &BenchLosslessOptions) -> Result<Vec<ZeroCopyBenchEntry>> {
+    use localdesk_core::RawFrame;
     use localdesk_media::lossless_bench::ffmpeg_codecs::HevcNvencCq18Bench;
     use localdesk_media::{raw_frame_to_bgra, DecodedFrame, FfmpegH264Decoder};
     use localdesk_proto::PixelFormat;
@@ -1069,8 +1070,9 @@ fn run_zero_copy_linux(opts: &BenchLosslessOptions) -> Result<Vec<ZeroCopyBenchE
                         }
                     }
 
-                    // Phase 1: PCIe CPU readback decode baseline (same path as bench-lossless CPU path)
+                    // Phase 1: PCIe CPU readback decode + CPU OpenGL upload & present baseline
                     let mut pcie_dec_us = Vec::with_capacity(opts.frames);
+                    let mut bit_exact_all = true;
                     let mut max_err_all = 0u8;
                     {
                         let mut pcie_dec = FfmpegH264Decoder::new_for_codec(VideoCodec::Hevc)?;
@@ -1090,24 +1092,25 @@ fn run_zero_copy_linux(opts: &BenchLosslessOptions) -> Result<Vec<ZeroCopyBenchE
                             );
                             let t0 = Instant::now();
                             let (raw, _) = pcie_dec.decode_with_timestamps(&pkt)?;
-                            match raw.format {
-                                PixelFormat::Bgra => {
-                                    recon.copy_from_slice(&raw.data);
-                                    pcie_dec.recycle_buffer(raw.data);
-                                }
-                                _ => {
-                                    let bgra = raw_frame_to_bgra(&raw)?;
-                                    recon.copy_from_slice(&bgra);
-                                    pcie_dec.recycle_buffer(raw.data);
-                                }
-                            }
+                            let prs_res = presenter.present_cpu(&raw, None, None);
                             let dec_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                            prs_res?;
                             if i >= opts.warmup {
                                 pcie_dec_us.push(dec_us);
                                 gen.write_frame(i, &mut curr);
-                                let err = compute_pixel_error_stats(&curr, &recon, w, h);
+                                let err = match raw.format {
+                                    PixelFormat::Bgra => compute_pixel_error_stats(&curr, &raw.data, w, h),
+                                    _ => {
+                                        let bgra = raw_frame_to_bgra(&raw)?;
+                                        compute_pixel_error_stats(&curr, &bgra, w, h)
+                                    }
+                                };
+                                if !err.bit_exact {
+                                    bit_exact_all = false;
+                                }
                                 max_err_all = max_err_all.max(err.max_channel_err);
                             }
+                            pcie_dec.recycle_buffer(raw.data);
                         }
                     }
 
@@ -1183,7 +1186,7 @@ fn run_zero_copy_linux(opts: &BenchLosslessOptions) -> Result<Vec<ZeroCopyBenchE
                         gpu_kernel_p99_ms: 0.0,
                         bitrate_60fps_mbps,
                         speedup_vs_pcie,
-                        bit_exact: false,
+                        bit_exact: bit_exact_all,
                         max_channel_err: max_err_all,
                         gl_tex_bit_exact: None,
                     });
@@ -1211,7 +1214,7 @@ fn run_zero_copy_linux(opts: &BenchLosslessOptions) -> Result<Vec<ZeroCopyBenchE
                     }
                 }
 
-                // Phase 1: PCIe D2H decode baseline
+                // Phase 1: PCIe D2H decode + CPU OpenGL upload & present baseline
                 let mut pcie_dec_us = Vec::with_capacity(opts.frames);
                 {
                     let mut pcie_dec = if hybrid {
@@ -1221,71 +1224,116 @@ fn run_zero_copy_linux(opts: &BenchLosslessOptions) -> Result<Vec<ZeroCopyBenchE
                     };
                     for (i, payload) in payloads.iter().enumerate() {
                         let dec = pcie_dec.decode_frame(payload, &mut recon)?;
+                        let mut present_buf = Vec::new();
+                        std::mem::swap(&mut present_buf, &mut recon);
+                        let raw = RawFrame {
+                            seq: i as u64,
+                            width: w,
+                            height: h,
+                            stride: w * 4,
+                            format: PixelFormat::Bgra,
+                            data: present_buf,
+                            dirty_rects: Vec::new(),
+                            capture_us: 0,
+                        };
+                        let t_gl = Instant::now();
+                        let prs_res = presenter.present_cpu(&raw, None, None);
+                        let prs_us = t_gl.elapsed().as_secs_f64() * 1_000_000.0;
+                        present_buf = raw.data;
+                        std::mem::swap(&mut present_buf, &mut recon);
+                        prs_res?;
                         if i >= opts.warmup {
-                            pcie_dec_us.push(dec.decode_us);
+                            pcie_dec_us.push(dec.decode_us + prs_us);
                         }
                     }
                 }
 
-                // Phase 2: Real CUDA decode_to_vram -> OpenGL interop + shader swap
-                let mut zc_dec = if hybrid {
-                    CudaPtxTileCodec::new_hybrid(w, h)?
-                } else {
-                    CudaPtxTileCodec::new(w, h)?
-                };
+                // Phase 2: Real CUDA decode_to_vram -> OpenGL interop + shader swap (no per-frame readback flush)
                 let mut zc_dec_us = Vec::with_capacity(opts.frames);
                 let mut gpu_dec_us = Vec::with_capacity(opts.frames);
                 let mut gl_present_us = Vec::with_capacity(opts.frames);
                 let mut zc_total_us = Vec::with_capacity(opts.frames);
+                let backend_label = {
+                    let mut zc_dec = if hybrid {
+                        CudaPtxTileCodec::new_hybrid(w, h)?
+                    } else {
+                        CudaPtxTileCodec::new(w, h)?
+                    };
+                    for (i, payload) in payloads.iter().enumerate() {
+                        let dec = zc_dec.decode_to_vram(payload)?;
+                        let t_gl = Instant::now();
+                        presenter.present_cuda_bgra(
+                            w,
+                            h,
+                            zc_dec.cuda_context(),
+                            zc_dec.cuda_stream(),
+                            zc_dec.recon_device_ptr(),
+                            (w as usize) * 4,
+                            None,
+                            None,
+                        )?;
+                        let prs_us = t_gl.elapsed().as_secs_f64() * 1_000_000.0;
 
+                        if i < opts.warmup {
+                            continue;
+                        }
+
+                        zc_dec_us.push(dec.decode_us);
+                        if let Some(g) = dec.gpu_only_decode_us {
+                            gpu_dec_us.push(g);
+                        }
+                        gl_present_us.push(prs_us);
+                        zc_total_us.push(dec.decode_us + prs_us);
+                    }
+                    let label = zc_dec.backend_label().to_string();
+                    presenter.detach_cuda();
+                    label
+                };
+
+                // Phase 3: Dedicated untimed bit-exact & OpenGL texture readback verification
                 let mut bit_exact_all = true;
                 let mut max_err_all = 0u8;
                 let mut gl_tex_exact = true;
-
-                for (i, payload) in payloads.iter().enumerate() {
-                    let dec = zc_dec.decode_to_vram(payload)?;
-                    let t_gl = Instant::now();
-                    presenter.present_cuda_bgra(
-                        w,
-                        h,
-                        zc_dec.cuda_context(),
-                        zc_dec.cuda_stream(),
-                        zc_dec.recon_device_ptr(),
-                        (w as usize) * 4,
-                        None,
-                        None,
-                    )?;
-                    let prs_us = t_gl.elapsed().as_secs_f64() * 1_000_000.0;
-
-                    if i < opts.warmup {
-                        continue;
-                    }
-
-                    zc_dec_us.push(dec.decode_us);
-                    if let Some(g) = dec.gpu_only_decode_us {
-                        gpu_dec_us.push(g);
-                    }
-                    gl_present_us.push(prs_us);
-                    zc_total_us.push(dec.decode_us + prs_us);
-
-                    // Verify every measured frame (outside timers) so no corruption goes unchecked.
-                    gen.write_frame(i, &mut curr);
-                    zc_dec.download_recon_bgra(&mut recon)?;
-                    let err = compute_pixel_error_stats(&curr, &recon, w, h);
-                    if !err.bit_exact {
-                        bit_exact_all = false;
-                    }
-                    max_err_all = max_err_all.max(err.max_channel_err);
-
-                    let (tw, th, gl_bgra) = presenter.readback_plane0_bgra()?;
-                    if tw != w || th != h {
-                        gl_tex_exact = false;
+                {
+                    let mut verify_dec = if hybrid {
+                        CudaPtxTileCodec::new_hybrid(w, h)?
                     } else {
-                        let gl_err = compute_pixel_error_stats(&recon, &gl_bgra, w, h);
-                        if !gl_err.bit_exact {
+                        CudaPtxTileCodec::new(w, h)?
+                    };
+                    for (i, payload) in payloads.iter().enumerate() {
+                        verify_dec.decode_to_vram(payload)?;
+                        presenter.present_cuda_bgra(
+                            w,
+                            h,
+                            verify_dec.cuda_context(),
+                            verify_dec.cuda_stream(),
+                            verify_dec.recon_device_ptr(),
+                            (w as usize) * 4,
+                            None,
+                            None,
+                        )?;
+                        if i < opts.warmup {
+                            continue;
+                        }
+                        gen.write_frame(i, &mut curr);
+                        verify_dec.download_recon_bgra(&mut recon)?;
+                        let err = compute_pixel_error_stats(&curr, &recon, w, h);
+                        if !err.bit_exact {
+                            bit_exact_all = false;
+                        }
+                        max_err_all = max_err_all.max(err.max_channel_err);
+
+                        let (tw, th, gl_bgra) = presenter.readback_plane0_bgra()?;
+                        if tw != w || th != h {
                             gl_tex_exact = false;
+                        } else {
+                            let gl_err = compute_pixel_error_stats(&recon, &gl_bgra, w, h);
+                            if !gl_err.bit_exact {
+                                gl_tex_exact = false;
+                            }
                         }
                     }
+                    presenter.detach_cuda();
                 }
 
                 let (pcie_p50_ms, pcie_p99_ms) = pct_ms(&mut pcie_dec_us);
@@ -1300,7 +1348,7 @@ fn run_zero_copy_linux(opts: &BenchLosslessOptions) -> Result<Vec<ZeroCopyBenchE
                 out.push(ZeroCopyBenchEntry {
                     codec: contender.cli_name().to_string(),
                     platform: "linux-cuda-opengl".to_string(),
-                    backend: format!("{} -> OpenGL", zc_dec.backend_label()),
+                    backend: format!("{backend_label} -> OpenGL"),
                     scenario: scenario.as_str().to_string(),
                     width: w,
                     height: h,
@@ -1330,6 +1378,11 @@ fn run_zero_copy_linux(opts: &BenchLosslessOptions) -> Result<Vec<ZeroCopyBenchE
 
 fn render_zero_copy_terminal(report: &ZeroCopyBenchReport) -> String {
     let mut s = String::new();
+    let pcie_col = if report.results.iter().any(|r| r.present_p50_ms.is_some()) {
+        "PCIe+GL P50/99"
+    } else {
+        "PCIe P50/P99"
+    };
     let _ = writeln!(
         s,
         "\n=== LocalDesk Hardware GPU Zero-Copy Interop Benchmark (v{}, {}+{}) ===",
@@ -1341,7 +1394,7 @@ fn render_zero_copy_terminal(report: &ZeroCopyBenchReport) -> String {
         "res",
         "codec",
         "scenario",
-        "PCIe P50/P99",
+        pcie_col,
         "ZC-Core P50/99",
         "GL-Prs P50/99",
         "ZC-Tot P50/99",
@@ -1389,9 +1442,14 @@ fn render_zero_copy_markdown(report: &ZeroCopyBenchReport) -> String {
         "- **Version**: `localdesk {}`\n- **Measured frames per case**: `{}` (+ `{}` warmup)\n",
         report.version, report.frames_per_case, report.warmup_frames
     );
+    let pcie_md_col = if report.results.iter().any(|r| r.present_p50_ms.is_some()) {
+        "PCIe(+GL) P50/P99 (ms)"
+    } else {
+        "PCIe P50/P99 (ms)"
+    };
     let _ = writeln!(
         md,
-        "| Platform | Codec | Resolution | Scenario | Backend | PCIe P50/P99 (ms) | Zero-Copy Core P50/P99 (ms) | GL Present P50/P99 (ms) | Zero-Copy Total P50/P99 (ms) | GPU Kernel P50/P99 (ms) | Speedup vs PCIe | 60fps Mbps | Bit-Exact |"
+        "| Platform | Codec | Resolution | Scenario | Backend | {pcie_md_col} | Zero-Copy Core P50/P99 (ms) | GL Present P50/P99 (ms) | Zero-Copy Total P50/P99 (ms) | GPU Kernel P50/P99 (ms) | Speedup vs PCIe | 60fps Mbps | Bit-Exact |"
     );
     let _ = writeln!(
         md,
