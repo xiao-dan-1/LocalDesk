@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod cuda_gl;
+mod bench_lossless;
 mod host;
 #[cfg(target_os = "linux")]
 mod linux_clipboard;
@@ -109,6 +110,8 @@ enum Commands {
         Verify(VerifyArgs),
     /// Run deterministic quantitative remote benchmark (Cursor-RTT, Motion-to-Photon, 60Hz smoothness).
     BenchRemote(BenchRemoteArgs),
+    /// Run deterministic lossless & low-latency Pareto codec benchmark (read-only exploration).
+    BenchLossless(BenchLosslessArgs),
     /// List available capture monitors (DXGI on Windows, Wayland Mutter on Linux).
     Monitors,
     /// Interactively authorize one or more Wayland monitors and update restore_token cleanly.
@@ -355,12 +358,47 @@ struct BenchRemoteArgs {
     json: bool,
 }
 
+#[derive(Args)]
+struct BenchLosslessArgs {
+    /// Comma-separated resolutions (e.g. `1080p,1440p` or `1920x1080,2560x1440`).
+    #[arg(long, default_value = "1080p,1440p")]
+    resolutions: String,
+    /// Comma-separated scenarios (`all` or `tiny_dirty,code_scroll,mixed_desktop,full_motion_high_entropy`).
+    #[arg(long, default_value = "all")]
+    scenarios: String,
+    /// Comma-separated codecs (`all` or `hevc_cq18,hevc_lossless,h264_lossless,x264rgb,qoi,rust_tile,cuda_tile,cuda_hybrid`).
+    #[arg(long, default_value = "all")]
+    codecs: String,
+    /// Measured frames per (resolution, scenario, codec) case.
+    #[arg(long, default_value_t = 60)]
+    frames: usize,
+    /// Warmup frames excluded from measurements.
+    #[arg(long, default_value_t = 5)]
+    warmup: usize,
+    /// Also stream encoded payloads over localhost QUIC loopback at 60Hz pacing.
+    #[arg(long, default_value_t = false)]
+    quic_loopback: bool,
+    /// Run real hardware GPU zero-copy interop benchmark (Win11 D3D11->CUDA / Linux CUDA->OpenGL).
+    #[arg(long, default_value_t = false)]
+    zero_copy_gpu: bool,
+    /// Print full JSON report to stdout.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    /// Save full JSON report to path.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Save Markdown Pareto report to path.
+    #[arg(long)]
+    md_out: Option<PathBuf>,
+}
+
 #[cfg(target_os = "linux")]
 fn command_wants_viewer_gpu(cmd: &Commands) -> bool {
     match cmd {
         Commands::Viewer(args) => args.headless_frames.is_none(),
         Commands::BenchRemote(args) => !args.headless,
         Commands::Loopback(args) => args.headless_frames.is_none(),
+        Commands::BenchLossless(args) => args.zero_copy_gpu,
         _ => false,
     }
 }
@@ -522,6 +560,21 @@ async fn async_main(cli: Cli) -> Result<()> {
     if let Commands::Hosts(args) = cli.command {
         return run_hosts(args);
     }
+    if let Commands::BenchLossless(args) = cli.command {
+        return bench_lossless::run_bench_lossless(bench_lossless::BenchLosslessOptions {
+            resolutions: bench_lossless::parse_resolutions_arg(&args.resolutions)?,
+            scenarios: bench_lossless::parse_scenarios_arg(&args.scenarios)?,
+            codecs: bench_lossless::parse_codecs_arg(&args.codecs)?,
+            frames: args.frames.max(1),
+            warmup: args.warmup,
+            quic_loopback: args.quic_loopback,
+            zero_copy_gpu: args.zero_copy_gpu,
+            json_stdout: args.json,
+            json_out: args.json_out,
+            md_out: args.md_out,
+        })
+        .await;
+    }
 
     let _obs_guard =
         observability::init_observability(cli.log_level.as_deref(), cli.log_dir.clone())?;
@@ -678,6 +731,9 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::Hosts(_) => {
             unreachable!("Hosts is handled before observability initialization")
+        }
+        Commands::BenchLossless(_) => {
+            unreachable!("BenchLossless is handled before observability initialization")
         }
     }
 }

@@ -6,6 +6,7 @@ All notable changes to LocalDesk are documented in this file.
 
 ### Added
 - **Low-overhead real-time OSD diagnostics overlay (`0945495`)**: Added `--osd` CLI startup flag (`main.rs`) and `Ctrl+Shift+I` / `I` live toggle (`viewer.rs`) backed by `osd.rs`, `osd_font.rs`, `cuda_gl.rs` GL texture overlay compositing, and `OsdSampler` 2-second sliding-window telemetry snapshots (`osd.rs`, `viewer.rs`, `LatencyStats::pop_front` in `localdesk-core`).
+- **Lossless & GPU zero-copy Pareto benchmark (`localdesk bench-lossless`)**: Added offline deterministic exploration harness (`bench_lossless.rs`, `lossless_bench/{mod,corpus,ffmpeg_codecs,rust_tile,cuda_tile}.rs`, `cuda_tile_kernel.{cu,ptx}`, `D3D11ZeroCopyBenchSurface`, `CudaGlPresenter::{new_hidden, present_cuda_bgra, readback_plane0_bgra}`) comparing 8 codecs (`hevc_cq18`, `hevc_lossless`, `h264_lossless`, `x264rgb`, `qoi`, `rust_tile`, `cuda_tile`, `cuda_hybrid`) across 4 synthetic desktop workloads (`tiny_dirty`, `code_scroll`, `mixed_desktop`, `full_motion_high_entropy`) plus `--quic-loopback` and `--zero-copy-gpu` (`CUDA-GL` 3-way comparison including `hevc_cq18`, inclusive `GL-Prs` speedup, per-frame pixel/GL verification, Frame 0 `keyframe_bytes`, `GL_PACK_ALIGNMENT` readback fix, and aligned encode copy timing).
 
 ### Fixed
 - **QUIC congestion control default & Viewer receive/decode decoupling (`16071c6`)**: Restored CUBIC as the default QUIC congestion controller with a `64 KiB` `CUBIC_INITIAL_WINDOW_BYTES` (`LOCALDESK_QUIC_CC=bbr` opt-in) to avoid `quinn-proto` BBR `ProbeRtt` 200 ms Wi-Fi latency spikes (`localdesk-transport`), and split async QUIC video reception (`video_recv_task`) from synchronous `spawn_blocking` decoding (`decode_task`) over a bounded `mpsc::channel(4)` in `viewer.rs`.
@@ -18,10 +19,10 @@ All notable changes to LocalDesk are documented in this file.
   - Negotiated `SPA_META_Header` (`build_meta_header_param_pod`), added `inspect_pipewire_video_buffer` / `classify_pipewire_video_buffer` / `select_latest_valid_video_buffer` to reject missing-data, corrupted (`SPA_META_HEADER_FLAG_CORRUPTED`, `SPA_CHUNK_FLAG_CORRUPTED`), empty (`SPA_CHUNK_FLAG_EMPTY`), `chunk_size == 0`, and zero-damage cursor-only DMA-BUF buffers without overwriting valid frames in a batch or advancing `PipeWireFramePacer`, and removed the unsafe DMA-BUF `chunk_size == 0` fallback to `maxsize`.
   - Added `WaylandRuntime.cursor_pending` (`Arc<AtomicBool>`) and mutex-synchronized `wake_for_cursor_update` so cursor-only metadata updates never suffer a 50 ms `Condvar` timeout stall in `next_frame()`.
 
-### Verification Snapshot (`localdesk-capture-linux` PipeWire & cursor fix)
-- `cargo test --locked --offline --workspace`: **184 passed, 0 failed, 7 ignored** (0 compiler warnings); Linux `cargo build --release --locked --offline` built with 0 warnings (`target/release/localdesk` matches live `msi` Host `PID 774706`).
-- `./target/release/localdesk verify --require-hw`: **35/35 checks PASSED** (`4:2:0 [h264_nvenc -> h264-cuda]` `59.7 fps`, `total P50/P95=9.60/13.47 ms`, `jitter=7.79 ms`; `4:4:4 [hevc_nvenc -> hevc-cuda]` `59.9 fps`, `total P50/P95=9.81/14.51 ms`, `jitter=5.89 ms`, `SSIM=0.9999`; Suite 10 `ttff=35.2ms, paused_frames=0, px=true/true, echo=0, rtt=0.23ms`).
-- `dist/SHA256SUMS.txt` (`sha256sum -c`: OK): `target/release/localdesk` `d18cc8cf5453539765c25c69d1dd0fccae75c4b55463a5481874c77ac1c61530`, `dist/localdesk-win64/localdesk.exe` `f914504b712d5fa5512995ce4e5275ca132708931be0e85750af9fa254d7f559`.
+### Verification Snapshot (`bench-lossless` + audit hardening)
+- `cargo test --locked --offline --workspace`: **192 passed, 0 failed, 7 ignored** (0 compiler warnings); Linux `--release` & `./scripts/build-win64.sh` (`--locked --offline`) built with 0 warnings.
+- `./target/release/localdesk verify --require-hw`: **35/35 checks PASSED** (`4:2:0 [h264_nvenc -> h264-cuda]` `59.6 fps`, `total P50/P95=7.81/8.11 ms`, `jitter=0.96 ms`; `4:4:4 [hevc_nvenc -> hevc-cuda]` `59.6 fps`, `total P50/P95=10.06/10.43 ms`, `jitter=1.12 ms`, `SSIM=0.9999`; Suite 10 `ttff=39.1ms, paused_frames=0, px=true/true, echo=0, rtt=0.25ms`).
+- `dist/SHA256SUMS.txt` (`sha256sum -c`: OK): `target/release/localdesk` `bd8e6e6ddf0549ded8e4babc973d7fc31915e1369915bf3dd801b6213edbaf8e`, `dist/localdesk-win64/localdesk.exe` `b9557cfe8eb7ab956fefad90a9c6a0768985952c6eeaaa7cb9a14801941b46ee`.
 
 ## [1.7.0] - 2026-12-14
 
