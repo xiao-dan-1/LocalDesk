@@ -11,8 +11,8 @@ use crate::cuda_gl::{CudaGlPresenter, GlCursorOverlay, GlHudOverlay};
 #[cfg(target_os = "linux")]
 use crate::linux_clipboard::{LinuxClipboard, LinuxClipboardEvent};
 use crate::osd::{
-    choose_osd_scale, compute_osd_rect, format_osd_lines, OsdRasterCache, OsdSampler, OsdSnapshot,
-    OsdSourceSnapshot, OSD_REFRESH_INTERVAL,
+    choose_osd_scale, compute_osd_rect, format_input_block_banner_rows, format_osd_lines,
+    OsdRasterCache, OsdSampler, OsdSnapshot, OsdSourceSnapshot, OSD_REFRESH_INTERVAL,
 };
 use localdesk_core::{
     push_recycled_frame_buffer, ClockOffsetEstimator, CursorBitmap, EncodedPacket, LatencyReport,
@@ -839,6 +839,7 @@ struct ViewerUiShared {
     prefer_cuda_zero_copy: Arc<AtomicBool>,
     ui_closed: Arc<AtomicBool>,
     host_locked: Arc<AtomicBool>,
+    input_block_reason: Arc<Mutex<Option<String>>>,
     stream_paused: Arc<AtomicBool>,
     clock_offset_us: Arc<AtomicI64>,
     incoming_clip: Arc<Mutex<Option<String>>>,
@@ -861,6 +862,7 @@ impl ViewerUiShared {
             prefer_cuda_zero_copy: Arc::new(AtomicBool::new(false)),
             ui_closed: Arc::new(AtomicBool::new(false)),
             host_locked: Arc::new(AtomicBool::new(false)),
+            input_block_reason: Arc::new(Mutex::new(None)),
             stream_paused: Arc::new(AtomicBool::new(false)),
             clock_offset_us: Arc::new(AtomicI64::new(0)),
             incoming_clip: Arc::new(Mutex::new(None)),
@@ -1013,6 +1015,7 @@ fn spawn_session_workers(
     let clip_ctrl_rx = Arc::clone(&shared.incoming_clip);
     let counters_ctrl_rx = Arc::clone(&telemetry_counters);
     let locked_ctrl_rx = Arc::clone(&shared.host_locked);
+    let input_block_ctrl_rx = Arc::clone(&shared.input_block_reason);
     let latest_ctrl_rx = Arc::clone(&shared.latest);
     let cursor_ctrl_rx = Arc::clone(&shared.remote_cursor);
     let display_meta_ctrl_rx = Arc::clone(&shared.display_meta);
@@ -1134,6 +1137,31 @@ fn spawn_session_workers(
                             }
                         } else {
                             info!("remote host screen unlocked/restored; resuming stream");
+                        }
+                        wake_viewer_latest(&latest_ctrl_rx, false);
+                    }
+                }
+                ControlMsg::InputBlockStatus { blocked, reason } => {
+                    let next = if blocked { Some(reason) } else { None };
+                    let changed = if let Ok(mut g) = input_block_ctrl_rx.lock() {
+                        if *g != next {
+                            *g = next.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        if let Some(ref why) = next {
+                            warn!(
+                                addr = %peer_addr,
+                                reason = %why,
+                                "remote host input injection blocked ({why}); run host as administrator (-RunLevel Highest) or switch away from elevated window"
+                            );
+                        } else {
+                            info!("remote host input injection unblocked");
                         }
                         wake_viewer_latest(&latest_ctrl_rx, false);
                     }
@@ -1398,6 +1426,9 @@ async fn supervise_session_lifecycle(
 
     'supervisor: loop {
         shared.host_locked.store(false, Ordering::Release);
+        if let Ok(mut g) = shared.input_block_reason.lock() {
+            *g = None;
+        }
         if let Ok(mut g) = shared.remote_cursor.lock() {
             *g = RemoteCursorState::default();
         }
@@ -1494,6 +1525,9 @@ async fn supervise_session_lifecycle(
         warn!(?kind, "viewer connection lost; starting auto-reconnect");
         shared.conn_state.store(CONN_RECONNECTING, Ordering::Release);
         shared.host_locked.store(false, Ordering::Release);
+        if let Ok(mut g) = shared.input_block_reason.lock() {
+            *g = None;
+        }
         if let Ok(mut g) = shared.remote_cursor.lock() {
             *g = RemoteCursorState::default();
         }
@@ -2978,6 +3012,7 @@ fn refresh_viewer_title(
     enable_input: bool,
     grabbed: bool,
     host_locked: bool,
+    input_blocked: bool,
     reconnect_banner: Option<&str>,
     stats: &LatencyStats,
     last_hud: &mut Instant,
@@ -3003,6 +3038,7 @@ fn refresh_viewer_title(
         enable_input,
         grabbed,
         host_locked,
+        input_blocked,
         reconnect_banner,
         monitor_badge: monitor_badge.as_deref(),
         report: report.as_ref(),
@@ -3256,6 +3292,7 @@ fn collect_osd_snapshot(
     one_to_one: bool,
     host_locked: bool,
     reconnect_banner: Option<String>,
+    input_block_reason: Option<String>,
 ) -> OsdSnapshot {
     let (host_name, encoder_label, monitor_badge) = shared
         .display_meta
@@ -3317,6 +3354,7 @@ fn collect_osd_snapshot(
             host_locked,
             reconnect_banner,
             monitor_badge,
+            input_block_reason,
         }
     } else {
         OsdSnapshot {
@@ -3347,6 +3385,7 @@ fn collect_osd_snapshot(
             host_locked,
             reconnect_banner,
             monitor_badge,
+            input_block_reason,
         }
     }
 }
@@ -3410,6 +3449,11 @@ fn run_sdl_inner(
     let mut stream_w = initial_w.max(16);
     let mut stream_h = initial_h.max(16);
     let mut last_host_locked = host_locked.load(Ordering::Acquire);
+    let mut last_input_block: Option<String> = shared
+        .input_block_reason
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
     let (win_w, win_h) = fit_window_size(initial_w, initial_h, 1280, 720);
     let (init_host_name, init_encoder_label) = shared
         .display_meta
@@ -3426,6 +3470,7 @@ fn run_sdl_inner(
         enable_input,
         grabbed: false,
         host_locked: last_host_locked,
+        input_blocked: last_input_block.is_some(),
         reconnect_banner: None,
         monitor_badge: None,
         report: None,
@@ -3504,6 +3549,7 @@ fn run_sdl_inner(
                 enable_input,
                 grabbed,
                 last_host_locked,
+                last_input_block.is_some(),
                 $banner,
                 &stats,
                 &mut last_hud,
@@ -3522,6 +3568,16 @@ fn run_sdl_inner(
             .lock()
             .ok()
             .and_then(|g| g.clone());
+        let cur_input_block = shared
+            .input_block_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let input_block_changed = cur_input_block != last_input_block;
+        if input_block_changed {
+            last_input_block = cur_input_block.clone();
+            osd_force_refresh = true;
+        }
         let banner_changed = cur_banner != last_banner || cur_conn_state != last_conn_state;
         if cur_conn_state == CONN_RECONNECTING && last_conn_state != CONN_RECONNECTING {
             last_rctrl_tap = None;
@@ -3535,21 +3591,21 @@ fn run_sdl_inner(
             let _ = coalescer.flush_pending(Instant::now());
             stats.clear();
             osd_sampler.reset();
-            if osd_enabled {
+            if osd_enabled || last_input_block.is_some() {
                 osd_force_refresh = true;
             }
         } else if cur_conn_state == CONN_CONNECTED && last_conn_state == CONN_RECONNECTING {
             let _ = tracker.release_all();
             stats.clear();
             osd_sampler.reset();
-            if osd_enabled {
+            if osd_enabled || last_input_block.is_some() {
                 osd_force_refresh = true;
             }
         }
         last_conn_state = cur_conn_state;
         last_banner = cur_banner.clone();
 
-        if banner_changed {
+        if banner_changed || input_block_changed {
             sync_title!(cur_banner.as_deref());
         }
 
@@ -3671,6 +3727,9 @@ fn run_sdl_inner(
                         if osd_enabled {
                             osd_force_refresh = true;
                             last_osd_refresh = Instant::now() - OSD_REFRESH_INTERVAL;
+                        } else if cur_input_block.is_some() && is_connected && !last_host_locked {
+                            osd_sampler.reset();
+                            osd_force_refresh = true;
                         } else {
                             osd_sampler.reset();
                             osd_cache.clear();
@@ -4046,11 +4105,14 @@ fn run_sdl_inner(
             overlay_cursor = None;
         }
 
-        if osd_enabled
+        let show_input_block_alert = is_connected && !last_host_locked && cur_input_block.is_some();
+        let show_osd = osd_enabled || show_input_block_alert;
+        if show_osd
             && !stream_paused
             && (osd_force_refresh
                 || banner_changed
-                || last_osd_refresh.elapsed() >= OSD_REFRESH_INTERVAL)
+                || input_block_changed
+                || (osd_enabled && last_osd_refresh.elapsed() >= OSD_REFRESH_INTERVAL))
         {
             osd_force_refresh = false;
             last_osd_refresh = Instant::now();
@@ -4061,21 +4123,26 @@ fn run_sdl_inner(
                 ViewerDisplay::CudaGl(gl) => gl.window().drawable_size(),
             };
             let scale = choose_osd_scale(dw, dh, lw, lh);
-            let renderer = format_renderer_label(&display, &rname, last_frame_zero_copy);
-            let snap = collect_osd_snapshot(
-                last_osd_refresh,
-                shared,
-                &mut osd_sampler,
-                renderer,
-                stream_w,
-                stream_h,
-                fullscreen,
-                grabbed,
-                one_to_one,
-                last_host_locked,
-                cur_banner.clone(),
-            );
-            let rows = format_osd_lines(&snap);
+            let rows = if osd_enabled {
+                let renderer = format_renderer_label(&display, &rname, last_frame_zero_copy);
+                let snap = collect_osd_snapshot(
+                    last_osd_refresh,
+                    shared,
+                    &mut osd_sampler,
+                    renderer,
+                    stream_w,
+                    stream_h,
+                    fullscreen,
+                    grabbed,
+                    one_to_one,
+                    last_host_locked,
+                    cur_banner.clone(),
+                    cur_input_block.clone(),
+                );
+                format_osd_lines(&snap)
+            } else {
+                format_input_block_banner_rows(cur_input_block.as_deref().unwrap_or(""))
+            };
             if osd_cache.update(rows, scale) {
                 if let Some(tc) = texture_creator.as_ref() {
                     let (ow, oh) = osd_cache.dimensions();
@@ -4109,6 +4176,11 @@ fn run_sdl_inner(
                 }
                 redraw_state.request_redraw();
             }
+        } else if !show_osd && (osd_cache.version() > 0 || overlay_osd.is_some()) {
+            osd_cache.clear();
+            overlay_osd = None;
+            osd_force_refresh = false;
+            redraw_state.request_redraw();
         }
 
         let maybe_frame = {
@@ -4167,7 +4239,7 @@ fn run_sdl_inner(
             _ => None,
         };
 
-        let osd_overlay_ref = match (osd_enabled, overlay_osd.as_ref()) {
+        let osd_overlay_ref = match (show_osd, overlay_osd.as_ref()) {
             (true, Some(c)) if c.width > 0 && c.height > 0 => Some(ViewOsdOverlay {
                 tex: &c.texture,
                 width: c.width,
@@ -4176,7 +4248,7 @@ fn run_sdl_inner(
             _ => None,
         };
         #[cfg(target_os = "linux")]
-        let gl_hud_overlay = if osd_enabled {
+        let gl_hud_overlay = if show_osd {
             let (ow, oh) = osd_cache.dimensions();
             if ow > 0 && oh > 0 && !osd_cache.rgba().is_empty() {
                 Some(GlHudOverlay {
@@ -4344,7 +4416,9 @@ fn run_sdl_inner(
             last_host_locked = cur_host_locked;
         }
         let monitor_meta_changed = shared.monitor_meta_dirty.swap(false, Ordering::AcqRel);
-        if osd_enabled && (locked_changed || resolution_changed || monitor_meta_changed) {
+        if (osd_enabled || last_input_block.is_some())
+            && (locked_changed || resolution_changed || monitor_meta_changed)
+        {
             osd_force_refresh = true;
         }
         if locked_changed
@@ -4390,6 +4464,7 @@ pub(crate) struct ViewerTitleParams<'a> {
     pub enable_input: bool,
     pub grabbed: bool,
     pub host_locked: bool,
+    pub input_blocked: bool,
     pub reconnect_banner: Option<&'a str>,
     pub monitor_badge: Option<&'a str>,
     pub report: Option<&'a LatencyReport>,
@@ -4469,6 +4544,11 @@ pub(crate) fn format_viewer_title(p: &ViewerTitleParams<'_>) -> String {
             p.host_name, p.stream_w, p.stream_h, p.encoder_label
         );
     }
+    let block_prefix = if p.input_blocked {
+        "[INPUT BLOCKED] "
+    } else {
+        ""
+    };
     match (p.enable_input, p.grabbed) {
         (false, _) => {
             let hint = if p.monitor_badge.is_some() {
@@ -4477,7 +4557,7 @@ pub(crate) fn format_viewer_title(p: &ViewerTitleParams<'_>) -> String {
                 "1=1:1 F=FS K=Keyframe I=OSD"
             };
             format!(
-                "{fs_prefix}{mon_prefix}LocalDesk | {} ({}x{}) [{} {scale_mode}]{metrics} [{hint}]",
+                "{block_prefix}{fs_prefix}{mon_prefix}LocalDesk | {} ({}x{}) [{} {scale_mode}]{metrics} [{hint}]",
                 p.host_name, p.stream_w, p.stream_h, p.encoder_label
             )
         }
@@ -4488,12 +4568,12 @@ pub(crate) fn format_viewer_title(p: &ViewerTitleParams<'_>) -> String {
                 "2xRCtrl=Grab | Win=Local | C+S+1=1:1 | C+S+F=FS | C+S+I=OSD"
             };
             format!(
-                "{fs_prefix}{mon_prefix}LocalDesk | {} ({}x{}) [{} {scale_mode}]{metrics} [{hint}]",
+                "{block_prefix}{fs_prefix}{mon_prefix}LocalDesk | {} ({}x{}) [{} {scale_mode}]{metrics} [{hint}]",
                 p.host_name, p.stream_w, p.stream_h, p.encoder_label
             )
         }
         (true, true) => format!(
-            "[GRABBED | 2xRCtrl=Release] {fs_prefix}{mon_prefix}LocalDesk | {} ({}x{}) [{} {scale_mode}]{metrics}",
+            "{block_prefix}[GRABBED | 2xRCtrl=Release] {fs_prefix}{mon_prefix}LocalDesk | {} ({}x{}) [{} {scale_mode}]{metrics}",
             p.host_name, p.stream_w, p.stream_h, p.encoder_label
         ),
     }
@@ -5326,6 +5406,7 @@ mod tests {
             enable_input: true,
             grabbed: false,
             host_locked: false,
+            input_blocked: false,
             reconnect_banner: None,
             monitor_badge: None,
             report: None,
@@ -5533,6 +5614,7 @@ mod tests {
             enable_input: true,
             grabbed: true,
             host_locked: true,
+            input_blocked: true,
             reconnect_banner: Some("RECONNECTING #2 (1.0s)"),
             monitor_badge: None,
             report: None,
@@ -5938,6 +6020,7 @@ mod tests {
             enable_input: true,
             grabbed: false,
             host_locked: false,
+            input_blocked: false,
             reconnect_banner: None,
             monitor_badge: badge,
             report: None,
@@ -5971,6 +6054,7 @@ mod tests {
             enable_input: true,
             grabbed: false,
             host_locked: false,
+            input_blocked: false,
             reconnect_banner: None,
             monitor_badge: None,
             report: None,
@@ -5985,6 +6069,12 @@ mod tests {
             ..base
         });
         assert!(fs_view.contains("[FS] LocalDesk"));
+
+        let blocked = format_viewer_title(&ViewerTitleParams {
+            input_blocked: true,
+            ..base
+        });
+        assert!(blocked.starts_with("[INPUT BLOCKED] [FS] LocalDesk"));
     }
 
     #[test]
@@ -6861,6 +6951,7 @@ mod tests {
             host_locked: false,
             reconnect_banner: None,
             monitor_badge: None,
+            input_block_reason: None,
         };
 
         // --- A/B 1: SDL2 Canvas ---

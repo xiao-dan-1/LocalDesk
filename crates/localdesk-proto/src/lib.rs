@@ -311,6 +311,11 @@ pub enum ControlMsg {
     SetStreaming {
         paused: bool,
     },
+    /// Host input injection availability / privilege block transition pushed to the Viewer.
+    InputBlockStatus {
+        blocked: bool,
+        reason: String,
+    },
 }
 
 impl std::fmt::Debug for ControlMsg {
@@ -410,6 +415,11 @@ impl std::fmt::Debug for ControlMsg {
             Self::SetStreaming { paused } => f
                 .debug_struct("SetStreaming")
                 .field("paused", paused)
+                .finish(),
+            Self::InputBlockStatus { blocked, reason } => f
+                .debug_struct("InputBlockStatus")
+                .field("blocked", blocked)
+                .field("reason", reason)
                 .finish(),
         }
     }
@@ -1040,6 +1050,10 @@ mod tests {
             },
             ControlMsg::SwitchMonitor { index: 1 },
             ControlMsg::SetStreaming { paused: true },
+            ControlMsg::InputBlockStatus {
+                blocked: true,
+                reason: "UIPI: v2rayN.exe (High IL) > Host (Medium IL)".to_string(),
+            },
         ];
 
         for (expected_idx, msg) in variants.iter().enumerate() {
@@ -1062,6 +1076,7 @@ mod tests {
                 ControlMsg::MonitorList { .. } => 13,
                 ControlMsg::SwitchMonitor { .. } => 14,
                 ControlMsg::SetStreaming { .. } => 15,
+                ControlMsg::InputBlockStatus { .. } => 16,
             };
             assert_eq!(canonical_idx, expected_idx);
             let framed = encode_framed(msg, MAX_CONTROL_MSG_LEN).expect("encode variant");
@@ -1110,6 +1125,16 @@ mod tests {
         let decoded_st =
             decode_framed::<ControlMsg>(&framed_st, MAX_CONTROL_MSG_LEN).expect("decode");
         assert_eq!(decoded_st, st);
+
+        let block = ControlMsg::InputBlockStatus {
+            blocked: true,
+            reason: "UIPI: v2rayN.exe (High IL) > Host (Medium IL)".to_string(),
+        };
+        let framed_block =
+            encode_framed(&block, MAX_CONTROL_MSG_LEN).expect("encode InputBlockStatus");
+        let decoded_block =
+            decode_framed::<ControlMsg>(&framed_block, MAX_CONTROL_MSG_LEN).expect("decode");
+        assert_eq!(decoded_block, block);
     }
 
     #[test]

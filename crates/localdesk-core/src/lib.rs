@@ -529,10 +529,21 @@ pub trait VideoDecoder: Send {
     fn decode(&mut self, packet: &EncodedPacket) -> Result<RawFrame>;
 }
 
+/// Reported input injection availability status (e.g., Windows UIPI or Secure Desktop).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputBlockStatus {
+    pub blocked: bool,
+    pub reason: String,
+}
+
 /// Platform input injector abstraction (`SendInput`, `XTest`, Portal RemoteDesktop).
 pub trait InputInjector: Send {
     fn inject(&mut self, event: &InputEvent) -> Result<()>;
     fn release_all(&mut self) -> Result<()>;
+
+    fn poll_input_block_status(&mut self) -> InputBlockStatus {
+        InputBlockStatus::default()
+    }
 }
 
 /// Platform clipboard abstraction for loop-safe Host synchronization (text + optional PNG images).

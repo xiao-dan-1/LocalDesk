@@ -1,6 +1,179 @@
 //! Windows desktop capture (DXGI Desktop Duplication) and input injection (`SendInput`).
 
 use anyhow::{anyhow, bail, Result};
+use localdesk_core::InputBlockStatus;
+
+/// Windows Mandatory Integrity Control (MIC) integrity level RID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WindowsIntegrityLevel(pub u32);
+
+impl WindowsIntegrityLevel {
+    pub const UNTRUSTED: Self = Self(0x0000);
+    pub const LOW: Self = Self(0x1000);
+    pub const MEDIUM: Self = Self(0x2000);
+    pub const MEDIUM_PLUS: Self = Self(0x2100);
+    pub const HIGH: Self = Self(0x3000);
+    pub const SYSTEM: Self = Self(0x4000);
+    pub const PROTECTED: Self = Self(0x5000);
+
+    pub fn is_elevated_or_higher(self) -> bool {
+        self.0 >= Self::HIGH.0
+    }
+
+    pub fn short_label(self) -> &'static str {
+        if self.0 >= Self::PROTECTED.0 {
+            "Protected"
+        } else if self.0 >= Self::SYSTEM.0 {
+            "System"
+        } else if self.0 >= Self::HIGH.0 {
+            "High"
+        } else if self.0 >= Self::MEDIUM_PLUS.0 {
+            "Medium+"
+        } else if self.0 >= Self::MEDIUM.0 {
+            "Medium"
+        } else if self.0 >= Self::LOW.0 {
+            "Low"
+        } else {
+            "Untrusted"
+        }
+    }
+}
+
+impl std::fmt::Display for WindowsIntegrityLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (0x{:04X})", self.short_label(), self.0)
+    }
+}
+
+/// Privilege inspection result for a target window's owning process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetProcessPrivilege {
+    Known(WindowsIntegrityLevel),
+    AccessDenied,
+    Unavailable,
+}
+
+/// Active Windows input desktop probe result (`Default` vs Secure Desktop).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputDesktopProbe {
+    DefaultDesktop,
+    NonDefaultDesktop(String),
+    AccessDenied,
+    Failed(u32),
+}
+
+/// Observed process name and privilege level for a window (foreground or under cursor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowPrivilegeObservation {
+    pub process_name: Option<String>,
+    pub privilege: TargetProcessPrivilege,
+}
+
+/// Windows Host privilege and input desktop readiness summary for `localdesk doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsDoctorReport {
+    pub integrity_level: Option<WindowsIntegrityLevel>,
+    pub input_desktop: InputDesktopProbe,
+}
+
+/// Sanitizes an arbitrary label to printable ASCII (`0x20..=0x7E`) for OSD/log safety.
+pub fn sanitize_ascii_label(raw: &str, max_len: usize) -> String {
+    if max_len == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut last_was_q = false;
+    for ch in raw.trim().chars() {
+        if out.len() >= max_len {
+            break;
+        }
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+            last_was_q = false;
+        } else if !last_was_q {
+            out.push('?');
+            last_was_q = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Pure classifier determining whether Windows UIPI or a Secure Desktop is blocking `SendInput`.
+pub fn evaluate_windows_input_block(
+    self_il: Option<WindowsIntegrityLevel>,
+    desktop: &InputDesktopProbe,
+    foreground: Option<&WindowPrivilegeObservation>,
+    under_cursor: Option<&WindowPrivilegeObservation>,
+    recent_send_input_zero_err: Option<u32>,
+) -> InputBlockStatus {
+    match desktop {
+        InputDesktopProbe::AccessDenied => {
+            return InputBlockStatus {
+                blocked: true,
+                reason: "Secure Desktop (UAC/Winlogon) blocks input".to_string(),
+            };
+        }
+        InputDesktopProbe::NonDefaultDesktop(name) => {
+            let clean = sanitize_ascii_label(name, 20);
+            let reason = if clean.is_empty() {
+                "Secure Desktop (UAC/Winlogon) blocks input".to_string()
+            } else {
+                format!("Secure Desktop ({clean}) blocks input")
+            };
+            return InputBlockStatus {
+                blocked: true,
+                reason,
+            };
+        }
+        InputDesktopProbe::DefaultDesktop | InputDesktopProbe::Failed(_) => {}
+    }
+
+    if let Some(host_il) = self_il {
+        for obs in [foreground, under_cursor].into_iter().flatten() {
+            let proc_label = obs
+                .process_name
+                .as_deref()
+                .map(|s| sanitize_ascii_label(s, 20))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "elevated app".to_string());
+            match obs.privilege {
+                TargetProcessPrivilege::Known(target_il) if target_il.0 > host_il.0 => {
+                    return InputBlockStatus {
+                        blocked: true,
+                        reason: format!(
+                            "UIPI: {proc_label} ({} IL) > Host ({} IL)",
+                            target_il.short_label(),
+                            host_il.short_label()
+                        ),
+                    };
+                }
+                TargetProcessPrivilege::AccessDenied
+                    if host_il.0 < WindowsIntegrityLevel::SYSTEM.0 =>
+                {
+                    return InputBlockStatus {
+                        blocked: true,
+                        reason: format!(
+                            "UIPI: {proc_label} (higher IL) > Host ({} IL)",
+                            host_il.short_label()
+                        ),
+                    };
+                }
+                TargetProcessPrivilege::Known(_)
+                | TargetProcessPrivilege::AccessDenied
+                | TargetProcessPrivilege::Unavailable => {}
+            }
+        }
+    }
+
+    if let Some(err) = recent_send_input_zero_err {
+        return InputBlockStatus {
+            blocked: true,
+            reason: format!("SendInput blocked by Windows (err={err})"),
+        };
+    }
+
+    InputBlockStatus::default()
+}
 
 const MAX_DIB_DIM: u32 = 8192;
 const MAX_DIB_PIXELS: usize = 33_554_432;
@@ -909,7 +1082,7 @@ mod win_impl {
     use localdesk_core::{
         pop_recycled_frame_buffer, push_recycled_frame_buffer, CaptureMonitor, CapturedFrame,
         ClipboardBackend, CursorBitmap, CursorUpdate, GpuCaptureSurface, GpuRawFrame,
-        InputInjector, RawFrame, ScreenCapturer,
+        InputBlockStatus, InputInjector, RawFrame, ScreenCapturer,
     };
     use localdesk_proto::keymap::{hid_to_win_scancode, win_kbdll_to_hid};
     use localdesk_proto::{
@@ -918,7 +1091,7 @@ mod win_impl {
         MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
     };
     use tracing::{debug, info, warn};
-    use windows::core::{Interface, PCWSTR};
+    use windows::core::{Interface, PCWSTR, PWSTR};
 
     #[link(name = "winmm")]
     extern "system" {
@@ -926,7 +1099,20 @@ mod win_impl {
         fn timeEndPeriod(uPeriod: u32) -> u32;
     }
     use windows::Win32::Foundation::{
-        GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+        CloseHandle, GetLastError, GlobalFree, SetLastError, ERROR_ACCESS_DENIED, HANDLE, HGLOBAL,
+        HINSTANCE, HWND, LPARAM, LRESULT, POINT, WIN32_ERROR, WPARAM,
+    };
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
+        DESKTOP_READOBJECTS, HDESK, UOI_NAME,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
@@ -971,18 +1157,21 @@ mod win_impl {
         MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-        PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        CallNextHookEx, DispatchMessageW, GetAncestor, GetCursorPos, GetForegroundWindow,
+        GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT,
         HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED, MSG, PM_NOREMOVE,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
     };
 
     use super::{
-        cf_dib_to_bgra, monitor_norm_to_virtual_abs, parse_d3d11_zerocopy_env,
-        pointer_shape_to_rgba, select_monitor_index, DxgiInitialFrameGate, HookKeyAction,
-        MonitorBounds, MonitorInfo, PointerShape, PointerShapeKind, PointerState, RawWinKeyEvent,
-        WinKeyGrabState, MAX_CF_DIB_BYTES,
+        cf_dib_to_bgra, evaluate_windows_input_block, monitor_norm_to_virtual_abs,
+        parse_d3d11_zerocopy_env, pointer_shape_to_rgba, select_monitor_index,
+        DxgiInitialFrameGate, HookKeyAction, InputDesktopProbe, MonitorBounds, MonitorInfo,
+        PointerShape, PointerShapeKind, PointerState, RawWinKeyEvent, TargetProcessPrivilege,
+        WinKeyGrabState, WindowPrivilegeObservation, WindowsDoctorReport, WindowsIntegrityLevel,
+        MAX_CF_DIB_BYTES,
     };
 
     const GPU_SURFACE_RING_LEN: usize = 3;
@@ -2078,22 +2267,284 @@ mod win_impl {
         }
     }
 
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedDesktop(HDESK);
+
+    impl Drop for OwnedDesktop {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseDesktop(self.0);
+                }
+            }
+        }
+    }
+
+    fn read_token_integrity_level(token: HANDLE) -> Option<WindowsIntegrityLevel> {
+        let mut needed = 0u32;
+        unsafe {
+            let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+        }
+        if needed < size_of::<TOKEN_MANDATORY_LABEL>() as u32 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok.is_err() {
+            return None;
+        }
+        let label = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
+        let sid = label.Label.Sid;
+        if sid.0.is_null() {
+            return None;
+        }
+        let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+        if count_ptr.is_null() {
+            return None;
+        }
+        let count = unsafe { *count_ptr };
+        if count == 0 {
+            return None;
+        }
+        let rid_ptr = unsafe { GetSidSubAuthority(sid, (count - 1) as u32) };
+        if rid_ptr.is_null() {
+            return None;
+        }
+        Some(WindowsIntegrityLevel(unsafe { *rid_ptr }))
+    }
+
+    /// Returns the Mandatory Integrity Level of the current Windows process.
+    pub fn current_process_integrity_level() -> Option<WindowsIntegrityLevel> {
+        let mut token = HANDLE::default();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok.is_err() {
+            return None;
+        }
+        let _guard = OwnedHandle(token);
+        read_token_integrity_level(token)
+    }
+
+    /// Probes whether the current interactive input desktop is `Default` or a Secure Desktop.
+    pub fn probe_input_desktop() -> InputDesktopProbe {
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let desk = match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) }
+        {
+            Ok(h) => h,
+            Err(_) => {
+                let err = unsafe { GetLastError().0 };
+                return if err == ERROR_ACCESS_DENIED.0 {
+                    InputDesktopProbe::AccessDenied
+                } else {
+                    InputDesktopProbe::Failed(err)
+                };
+            }
+        };
+        let _guard = OwnedDesktop(desk);
+        let mut buf = [0u16; 256];
+        let mut needed = 0u32;
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let ok = unsafe {
+            GetUserObjectInformationW(
+                HANDLE(desk.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr().cast()),
+                (buf.len() * size_of::<u16>()) as u32,
+                Some(&mut needed),
+            )
+        };
+        if ok.is_err() {
+            let err = unsafe { GetLastError().0 };
+            return if err == ERROR_ACCESS_DENIED.0 {
+                InputDesktopProbe::AccessDenied
+            } else {
+                InputDesktopProbe::Failed(err)
+            };
+        }
+        let name = utf16_cstr(&buf);
+        if name.eq_ignore_ascii_case("Default") {
+            InputDesktopProbe::DefaultDesktop
+        } else {
+            InputDesktopProbe::NonDefaultDesktop(name)
+        }
+    }
+
+    fn query_process_basename(hproc: HANDLE) -> Option<String> {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                hproc,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        if ok.is_err() || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+        let base = full
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&full)
+            .trim()
+            .to_string();
+        (!base.is_empty()).then_some(base)
+    }
+
+    fn inspect_window_privilege(hwnd: HWND) -> Option<(u32, WindowPrivilegeObservation)> {
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 {
+            return None;
+        }
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let hproc = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(h) => h,
+            Err(_) => {
+                let err = unsafe { GetLastError().0 };
+                return if err == ERROR_ACCESS_DENIED.0 {
+                    Some((
+                        pid,
+                        WindowPrivilegeObservation {
+                            process_name: None,
+                            privilege: TargetProcessPrivilege::AccessDenied,
+                        },
+                    ))
+                } else {
+                    None
+                };
+            }
+        };
+        let _proc_guard = OwnedHandle(hproc);
+        let process_name = query_process_basename(hproc);
+        let mut token = HANDLE::default();
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let tok_ok = unsafe { OpenProcessToken(hproc, TOKEN_QUERY, &mut token) };
+        if tok_ok.is_err() {
+            let err = unsafe { GetLastError().0 };
+            let privilege = if err == ERROR_ACCESS_DENIED.0 {
+                TargetProcessPrivilege::AccessDenied
+            } else {
+                TargetProcessPrivilege::Unavailable
+            };
+            return Some((
+                pid,
+                WindowPrivilegeObservation {
+                    process_name,
+                    privilege,
+                },
+            ));
+        }
+        let _tok_guard = OwnedHandle(token);
+        let privilege = match read_token_integrity_level(token) {
+            Some(il) => TargetProcessPrivilege::Known(il),
+            None => TargetProcessPrivilege::Unavailable,
+        };
+        Some((
+            pid,
+            WindowPrivilegeObservation {
+                process_name,
+                privilege,
+            },
+        ))
+    }
+
+    /// Inspects Windows Host integrity level and input desktop readiness for `localdesk doctor`.
+    pub fn inspect_windows_host_readiness() -> WindowsDoctorReport {
+        WindowsDoctorReport {
+            integrity_level: current_process_integrity_level(),
+            input_desktop: probe_input_desktop(),
+        }
+    }
+
+    const SEND_INPUT_ZERO_LATCH_MS: u64 = 1500;
+    const SEND_INPUT_WARN_THROTTLE_MS: u64 = 2000;
+
     /// Windows `SendInput` keyboard/mouse/wheel injector bound to the captured monitor.
     pub struct WindowsInputInjector {
         monitor: Arc<Mutex<MonitorBounds>>,
         tracker: InputStateTracker,
+        self_il: Option<WindowsIntegrityLevel>,
+        last_send_zero: Option<(Instant, u32)>,
+        last_send_zero_warn: Option<Instant>,
     }
 
     impl WindowsInputInjector {
         pub fn new_shared(monitor: Arc<Mutex<MonitorBounds>>) -> Self {
             enable_dpi_awareness();
+            let self_il = current_process_integrity_level();
+            match self_il {
+                Some(il) if !il.is_elevated_or_higher() => {
+                    info!(integrity_level = %il, "windows input injector initialized");
+                    warn!(
+                        integrity_level = %il,
+                        "windows host is running at {} IL without admin elevation; Windows UIPI will block remote input to elevated windows (such as v2rayN or Task Manager). Re-register the logon task with -RunLevel Highest via scripts/install-win11-logon-task.ps1 or run as administrator",
+                        il.short_label()
+                    );
+                }
+                Some(il) => {
+                    info!(integrity_level = %il, "windows input injector initialized (elevated)");
+                }
+                None => {
+                    warn!("windows input injector initialized (could not determine process integrity level)");
+                }
+            }
             Self {
                 monitor,
                 tracker: InputStateTracker::new(),
+                self_il,
+                last_send_zero: None,
+                last_send_zero_warn: None,
             }
         }
 
-        fn dispatch_event(&self, event: &InputEvent) -> Result<()> {
+        fn send_single_input(&mut self, input: INPUT) -> Result<()> {
+            unsafe { SetLastError(WIN32_ERROR(0)) };
+            let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+            if sent == 0 {
+                let err = unsafe { GetLastError().0 };
+                let now = Instant::now();
+                self.last_send_zero = Some((now, err));
+                let should_warn = self
+                    .last_send_zero_warn
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(SEND_INPUT_WARN_THROTTLE_MS));
+                if should_warn {
+                    self.last_send_zero_warn = Some(now);
+                    warn!(
+                        win32_err = err,
+                        "SendInput returned 0 (UIPI/desktop lock or blocked)"
+                    );
+                }
+            } else {
+                self.last_send_zero = None;
+            }
+            Ok(())
+        }
+
+        fn dispatch_event(&mut self, event: &InputEvent) -> Result<()> {
             match event {
                 InputEvent::Key { scancode, pressed } => {
                     let Some(scan) = hid_to_win_scancode(*scancode) else {
@@ -2118,7 +2569,7 @@ mod win_impl {
                             },
                         },
                     };
-                    send_single_input(input)?;
+                    self.send_single_input(input)?;
                 }
                 InputEvent::MouseMoveAbs { x, y } => {
                     if !x.is_finite() || !y.is_finite() {
@@ -2158,7 +2609,7 @@ mod win_impl {
                             },
                         },
                     };
-                    send_single_input(input)?;
+                    self.send_single_input(input)?;
                 }
                 InputEvent::MouseButton { button, pressed } => {
                     let (flags, data) = match (button, *pressed) {
@@ -2186,7 +2637,7 @@ mod win_impl {
                             },
                         },
                     };
-                    send_single_input(input)?;
+                    self.send_single_input(input)?;
                 }
                 InputEvent::MouseWheel { dx, dy } => {
                     if *dy != 0 {
@@ -2203,7 +2654,7 @@ mod win_impl {
                                 },
                             },
                         };
-                        send_single_input(input)?;
+                        self.send_single_input(input)?;
                     }
                     if *dx != 0 {
                         let input = INPUT {
@@ -2219,7 +2670,7 @@ mod win_impl {
                                 },
                             },
                         };
-                        send_single_input(input)?;
+                        self.send_single_input(input)?;
                     }
                 }
                 InputEvent::ReleaseAll => {}
@@ -2243,6 +2694,49 @@ mod win_impl {
             }
             Ok(())
         }
+
+        fn poll_input_block_status(&mut self) -> InputBlockStatus {
+            let desktop = probe_input_desktop();
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            let fg = inspect_window_privilege(fg_hwnd);
+            let mut cursor_pt = POINT::default();
+            let under_cursor = if unsafe { GetCursorPos(&mut cursor_pt) }.is_ok() {
+                let raw_hwnd = unsafe { WindowFromPoint(cursor_pt) };
+                if raw_hwnd.0.is_null() {
+                    None
+                } else {
+                    let root_hwnd = unsafe { GetAncestor(raw_hwnd, GA_ROOT) };
+                    let target_hwnd = if root_hwnd.0.is_null() {
+                        raw_hwnd
+                    } else {
+                        root_hwnd
+                    };
+                    if target_hwnd == fg_hwnd {
+                        None
+                    } else {
+                        inspect_window_privilege(target_hwnd).and_then(|(pid, obs)| {
+                            if fg.as_ref().is_some_and(|(fg_pid, _)| *fg_pid == pid) {
+                                None
+                            } else {
+                                Some(obs)
+                            }
+                        })
+                    }
+                }
+            } else {
+                None
+            };
+            let recent_zero = self.last_send_zero.and_then(|(at, err)| {
+                (at.elapsed() <= Duration::from_millis(SEND_INPUT_ZERO_LATCH_MS)).then_some(err)
+            });
+            evaluate_windows_input_block(
+                self.self_il,
+                &desktop,
+                fg.as_ref().map(|(_, obs)| obs),
+                under_cursor.as_ref(),
+                recent_zero,
+            )
+        }
     }
 
     impl Drop for WindowsInputInjector {
@@ -2251,14 +2745,6 @@ mod win_impl {
                 let _ = self.release_all();
             }
         }
-    }
-
-    fn send_single_input(input: INPUT) -> Result<()> {
-        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            debug!("SendInput returned 0 (UIPI/desktop lock or blocked)");
-        }
-        Ok(())
     }
 
     fn utf16_cstr(buf: &[u16]) -> String {
@@ -2824,7 +3310,8 @@ mod win_impl {
 
 #[cfg(target_os = "windows")]
 pub use win_impl::{
-    enable_dpi_awareness, list_dxgi_monitors, DxgiCapturer, GrabbedKeyEvent, WinClipboardChange,
+    current_process_integrity_level, enable_dpi_awareness, inspect_windows_host_readiness,
+    list_dxgi_monitors, probe_input_desktop, DxgiCapturer, GrabbedKeyEvent, WinClipboardChange,
     WindowsClipboard, WindowsInputInjector, WindowsKeyGrabHook,
 };
 
@@ -3651,5 +4138,113 @@ mod tests {
                 assert!(out.is_none());
             }
         }
+    }
+
+    #[test]
+    fn uipi_classifier_covers_il_cursor_secure_desktop_and_fallback() {
+        let fg_v2ray = WindowPrivilegeObservation {
+            process_name: Some("v2rayN.exe".to_string()),
+            privilege: TargetProcessPrivilege::Known(WindowsIntegrityLevel::HIGH),
+        };
+        let fg_term = WindowPrivilegeObservation {
+            process_name: Some("WindowsTerminal.exe".to_string()),
+            privilege: TargetProcessPrivilege::Known(WindowsIntegrityLevel::MEDIUM),
+        };
+
+        // 1. Medium Host vs High v2rayN foreground -> UIPI blocked
+        let res = evaluate_windows_input_block(
+            Some(WindowsIntegrityLevel::MEDIUM),
+            &InputDesktopProbe::DefaultDesktop,
+            Some(&fg_v2ray),
+            None,
+            None,
+        );
+        assert!(res.blocked);
+        assert_eq!(res.reason, "UIPI: v2rayN.exe (High IL) > Host (Medium IL)");
+
+        // 2. High Host vs High v2rayN foreground -> allowed
+        let res = evaluate_windows_input_block(
+            Some(WindowsIntegrityLevel::HIGH),
+            &InputDesktopProbe::DefaultDesktop,
+            Some(&fg_v2ray),
+            None,
+            None,
+        );
+        assert!(!res.blocked);
+        assert!(res.reason.is_empty());
+
+        // 3. High Host vs AccessDenied target (e.g. System/Protected process) -> UIPI blocked
+        let fg_sys = WindowPrivilegeObservation {
+            process_name: None,
+            privilege: TargetProcessPrivilege::AccessDenied,
+        };
+        let res = evaluate_windows_input_block(
+            Some(WindowsIntegrityLevel::HIGH),
+            &InputDesktopProbe::DefaultDesktop,
+            Some(&fg_sys),
+            None,
+            None,
+        );
+        assert!(res.blocked);
+        assert_eq!(res.reason, "UIPI: elevated app (higher IL) > Host (High IL)");
+
+        // 4. Medium foreground, High window under cursor -> UIPI blocked
+        let res = evaluate_windows_input_block(
+            Some(WindowsIntegrityLevel::MEDIUM),
+            &InputDesktopProbe::DefaultDesktop,
+            Some(&fg_term),
+            Some(&fg_v2ray),
+            None,
+        );
+        assert!(res.blocked);
+        assert_eq!(res.reason, "UIPI: v2rayN.exe (High IL) > Host (Medium IL)");
+
+        // 5. Secure Desktop AccessDenied / Winlogon takes priority
+        let res = evaluate_windows_input_block(
+            Some(WindowsIntegrityLevel::HIGH),
+            &InputDesktopProbe::AccessDenied,
+            Some(&fg_term),
+            None,
+            None,
+        );
+        assert!(res.blocked);
+        assert_eq!(res.reason, "Secure Desktop (UAC/Winlogon) blocks input");
+
+        let res = evaluate_windows_input_block(
+            Some(WindowsIntegrityLevel::HIGH),
+            &InputDesktopProbe::NonDefaultDesktop("Winlogon".to_string()),
+            Some(&fg_term),
+            None,
+            None,
+        );
+        assert!(res.blocked);
+        assert_eq!(res.reason, "Secure Desktop (Winlogon) blocks input");
+
+        // 6. SendInput == 0 fallback when IL looks clear
+        let res = evaluate_windows_input_block(
+            Some(WindowsIntegrityLevel::MEDIUM),
+            &InputDesktopProbe::DefaultDesktop,
+            Some(&fg_term),
+            None,
+            Some(5),
+        );
+        assert!(res.blocked);
+        assert_eq!(res.reason, "SendInput blocked by Windows (err=5)");
+
+        // 7. Non-ASCII process name sanitization stays printable ASCII
+        let non_ascii = WindowPrivilegeObservation {
+            process_name: Some("工具箱\n.exe".to_string()),
+            privilege: TargetProcessPrivilege::Known(WindowsIntegrityLevel::HIGH),
+        };
+        let res = evaluate_windows_input_block(
+            Some(WindowsIntegrityLevel::MEDIUM),
+            &InputDesktopProbe::DefaultDesktop,
+            Some(&non_ascii),
+            None,
+            None,
+        );
+        assert!(res.blocked);
+        assert!(res.reason.chars().all(|c| c.is_ascii() && !c.is_ascii_control()));
+        assert_eq!(res.reason, "UIPI: ?.exe (High IL) > Host (Medium IL)");
     }
 }

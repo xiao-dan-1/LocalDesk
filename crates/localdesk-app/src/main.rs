@@ -999,9 +999,69 @@ async fn run_doctor() -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        println!("`localdesk doctor` Wayland unattended checks apply only to Linux.");
+        let r = localdesk_capture_windows::inspect_windows_host_readiness();
+        let mut warn_count = 0usize;
+
+        println!("LocalDesk Windows Host Doctor");
+        println!("-----------------------------");
+
+        match r.integrity_level {
+            Some(il) if il.is_elevated_or_higher() => {
+                println!(
+                    "[PASS] Process integrity level: {il} (elevated apps such as v2rayN/Task Manager can receive input)"
+                );
+            }
+            Some(il) => {
+                warn_count += 1;
+                println!(
+                    "[WARN] Process integrity level: {il} (Windows UIPI will block SendInput to elevated windows such as v2rayN/Task Manager)"
+                );
+                println!(
+                    "       Fix: re-register logon task with -RunLevel Highest via scripts/install-win11-logon-task.ps1 or run as administrator"
+                );
+            }
+            None => {
+                warn_count += 1;
+                println!("[WARN] Process integrity level: unknown (failed to query process token)");
+            }
+        }
+
+        match &r.input_desktop {
+            localdesk_capture_windows::InputDesktopProbe::DefaultDesktop => {
+                println!("[PASS] Input desktop: Default (interactive user desktop active)");
+            }
+            localdesk_capture_windows::InputDesktopProbe::NonDefaultDesktop(name) => {
+                warn_count += 1;
+                println!(
+                    "[WARN] Input desktop: {} (Secure Desktop active; Option A interactive Host cannot inject into UAC/Winlogon)",
+                    localdesk_capture_windows::sanitize_ascii_label(name, 32)
+                );
+            }
+            localdesk_capture_windows::InputDesktopProbe::AccessDenied => {
+                warn_count += 1;
+                println!(
+                    "[WARN] Input desktop: AccessDenied (Secure Desktop / UAC / lock screen active)"
+                );
+            }
+            localdesk_capture_windows::InputDesktopProbe::Failed(err) => {
+                warn_count += 1;
+                println!("[WARN] Input desktop: OpenInputDesktop failed (win32_err={err})");
+            }
+        }
+
+        println!(
+            "[INFO] Scope note: interactive High IL covers elevated desktop apps; UAC Secure Desktop (Winlogon) requires a SYSTEM service."
+        );
+        println!("-----------------------------");
+        println!("Summary: {warn_count} warning(s)");
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        println!("`localdesk doctor` checks apply only to Linux and Windows.");
         Ok(())
     }
 }

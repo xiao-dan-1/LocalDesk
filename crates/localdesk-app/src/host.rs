@@ -16,8 +16,8 @@ use localdesk_capture_windows::{
 };
 use localdesk_core::{
     AbrController, AbrSample, CaptureAvailabilityState, CapturedFrame, ClipboardBackend,
-    CursorUpdate, EncodedPacket, InputInjector, LatencyStats, ScreenCapturer, StageSummary,
-    SyntheticCapturer, VideoEncoder,
+    CursorUpdate, EncodedPacket, InputBlockStatus, InputInjector, LatencyStats, ScreenCapturer,
+    StageSummary, SyntheticCapturer, VideoEncoder,
 };
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
@@ -426,6 +426,13 @@ impl InputGuard {
                 warn!(error = %err, "injector release_all failed");
             }
         }
+    }
+
+    fn poll_input_block_status(&mut self) -> InputBlockStatus {
+        self.injector
+            .as_mut()
+            .map(|inj| inj.poll_input_block_status())
+            .unwrap_or_default()
     }
 }
 
@@ -1898,10 +1905,12 @@ fn spawn_session_task(
     let clip_tx = ctrl_out_tx.clone();
     let cap_state_poll = Arc::clone(capture_state);
     let can_unlock_poll = Arc::clone(can_unlock_gdm);
+    let guard_poll = Arc::clone(input_guard);
     let clip_poll_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(200));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_gdm_probe = Instant::now() - Duration::from_secs(5);
+        let mut last_input_block = InputBlockStatus::default();
         while !stop_clip.load(Ordering::Acquire) {
             interval.tick().await;
             let cur_state =
@@ -1925,6 +1934,35 @@ fn spawn_session_task(
                     .send(ControlMsg::HostStatus {
                         locked: cur_locked,
                         can_unlock: cur_can_unlock,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let cur_input_block = if cur_locked {
+                InputBlockStatus::default()
+            } else {
+                guard_poll
+                    .lock()
+                    .ok()
+                    .map(|mut g| g.poll_input_block_status())
+                    .unwrap_or_default()
+            };
+            if cur_input_block != last_input_block {
+                if cur_input_block.blocked {
+                    warn!(
+                        reason = %cur_input_block.reason,
+                        "host input injection blocked; notifying viewer"
+                    );
+                } else {
+                    info!("host input injection block cleared; notifying viewer");
+                }
+                last_input_block = cur_input_block.clone();
+                if clip_tx
+                    .send(ControlMsg::InputBlockStatus {
+                        blocked: cur_input_block.blocked,
+                        reason: cur_input_block.reason,
                     })
                     .is_err()
                 {
@@ -3730,5 +3768,146 @@ mod tests {
             pacer.reset();
             assert!(pacer.sleep_duration(encode_start, false, false).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn host_pushes_edge_triggered_input_block_status_transitions() {
+        struct ScriptedBlockInjector {
+            status: Arc<Mutex<InputBlockStatus>>,
+        }
+
+        impl InputInjector for ScriptedBlockInjector {
+            fn inject(&mut self, _event: &InputEvent) -> Result<()> {
+                Ok(())
+            }
+
+            fn release_all(&mut self) -> Result<()> {
+                Ok(())
+            }
+
+            fn poll_input_block_status(&mut self) -> InputBlockStatus {
+                self.status.lock().unwrap().clone()
+            }
+        }
+
+        let block_status = Arc::new(Mutex::new(InputBlockStatus::default()));
+        let injector = Box::new(ScriptedBlockInjector {
+            status: Arc::clone(&block_status),
+        });
+        let capturer = Box::new(SyntheticCapturer::new(128, 64));
+        let prepared = prepare_host_with_capturer(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            capturer,
+            EncoderPreference::X264,
+            ChromaFormat::Yuv420,
+            2000,
+            30,
+            true,
+        )
+        .expect("prepare host")
+        .with_injector(Some(injector));
+
+        let addr = prepared.local_addr().expect("addr");
+        let fp = prepared.fingerprint().to_string();
+        let tok = prepared.pairing_token().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_host = Arc::clone(&stop);
+        let host_task = tokio::spawn(async move { serve_sessions(prepared, stop_host).await });
+
+        let (mut viewer, _) = QuicClient::connect(addr, &fp, &tok, "viewer-block-test")
+            .await
+            .expect("viewer connect");
+        let first = tokio::time::timeout(Duration::from_secs(2), viewer.control_rx.recv_control())
+            .await
+            .expect("first ctrl timeout")
+            .expect("first ctrl");
+        assert!(matches!(first, ControlMsg::HostStatus { locked: false, .. }));
+
+        // Ensure no spurious InputBlockStatus is emitted while unblocked.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        viewer
+            .control_tx
+            .send_control(&ControlMsg::Ping { client_us: 100 })
+            .await
+            .expect("ping 1");
+        loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(2), viewer.control_rx.recv_control())
+                    .await
+                    .expect("ctrl timeout")
+                    .expect("ctrl msg");
+            if matches!(msg, ControlMsg::InputBlockStatus { .. }) {
+                panic!("unexpected InputBlockStatus while unblocked: {msg:?}");
+            }
+            if matches!(msg, ControlMsg::Pong { client_us: 100, .. }) {
+                break;
+            }
+        }
+
+        // Transition false -> true.
+        *block_status.lock().unwrap() = InputBlockStatus {
+            blocked: true,
+            reason: "UIPI: v2rayN.exe (High IL) > Host (Medium IL)".to_string(),
+        };
+        let mut saw_blocked = None;
+        for _ in 0..8 {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(2), viewer.control_rx.recv_control())
+                    .await
+                    .expect("blocked ctrl timeout")
+                    .expect("blocked ctrl");
+            if let ControlMsg::InputBlockStatus { blocked, reason } = msg {
+                saw_blocked = Some((blocked, reason));
+                break;
+            }
+        }
+        assert_eq!(
+            saw_blocked,
+            Some((
+                true,
+                "UIPI: v2rayN.exe (High IL) > Host (Medium IL)".to_string()
+            ))
+        );
+
+        // Stay true across ticks -> must NOT emit duplicate InputBlockStatus.
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        viewer
+            .control_tx
+            .send_control(&ControlMsg::Ping { client_us: 101 })
+            .await
+            .expect("ping 2");
+        loop {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(2), viewer.control_rx.recv_control())
+                    .await
+                    .expect("ctrl timeout 2")
+                    .expect("ctrl msg 2");
+            if matches!(msg, ControlMsg::InputBlockStatus { .. }) {
+                panic!("duplicate InputBlockStatus while state unchanged: {msg:?}");
+            }
+            if matches!(msg, ControlMsg::Pong { client_us: 101, .. }) {
+                break;
+            }
+        }
+
+        // Transition true -> false.
+        *block_status.lock().unwrap() = InputBlockStatus::default();
+        let mut saw_cleared = None;
+        for _ in 0..8 {
+            let msg =
+                tokio::time::timeout(Duration::from_secs(2), viewer.control_rx.recv_control())
+                    .await
+                    .expect("cleared ctrl timeout")
+                    .expect("cleared ctrl");
+            if let ControlMsg::InputBlockStatus { blocked, reason } = msg {
+                saw_cleared = Some((blocked, reason));
+                break;
+            }
+        }
+        assert_eq!(saw_cleared, Some((false, String::new())));
+
+        drop(viewer);
+        stop.store(true, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
     }
 }

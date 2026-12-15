@@ -271,6 +271,7 @@ pub struct OsdSnapshot {
     pub host_locked: bool,
     pub reconnect_banner: Option<String>,
     pub monitor_badge: Option<String>,
+    pub input_block_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,6 +442,41 @@ fn truncate_ascii(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn sanitize_ascii_osd(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// Compact 3-line ASCII alert banner shown when input is blocked by Windows UIPI/Secure Desktop
+/// even if the full telemetry OSD is toggled off.
+pub fn format_input_block_banner_rows(reason: &str) -> Vec<OsdRow> {
+    let clean = sanitize_ascii_osd(reason);
+    let line2 = if clean.is_empty() {
+        "Remote input blocked by Windows privilege".to_string()
+    } else {
+        truncate_ascii(&clean, OSD_FIXED_COLS)
+    };
+    vec![
+        OsdRow::Text(vec![OsdSpan::new(
+            "INPUT BLOCKED (WINDOWS UIPI)",
+            OsdColor::Alert,
+        )]),
+        OsdRow::Text(vec![OsdSpan::new(line2, OsdColor::Warn)]),
+        OsdRow::Text(vec![OsdSpan::new(
+            "Run Host as Admin (High IL) or switch window",
+            OsdColor::Normal,
+        )]),
+    ]
+}
+
 fn format_drop_summary(recent: u64, total: u64, gap: u64) -> String {
     let full = format!("+{recent}/{total} (gap {gap})");
     if full.chars().count() <= 16 {
@@ -474,6 +510,8 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
         badges.push((format!("[{}]", truncate_ascii(banner, 14)), OsdColor::Warn));
     } else if s.host_locked {
         badges.push(("[LOCKED]".to_string(), OsdColor::Alert));
+    } else if s.input_block_reason.is_some() {
+        badges.push(("[UIPI BLOCK]".to_string(), OsdColor::Alert));
     } else {
         badges.push(("[QUIC+TLS]".to_string(), OsdColor::Good));
     }
@@ -514,6 +552,22 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
     }
     rows.push(OsdRow::Text(header));
     rows.push(OsdRow::Divider);
+
+    if let Some(ref reason) = s.input_block_reason {
+        if !s.host_locked && s.reconnect_banner.is_none() {
+            let clean = sanitize_ascii_osd(reason);
+            let msg = if clean.is_empty() {
+                "UIPI/privilege block".to_string()
+            } else {
+                truncate_ascii(&clean, 41)
+            };
+            rows.push(OsdRow::Text(vec![
+                OsdSpan::new("Input  ", OsdColor::Alert),
+                OsdSpan::new(msg, OsdColor::Warn),
+            ]));
+            rows.push(OsdRow::Divider);
+        }
+    }
 
     // Group 1: Video & Traffic (grid: 0..7 | 7..24 | 24..38 | 38..48)
     let res_chroma = truncate_ascii(&format!("{}x{} {}", s.width, s.height, s.chroma), 16);
@@ -954,6 +1008,7 @@ mod tests {
             host_locked: false,
             reconnect_banner: None,
             monitor_badge: Some("Mon 1/2: DP-1".to_string()),
+            input_block_reason: None,
         }
     }
 
@@ -1045,6 +1100,7 @@ mod tests {
             host_locked: false,
             reconnect_banner: None,
             monitor_badge: None,
+            input_block_reason: None,
         };
 
         let mut st = LatencyStats::new(8);
@@ -1093,6 +1149,7 @@ mod tests {
             host_locked: false,
             reconnect_banner: Some("RECONNECTING #12 (5.0s)".to_string()),
             monitor_badge: Some("Mon 2/3: HDMI-1".to_string()),
+            input_block_reason: None,
         };
 
         let min_rows = format_osd_lines(&min_snap);
@@ -1351,5 +1408,44 @@ mod tests {
         assert_eq!(choose_osd_scale(2560, 1600, 1280, 800), 2);
         // 4K+ native display scales 2x
         assert_eq!(choose_osd_scale(3840, 2160, 3840, 2160), 2);
+    }
+
+    #[test]
+    fn input_block_banner_and_osd_rows_stay_within_fixed_cols_and_ascii() {
+        let banner = format_input_block_banner_rows(
+            "UIPI: v2rayN.exe (High IL) > Host (Medium IL) extra_long_suffix",
+        );
+        assert_eq!(banner.len(), 3);
+        let banner_text = join_rows_text(&banner);
+        assert!(banner_text.contains("INPUT BLOCKED (WINDOWS UIPI)"));
+        assert!(banner_text.contains("UIPI: v2rayN.exe (High IL)"));
+        assert!(banner_text.contains("Run Host as Admin (High IL)"));
+        for row in &banner {
+            if let OsdRow::Text(spans) = row {
+                assert!(row_char_len(spans) <= OSD_FIXED_COLS);
+                for sp in spans {
+                    assert!(sp.text.chars().all(|c| c.is_ascii() && !c.is_ascii_control()));
+                }
+            }
+        }
+
+        let mut snap = sample_snapshot();
+        snap.input_block_reason =
+            Some("UIPI: v2rayN.exe (High IL) > Host (Medium IL)".to_string());
+        let rows = format_osd_lines(&snap);
+        let text = join_rows_text(&rows);
+        assert!(text.contains("[UIPI BLOCK]"));
+        assert!(text.contains("Input  UIPI: v2rayN.exe (High IL)"));
+        for row in &rows {
+            if let OsdRow::Text(spans) = row {
+                assert!(row_char_len(spans) <= OSD_FIXED_COLS);
+            }
+        }
+
+        let mut cache = OsdRasterCache::new();
+        assert!(cache.update(banner, 1));
+        let (w, h) = cache.dimensions();
+        assert!(w > 0 && h > 0);
+        assert_eq!(cache.rgba().len(), (w as usize) * (h as usize) * 4);
     }
 }
