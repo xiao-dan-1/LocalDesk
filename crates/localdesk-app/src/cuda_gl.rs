@@ -33,7 +33,6 @@ const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 const GL_NEAREST: i32 = 0x2600;
 const GL_LINEAR: i32 = 0x2601;
 const GL_CLAMP_TO_EDGE: i32 = 0x812F;
-const GL_PACK_ALIGNMENT: u32 = 0x0D05;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
 const GL_RED: u32 = 0x1903;
@@ -174,7 +173,6 @@ struct GlFns {
     tex_parameteri: unsafe extern "C" fn(u32, u32, i32),
     tex_image_2d: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     tex_sub_image_2d: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
-    get_tex_image: unsafe extern "C" fn(u32, i32, u32, u32, *mut c_void),
     active_texture: unsafe extern "C" fn(u32),
     draw_arrays: unsafe extern "C" fn(u32, i32, i32),
     gen_vertex_arrays: unsafe extern "C" fn(i32, *mut u32),
@@ -224,7 +222,6 @@ impl GlFns {
                 tex_parameteri: load_gl_sym(video, "glTexParameteri")?,
                 tex_image_2d: load_gl_sym(video, "glTexImage2D")?,
                 tex_sub_image_2d: load_gl_sym(video, "glTexSubImage2D")?,
-                get_tex_image: load_gl_sym(video, "glGetTexImage")?,
                 active_texture: load_gl_sym(video, "glActiveTexture")?,
                 draw_arrays: load_gl_sym(video, "glDrawArrays")?,
                 gen_vertex_arrays: load_gl_sym(video, "glGenVertexArrays")?,
@@ -257,7 +254,6 @@ enum GlSurfaceMode {
     I420,
     Yuv444p,
     Bgra,
-    CudaBgra,
 }
 
 pub struct GlCursorOverlay<'a> {
@@ -320,18 +316,13 @@ out vec4 frag_color;
 uniform sampler2D u_tex0;
 uniform sampler2D u_tex1;
 uniform sampler2D u_tex2;
-uniform int u_mode;       // 0=Yuv444/I420, 1=Nv12, 2=Bgra, 3=CudaBgra (raw BGRA bytes in RGBA8)
+uniform int u_mode;       // 0=Yuv444/I420, 1=Nv12, 2=Bgra
 uniform int u_full_range; // 0=BT.601 limited, 1=BT.601 full
 
 void main() {
     if (u_mode == 2) {
         vec4 bgra = texture(u_tex0, v_uv);
         frag_color = vec4(bgra.rgb, 1.0);
-        return;
-    }
-    if (u_mode == 3) {
-        vec4 bgra = texture(u_tex0, v_uv);
-        frag_color = vec4(bgra.bgr, 1.0);
         return;
     }
     float y_raw = texture(u_tex0, v_uv).r;
@@ -484,26 +475,6 @@ impl CudaGlPresenter {
         win_h: u32,
         fullscreen: bool,
     ) -> Result<Self> {
-        Self::new_with_visibility(video, title, win_w, win_h, fullscreen, false)
-    }
-
-    pub fn new_hidden(
-        video: &sdl2::VideoSubsystem,
-        title: &str,
-        win_w: u32,
-        win_h: u32,
-    ) -> Result<Self> {
-        Self::new_with_visibility(video, title, win_w, win_h, false, true)
-    }
-
-    fn new_with_visibility(
-        video: &sdl2::VideoSubsystem,
-        title: &str,
-        win_w: u32,
-        win_h: u32,
-        fullscreen: bool,
-        hidden: bool,
-    ) -> Result<Self> {
         let cuda = CudaDriverApi::load()?;
 
         let gl_attr = video.gl_attr();
@@ -514,9 +485,6 @@ impl CudaGlPresenter {
 
         let mut builder = video.window(title, win_w, win_h);
         builder.position_centered().resizable().allow_highdpi().opengl();
-        if hidden {
-            builder.hidden();
-        }
         let mut window = builder.build().context("create SDL2 OpenGL window")?;
         if fullscreen {
             let _ = window.set_fullscreen(sdl2::video::FullscreenType::Desktop);
@@ -649,11 +617,6 @@ impl CudaGlPresenter {
         }
     }
 
-    pub fn detach_cuda(&mut self) {
-        self.unregister_cuda_resources();
-        self.cuda_ctx = ptr::null_mut();
-    }
-
     fn setup_texture_2d(
         gl: &GlFns,
         tex: u32,
@@ -697,7 +660,6 @@ impl CudaGlPresenter {
             && self.tex_mode == Some(mode)
             && self.tex_full_range == is_full_range
             && has_cuda == want_cuda
-            && self.cuda_ctx == register_cuda_ctx.unwrap_or(ptr::null_mut())
         {
             return Ok(());
         }
@@ -745,18 +707,14 @@ impl CudaGlPresenter {
                 );
                 3usize
             }
-            GlSurfaceMode::Bgra | GlSurfaceMode::CudaBgra => {
+            GlSurfaceMode::Bgra => {
                 Self::setup_texture_2d(
                     &self.gl,
                     self.planes[0],
                     GL_RGBA8 as i32,
                     iw,
                     ih,
-                    if mode == GlSurfaceMode::CudaBgra {
-                        GL_RGBA
-                    } else {
-                        GL_BGRA
-                    },
+                    GL_BGRA,
                 );
                 1usize
             }
@@ -919,109 +877,6 @@ impl CudaGlPresenter {
         Ok(())
     }
 
-    pub fn present_cuda_bgra(
-        &mut self,
-        width: u32,
-        height: u32,
-        cuda_ctx: *mut c_void,
-        cuda_stream: *mut c_void,
-        d_bgra_ptr: u64,
-        pitch_bytes: usize,
-        hud_overlay: Option<&GlHudOverlay<'_>>,
-        cursor_overlay: Option<&GlCursorOverlay<'_>>,
-    ) -> Result<()> {
-        self.ensure_surface(width, height, GlSurfaceMode::CudaBgra, false, Some(cuda_ctx))?;
-
-        check_cu(
-            unsafe { (self.cuda.ctx_push_current)(cuda_ctx) },
-            "cuCtxPushCurrent",
-        )?;
-        let copy_res = (|| -> Result<()> {
-            check_cu(
-                unsafe {
-                    (self.cuda.graphics_map_resources)(
-                        1,
-                        self.cuda_res.as_mut_ptr(),
-                        cuda_stream,
-                    )
-                },
-                "cuGraphicsMapResources",
-            )?;
-            let inner = (|| -> Result<()> {
-                let mut dst_arr = ptr::null_mut();
-                check_cu(
-                    unsafe {
-                        (self.cuda.graphics_subresource_get_mapped_array)(
-                            &mut dst_arr,
-                            self.cuda_res[0],
-                            0,
-                            0,
-                        )
-                    },
-                    "cuGraphicsSubResourceGetMappedArray",
-                )?;
-                let params = CudaMemcpy2d {
-                    src_memory_type: CU_MEMORYTYPE_DEVICE,
-                    src_device: d_bgra_ptr,
-                    src_pitch: pitch_bytes,
-                    dst_memory_type: CU_MEMORYTYPE_ARRAY,
-                    dst_array: dst_arr,
-                    width_in_bytes: (width as usize) * 4,
-                    height: height as usize,
-                    ..Default::default()
-                };
-                check_cu(
-                    unsafe { (self.cuda.memcpy_2d_async)(&params, cuda_stream) },
-                    "cuMemcpy2DAsync_v2(BGRA->GL)",
-                )?;
-                Ok(())
-            })();
-            let unmap_rc = unsafe {
-                (self.cuda.graphics_unmap_resources)(
-                    1,
-                    self.cuda_res.as_mut_ptr(),
-                    cuda_stream,
-                )
-            };
-            inner?;
-            check_cu(unmap_rc, "cuGraphicsUnmapResources")?;
-            check_cu(
-                unsafe { (self.cuda.stream_synchronize)(cuda_stream) },
-                "cuStreamSynchronize",
-            )?;
-            Ok(())
-        })();
-        let mut popped = ptr::null_mut();
-        unsafe {
-            let _ = (self.cuda.ctx_pop_current)(&mut popped);
-        }
-        copy_res?;
-
-        self.draw_current_surface(hud_overlay, cursor_overlay);
-        Ok(())
-    }
-
-    /// Reads back the raw bytes stored in OpenGL texture `planes[0]` (for offline verification).
-    pub fn readback_plane0_bgra(&self) -> Result<(u32, u32, Vec<u8>)> {
-        if self.tex_w == 0 || self.tex_h == 0 || self.tex_mode != Some(GlSurfaceMode::CudaBgra) {
-            bail!("readback_plane0_bgra requires active CudaBgra surface");
-        }
-        let mut out = vec![0u8; (self.tex_w as usize) * (self.tex_h as usize) * 4];
-        unsafe {
-            (self.gl.pixel_storei)(GL_PACK_ALIGNMENT, 1);
-            (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[0]);
-            (self.gl.get_tex_image)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                out.as_mut_ptr().cast(),
-            );
-            (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
-        }
-        Ok((self.tex_w, self.tex_h, out))
-    }
-
     pub fn present_cpu(
         &mut self,
         frame: &RawFrame,
@@ -1134,7 +989,7 @@ impl CudaGlPresenter {
                         base.add(y_len + uv_len).cast(),
                     );
                 }
-                GlSurfaceMode::Yuv444p | GlSurfaceMode::CudaBgra => unreachable!(),
+                GlSurfaceMode::Yuv444p => unreachable!(),
             }
             (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
@@ -1183,12 +1038,11 @@ impl CudaGlPresenter {
                     GlSurfaceMode::Yuv444p | GlSurfaceMode::I420 => 0,
                     GlSurfaceMode::Nv12 => 1,
                     GlSurfaceMode::Bgra => 2,
-                    GlSurfaceMode::CudaBgra => 3,
                 };
                 let plane_count = match mode {
                     GlSurfaceMode::Yuv444p | GlSurfaceMode::I420 => 3,
                     GlSurfaceMode::Nv12 => 2,
-                    GlSurfaceMode::Bgra | GlSurfaceMode::CudaBgra => 1,
+                    GlSurfaceMode::Bgra => 1,
                 };
                 (self.gl.viewport)(vx, gl_vy, vw as i32, vh as i32);
                 (self.gl.disable)(GL_BLEND);

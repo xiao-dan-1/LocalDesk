@@ -1,5 +1,3 @@
-pub mod lossless_bench;
-
 use std::ffi::{c_void, CStr, CString};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};

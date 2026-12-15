@@ -930,15 +930,15 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
-        ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
         D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
         IDXGIOutputDuplication, IDXGIResource, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
         DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
@@ -1140,124 +1140,6 @@ mod win_impl {
     pub fn enable_dpi_awareness() {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
-    }
-
-    /// Standalone GPU-resident `ID3D11Texture2D` (`DXGI_FORMAT_B8G8R8A8_UNORM`,
-    /// `D3D11_USAGE_DEFAULT`) matching `D3D11CapturedSurface` for benchmarking
-    /// `D3D11 -> CUDA` zero-copy interop without requiring Desktop Duplication.
-    pub struct D3D11ZeroCopyBenchSurface {
-        _device: ID3D11Device,
-        adapter: IDXGIAdapter,
-        context: ID3D11DeviceContext,
-        texture: ID3D11Texture2D,
-        resource: ID3D11Resource,
-        width: u32,
-        height: u32,
-        adapter_name: String,
-    }
-
-    unsafe impl Send for D3D11ZeroCopyBenchSurface {}
-
-    impl D3D11ZeroCopyBenchSurface {
-        pub fn new(width: u32, height: u32) -> Result<Self> {
-            if width == 0 || height == 0 {
-                bail!("D3D11ZeroCopyBenchSurface dimensions must be non-zero");
-            }
-            let factory: IDXGIFactory1 =
-                unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 failed")?;
-            let mut fallback: Option<(IDXGIAdapter1, String)> = None;
-            let mut chosen: Option<(IDXGIAdapter1, String)> = None;
-            for idx in 0.. {
-                let adapter = match unsafe { factory.EnumAdapters1(idx) } {
-                    Ok(a) => a,
-                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                    Err(e) => return Err(e).context("EnumAdapters1 failed"),
-                };
-                let desc = unsafe { adapter.GetDesc1() }.context("GetDesc1 failed")?;
-                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
-                    continue;
-                }
-                let name = utf16_cstr(&desc.Description);
-                if desc.VendorId == 0x10DE {
-                    chosen = Some((adapter, name));
-                    break;
-                }
-                if fallback.is_none() {
-                    fallback = Some((adapter, name));
-                }
-            }
-            let (adapter, adapter_name) = chosen
-                .or(fallback)
-                .ok_or_else(|| anyhow!("no hardware DXGI adapter found for D3D11 zero-copy surface"))?;
-
-            let mut device = None;
-            let mut context = None;
-            unsafe {
-                D3D11CreateDevice(
-                    &adapter,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )
-            }
-            .context("D3D11CreateDevice failed for D3D11ZeroCopyBenchSurface")?;
-            let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
-            let context =
-                context.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
-            let texture = create_gpu_surface_texture(&device, width, height)?;
-            let resource: ID3D11Resource = texture
-                .cast()
-                .context("cast ID3D11Texture2D to ID3D11Resource failed")?;
-            let adapter_base: IDXGIAdapter = adapter
-                .cast()
-                .context("cast IDXGIAdapter1 to IDXGIAdapter failed")?;
-            Ok(Self {
-                _device: device,
-                adapter: adapter_base,
-                context,
-                texture,
-                resource,
-                width,
-                height,
-                adapter_name,
-            })
-        }
-
-        pub fn upload_bgra(&self, bgra: &[u8]) -> Result<()> {
-            let expected = (self.width as usize) * (self.height as usize) * 4;
-            if bgra.len() < expected {
-                bail!("BGRA buffer too small for D3D11 upload");
-            }
-            unsafe {
-                self.context.UpdateSubresource(
-                    &self.texture,
-                    0,
-                    None,
-                    bgra.as_ptr().cast(),
-                    self.width * 4,
-                    0,
-                );
-                self.context.Flush();
-            }
-            Ok(())
-        }
-
-        pub fn texture_ptr(&self) -> *mut c_void {
-            self.resource.as_raw()
-        }
-
-        pub fn adapter_ptr(&self) -> *mut c_void {
-            self.adapter.as_raw()
-        }
-
-        pub fn adapter_name(&self) -> &str {
-            &self.adapter_name
         }
     }
 
@@ -2942,9 +2824,8 @@ mod win_impl {
 
 #[cfg(target_os = "windows")]
 pub use win_impl::{
-    enable_dpi_awareness, list_dxgi_monitors, D3D11ZeroCopyBenchSurface, DxgiCapturer,
-    GrabbedKeyEvent, WinClipboardChange, WindowsClipboard, WindowsInputInjector,
-    WindowsKeyGrabHook,
+    enable_dpi_awareness, list_dxgi_monitors, DxgiCapturer, GrabbedKeyEvent, WinClipboardChange,
+    WindowsClipboard, WindowsInputInjector, WindowsKeyGrabHook,
 };
 
 #[cfg(test)]
