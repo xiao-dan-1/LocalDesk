@@ -4,6 +4,21 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-15
+
+### Added
+- **P2 QUIC unreliable datagrams (`ALPN localdesk-v2`) for low-latency pointer & cursor updates (`8c1d18d`, `e540618`)**:
+  - Added compact fixed-layout `DatagramMsg` (`MouseMoveAbs`, `CursorPos`, `DATAGRAM_MAGIC = "LD"`, `DATAGRAM_MAX_WIRE_LEN = 16`) and RFC 1982 signed-delta `DatagramSeqGuard` (`localdesk-proto`), plus `ALPN localdesk-v2` negotiation (`64 KiB` datagram send/receive buffers with automatic `localdesk-v1` control-stream fallback) in `localdesk-transport`.
+  - Routed high-frequency pointer moves and cursor positions over QUIC datagrams with an 18 ms settle retransmit echo (`host.rs`, `viewer.rs`), reinforced Suite 4 (`datagrams_enabled && dgram_cursor_pos > 0`, `verify.rs`), and added `DatagramMouseCmd::CancelSettle` cancellation before reliable click/drag/wheel/release events (`e540618`) so lost datagram retransmits cannot warp the Host cursor backwards (`viewer.rs`).
+- **P0 observability split & P1/P1.1 low-latency streaming pipeline (`8bebe11`)**:
+  - **P0 Telemetry Split (`localdesk-core`, `observability.rs`, `viewer.rs`, `host.rs`, `telemetry_check.rs`)**: Split `decode_us` into `decode_queue_us` + `decode_exec_us` (`from_timestamps_with_decode_start`), added `ACTIVE_FRAME_GAP_THRESHOLD_US` (`100 ms`) pause-filtered `active_jitter_ms` (`telemetry_check` prefers `active_jitter` over idle-polluted raw jitter), and exported `osd.rs` timing breakdowns.
+  - **P1/P1.1 NVENC `intra-refresh`, Event-Driven Viewer & ABR Reconfig Gate (`localdesk-media`, `localdesk-transport`, `host.rs`, `viewer.rs`)**: Enabled NVENC `intra-refresh` + `no-scenecut` (with fresh-context fallback on unsupported GPUs) and tightened VBV `rc_buffer_size` (`200 ms` normal / `125 ms` throttled); replaced `50 ms` Condvar/polling wakeups with event-driven `ViewerLatest` (`ViewerWakeEvent` / bounded `viewer_event_wait_ms`), bounded concurrent QUIC stream receive (`MAX_CONCURRENT_VIDEO_RECV = 8`, `write_all_chunks`), `VideoReorderBuffer` (`MAX_REORDER_QUEUE`, stall PLI, IDR superseding `STOP_SENDING`), and Host `should_apply_abr_reconfig` anti-oscillation gating.
+
+### Baseline Verification (v1.9.0 `--locked`)
+- **Unit & Integration Tests**: `cargo test --locked --offline --workspace` passed **198 passed, 0 failed, 7 ignored** (0 compiler warnings); `./target/release/localdesk --version` -> `localdesk 1.9.0`; Linux `cargo build --release --locked --offline` and `./scripts/build-win64.sh` (`--locked --offline`) built with 0 warnings; `dist/SHA256SUMS.txt` (`sha256sum -c`: OK): `target/release/localdesk` `4d47875eee181391895d0b9557dd45c0b03f79d0ff41a32c1e6cac807944b83d`, `dist/localdesk-win64/localdesk.exe` `6756629f26239ce85e72c570ac845482e34df043bdef480a60d0d0651cd1eca5`.
+- **`localdesk verify --require-hw` (`35/35 PASSED`)**:
+  - Linux (`RTX 2070`) `1080p`: `4:2:0 [h264_nvenc → h264-cuda]` `59.7 fps`, `dec=3.36/3.92 ms`, `enc=4.75/6.15 ms`, `total=8.26/10.15 ms`, `jitter=2.54 ms`; `4:4:4 [hevc_nvenc → hevc-cuda]` `59.7 fps`, `dec=4.79/5.38 ms`, `enc=5.89/6.67 ms`, `total=10.91/11.91 ms`, `jitter=2.71 ms`, `SSIM=0.9999`, `PSNR=46.68 dB`, `Stroke=100.0%`, Suite 7 `max=319.38 ms`, Suite 8 `55445→20268 B (-63.4%), rec_ssim=0.9998`, Suite 9 `max=359.4 ms`, Suite 10 `ttff=38.8 ms, paused_frames=0, px=true/true, echo=0, rtt=0.17 ms`.
+
 ## [1.8.0] - 2026-12-15
 
 ### Added
