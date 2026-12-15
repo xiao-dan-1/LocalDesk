@@ -59,8 +59,14 @@ const RECONNECT_MAX_DELAY: Duration = Duration::from_millis(5000);
 const CONN_CONNECTED: u8 = 0;
 const CONN_RECONNECTING: u8 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum DatagramMouseCmd {
+    Move(f32, f32),
+    CancelSettle,
+}
+
 pub(crate) type ControlTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<ControlMsg>>>>;
-pub(crate) type DatagramTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<(f32, f32)>>>>;
+pub(crate) type DatagramTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<DatagramMouseCmd>>>>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReconnectPolicy {
@@ -1040,7 +1046,7 @@ impl ViewerUiShared {
 struct SessionWorkers {
     conn_handle: SessionHandle,
     ctrl_out_tx: mpsc::UnboundedSender<ControlMsg>,
-    dgram_out_tx: Option<mpsc::UnboundedSender<(f32, f32)>>,
+    dgram_out_tx: Option<mpsc::UnboundedSender<DatagramMouseCmd>>,
     datagrams_enabled: bool,
     telemetry_meta: ViewerTelemetryMeta,
     telemetry_counters: Arc<ViewerTelemetryCounters>,
@@ -1100,6 +1106,66 @@ fn apply_remote_cursor_pos(
     }
 }
 
+async fn run_viewer_mouse_datagram_loop(
+    tx: localdesk_transport::DatagramSender,
+    mut rx: mpsc::UnboundedReceiver<DatagramMouseCmd>,
+    ctrl_fallback: mpsc::UnboundedSender<ControlMsg>,
+    stop: Arc<AtomicBool>,
+) {
+    const MOUSE_SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
+    let mut pending_settle: Option<(u32, f32, f32, tokio::time::Instant)> = None;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let settle_sleep = tokio::time::sleep_until(
+            pending_settle
+                .map(|(_, _, _, deadline)| deadline)
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
+        );
+        tokio::pin!(settle_sleep);
+
+        tokio::select! {
+            maybe_cmd = rx.recv() => {
+                let Some(cmd) = maybe_cmd else { break; };
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match cmd {
+                    DatagramMouseCmd::Move(x, y) => {
+                        match tx.send_mouse_move(x, y) {
+                            Ok(seq) => {
+                                pending_settle = Some((
+                                    seq,
+                                    x,
+                                    y,
+                                    tokio::time::Instant::now() + MOUSE_SETTLE_ECHO_DELAY,
+                                ));
+                            }
+                            Err(_) => {
+                                pending_settle = None;
+                                let _ = ctrl_fallback
+                                    .send(ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }));
+                            }
+                        }
+                    }
+                    DatagramMouseCmd::CancelSettle => {
+                        // Cancel any pending 18ms datagram settle retransmit when the reliable
+                        // control stream sends a newer pointer position or release_all so a lost
+                        // datagram cannot warp the Host cursor backwards after a click/drag/wheel.
+                        pending_settle = None;
+                    }
+                }
+            }
+            _ = &mut settle_sleep, if pending_settle.is_some() => {
+                if let Some((seq, x, y, _)) = pending_settle.take() {
+                    let _ = tx.resend_mouse_move(seq, x, y);
+                }
+            }
+        }
+    }
+}
+
 fn spawn_session_workers(
     session: ClientSession,
     info: &WelcomeInfo,
@@ -1134,53 +1200,15 @@ fn spawn_session_workers(
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
 
     let (dgram_out_tx, dgram_send_task) = if let Some(tx) = dgram_tx {
-        let (dtx, mut drx) = mpsc::unbounded_channel::<(f32, f32)>();
+        let (dtx, drx) = mpsc::unbounded_channel::<DatagramMouseCmd>();
         let stop_dgram_tx = Arc::clone(&session_stop);
         let ctrl_fallback = ctrl_out_tx.clone();
-        let task = tokio::spawn(async move {
-            const MOUSE_SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
-            let mut pending_settle: Option<(u32, f32, f32, tokio::time::Instant)> = None;
-            loop {
-                if stop_dgram_tx.load(Ordering::Relaxed) {
-                    break;
-                }
-                let settle_sleep = tokio::time::sleep_until(
-                    pending_settle
-                        .map(|(_, _, _, deadline)| deadline)
-                        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
-                );
-                tokio::pin!(settle_sleep);
-
-                tokio::select! {
-                    maybe_pos = drx.recv() => {
-                        let Some((x, y)) = maybe_pos else { break; };
-                        if stop_dgram_tx.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        match tx.send_mouse_move(x, y) {
-                            Ok(seq) => {
-                                pending_settle = Some((
-                                    seq,
-                                    x,
-                                    y,
-                                    tokio::time::Instant::now() + MOUSE_SETTLE_ECHO_DELAY,
-                                ));
-                            }
-                            Err(_) => {
-                                pending_settle = None;
-                                let _ = ctrl_fallback
-                                    .send(ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }));
-                            }
-                        }
-                    }
-                    _ = &mut settle_sleep, if pending_settle.is_some() => {
-                        if let Some((seq, x, y, _)) = pending_settle.take() {
-                            let _ = tx.resend_mouse_move(seq, x, y);
-                        }
-                    }
-                }
-            }
-        });
+        let task = tokio::spawn(run_viewer_mouse_datagram_loop(
+            tx,
+            drx,
+            ctrl_fallback,
+            stop_dgram_tx,
+        ));
         (Some(dtx), Some(task))
     } else {
         (None, None)
@@ -3066,7 +3094,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
 
             let send_probe_move = |x: f32, y: f32| {
                 if let Some(ref tx) = dgram_tx {
-                    if tx.send((x, y)).is_ok() {
+                    if tx.send(DatagramMouseCmd::Move(x, y)).is_ok() {
                         return;
                     }
                 }
@@ -4282,7 +4310,7 @@ fn run_sdl_inner(
                             sync_title!(cur_banner.as_deref());
                         }
                         if enable_input {
-                            emit_release_all(ctrl_tx, &mut tracker);
+                            emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                         }
                     }
                     WindowEvent::Minimized | WindowEvent::Hidden => {
@@ -4305,7 +4333,7 @@ fn run_sdl_inner(
                             sync_title!(cur_banner.as_deref());
                         }
                         if enable_input {
-                            emit_release_all(ctrl_tx, &mut tracker);
+                            emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                         }
                     }
                     _ => {}
@@ -4319,7 +4347,7 @@ fn run_sdl_inner(
                 } => {
                     if is_osd_toggle_shortcut(enable_input, grabbed, repeat, keycode, keymod) {
                         if enable_input && is_connected {
-                            emit_release_all(ctrl_tx, &mut tracker);
+                            emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                         }
                         osd_enabled = !osd_enabled;
                         if osd_enabled {
@@ -4398,7 +4426,7 @@ fn run_sdl_inner(
                     {
                         match keycode {
                             Some(Keycode::K) => {
-                                emit_release_all(ctrl_tx, &mut tracker);
+                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 send_control_msg(
                                     ctrl_tx,
                                     ControlMsg::RequestKeyframe {
@@ -4408,7 +4436,7 @@ fn run_sdl_inner(
                                 continue;
                             }
                             Some(Keycode::Num1) => {
-                                emit_release_all(ctrl_tx, &mut tracker);
+                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 toggle_one_to_one(
                                     display.window_mut(),
                                     &mut one_to_one,
@@ -4422,7 +4450,7 @@ fn run_sdl_inner(
                                 continue;
                             }
                             Some(Keycode::F) => {
-                                emit_release_all(ctrl_tx, &mut tracker);
+                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 toggle_fullscreen(
                                     display.window_mut(),
                                     &mut fullscreen,
@@ -4434,7 +4462,7 @@ fn run_sdl_inner(
                                 continue;
                             }
                             Some(Keycode::M) => {
-                                emit_release_all(ctrl_tx, &mut tracker);
+                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 if let Some(target_idx) =
                                     next_monitor_from_meta(&shared.display_meta)
                                 {
@@ -4458,7 +4486,7 @@ fn run_sdl_inner(
                                 grabbed = !grabbed;
                                 osd_force_refresh = true;
                                 key_grab.set_grabbed(display.window_mut(), grabbed);
-                                emit_release_all(ctrl_tx, &mut tracker);
+                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 info!(grabbed, "viewer keyboard grab state changed");
                                 sync_title!(cur_banner.as_deref());
                                 continue;
@@ -4528,6 +4556,7 @@ fn run_sdl_inner(
                             mouse_in_viewport = true;
                             local_mouse_pos = Some((nx, ny));
                             let _ = coalescer.flush_pending(now);
+                            cancel_dgram_mouse_settle(dgram_tx);
                             emit_input(
                                 ctrl_tx,
                                 &mut tracker,
@@ -4548,6 +4577,7 @@ fn run_sdl_inner(
                     mouse_btn, x, y, ..
                 } if enable_input && is_connected => {
                     if let Some(btn) = sdl_mouse_button(mouse_btn) {
+                        cancel_dgram_mouse_settle(dgram_tx);
                         if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
                             local_mouse_pos = Some((nx, ny));
                             let _ = coalescer.flush_pending(now);
@@ -4571,6 +4601,7 @@ fn run_sdl_inner(
                     x, y, direction, ..
                 } if enable_input && is_connected => {
                     if let Some(ev) = coalescer.flush_pending(now) {
+                        cancel_dgram_mouse_settle(dgram_tx);
                         emit_input(ctrl_tx, &mut tracker, ev);
                     }
                     let (dx, dy) = match direction {
@@ -4616,7 +4647,7 @@ fn run_sdl_inner(
                     info!("viewer keyboard grab released on foreground change");
                     sync_title!(cur_banner.as_deref());
                 }
-                emit_release_all(ctrl_tx, &mut tracker);
+                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
             }
 
             if let Some(InputEvent::MouseMoveAbs { x: mx, y: my }) =
@@ -4869,7 +4900,7 @@ fn run_sdl_inner(
                     }
                 }
                 if enable_input {
-                    emit_release_all(ctrl_tx, &mut tracker);
+                    emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                 }
                 if one_to_one {
                     let _ = display.window_mut().set_size(stream_w, stream_h);
@@ -5044,7 +5075,7 @@ fn run_sdl_inner(
         if grabbed {
             key_grab.set_grabbed(display.window_mut(), false);
         }
-        emit_release_all(ctrl_tx, &mut tracker);
+        emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
     }
 
     Ok(())
@@ -5567,7 +5598,7 @@ fn emit_ephemeral_mouse_move(
     tracker.apply(&ev);
     if let Ok(guard) = dgram_slot.lock() {
         if let Some(ref tx) = *guard {
-            if tx.send((x, y)).is_ok() {
+            if tx.send(DatagramMouseCmd::Move(x, y)).is_ok() {
                 return;
             }
         }
@@ -5575,7 +5606,20 @@ fn emit_ephemeral_mouse_move(
     send_control_msg(ctrl_slot, ControlMsg::Input(ev));
 }
 
-fn emit_release_all(ctrl_slot: &ControlTxSlot, tracker: &mut InputStateTracker) {
+fn cancel_dgram_mouse_settle(dgram_slot: &DatagramTxSlot) {
+    if let Ok(guard) = dgram_slot.lock() {
+        if let Some(ref tx) = *guard {
+            let _ = tx.send(DatagramMouseCmd::CancelSettle);
+        }
+    }
+}
+
+fn emit_release_all(
+    ctrl_slot: &ControlTxSlot,
+    dgram_slot: &DatagramTxSlot,
+    tracker: &mut InputStateTracker,
+) {
+    cancel_dgram_mouse_settle(dgram_slot);
     let _ = tracker.release_all();
     send_control_msg(ctrl_slot, ControlMsg::Input(InputEvent::ReleaseAll));
 }
@@ -7993,5 +8037,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn datagram_cancel_settle_suppresses_18ms_echo_retransmit() {
+        use localdesk_transport::{HostIdentity, HostInfo, QuicHost};
+
+        let identity = HostIdentity::generate()
+            .unwrap()
+            .with_token("135790".to_string());
+        let host_info = HostInfo {
+            host_name: "dgram-cancel-host".to_string(),
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::H264,
+            encoder_name: "libx264".to_string(),
+            chroma: ChromaFormat::Yuv420,
+        };
+        let quic_host = QuicHost::bind("127.0.0.1:0".parse().unwrap(), identity.clone(), host_info)
+            .expect("bind QuicHost");
+        let addr = quic_host.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move { quic_host.accept().await.unwrap() });
+        let (client, _) =
+            QuicClient::connect(addr, &identity.fingerprint_sha256, "135790", "cancel-test")
+                .await
+                .unwrap();
+        let host_sess = accept_task.await.unwrap();
+
+        let dgram_sender = client.datagram_sender().expect("v2 datagram sender");
+        let h_rx = host_sess
+            .datagram_receiver()
+            .expect("v2 datagram receiver");
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DatagramMouseCmd>();
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel::<ControlMsg>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let loop_handle = tokio::spawn(run_viewer_mouse_datagram_loop(
+            dgram_sender,
+            cmd_rx,
+            ctrl_tx,
+            Arc::clone(&stop),
+        ));
+
+        // 1. Uncancelled move emits initial datagram + 18ms settle echo with matching seq.
+        cmd_tx.send(DatagramMouseCmd::Move(0.20, 0.30)).unwrap();
+        let first = tokio::time::timeout(Duration::from_millis(200), h_rx.recv_datagram())
+            .await
+            .expect("first datagram")
+            .unwrap();
+        let echo = tokio::time::timeout(Duration::from_millis(200), h_rx.recv_datagram())
+            .await
+            .expect("settle echo datagram")
+            .unwrap();
+        assert_eq!(first, echo);
+        assert!(matches!(
+            first,
+            DatagramMsg::MouseMoveAbs { x, y, .. } if (x - 0.20).abs() < 1e-6 && (y - 0.30).abs() < 1e-6
+        ));
+
+        // 2. Move followed immediately by CancelSettle sends only initial datagram and skips echo.
+        cmd_tx.send(DatagramMouseCmd::Move(0.80, 0.90)).unwrap();
+        cmd_tx.send(DatagramMouseCmd::CancelSettle).unwrap();
+        let second = tokio::time::timeout(Duration::from_millis(200), h_rx.recv_datagram())
+            .await
+            .expect("second datagram")
+            .unwrap();
+        assert!(matches!(
+            second,
+            DatagramMsg::MouseMoveAbs { x, y, .. } if (x - 0.80).abs() < 1e-6 && (y - 0.90).abs() < 1e-6
+        ));
+        let unexpected =
+            tokio::time::timeout(Duration::from_millis(45), h_rx.recv_datagram()).await;
+        assert!(
+            unexpected.is_err(),
+            "CancelSettle must suppress 18ms settle retransmit, got {unexpected:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(cmd_tx);
+        let _ = loop_handle.await;
+        client.close("done");
     }
 }
