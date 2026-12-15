@@ -477,14 +477,73 @@ pub fn init_observability(
             .with_writer(NonBlockingRotatingMakeWriter { handle })
     });
 
+    let stdout_ansi = console_ansi_enabled();
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_ansi(stdout_ansi))
         .with(file_layer)
         .try_init()
         .context("initialize tracing subscriber")?;
 
     Ok(guard)
+}
+
+#[cfg(target_os = "windows")]
+fn console_ansi_enabled() -> bool {
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+    const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
+    }
+
+    fn disable_quick_edit_on_stdin() {
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if handle == 0 || handle == -1 {
+            return;
+        }
+        let mut mode: u32 = 0;
+        if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+            return;
+        }
+        let next = (mode & !ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS;
+        if next != mode {
+            unsafe {
+                let _ = SetConsoleMode(handle, next);
+            }
+        }
+    }
+
+    fn enable_vt_on_handle(std_handle: u32) -> bool {
+        let handle = unsafe { GetStdHandle(std_handle) };
+        if handle == 0 || handle == -1 {
+            return false;
+        }
+        let mut mode: u32 = 0;
+        if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+            return false;
+        }
+        if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
+            return true;
+        }
+        unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 }
+    }
+
+    disable_quick_edit_on_stdin();
+    let _ = enable_vt_on_handle(STD_ERROR_HANDLE);
+    enable_vt_on_handle(STD_OUTPUT_HANDLE)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn console_ansi_enabled() -> bool {
+    true
 }
 
 pub fn log_dropped_events() -> u64 {
