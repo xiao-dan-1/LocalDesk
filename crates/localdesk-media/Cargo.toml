@@ -11,3 +11,6 @@ localdesk-core = { path = "../localdesk-core" }
 localdesk-proto = { path = "../localdesk-proto" }
 rsmpeg = { workspace = true }
 tracing = { workspace = true }
+
+[lints]
+workspace = true

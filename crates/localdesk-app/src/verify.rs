@@ -299,7 +299,6 @@ pub async fn run_verify(
 
     let mut rows = Vec::new();
 
-    // Suite 1: Objective text & chroma quality (4:2:0 vs 4:4:4)
     let q420 = measure_text_quality(encoder, ChromaFormat::Yuv420, width, height)
         .await
         .context("Suite 1 (4:2:0 quality)")?;
@@ -340,7 +339,6 @@ pub async fn run_verify(
         passed: chroma_gain > 3.0,
     });
 
-    // Suite 2: 1080p60/1440p60 steady-state latency, jitter, & FPS (180 frames / ~3s)
     let mut codec_notes = Vec::new();
     for (label, chroma_tag, chroma) in [
         ("2. Latency (4:2:0)", "4:2:0", ChromaFormat::Yuv420),
@@ -408,7 +406,6 @@ pub async fn run_verify(
         });
     }
 
-    // Suite 3: Simulated packet loss + PLI keyframe recovery (4:2:0 and 4:4:4)
     for (suite_label, chroma) in [
         ("3. Loss & PLI (4:2:0)", ChromaFormat::Yuv420),
         ("3. Loss & PLI (4:4:4)", ChromaFormat::Yuv444),
@@ -432,7 +429,6 @@ pub async fn run_verify(
         });
     }
 
-    // Suite 4: Static idle zero-encode check + out-of-band cursor-only delivery
     let (idle_frames, cursor_shapes, cursor_pos, cursor_hash_ok) =
         measure_static_idle_frames(encoder, width, height)
             .await
@@ -452,37 +448,31 @@ pub async fn run_verify(
         passed: idle_frames == 0 && cursor_shapes >= 1 && cursor_pos >= 20 && cursor_hash_ok,
     });
 
-    // Suite 5: Input ordering/delivery, Control RTT, & hard-disconnect anti-stuck-key
     let mut input_rows = measure_input_and_safety(encoder, width, height)
         .await
         .context("Suite 5 (input & safety)")?;
     rows.append(&mut input_rows);
 
-    // Suite 6: Persistent multi-session lifecycle, bad-token resilience, Takeover, & static TTFF
     let mut lifecycle_rows = measure_session_lifecycle(encoder, width, height)
         .await
         .context("Suite 6 (session lifecycle)")?;
     rows.append(&mut lifecycle_rows);
 
-    // Suite 7: Mid-session dynamic resolution change (< 500ms, IDR, SSIM, zero stuck keys, Welcome sync)
     let mut dynamic_res_rows = measure_dynamic_resolution(encoder, width, height)
         .await
         .context("Suite 7 (dynamic resolution)")?;
     rows.append(&mut dynamic_res_rows);
 
-    // Suite 8: PLI burst throttling & in-place dynamic bitrate reconfiguration
     let mut abr_rows = measure_congestion_and_abr(encoder, width, height)
         .await
         .context("Suite 8 (congestion & ABR)")?;
     rows.append(&mut abr_rows);
 
-    // Suite 9: Multi-monitor same-res + cross-res hot switch (< 500ms, IDR, SSIM, 0 stuck keys)
     let mut mon_rows = measure_multi_monitor_switch(encoder, width, height)
         .await
         .context("Suite 9 (multi-monitor switch)")?;
     rows.append(&mut mon_rows);
 
-    // Suite 10: Idle/minimized capture suspension + out-of-band bulk PNG clipboard & control isolation
     let mut idle_clip_rows = measure_idle_suspend_and_image_clipboard(encoder, width, height)
         .await
         .context("Suite 10 (idle suspend & image clipboard)")?;
@@ -1272,26 +1262,24 @@ async fn measure_session_lifecycle(
     ])
 }
 
+type RecordedResolutionMap = Arc<Mutex<HashMap<u64, (u32, u32, Vec<u8>)>>>;
+type RecordedMonitorMap = Arc<Mutex<HashMap<u64, (usize, u32, u32, Vec<u8>)>>>;
+
 struct DynamicResolutionCapturer {
     primary: FineTextCapturer,
     alternate: FineTextCapturer,
     use_alt: Arc<AtomicBool>,
-    recorded: Arc<Mutex<HashMap<u64, (u32, u32, Vec<u8>)>>>,
+    recorded: RecordedResolutionMap,
     seq: u64,
 }
 
 impl DynamicResolutionCapturer {
-    #[allow(clippy::type_complexity)]
     fn new(
         width: u32,
         height: u32,
         alt_width: u32,
         alt_height: u32,
-    ) -> (
-        Self,
-        Arc<AtomicBool>,
-        Arc<Mutex<HashMap<u64, (u32, u32, Vec<u8>)>>>,
-    ) {
+    ) -> (Self, Arc<AtomicBool>, RecordedResolutionMap) {
         let use_alt = Arc::new(AtomicBool::new(false));
         let recorded = Arc::new(Mutex::new(HashMap::new()));
         let cap = Self {
@@ -1701,21 +1689,17 @@ struct MultiMonitorCapturer {
     monitors: Vec<CaptureMonitor>,
     sources: Vec<FineTextCapturer>,
     active: usize,
-    recorded: Arc<Mutex<HashMap<u64, (usize, u32, u32, Vec<u8>)>>>,
+    recorded: RecordedMonitorMap,
     seq: u64,
 }
 
 impl MultiMonitorCapturer {
-    #[allow(clippy::type_complexity)]
     fn new(
         width: u32,
         height: u32,
         alt_width: u32,
         alt_height: u32,
-    ) -> (
-        Self,
-        Arc<Mutex<HashMap<u64, (usize, u32, u32, Vec<u8>)>>>,
-    ) {
+    ) -> (Self, RecordedMonitorMap) {
         let recorded = Arc::new(Mutex::new(HashMap::new()));
         let monitors = vec![
             CaptureMonitor {

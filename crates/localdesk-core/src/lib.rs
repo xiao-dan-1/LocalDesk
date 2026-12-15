@@ -798,18 +798,7 @@ impl LatencyStats {
             return None;
         }
 
-        let (
-            encode,
-            net,
-            decode,
-            decode_queue,
-            decode_exec,
-            present,
-            total,
-            jitter,
-            active_jitter,
-            active_jitter_samples,
-        ) = self.exact_summaries();
+        let exact = self.exact_summaries();
 
         let fps = if self.samples.len() >= 2 {
             // Sum valid forward inter-frame intervals so any backward NTP clock jump
@@ -839,34 +828,20 @@ impl LatencyStats {
         Some(LatencyReport {
             sample_count: self.samples.len(),
             fps,
-            encode,
-            net,
-            decode,
-            decode_queue,
-            decode_exec,
-            present,
-            total,
-            jitter,
-            active_jitter,
-            active_jitter_samples,
+            encode: exact.encode,
+            net: exact.net,
+            decode: exact.decode,
+            decode_queue: exact.decode_queue,
+            decode_exec: exact.decode_exec,
+            present: exact.present,
+            total: exact.total,
+            jitter: exact.jitter,
+            active_jitter: exact.active_jitter,
+            active_jitter_samples: exact.active_jitter_samples,
         })
     }
 
-    #[allow(clippy::type_complexity)]
-    fn exact_summaries(
-        &self,
-    ) -> (
-        StageSummary,
-        StageSummary,
-        StageSummary,
-        StageSummary,
-        StageSummary,
-        StageSummary,
-        StageSummary,
-        StageSummary,
-        Option<StageSummary>,
-        usize,
-    ) {
+    fn exact_summaries(&self) -> ExactLatencySummaries {
         let encode = summarize_stage(self.samples.iter().map(|s| s.encode_us));
         let net = summarize_stage(self.samples.iter().map(|s| s.net_us));
         let decode = summarize_stage(self.samples.iter().map(|s| s.decode_us));
@@ -938,7 +913,7 @@ impl LatencyStats {
             (None, 0)
         };
 
-        (
+        ExactLatencySummaries {
             encode,
             net,
             decode,
@@ -949,8 +924,21 @@ impl LatencyStats {
             jitter,
             active_jitter,
             active_jitter_samples,
-        )
+        }
     }
+}
+
+struct ExactLatencySummaries {
+    encode: StageSummary,
+    net: StageSummary,
+    decode: StageSummary,
+    decode_queue: StageSummary,
+    decode_exec: StageSummary,
+    present: StageSummary,
+    total: StageSummary,
+    jitter: StageSummary,
+    active_jitter: Option<StageSummary>,
+    active_jitter_samples: usize,
 }
 
 /// Computes the nearest-rank array index for quantile `q ∈ [0.0, 1.0]` on a slice of `len` items.
@@ -965,6 +953,16 @@ pub fn percentile_index(len: usize, q: f64) -> usize {
         0.0
     };
     (((len - 1) as f64) * clamped_q).round() as usize
+}
+
+/// Computes the quantile `q ∈ [0.0, 1.0]` over a pre-sorted `f64` slice (`0.0` if empty).
+#[inline]
+pub fn percentile_f64(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = percentile_index(sorted.len(), q);
+    sorted[idx.min(sorted.len() - 1)]
 }
 
 fn summarize_stage(values: impl Iterator<Item = u64>) -> StageSummary {
@@ -1673,21 +1671,31 @@ mod tests {
         }
         assert_eq!(stats.len(), 600);
         let rep = stats.report().unwrap();
-        let (ex_enc, ex_net, ex_dec, ex_dq, ex_dx, ex_pres, ex_tot, ex_jit, ex_aj, ex_aj_n) =
-            stats.exact_summaries();
-        assert_eq!(rep.encode, ex_enc);
-        assert_eq!(rep.net, ex_net);
-        assert_eq!(rep.decode, ex_dec);
-        assert_eq!(rep.decode_queue, ex_dq);
-        assert_eq!(rep.decode_exec, ex_dx);
-        assert_eq!(rep.present, ex_pres);
-        assert_eq!(rep.total, ex_tot);
-        assert_eq!(rep.jitter, ex_jit);
-        assert_eq!(rep.active_jitter, ex_aj);
-        assert_eq!(rep.active_jitter_samples, ex_aj_n);
+        let ex = stats.exact_summaries();
+        assert_eq!(rep.encode, ex.encode);
+        assert_eq!(rep.net, ex.net);
+        assert_eq!(rep.decode, ex.decode);
+        assert_eq!(rep.decode_queue, ex.decode_queue);
+        assert_eq!(rep.decode_exec, ex.decode_exec);
+        assert_eq!(rep.present, ex.present);
+        assert_eq!(rep.total, ex.total);
+        assert_eq!(rep.jitter, ex.jitter);
+        assert_eq!(rep.active_jitter, ex.active_jitter);
+        assert_eq!(rep.active_jitter_samples, ex.active_jitter_samples);
         for s in [rep.encode, rep.net, rep.decode, rep.present, rep.total, rep.jitter] {
             assert!(s.p50_ms <= s.p95_ms && s.p95_ms <= s.p99_ms);
         }
+    }
+
+    #[test]
+    fn percentile_f64_handles_empty_single_and_quantiles() {
+        assert_eq!(percentile_f64(&[], 0.50), 0.0);
+        assert_eq!(percentile_f64(&[42.5], 0.99), 42.5);
+        let vals: Vec<f64> = (0..=100).map(|v| v as f64).collect();
+        assert_eq!(percentile_f64(&vals, 0.50), 50.0);
+        assert_eq!(percentile_f64(&vals, 0.95), 95.0);
+        assert_eq!(percentile_f64(&vals, 0.99), 99.0);
+        assert_eq!(percentile_f64(&vals, f64::NAN), 0.0);
     }
 
     #[test]

@@ -9,6 +9,8 @@ mod osd_font;
 mod telemetry_check;
 mod verify;
 mod viewer;
+#[cfg(target_os = "windows")]
+mod win_console;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;

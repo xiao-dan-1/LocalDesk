@@ -873,16 +873,15 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn sample_line(
-        event: &str,
-        role: &str,
-        mode: &str,
+    struct SampleLineOpts<'a> {
+        event: &'a str,
+        role: &'a str,
+        mode: &'a str,
         sid: u64,
         elapsed_ms: u64,
         window_ms: u64,
-        encoder: &str,
-        decoder: Option<&str>,
+        encoder: &'a str,
+        decoder: Option<&'a str>,
         frames: u64,
         encode_p95: f64,
         total_p95: Option<f64>,
@@ -892,7 +891,28 @@ mod tests {
         dropped: u64,
         lost: u64,
         sent: u64,
-    ) -> String {
+    }
+
+    fn sample_line(opts: SampleLineOpts<'_>) -> String {
+        let SampleLineOpts {
+            event,
+            role,
+            mode,
+            sid,
+            elapsed_ms,
+            window_ms,
+            encoder,
+            decoder,
+            frames,
+            encode_p95,
+            total_p95,
+            total_p99,
+            present_p95,
+            jitter_p95,
+            dropped,
+            lost,
+            sent,
+        } = opts;
         let dec_json = match decoder {
             Some(d) => format!("\"{d}\""),
             None => "null".to_string(),
@@ -968,10 +988,26 @@ mod tests {
     #[test]
     fn groups_interleaved_host_and_viewer_sessions_and_passes_clean_viewer() {
         let lines = vec![
-            sample_line("interval", "host", "loopback", 1, 5000, 5000, "hevc_nvenc", None, 300, 7.5, None, None, None, 2.0, 0, 0, 500),
-            sample_line("interval", "viewer", "sdl", 1, 5000, 5000, "hevc_nvenc", Some("hevc-cuda"), 300, 7.5, Some(18.0), Some(22.0), Some(1.5), 2.5, 0, 1, 500),
-            sample_line("session_end", "host", "loopback", 1, 5200, 5200, "hevc_nvenc", None, 310, 7.6, None, None, None, 2.1, 0, 0, 520),
-            sample_line("session_end", "viewer", "sdl", 1, 5200, 5200, "hevc_nvenc", Some("hevc-cuda"), 310, 7.6, Some(17.9), Some(21.5), Some(1.4), 2.4, 0, 1, 520),
+            sample_line(SampleLineOpts {
+                event: "interval", role: "host", mode: "loopback", sid: 1, elapsed_ms: 5000, window_ms: 5000,
+                encoder: "hevc_nvenc", decoder: None, frames: 300, encode_p95: 7.5,
+                total_p95: None, total_p99: None, present_p95: None, jitter_p95: 2.0, dropped: 0, lost: 0, sent: 500,
+            }),
+            sample_line(SampleLineOpts {
+                event: "interval", role: "viewer", mode: "sdl", sid: 1, elapsed_ms: 5000, window_ms: 5000,
+                encoder: "hevc_nvenc", decoder: Some("hevc-cuda"), frames: 300, encode_p95: 7.5,
+                total_p95: Some(18.0), total_p99: Some(22.0), present_p95: Some(1.5), jitter_p95: 2.5, dropped: 0, lost: 1, sent: 500,
+            }),
+            sample_line(SampleLineOpts {
+                event: "session_end", role: "host", mode: "loopback", sid: 1, elapsed_ms: 5200, window_ms: 5200,
+                encoder: "hevc_nvenc", decoder: None, frames: 310, encode_p95: 7.6,
+                total_p95: None, total_p99: None, present_p95: None, jitter_p95: 2.1, dropped: 0, lost: 0, sent: 520,
+            }),
+            sample_line(SampleLineOpts {
+                event: "session_end", role: "viewer", mode: "sdl", sid: 1, elapsed_ms: 5200, window_ms: 5200,
+                encoder: "hevc_nvenc", decoder: Some("hevc-cuda"), frames: 310, encode_p95: 7.6,
+                total_p95: Some(17.9), total_p99: Some(21.5), present_p95: Some(1.4), jitter_p95: 2.4, dropped: 0, lost: 1, sent: 520,
+            }),
         ];
         let recs: Vec<_> = lines
             .iter()
@@ -990,25 +1026,25 @@ mod tests {
 
     #[test]
     fn catches_sw_decoder_fallback_latency_drops_and_quic_loss() {
-        let line = sample_line(
-            "session_end",
-            "viewer",
-            "sdl",
-            1,
-            10000,
-            10000,
-            "h264_nvenc",
-            Some("h264-sw"),
-            600,
-            9.0,
-            Some(32.0),
-            Some(55.0),
-            Some(10.5),
-            18.0,
-            3,
-            10,
-            1000,
-        );
+        let line = sample_line(SampleLineOpts {
+            event: "session_end",
+            role: "viewer",
+            mode: "sdl",
+            sid: 1,
+            elapsed_ms: 10000,
+            window_ms: 10000,
+            encoder: "h264_nvenc",
+            decoder: Some("h264-sw"),
+            frames: 600,
+            encode_p95: 9.0,
+            total_p95: Some(32.0),
+            total_p99: Some(55.0),
+            present_p95: Some(10.5),
+            jitter_p95: 18.0,
+            dropped: 3,
+            lost: 10,
+            sent: 1000,
+        });
         let rec = TelemetryRecord::from_json_line(&line).expect("parse");
         let sessions = group_sessions(vec![rec]);
         let opts = default_opts();
@@ -1037,9 +1073,21 @@ mod tests {
     #[test]
     fn aggregates_live_host_intervals_with_idle_windows_honestly() {
         let lines = vec![
-            sample_line("interval", "host", "persistent", 1, 5000, 5000, "hevc_nvenc", None, 0, 0.0, None, None, None, 0.0, 0, 0, 5),
-            sample_line("interval", "host", "persistent", 1, 10000, 5000, "hevc_nvenc", None, 200, 8.1, None, None, None, 11.2, 0, 1, 300),
-            sample_line("interval", "host", "persistent", 1, 15000, 5000, "hevc_nvenc", None, 180, 9.4, None, None, None, 9.5, 0, 0, 200),
+            sample_line(SampleLineOpts {
+                event: "interval", role: "host", mode: "persistent", sid: 1, elapsed_ms: 5000, window_ms: 5000,
+                encoder: "hevc_nvenc", decoder: None, frames: 0, encode_p95: 0.0,
+                total_p95: None, total_p99: None, present_p95: None, jitter_p95: 0.0, dropped: 0, lost: 0, sent: 5,
+            }),
+            sample_line(SampleLineOpts {
+                event: "interval", role: "host", mode: "persistent", sid: 1, elapsed_ms: 10000, window_ms: 5000,
+                encoder: "hevc_nvenc", decoder: None, frames: 200, encode_p95: 8.1,
+                total_p95: None, total_p99: None, present_p95: None, jitter_p95: 11.2, dropped: 0, lost: 1, sent: 300,
+            }),
+            sample_line(SampleLineOpts {
+                event: "interval", role: "host", mode: "persistent", sid: 1, elapsed_ms: 15000, window_ms: 5000,
+                encoder: "hevc_nvenc", decoder: None, frames: 180, encode_p95: 9.4,
+                total_p95: None, total_p99: None, present_p95: None, jitter_p95: 9.5, dropped: 0, lost: 0, sent: 200,
+            }),
         ];
         let recs: Vec<_> = lines
             .iter()
@@ -1061,9 +1109,21 @@ mod tests {
     #[test]
     fn selects_most_recently_active_session_even_when_short_session_started_later() {
         let lines = vec![
-            sample_line("interval", "host", "persistent", 1, 5000, 5000, "hevc_nvenc", None, 200, 8.0, None, None, None, 2.0, 0, 0, 200),
-            sample_line("session_end", "host", "persistent", 2, 1000, 1000, "h264_nvenc", None, 50, 6.0, None, None, None, 1.5, 0, 0, 50),
-            sample_line("interval", "host", "persistent", 1, 10000, 5000, "hevc_nvenc", None, 210, 8.5, None, None, None, 2.1, 0, 0, 210),
+            sample_line(SampleLineOpts {
+                event: "interval", role: "host", mode: "persistent", sid: 1, elapsed_ms: 5000, window_ms: 5000,
+                encoder: "hevc_nvenc", decoder: None, frames: 200, encode_p95: 8.0,
+                total_p95: None, total_p99: None, present_p95: None, jitter_p95: 2.0, dropped: 0, lost: 0, sent: 200,
+            }),
+            sample_line(SampleLineOpts {
+                event: "session_end", role: "host", mode: "persistent", sid: 2, elapsed_ms: 1000, window_ms: 1000,
+                encoder: "h264_nvenc", decoder: None, frames: 50, encode_p95: 6.0,
+                total_p95: None, total_p99: None, present_p95: None, jitter_p95: 1.5, dropped: 0, lost: 0, sent: 50,
+            }),
+            sample_line(SampleLineOpts {
+                event: "interval", role: "host", mode: "persistent", sid: 1, elapsed_ms: 10000, window_ms: 5000,
+                encoder: "hevc_nvenc", decoder: None, frames: 210, encode_p95: 8.5,
+                total_p95: None, total_p99: None, present_p95: None, jitter_p95: 2.1, dropped: 0, lost: 0, sent: 210,
+            }),
         ];
         let recs: Vec<_> = lines
             .iter()

@@ -41,7 +41,6 @@ async fn loopback_handshake_control_and_60_frames() {
     let host_task = tokio::spawn(async move {
         let mut session = host.accept().await.expect("accept viewer");
 
-        // Receive InputEvent and RequestKeyframe on control channel
         let msg1 = session
             .control_rx
             .recv_control()
@@ -77,7 +76,6 @@ async fn loopback_handshake_control_and_60_frames() {
             .await
             .expect("send cursor pos");
 
-        // Stream 60 synthetic encoded frames
         for seq in 0..60u64 {
             let now = unix_now_us();
             let payload = Bytes::from(vec![(seq & 0xff) as u8; 4096 + (seq as usize * 17)]);
@@ -105,7 +103,6 @@ async fn loopback_handshake_control_and_60_frames() {
                 .expect("send video frame");
         }
 
-        // Keep session alive briefly while client reads remaining frames
         tokio::time::sleep(Duration::from_millis(200)).await;
         session
     });

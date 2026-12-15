@@ -82,6 +82,18 @@ pub struct OsdRates {
 }
 
 /// Time-bounded (~2 s) sliding-window sampler for OSD rates and latency percentiles.
+pub struct OsdCounterSample {
+    pub now: Instant,
+    pub session_id: u64,
+    pub video_bytes: u64,
+    pub udp_rx_bytes: u64,
+    pub udp_tx_bytes: u64,
+    pub presented_frames: u64,
+    pub frames_dropped: u64,
+    pub pli_requests: u64,
+    pub codec_errors: u64,
+}
+
 pub struct OsdSampler {
     session_id: Option<u64>,
     rate_ring: VecDeque<RatePoint>,
@@ -145,19 +157,18 @@ impl OsdSampler {
         self.latency_stats.report()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn sample_rates(
-        &mut self,
-        now: Instant,
-        session_id: u64,
-        video_bytes: u64,
-        udp_rx_bytes: u64,
-        udp_tx_bytes: u64,
-        presented_frames: u64,
-        frames_dropped: u64,
-        pli_requests: u64,
-        codec_errors: u64,
-    ) -> OsdRates {
+    pub fn sample_rates(&mut self, sample: OsdCounterSample) -> OsdRates {
+        let OsdCounterSample {
+            now,
+            session_id,
+            video_bytes,
+            udp_rx_bytes,
+            udp_tx_bytes,
+            presented_frames,
+            frames_dropped,
+            pli_requests,
+            codec_errors,
+        } = sample;
         let counter_regressed = self.rate_ring.back().is_some_and(|prev| {
             video_bytes < prev.video_bytes
                 || udp_rx_bytes < prev.udp_rx_bytes
@@ -509,7 +520,6 @@ fn row_char_len(spans: &[OsdSpan]) -> usize {
 pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
     let mut rows = Vec::with_capacity(13);
 
-    // 1. Header row (48 cols): Title + right-aligned badges
     let title_str = "LOCALDESK OSD (2s)";
     let mut badges = Vec::new();
     if let Some(ref banner) = s.reconnect_banner {
@@ -575,7 +585,6 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
         }
     }
 
-    // Group 1: Video & Traffic (grid: 0..7 | 7..24 | 24..38 | 38..48)
     let res_chroma = truncate_ascii(&format!("{}x{} {}", s.width, s.height, s.chroma), 16);
     let has_samples = s.report.is_some();
     let fps_col = classify_fps(s.display_fps, has_samples);
@@ -603,7 +612,6 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
     ]));
     rows.push(OsdRow::Divider);
 
-    // Group 2: Pipeline Latency, RTT & Media Health (same grid: 0..7 | 7..24 | 24..38 | 38..48)
     let rep = s.report.as_ref();
     let tot_col = rep
         .map(|r| classify_stage_p95(r.total.p95_ms, 25.0, 45.0))
@@ -701,7 +709,6 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
     ]));
     rows.push(OsdRow::Divider);
 
-    // Group 3: Link & Codecs
     let codec_col = classify_codec(&s.encoder, &s.decoder);
     let codec_str = format!("{} -> {}", s.encoder, s.decoder);
     rows.push(OsdRow::Text(vec![
@@ -826,26 +833,42 @@ impl OsdRasterCache {
         }
 
         let border_px = scale.min(2);
-        fill_rect(&mut self.rgba, w, h, 0, 0, w, border_px, BORDER);
         fill_rect(
             &mut self.rgba,
             w,
             h,
-            0,
-            h.saturating_sub(border_px),
-            w,
-            border_px,
+            OsdDrawRect { x: 0, y: 0, w, h: border_px },
             BORDER,
         );
-        fill_rect(&mut self.rgba, w, h, 0, 0, border_px, h, BORDER);
         fill_rect(
             &mut self.rgba,
             w,
             h,
-            w.saturating_sub(border_px),
-            0,
-            border_px,
+            OsdDrawRect {
+                x: 0,
+                y: h.saturating_sub(border_px),
+                w,
+                h: border_px,
+            },
+            BORDER,
+        );
+        fill_rect(
+            &mut self.rgba,
+            w,
             h,
+            OsdDrawRect { x: 0, y: 0, w: border_px, h },
+            BORDER,
+        );
+        fill_rect(
+            &mut self.rgba,
+            w,
+            h,
+            OsdDrawRect {
+                x: w.saturating_sub(border_px),
+                y: 0,
+                w: border_px,
+                h,
+            },
             BORDER,
         );
 
@@ -856,7 +879,18 @@ impl OsdRasterCache {
                     let div_y = (cur_y + DIVIDER_H / 2) * scale;
                     let div_x = PAD_X * scale;
                     let div_w = w.saturating_sub(PAD_X * 2 * scale);
-                    fill_rect(&mut self.rgba, w, h, div_x, div_y, div_w, scale.min(2), DIVIDER);
+                    fill_rect(
+                        &mut self.rgba,
+                        w,
+                        h,
+                        OsdDrawRect {
+                            x: div_x,
+                            y: div_y,
+                            w: div_w,
+                            h: scale.min(2),
+                        },
+                        DIVIDER,
+                    );
                     cur_y += DIVIDER_H;
                 }
                 OsdRow::Text(spans) => {
@@ -869,7 +903,7 @@ impl OsdRasterCache {
                             }
                             let gx = (PAD_X + (col as u32) * CHAR_ADV_X) * scale;
                             let gy = cur_y * scale;
-                            draw_aa_glyph(&mut self.rgba, w, h, gx, gy, scale, ch, color);
+                            draw_aa_glyph(&mut self.rgba, w, h, (gx, gy), scale, ch, color);
                             col += 1;
                         }
                     }
@@ -883,13 +917,20 @@ impl OsdRasterCache {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fill_rect(buf: &mut [u8], tex_w: u32, tex_h: u32, x: u32, y: u32, rw: u32, rh: u32, rgba: [u8; 4]) {
-    let x_end = x.saturating_add(rw).min(tex_w);
-    let y_end = y.saturating_add(rh).min(tex_h);
-    for py in y..y_end {
+#[derive(Clone, Copy)]
+struct OsdDrawRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+fn fill_rect(buf: &mut [u8], tex_w: u32, tex_h: u32, rect: OsdDrawRect, rgba: [u8; 4]) {
+    let x_end = rect.x.saturating_add(rect.w).min(tex_w);
+    let y_end = rect.y.saturating_add(rect.h).min(tex_h);
+    for py in rect.y..y_end {
         let row_off = (py as usize) * (tex_w as usize) * 4;
-        for px in x..x_end {
+        for px in rect.x..x_end {
             let off = row_off + (px as usize) * 4;
             buf[off..off + 4].copy_from_slice(&rgba);
         }
@@ -928,13 +969,11 @@ fn blend_src_over(dst: &mut [u8], fg: [u8; 4], cov: u8) {
     dst[3] = out_a as u8;
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_aa_glyph(
     buf: &mut [u8],
     tex_w: u32,
     tex_h: u32,
-    gx: u32,
-    gy: u32,
+    (gx, gy): (u32, u32),
     scale: u32,
     ch: char,
     rgba: [u8; 4],
@@ -1296,25 +1335,45 @@ mod tests {
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(1);
 
-        let r0 = sampler.sample_rates(t0, 1, 100_000, 110_000, 4_000, 10, 5, 1, 0);
+        let r0 = sampler.sample_rates(OsdCounterSample {
+            now: t0,
+            session_id: 1,
+            video_bytes: 100_000,
+            udp_rx_bytes: 110_000,
+            udp_tx_bytes: 4_000,
+            presented_frames: 10,
+            frames_dropped: 5,
+            pli_requests: 1,
+            codec_errors: 0,
+        });
         assert!(r0.display_fps.is_none());
         assert_eq!(r0.recent_frames_dropped, 0);
 
-        let r_burst = sampler.sample_rates(
-            t0 + Duration::from_millis(5),
-            1,
-            200_000,
-            210_000,
-            4_500,
-            11,
-            7,
-            2,
-            0,
-        );
+        let r_burst = sampler.sample_rates(OsdCounterSample {
+            now: t0 + Duration::from_millis(5),
+            session_id: 1,
+            video_bytes: 200_000,
+            udp_rx_bytes: 210_000,
+            udp_tx_bytes: 4_500,
+            presented_frames: 11,
+            frames_dropped: 7,
+            pli_requests: 2,
+            codec_errors: 0,
+        });
         assert!(r_burst.display_fps.is_none());
         assert_eq!(r_burst.recent_frames_dropped, 0);
 
-        let r1 = sampler.sample_rates(t1, 1, 1_350_000, 1_410_000, 12_000, 70, 7, 2, 0);
+        let r1 = sampler.sample_rates(OsdCounterSample {
+            now: t1,
+            session_id: 1,
+            video_bytes: 1_350_000,
+            udp_rx_bytes: 1_410_000,
+            udp_tx_bytes: 12_000,
+            presented_frames: 70,
+            frames_dropped: 7,
+            pli_requests: 2,
+            codec_errors: 0,
+        });
         let q_delta = QuicStatsSnapshot {
             udp_rx_bytes: 1_300_000,
             udp_tx_bytes: 8_000,
@@ -1344,14 +1403,33 @@ mod tests {
         // After >2s with no new drops, recent_* decay back to 0 even though cumulative stayed 7
         let t_idle = t1 + Duration::from_millis(2500);
         assert!(sampler.latency_report(t_idle).is_none());
-        let r_idle = sampler.sample_rates(t_idle, 1, 1_350_000, 1_410_000, 12_000, 70, 7, 2, 0);
+        let r_idle = sampler.sample_rates(OsdCounterSample {
+            now: t_idle,
+            session_id: 1,
+            video_bytes: 1_350_000,
+            udp_rx_bytes: 1_410_000,
+            udp_tx_bytes: 12_000,
+            presented_frames: 70,
+            frames_dropped: 7,
+            pli_requests: 2,
+            codec_errors: 0,
+        });
         assert!((r_idle.display_fps.unwrap() - 0.0).abs() < 1e-6);
         assert!((r_idle.video_bitrate_kbps.unwrap() - 0.0).abs() < 1e-6);
         assert_eq!(r_idle.recent_frames_dropped, 0);
         assert_eq!(r_idle.recent_pli_requests, 0);
 
-        let r_reconn =
-            sampler.sample_rates(t_idle + Duration::from_millis(100), 2, 0, 0, 0, 0, 0, 0, 0);
+        let r_reconn = sampler.sample_rates(OsdCounterSample {
+            now: t_idle + Duration::from_millis(100),
+            session_id: 2,
+            video_bytes: 0,
+            udp_rx_bytes: 0,
+            udp_tx_bytes: 0,
+            presented_frames: 0,
+            frames_dropped: 0,
+            pli_requests: 0,
+            codec_errors: 0,
+        });
         assert!(r_reconn.display_fps.is_none());
     }
 

@@ -27,3 +27,6 @@ localdesk-capture-linux = { path = "../localdesk-capture-linux" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 localdesk-capture-windows = { path = "../localdesk-capture-windows" }
+
+[lints]
+workspace = true

@@ -181,7 +181,7 @@ const MAX_CF_DIB_BYTES: usize = MAX_DIB_PIXELS * 4 + 1024;
 const BI_RGB_COMP: u32 = 0;
 const BI_BITFIELDS_COMP: u32 = 3;
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 fn parse_d3d11_zerocopy_env(val: Option<&str>) -> bool {
     let Some(raw) = val else {
         return true;
@@ -3055,40 +3055,48 @@ mod win_impl {
         if hmem.is_invalid() {
             return None;
         }
-        let byte_len = GlobalSize(hmem);
-        if byte_len == 0 || byte_len > max_bytes {
-            return None;
+        // SAFETY: Caller passes a valid clipboard `HGLOBAL`; we verify `byte_len <= max_bytes`
+        // and non-null `GlobalLock` pointer before copying and always release with `GlobalUnlock`.
+        unsafe {
+            let byte_len = GlobalSize(hmem);
+            if byte_len == 0 || byte_len > max_bytes {
+                return None;
+            }
+            let ptr = GlobalLock(hmem) as *const u8;
+            if ptr.is_null() {
+                return None;
+            }
+            let out = std::slice::from_raw_parts(ptr, byte_len).to_vec();
+            let _ = GlobalUnlock(hmem);
+            Some(out)
         }
-        let ptr = GlobalLock(hmem) as *const u8;
-        if ptr.is_null() {
-            return None;
-        }
-        let out = std::slice::from_raw_parts(ptr, byte_len).to_vec();
-        let _ = GlobalUnlock(hmem);
-        Some(out)
     }
 
     unsafe fn read_unicode_handle(hmem: HGLOBAL) -> Option<String> {
         if hmem.is_invalid() {
             return None;
         }
-        let byte_cap = GlobalSize(hmem);
-        if byte_cap < 2 {
-            return None;
+        // SAFETY: Caller passes a `CF_UNICODETEXT` `HGLOBAL`; NUL-scan is bounded by `max_units <= byte_cap / 2`
+        // so `ptr.add(len)` and `from_raw_parts` remain within the locked global buffer before `GlobalUnlock`.
+        unsafe {
+            let byte_cap = GlobalSize(hmem);
+            if byte_cap < 2 {
+                return None;
+            }
+            let ptr = GlobalLock(hmem) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_units = (byte_cap / 2).min((MAX_CLIPBOARD_TEXT_BYTES / 2) + 2);
+            let mut len = 0usize;
+            while len < max_units && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let decoded = String::from_utf16(slice).ok();
+            let _ = GlobalUnlock(hmem);
+            decoded
         }
-        let ptr = GlobalLock(hmem) as *const u16;
-        if ptr.is_null() {
-            return None;
-        }
-        let max_units = (byte_cap / 2).min((MAX_CLIPBOARD_TEXT_BYTES / 2) + 2);
-        let mut len = 0usize;
-        while len < max_units && *ptr.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(ptr, len);
-        let decoded = String::from_utf16(slice).ok();
-        let _ = GlobalUnlock(hmem);
-        decoded
     }
 
     #[link(name = "kernel32")]
@@ -3122,20 +3130,24 @@ mod win_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         if code != HC_ACTION as i32 {
-            return CallNextHookEx(None, code, wparam, lparam);
+            // SAFETY: Forwarding non-`HC_ACTION` hook notifications unchanged per Win32 `LowLevelKeyboardProc` contract.
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 
         let pressed = match wparam.0 as u32 {
             WM_KEYDOWN | WM_SYSKEYDOWN => true,
             WM_KEYUP | WM_SYSKEYUP => false,
-            _ => return CallNextHookEx(None, code, wparam, lparam),
+            // SAFETY: Passing through unhandled message types unchanged per Win32 hook contract.
+            _ => return unsafe { CallNextHookEx(None, code, wparam, lparam) },
         };
 
         let kb_ptr = lparam.0 as *const KBDLLHOOKSTRUCT;
         if kb_ptr.is_null() {
-            return CallNextHookEx(None, code, wparam, lparam);
+            // SAFETY: `kb_ptr` is null; forward to the next hook in chain.
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
-        let kb = *kb_ptr;
+        // SAFETY: For `HC_ACTION`, Win32 guarantees `lparam` points to a valid `KBDLLHOOKSTRUCT`.
+        let kb = unsafe { *kb_ptr };
 
         let action = HOOK_CTX.with(|cell| {
             let Ok(mut slot) = cell.try_borrow_mut() else {
@@ -3148,7 +3160,8 @@ mod win_impl {
                 return HookKeyAction::PassThrough;
             }
 
-            let fg_ok = GetForegroundWindow().0 as isize == ctx.viewer_hwnd;
+            // SAFETY: `GetForegroundWindow` is safe to query from the hook thread to scope grabs to the viewer HWND.
+            let fg_ok = unsafe { GetForegroundWindow() }.0 as isize == ctx.viewer_hwnd;
             let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
             let alt_down = (kb.flags.0 & LLKHF_ALTDOWN.0) != 0;
             let scan = kb.scanCode as u16;
@@ -3182,7 +3195,8 @@ mod win_impl {
         match action {
             HookKeyAction::SwallowAndForward { .. } | HookKeyAction::SwallowSilent => LRESULT(1),
             HookKeyAction::PassThrough | HookKeyAction::PassThroughAndRelease => {
-                CallNextHookEx(None, code, wparam, lparam)
+                // SAFETY: Forwarding non-swallowed keyboard events down the Win32 hook chain.
+                unsafe { CallNextHookEx(None, code, wparam, lparam) }
             }
         }
     }

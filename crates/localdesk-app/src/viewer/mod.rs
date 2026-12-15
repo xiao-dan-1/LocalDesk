@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,17 +12,18 @@ use crate::cuda_gl::{CudaGlPresenter, GlCursorOverlay, GlHudOverlay};
 use crate::linux_clipboard::{LinuxClipboard, LinuxClipboardEvent};
 use crate::osd::{
     choose_osd_scale, compute_osd_rect, format_input_block_banner_rows, format_osd_lines,
-    OsdRasterCache, OsdSampler, OsdSnapshot, OsdSourceSnapshot, OSD_REFRESH_INTERVAL,
+    OsdCounterSample, OsdRasterCache, OsdSampler, OsdSnapshot, OsdSourceSnapshot,
+    OSD_REFRESH_INTERVAL,
 };
 use localdesk_core::{
-    push_recycled_frame_buffer, ClockOffsetEstimator, CursorBitmap, EncodedPacket, LatencyReport,
-    LatencyStats, RawFrame, StageSummary, VideoDecoder,
+    push_recycled_frame_buffer, ClockOffsetEstimator, CursorBitmap, EncodedPacket,
+    LatencyReport, LatencyStats, RawFrame, StageSummary, VideoDecoder,
 };
 use localdesk_media::{DecodedFrame, FfmpegH264Decoder};
 use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ClipboardImageGuard, ControlMsg, DatagramMsg,
-    DatagramSeqGuard, FrameTimestamps, InputEvent, InputStateTracker, MonitorInfoMsg, MouseButton,
+    DatagramSeqGuard, FrameTimestamps, InputEvent, InputStateTracker, MonitorInfoMsg,
     PixelFormat, VideoCodec, MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
@@ -33,15 +33,28 @@ use localdesk_transport::{
 };
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
-use sdl2::mouse::{
-    Cursor as SdlCursor, MouseButton as SdlMouseButton, MouseUtil, MouseWheelDirection,
-    SystemCursor,
-};
+use sdl2::mouse::{Cursor as SdlCursor, MouseUtil, MouseWheelDirection, SystemCursor};
 use sdl2::pixels::PixelFormatEnum;
 use sdl2::rect::Rect;
 use sdl2::surface::Surface;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+mod bench;
+mod input;
+mod reorder;
+
+pub use bench::{run_bench_remote, BenchRemoteOptions};
+pub(crate) use input::{
+    compute_viewport_rect, window_pos_to_normalized, ControlTxSlot, DatagramMouseCmd,
+    DatagramTxSlot, MouseCoalescer,
+};
+use input::{
+    cancel_dgram_mouse_settle, emit_ephemeral_mouse_move, emit_input, emit_release_all,
+    run_viewer_mouse_datagram_loop, sdl_mouse_button, send_control_msg, MOUSE_COALESCE_INTERVAL,
+};
+pub(crate) use reorder::VideoReorderBuffer;
+use reorder::{MAX_CONCURRENT_VIDEO_RECV, VIDEO_STALL_TIMEOUT};
 
 use crate::observability::{
     chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
@@ -49,24 +62,37 @@ use crate::observability::{
     TELEMETRY_INTERVAL,
 };
 
-const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(4);
-const MAX_CONCURRENT_VIDEO_RECV: usize = 3;
-const MAX_REORDER_QUEUE: usize = 4;
-const VIDEO_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(400);
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(500);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_millis(5000);
-const CONN_CONNECTED: u8 = 0;
-const CONN_RECONNECTING: u8 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum DatagramMouseCmd {
-    Move(f32, f32),
-    CancelSettle,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ConnState {
+    Connected = 0,
+    Reconnecting = 1,
 }
 
-pub(crate) type ControlTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<ControlMsg>>>>;
-pub(crate) type DatagramTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<DatagramMouseCmd>>>>;
+#[derive(Debug)]
+struct AtomicConnState(AtomicU8);
+
+impl AtomicConnState {
+    fn new(state: ConnState) -> Self {
+        Self(AtomicU8::new(state as u8))
+    }
+
+    fn load(&self, order: Ordering) -> ConnState {
+        match self.0.load(order) {
+            0 => ConnState::Connected,
+            _ => ConnState::Reconnecting,
+        }
+    }
+
+    fn store(&self, state: ConnState, order: Ordering) {
+        self.0.store(state as u8, order);
+    }
+}
+
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReconnectPolicy {
@@ -154,16 +180,16 @@ impl std::fmt::Debug for ViewerOptions {
 }
 
 #[derive(Clone)]
-struct ViewerTelemetryMeta {
+pub(super) struct ViewerTelemetryMeta {
     peer: String,
     width: u32,
     height: u32,
-    chroma: ChromaFormat,
-    encoder: String,
-    decoder: Arc<Mutex<String>>,
+    pub(super) chroma: ChromaFormat,
+    pub(super) encoder: String,
+    pub(super) decoder: Arc<Mutex<String>>,
 }
 
-struct ViewerTelemetryCounters {
+pub(super) struct ViewerTelemetryCounters {
     video_bytes: AtomicU64,
     frames_received: AtomicU64,
     idr_frames: AtomicU64,
@@ -171,7 +197,7 @@ struct ViewerTelemetryCounters {
     decode_errors: AtomicU64,
     present_overwritten: AtomicU64,
     pli_requests: AtomicU64,
-    ping_min_rtt_us: AtomicU64,
+    pub(super) ping_min_rtt_us: AtomicU64,
 }
 
 impl Default for ViewerTelemetryCounters {
@@ -190,18 +216,18 @@ impl Default for ViewerTelemetryCounters {
 }
 
 #[derive(Default, Clone, Copy)]
-struct ViewerCounterSnapshot {
+pub(super) struct ViewerCounterSnapshot {
     video_bytes: u64,
-    frames_received: u64,
+    pub(super) frames_received: u64,
     idr_frames: u64,
-    seq_gap_dropped: u64,
-    decode_errors: u64,
-    present_overwritten: u64,
+    pub(super) seq_gap_dropped: u64,
+    pub(super) decode_errors: u64,
+    pub(super) present_overwritten: u64,
     pli_requests: u64,
 }
 
 impl ViewerTelemetryCounters {
-    fn snapshot(&self) -> ViewerCounterSnapshot {
+    pub(super) fn snapshot(&self) -> ViewerCounterSnapshot {
         ViewerCounterSnapshot {
             video_bytes: self.video_bytes.load(Ordering::Relaxed),
             frames_received: self.frames_received.load(Ordering::Relaxed),
@@ -214,7 +240,7 @@ impl ViewerTelemetryCounters {
     }
 }
 
-struct ViewerTelemetryRecorder {
+pub(super) struct ViewerTelemetryRecorder {
     session_id: u64,
     mode: &'static str,
     meta: ViewerTelemetryMeta,
@@ -232,8 +258,20 @@ struct ViewerTelemetryRecorder {
     base_quic: QuicStatsSnapshot,
 }
 
+struct ViewerSummaryInput<'a> {
+    event: &'static str,
+    elapsed_ms: u64,
+    window_ms: u64,
+    rep: Option<&'a localdesk_core::LatencyReport>,
+    frames: u64,
+    stats_samples: u64,
+    stats_truncated: bool,
+    backpressure: BackpressureSummary,
+    transport: TransportSummary,
+}
+
 impl ViewerTelemetryRecorder {
-    fn new(
+    pub(super) fn new(
         session_id: u64,
         mode: &'static str,
         meta: ViewerTelemetryMeta,
@@ -262,7 +300,7 @@ impl ViewerTelemetryRecorder {
         }
     }
 
-    fn record_presented(&mut self, ts: FrameTimestamps, offset_us: i64, decode_start_us: u64) {
+    pub(super) fn record_presented(&mut self, ts: FrameTimestamps, offset_us: i64, decode_start_us: u64) {
         self.window_stats
             .push_timestamps_with_decode_start(ts, offset_us, decode_start_us);
         self.session_stats
@@ -306,7 +344,7 @@ impl ViewerTelemetryRecorder {
         }
     }
 
-    fn maybe_emit_interval(&mut self) {
+    pub(super) fn maybe_emit_interval(&mut self) {
         if self.window_start.elapsed() < TELEMETRY_INTERVAL {
             return;
         }
@@ -338,23 +376,23 @@ impl ViewerTelemetryRecorder {
         let rep = self.window_stats.report();
         let stats_samples = self.window_stats.len() as u64;
         let stats_truncated = self.win_presented > stats_samples;
-        let summary = self.build_summary(
-            "interval",
+        let summary = self.build_summary(ViewerSummaryInput {
+            event: "interval",
             elapsed_ms,
             window_ms,
-            rep.as_ref(),
+            rep: rep.as_ref(),
             frames,
             stats_samples,
             stats_truncated,
-            BackpressureSummary {
+            backpressure: BackpressureSummary {
                 frames_dropped: d_gap.saturating_add(d_over),
                 queue_overwrites: d_over,
                 queue_backpressure: 0,
                 seq_gap_dropped: d_gap,
                 codec_errors: d_dec_err,
             },
-            TransportSummary::from_quic(&quic_delta, d_bytes, window_ms, d_idr, d_pli),
-        );
+            transport: TransportSummary::from_quic(&quic_delta, d_bytes, window_ms, d_idr, d_pli),
+        });
         emit_telemetry(&summary);
 
         self.window_stats.clear();
@@ -364,7 +402,7 @@ impl ViewerTelemetryRecorder {
         self.prev_quic = cur_quic;
     }
 
-    fn emit_session_end(&self) {
+    pub(super) fn emit_session_end(&self) {
         let elapsed_ms = self.session_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let cur = self.counters.snapshot();
         let cur_quic = self.conn_handle.stats();
@@ -378,45 +416,44 @@ impl ViewerTelemetryRecorder {
         let rep = self.session_stats.report();
         let stats_samples = self.session_stats.len() as u64;
         let stats_truncated = self.tot_presented > stats_samples;
-        let summary = self.build_summary(
-            "session_end",
+        let summary = self.build_summary(ViewerSummaryInput {
+            event: "session_end",
             elapsed_ms,
-            elapsed_ms,
-            rep.as_ref(),
+            window_ms: elapsed_ms,
+            rep: rep.as_ref(),
             frames,
             stats_samples,
             stats_truncated,
-            BackpressureSummary {
+            backpressure: BackpressureSummary {
                 frames_dropped: cur.seq_gap_dropped.saturating_add(cur.present_overwritten),
                 queue_overwrites: cur.present_overwritten,
                 queue_backpressure: 0,
                 seq_gap_dropped: cur.seq_gap_dropped,
                 codec_errors: cur.decode_errors,
             },
-            TransportSummary::from_quic(
+            transport: TransportSummary::from_quic(
                 &quic_tot,
                 cur.video_bytes,
                 elapsed_ms,
                 cur.idr_frames,
                 cur.pli_requests,
             ),
-        );
+        });
         emit_telemetry(&summary);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_summary(
-        &self,
-        event: &'static str,
-        elapsed_ms: u64,
-        window_ms: u64,
-        rep: Option<&localdesk_core::LatencyReport>,
-        frames: u64,
-        stats_samples: u64,
-        stats_truncated: bool,
-        backpressure: BackpressureSummary,
-        transport: TransportSummary,
-    ) -> TelemetrySummary {
+    fn build_summary(&self, input: ViewerSummaryInput<'_>) -> TelemetrySummary {
+        let ViewerSummaryInput {
+            event,
+            elapsed_ms,
+            window_ms,
+            rep,
+            frames,
+            stats_samples,
+            stats_truncated,
+            backpressure,
+            transport,
+        } = input;
         let encode_ms: StageSummary = rep.map(|r| r.encode).unwrap_or_default();
         let net_ms = rep.map(|r| r.net);
         let decode_ms = rep.map(|r| r.decode);
@@ -516,7 +553,7 @@ fn resolve_entry_alias(
     Ok(None)
 }
 
-async fn connect_client_session(
+pub(super) async fn connect_client_session(
     addr: SocketAddr,
     fingerprint: Option<&str>,
     token_opt: Option<&str>,
@@ -739,49 +776,7 @@ fn read_password_masked(host_name: &str) -> Result<String> {
     }
 
     #[cfg(windows)]
-    struct EchoGuard {
-        handle: isize,
-        orig_mode: u32,
-    }
-    #[cfg(windows)]
-    impl EchoGuard {
-        fn disable() -> Result<Self> {
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn GetStdHandle(n_std_handle: u32) -> isize;
-                fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
-                fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
-            }
-            const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-            const INVALID_HANDLE_VALUE: isize = -1;
-            const ENABLE_ECHO_INPUT: u32 = 0x0004;
-
-            let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-            if handle == 0 || handle == INVALID_HANDLE_VALUE {
-                bail!("failed to acquire Windows console stdin handle");
-            }
-            let mut orig_mode = 0u32;
-            if unsafe { GetConsoleMode(handle, &mut orig_mode) } == 0 {
-                bail!("GetConsoleMode failed on stdin");
-            }
-            if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } == 0 {
-                bail!("SetConsoleMode failed to mask console echo");
-            }
-            Ok(Self { handle, orig_mode })
-        }
-    }
-    #[cfg(windows)]
-    impl Drop for EchoGuard {
-        fn drop(&mut self) {
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
-            }
-            unsafe {
-                let _ = SetConsoleMode(self.handle, self.orig_mode);
-            }
-        }
-    }
+    type EchoGuard = crate::win_console::ConsoleEchoGuard;
 
     #[cfg(any(unix, windows))]
     let _echo_guard = EchoGuard::disable()?;
@@ -801,17 +796,17 @@ struct ViewerDisplayMeta {
 }
 
 #[derive(Clone)]
-struct WelcomeInfo {
-    host_name: String,
-    stream_w: u32,
-    stream_h: u32,
-    host_codec: VideoCodec,
+pub(super) struct WelcomeInfo {
+    pub(super) host_name: String,
+    pub(super) stream_w: u32,
+    pub(super) stream_h: u32,
+    pub(super) host_codec: VideoCodec,
     raw_encoder_name: String,
     stream_chroma: ChromaFormat,
-    encoder_label: String,
+    pub(super) encoder_label: String,
 }
 
-fn parse_welcome_info(welcome: ControlMsg, fallback_label: &str) -> Result<WelcomeInfo> {
+pub(super) fn parse_welcome_info(welcome: ControlMsg, fallback_label: &str) -> Result<WelcomeInfo> {
     match welcome {
         ControlMsg::Welcome {
             host_name,
@@ -857,7 +852,7 @@ pub(crate) enum SupervisorEvent {
 #[derive(Clone, Copy, Debug)]
 struct ViewerWakeEvent;
 
-struct ViewerLatest {
+pub(super) struct ViewerLatest {
     slot: Mutex<Option<(DecodedFrame, FrameTimestamps, u64)>>,
     cvar: Condvar,
     dirty: AtomicBool,
@@ -947,7 +942,7 @@ impl ViewerLatest {
         Ok(guard.take())
     }
 
-    fn wait_and_take_frame(
+    pub(super) fn wait_and_take_frame(
         &self,
         closed: &AtomicBool,
         wait: Duration,
@@ -988,24 +983,24 @@ impl ViewerLatest {
     }
 }
 
-type LatestFrameSlot = Arc<ViewerLatest>;
+pub(super) type LatestFrameSlot = Arc<ViewerLatest>;
 
-struct ViewerUiShared {
-    latest: LatestFrameSlot,
-    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
-    prefer_cuda_zero_copy: Arc<AtomicBool>,
-    ui_closed: Arc<AtomicBool>,
+pub(super) struct ViewerUiShared {
+    pub(super) latest: LatestFrameSlot,
+    pub(super) recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    pub(super) prefer_cuda_zero_copy: Arc<AtomicBool>,
+    pub(super) ui_closed: Arc<AtomicBool>,
     host_locked: Arc<AtomicBool>,
     input_block_reason: Arc<Mutex<Option<String>>>,
     stream_paused: Arc<AtomicBool>,
-    clock_offset_us: Arc<AtomicI64>,
+    pub(super) clock_offset_us: Arc<AtomicI64>,
     incoming_clip: Arc<Mutex<Option<String>>>,
     incoming_clip_png: Arc<Mutex<Option<Vec<u8>>>>,
     outgoing_clip_png_slot: Arc<(Mutex<Option<Vec<u8>>>, tokio::sync::Notify)>,
-    remote_cursor: Arc<Mutex<RemoteCursorState>>,
+    pub(super) remote_cursor: Arc<Mutex<RemoteCursorState>>,
     ctrl_slot: ControlTxSlot,
     dgram_slot: DatagramTxSlot,
-    conn_state: Arc<AtomicU8>,
+    conn_state: Arc<AtomicConnState>,
     reconnect_banner: Arc<Mutex<Option<String>>>,
     display_meta: Arc<Mutex<ViewerDisplayMeta>>,
     monitor_meta_dirty: Arc<AtomicBool>,
@@ -1013,7 +1008,7 @@ struct ViewerUiShared {
 }
 
 impl ViewerUiShared {
-    fn new(host_name: String, encoder_label: String) -> Self {
+    pub(super) fn new(host_name: String, encoder_label: String) -> Self {
         Self {
             latest: Arc::new(ViewerLatest::new()),
             recycle_pool: Arc::new(Mutex::new(Vec::with_capacity(2))),
@@ -1029,7 +1024,7 @@ impl ViewerUiShared {
             remote_cursor: Arc::new(Mutex::new(RemoteCursorState::default())),
             ctrl_slot: Arc::new(Mutex::new(None)),
             dgram_slot: Arc::new(Mutex::new(None)),
-            conn_state: Arc::new(AtomicU8::new(CONN_CONNECTED)),
+            conn_state: Arc::new(AtomicConnState::new(ConnState::Connected)),
             reconnect_banner: Arc::new(Mutex::new(None)),
             display_meta: Arc::new(Mutex::new(ViewerDisplayMeta {
                 host_name,
@@ -1043,13 +1038,13 @@ impl ViewerUiShared {
     }
 }
 
-struct SessionWorkers {
-    conn_handle: SessionHandle,
-    ctrl_out_tx: mpsc::UnboundedSender<ControlMsg>,
-    dgram_out_tx: Option<mpsc::UnboundedSender<DatagramMouseCmd>>,
-    datagrams_enabled: bool,
-    telemetry_meta: ViewerTelemetryMeta,
-    telemetry_counters: Arc<ViewerTelemetryCounters>,
+pub(super) struct SessionWorkers {
+    pub(super) conn_handle: SessionHandle,
+    pub(super) ctrl_out_tx: mpsc::UnboundedSender<ControlMsg>,
+    pub(super) dgram_out_tx: Option<mpsc::UnboundedSender<DatagramMouseCmd>>,
+    pub(super) datagrams_enabled: bool,
+    pub(super) telemetry_meta: ViewerTelemetryMeta,
+    pub(super) telemetry_counters: Arc<ViewerTelemetryCounters>,
     session_stop: Arc<AtomicBool>,
     ctrl_send_task: tokio::task::JoinHandle<()>,
     ctrl_recv_task: tokio::task::JoinHandle<()>,
@@ -1063,7 +1058,7 @@ struct SessionWorkers {
 }
 
 impl SessionWorkers {
-    fn abort_and_close(self, close_reason: &[u8]) {
+    pub(super) fn abort_and_close(self, close_reason: &[u8]) {
         self.session_stop.store(true, Ordering::Release);
         self.conn_handle.close(CLOSE_CODE_NORMAL, close_reason);
         self.video_recv_task.abort();
@@ -1106,67 +1101,8 @@ fn apply_remote_cursor_pos(
     }
 }
 
-async fn run_viewer_mouse_datagram_loop(
-    tx: localdesk_transport::DatagramSender,
-    mut rx: mpsc::UnboundedReceiver<DatagramMouseCmd>,
-    ctrl_fallback: mpsc::UnboundedSender<ControlMsg>,
-    stop: Arc<AtomicBool>,
-) {
-    const MOUSE_SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
-    let mut pending_settle: Option<(u32, f32, f32, tokio::time::Instant)> = None;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let settle_sleep = tokio::time::sleep_until(
-            pending_settle
-                .map(|(_, _, _, deadline)| deadline)
-                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
-        );
-        tokio::pin!(settle_sleep);
 
-        tokio::select! {
-            maybe_cmd = rx.recv() => {
-                let Some(cmd) = maybe_cmd else { break; };
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                match cmd {
-                    DatagramMouseCmd::Move(x, y) => {
-                        match tx.send_mouse_move(x, y) {
-                            Ok(seq) => {
-                                pending_settle = Some((
-                                    seq,
-                                    x,
-                                    y,
-                                    tokio::time::Instant::now() + MOUSE_SETTLE_ECHO_DELAY,
-                                ));
-                            }
-                            Err(_) => {
-                                pending_settle = None;
-                                let _ = ctrl_fallback
-                                    .send(ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }));
-                            }
-                        }
-                    }
-                    DatagramMouseCmd::CancelSettle => {
-                        // Cancel any pending 18ms datagram settle retransmit when the reliable
-                        // control stream sends a newer pointer position or release_all so a lost
-                        // datagram cannot warp the Host cursor backwards after a click/drag/wheel.
-                        pending_settle = None;
-                    }
-                }
-            }
-            _ = &mut settle_sleep, if pending_settle.is_some() => {
-                if let Some((seq, x, y, _)) = pending_settle.take() {
-                    let _ = tx.resend_mouse_move(seq, x, y);
-                }
-            }
-        }
-    }
-}
-
-fn spawn_session_workers(
+pub(super) fn spawn_session_workers(
     session: ClientSession,
     info: &WelcomeInfo,
     decoder: FfmpegH264Decoder,
@@ -1833,7 +1769,7 @@ async fn supervise_session_lifecycle(
                 Arc::clone(&shared.clock_offset_us),
             ));
         }
-        shared.conn_state.store(CONN_CONNECTED, Ordering::Release);
+        shared.conn_state.store(ConnState::Connected, Ordering::Release);
         wake_viewer_latest(&shared.latest, true);
         if let Some(ref tx) = event_tx {
             let _ = tx.send(SupervisorEvent::Connected(session_id));
@@ -1893,7 +1829,7 @@ async fn supervise_session_lifecycle(
         }
 
         warn!(?kind, "viewer connection lost; starting auto-reconnect");
-        shared.conn_state.store(CONN_RECONNECTING, Ordering::Release);
+        shared.conn_state.store(ConnState::Reconnecting, Ordering::Release);
         shared.host_locked.store(false, Ordering::Release);
         if let Ok(mut g) = shared.input_block_reason.lock() {
             *g = None;
@@ -2037,20 +1973,20 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     if let Some(target_frames) = opts.headless_frames {
         let workers =
             spawn_session_workers(session, &info, decoder, opts.addr, &shared, true);
-        let ui_result = run_headless_loop(
+        let ui_result = run_headless_loop(HeadlessLoopConfig {
             target_frames,
-            info.host_name.clone(),
-            info.stream_w,
-            info.stream_h,
-            info.encoder_label.clone(),
-            Arc::clone(&shared.latest),
-            Arc::clone(&shared.recycle_pool),
-            Arc::clone(&shared.ui_closed),
-            Arc::clone(&shared.clock_offset_us),
-            workers.conn_handle.clone(),
-            workers.telemetry_meta.clone(),
-            Arc::clone(&workers.telemetry_counters),
-        )
+            host_name: info.host_name.clone(),
+            stream_w: info.stream_w,
+            stream_h: info.stream_h,
+            encoder_label: info.encoder_label.clone(),
+            latest: Arc::clone(&shared.latest),
+            recycle_pool: Arc::clone(&shared.recycle_pool),
+            closed: Arc::clone(&shared.ui_closed),
+            clock_offset_us: Arc::clone(&shared.clock_offset_us),
+            conn_handle: workers.conn_handle.clone(),
+            meta: workers.telemetry_meta.clone(),
+            counters: Arc::clone(&workers.telemetry_counters),
+        })
         .await;
         workers.abort_and_close(b"viewer closed");
         return ui_result;
@@ -2099,238 +2035,6 @@ fn wake_viewer_latest(latest: &ViewerLatest, all: bool) {
     latest.notify(all);
 }
 
-#[derive(Debug)]
-pub(crate) struct ReorderOutput {
-    pub(crate) ready: Vec<EncodedPacket>,
-    pub(crate) dropped: u64,
-    pub(crate) supersede_below_stream_id: Option<u64>,
-}
-
-/// Short-window sequence reorder buffer for concurrent QUIC unidirectional frame streams.
-///
-/// Recovers brief out-of-order P-frame completions without requesting an IDR, triggers
-/// a single PLI when a head-of-line gap persists past `stall_timeout`, and lets any newer
-/// IDR supersede stalled older streams immediately.
-#[derive(Debug)]
-pub(crate) struct VideoReorderBuffer {
-    awaiting_first_keyframe: bool,
-    next_expected: Option<u64>,
-    pending: BTreeMap<u64, (EncodedPacket, u64)>,
-    stall_timeout: Duration,
-    stall_since: Option<Instant>,
-    pli_sent_for_stall: bool,
-}
-
-impl VideoReorderBuffer {
-    pub(crate) fn new(stall_timeout: Duration) -> Self {
-        Self {
-            awaiting_first_keyframe: true,
-            next_expected: None,
-            pending: BTreeMap::new(),
-            stall_timeout,
-            stall_since: None,
-            pli_sent_for_stall: false,
-        }
-    }
-
-    pub(crate) fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
-    pub(crate) fn pli_sent(&self) -> bool {
-        self.pli_sent_for_stall
-    }
-
-    pub(crate) fn stall_deadline(&self) -> Option<Instant> {
-        if self.pli_sent_for_stall || self.pending.is_empty() {
-            return None;
-        }
-        self.stall_since.map(|since| since + self.stall_timeout)
-    }
-
-    pub(crate) fn poll_stall_pli(&mut self, now: Instant) -> bool {
-        if !self.pli_sent_for_stall
-            && !self.pending.is_empty()
-            && self
-                .stall_since
-                .is_some_and(|since| now.duration_since(since) >= self.stall_timeout)
-        {
-            self.pli_sent_for_stall = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn drain_contiguous_from(&mut self, mut start_idx: u64, out: &mut Vec<EncodedPacket>) -> u64 {
-        while let Some((pkt, _)) = self.pending.remove(&start_idx) {
-            out.push(pkt);
-            start_idx = start_idx.saturating_add(1);
-        }
-        start_idx
-    }
-
-    fn refresh_stall_state(&mut self, now: Instant) {
-        if self.pending.is_empty() {
-            self.stall_since = None;
-            self.pli_sent_for_stall = false;
-        } else {
-            self.stall_since = Some(now);
-            self.pli_sent_for_stall = false;
-        }
-    }
-
-    pub(crate) fn push(
-        &mut self,
-        pkt: EncodedPacket,
-        stream_idx: u64,
-        stream_id: u64,
-        now: Instant,
-    ) -> ReorderOutput {
-        let is_keyframe = pkt.header.is_keyframe;
-
-        if self.awaiting_first_keyframe {
-            if is_keyframe {
-                let mut dropped = 0u64;
-                self.pending.retain(|&k, _| {
-                    if k > stream_idx {
-                        true
-                    } else {
-                        dropped = dropped.saturating_add(1);
-                        false
-                    }
-                });
-                let mut ready = vec![pkt];
-                let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
-                self.awaiting_first_keyframe = false;
-                self.next_expected = Some(next);
-                self.refresh_stall_state(now);
-                return ReorderOutput {
-                    ready,
-                    dropped,
-                    supersede_below_stream_id: (stream_idx > 0).then_some(stream_id),
-                };
-            }
-
-            if self.pending.contains_key(&stream_idx) {
-                return ReorderOutput {
-                    ready: Vec::new(),
-                    dropped: 1,
-                    supersede_below_stream_id: None,
-                };
-            }
-
-            self.pending.insert(stream_idx, (pkt, stream_id));
-            if self.stall_since.is_none() {
-                self.stall_since = Some(now);
-                self.pli_sent_for_stall = false;
-            }
-            let mut dropped = 0u64;
-            while self.pending.len() > MAX_REORDER_QUEUE {
-                if self.pending.pop_first().is_some() {
-                    dropped = dropped.saturating_add(1);
-                }
-            }
-            return ReorderOutput {
-                ready: Vec::new(),
-                dropped,
-                supersede_below_stream_id: None,
-            };
-        }
-
-        let Some(expected) = self.next_expected else {
-            self.next_expected = Some(stream_idx.saturating_add(1));
-            return ReorderOutput {
-                ready: vec![pkt],
-                dropped: 0,
-                supersede_below_stream_id: None,
-            };
-        };
-
-        if stream_idx < expected {
-            return ReorderOutput {
-                ready: Vec::new(),
-                dropped: 1,
-                supersede_below_stream_id: None,
-            };
-        }
-
-        if is_keyframe {
-            let skipped = stream_idx.saturating_sub(expected);
-            self.pending.retain(|&k, _| k > stream_idx);
-            let mut ready = vec![pkt];
-            let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
-            self.next_expected = Some(next);
-            self.refresh_stall_state(now);
-            return ReorderOutput {
-                ready,
-                dropped: skipped,
-                supersede_below_stream_id: Some(stream_id),
-            };
-        }
-
-        if stream_idx == expected {
-            let mut ready = vec![pkt];
-            let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
-            self.next_expected = Some(next);
-            self.refresh_stall_state(now);
-            return ReorderOutput {
-                ready,
-                dropped: 0,
-                supersede_below_stream_id: None,
-            };
-        }
-
-        if self.pending.contains_key(&stream_idx) {
-            return ReorderOutput {
-                ready: Vec::new(),
-                dropped: 1,
-                supersede_below_stream_id: None,
-            };
-        }
-
-        self.pending.insert(stream_idx, (pkt, stream_id));
-        if self.stall_since.is_none() {
-            self.stall_since = Some(now);
-            self.pli_sent_for_stall = false;
-        }
-
-        if self.pli_sent_for_stall {
-            let mut dropped = 0u64;
-            while self.pending.len() > MAX_REORDER_QUEUE {
-                if self.pending.pop_first().is_some() {
-                    dropped = dropped.saturating_add(1);
-                }
-            }
-            return ReorderOutput {
-                ready: Vec::new(),
-                dropped,
-                supersede_below_stream_id: None,
-            };
-        }
-
-        if self.pending.len() >= MAX_REORDER_QUEUE {
-            if let Some(&min_idx) = self.pending.keys().next() {
-                let skipped = min_idx.saturating_sub(expected);
-                let mut ready = Vec::new();
-                let next = self.drain_contiguous_from(min_idx, &mut ready);
-                self.next_expected = Some(next);
-                self.refresh_stall_state(now);
-                return ReorderOutput {
-                    ready,
-                    dropped: skipped,
-                    supersede_below_stream_id: None,
-                };
-            }
-        }
-
-        ReorderOutput {
-            ready: Vec::new(),
-            dropped: 0,
-            supersede_below_stream_id: None,
-        }
-    }
-}
 
 fn normalize_cursor_pos(x: f32, y: f32) -> Option<(f32, f32)> {
     if !x.is_finite() || !y.is_finite() {
@@ -2339,36 +2043,7 @@ fn normalize_cursor_pos(x: f32, y: f32) -> Option<(f32, f32)> {
     Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SeqObserve {
-    Accept { gap_dropped: u64 },
-    StaleOutOfOrder,
-}
-
-#[cfg(test)]
-#[derive(Default, Debug)]
-pub(crate) struct VideoSeqTracker {
-    max_seq: Option<u64>,
-}
-
-#[cfg(test)]
-impl VideoSeqTracker {
-    pub(crate) fn observe(&mut self, seq: u64) -> SeqObserve {
-        let Some(prev) = self.max_seq else {
-            self.max_seq = Some(seq);
-            return SeqObserve::Accept { gap_dropped: 0 };
-        };
-        if seq <= prev {
-            return SeqObserve::StaleOutOfOrder;
-        }
-        let gap_dropped = seq.saturating_sub(prev).saturating_sub(1);
-        self.max_seq = Some(seq);
-        SeqObserve::Accept { gap_dropped }
-    }
-}
-
-fn push_recycled_frame_buf(pool: &Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
+pub(super) fn push_recycled_frame_buf(pool: &Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
     if buf.capacity() == 0 {
         return;
     }
@@ -2377,12 +2052,11 @@ fn push_recycled_frame_buf(pool: &Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_headless_loop(
+struct HeadlessLoopConfig {
     target_frames: usize,
     host_name: String,
-    mut stream_w: u32,
-    mut stream_h: u32,
+    stream_w: u32,
+    stream_h: u32,
     encoder_label: String,
     latest: LatestFrameSlot,
     recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -2391,7 +2065,23 @@ async fn run_headless_loop(
     conn_handle: SessionHandle,
     meta: ViewerTelemetryMeta,
     counters: Arc<ViewerTelemetryCounters>,
-) -> Result<()> {
+}
+
+async fn run_headless_loop(cfg: HeadlessLoopConfig) -> Result<()> {
+    let HeadlessLoopConfig {
+        target_frames,
+        host_name,
+        mut stream_w,
+        mut stream_h,
+        encoder_label,
+        latest,
+        recycle_pool,
+        closed,
+        clock_offset_us,
+        conn_handle,
+        meta,
+        counters,
+    } = cfg;
     tokio::task::spawn_blocking(move || {
         let mut recorder = ViewerTelemetryRecorder::new(
             1,
@@ -2471,355 +2161,7 @@ async fn run_headless_loop(
     .context("join headless verification task")?
 }
 
-#[derive(Clone, Debug)]
-pub struct BenchRemoteOptions {
-    pub addr: SocketAddr,
-    pub fingerprint: Option<String>,
-    pub token: Option<String>,
-    pub duration_secs: u64,
-    pub cursor_probes: usize,
-    pub mtp_probes: usize,
-    pub headless: bool,
-    pub json: bool,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PatchColor {
-    Green,
-    Magenta,
-    Other,
-}
-
-pub(crate) fn classify_rgb_patch(r: u64, g: u64, b: u64) -> PatchColor {
-    if g > 180 && r < 80 && b < 80 {
-        PatchColor::Green
-    } else if r > 180 && b > 180 && g < 80 {
-        PatchColor::Magenta
-    } else {
-        PatchColor::Other
-    }
-}
-
-pub(crate) fn classify_yuv_patch(y: u64, u: u64, v: u64) -> PatchColor {
-    if u < 100 && v < 100 && y > 90 {
-        PatchColor::Green
-    } else if u > 155 && v > 155 {
-        PatchColor::Magenta
-    } else {
-        PatchColor::Other
-    }
-}
-
-/// Samples a centered 64x64 patch to detect Green/Magenta stimulus flips.
-pub(crate) fn classify_center_patch(frame: &RawFrame) -> PatchColor {
-    let w = frame.width as usize;
-    let h = frame.height as usize;
-    if w < 16 || h < 16 {
-        return PatchColor::Other;
-    }
-    let rx = (w / 2).saturating_sub(32)..((w / 2) + 32).min(w);
-    let ry = (h / 2).saturating_sub(32)..((h / 2) + 32).min(h);
-    let step = 4usize;
-
-    match frame.format {
-        PixelFormat::Bgra => {
-            let stride = frame.stride as usize;
-            let (mut sum_r, mut sum_g, mut sum_b, mut n) = (0u64, 0u64, 0u64, 0u64);
-            for y in ry.step_by(step) {
-                let row = y.saturating_mul(stride);
-                for x in rx.clone().step_by(step) {
-                    let off = row + x * 4;
-                    if off + 2 >= frame.data.len() {
-                        continue;
-                    }
-                    sum_b += u64::from(frame.data[off]);
-                    sum_g += u64::from(frame.data[off + 1]);
-                    sum_r += u64::from(frame.data[off + 2]);
-                    n += 1;
-                }
-            }
-            if n == 0 {
-                return PatchColor::Other;
-            }
-            classify_rgb_patch(sum_r / n, sum_g / n, sum_b / n)
-        }
-        PixelFormat::I420 => {
-            let y_plane_len = w.saturating_mul(h);
-            let uv_w = w / 2;
-            let uv_h = h / 2;
-            let uv_plane_len = uv_w.saturating_mul(uv_h);
-            if frame.data.len() < y_plane_len + uv_plane_len * 2 || uv_w == 0 || uv_h == 0 {
-                return PatchColor::Other;
-            }
-            let (mut sum_y, mut sum_u, mut sum_v, mut n) = (0u64, 0u64, 0u64, 0u64);
-            for y in ry.step_by(step) {
-                for x in rx.clone().step_by(step) {
-                    let yi = y * w + x;
-                    let uvi = (y / 2) * uv_w + (x / 2);
-                    sum_y += u64::from(frame.data[yi]);
-                    sum_u += u64::from(frame.data[y_plane_len + uvi]);
-                    sum_v += u64::from(frame.data[y_plane_len + uv_plane_len + uvi]);
-                    n += 1;
-                }
-            }
-            if n == 0 {
-                return PatchColor::Other;
-            }
-            classify_yuv_patch(sum_y / n, sum_u / n, sum_v / n)
-        }
-        PixelFormat::Nv12 => {
-            let y_plane_len = w.saturating_mul(h);
-            let uv_h = h / 2;
-            if frame.data.len() < y_plane_len + w.saturating_mul(uv_h) || w < 2 || uv_h == 0 {
-                return PatchColor::Other;
-            }
-            let (mut sum_y, mut sum_u, mut sum_v, mut n) = (0u64, 0u64, 0u64, 0u64);
-            for y in ry.step_by(step) {
-                for x in rx.clone().step_by(step) {
-                    let yi = y * w + x;
-                    let uvi = y_plane_len + (y / 2) * w + (x & !1);
-                    if uvi + 1 >= frame.data.len() {
-                        continue;
-                    }
-                    sum_y += u64::from(frame.data[yi]);
-                    sum_u += u64::from(frame.data[uvi]);
-                    sum_v += u64::from(frame.data[uvi + 1]);
-                    n += 1;
-                }
-            }
-            if n == 0 {
-                return PatchColor::Other;
-            }
-            classify_yuv_patch(sum_y / n, sum_u / n, sum_v / n)
-        }
-        _ => PatchColor::Other,
-    }
-}
-
-pub(crate) fn percentile_ms(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct LatencyPercentiles {
-    pub count: usize,
-    pub p50_ms: f64,
-    pub p95_ms: f64,
-    pub p99_ms: f64,
-    pub max_ms: f64,
-}
-
-impl LatencyPercentiles {
-    fn from_samples(samples: &[f64]) -> Option<Self> {
-        if samples.is_empty() {
-            return None;
-        }
-        let mut sorted = samples.to_vec();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        Some(Self {
-            count: sorted.len(),
-            p50_ms: percentile_ms(&sorted, 0.50),
-            p95_ms: percentile_ms(&sorted, 0.95),
-            p99_ms: percentile_ms(&sorted, 0.99),
-            max_ms: *sorted.last().unwrap_or(&0.0),
-        })
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct SmoothnessSummary {
-    pub frames: usize,
-    pub duration_secs: f64,
-    pub avg_fps: f64,
-    pub fps_5pct_low: f64,
-    pub fps_1pct_low: f64,
-    pub dt_p50_ms: f64,
-    pub dt_p95_ms: f64,
-    pub dt_p99_ms: f64,
-    pub dt_max_ms: f64,
-    pub jitter_p50_ms: f64,
-    pub jitter_p95_ms: f64,
-    pub jitter_max_ms: f64,
-    pub stutter_gt25_pct: f64,
-    pub stutter_gt33_pct: f64,
-    pub stutter_gt50_pct: f64,
-}
-
-pub(crate) fn summarize_smoothness(dt_ms: &[f64], duration_secs: f64) -> SmoothnessSummary {
-    let frames = dt_ms.len().saturating_add(1);
-    let dur = duration_secs.max(0.001);
-    let avg_fps = frames as f64 / dur;
-    if dt_ms.is_empty() {
-        return SmoothnessSummary {
-            frames,
-            duration_secs: dur,
-            avg_fps,
-            fps_5pct_low: 0.0,
-            fps_1pct_low: 0.0,
-            dt_p50_ms: 0.0,
-            dt_p95_ms: 0.0,
-            dt_p99_ms: 0.0,
-            dt_max_ms: 0.0,
-            jitter_p50_ms: 0.0,
-            jitter_p95_ms: 0.0,
-            jitter_max_ms: 0.0,
-            stutter_gt25_pct: 0.0,
-            stutter_gt33_pct: 0.0,
-            stutter_gt50_pct: 0.0,
-        };
-    }
-
-    let mut sorted_dt = dt_ms.to_vec();
-    sorted_dt.sort_by(|a, b| a.total_cmp(b));
-    let dt_p50 = percentile_ms(&sorted_dt, 0.50);
-    let dt_p95 = percentile_ms(&sorted_dt, 0.95);
-    let dt_p99 = percentile_ms(&sorted_dt, 0.99);
-    let dt_max = *sorted_dt.last().unwrap_or(&0.0);
-
-    let mut jitters: Vec<f64> = dt_ms.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
-    jitters.sort_by(|a, b| a.total_cmp(b));
-    let jit_p50 = percentile_ms(&jitters, 0.50);
-    let jit_p95 = percentile_ms(&jitters, 0.95);
-    let jit_max = *jitters.last().unwrap_or(&0.0);
-
-    let n = dt_ms.len() as f64;
-    let gt25 = dt_ms.iter().filter(|&&d| d > 25.0).count() as f64 * 100.0 / n;
-    let gt33 = dt_ms.iter().filter(|&&d| d > 33.33).count() as f64 * 100.0 / n;
-    let gt50 = dt_ms.iter().filter(|&&d| d > 50.0).count() as f64 * 100.0 / n;
-
-    SmoothnessSummary {
-        frames,
-        duration_secs: dur,
-        avg_fps,
-        fps_5pct_low: if dt_p95 > 0.0 { 1000.0 / dt_p95 } else { 0.0 },
-        fps_1pct_low: if dt_p99 > 0.0 { 1000.0 / dt_p99 } else { 0.0 },
-        dt_p50_ms: dt_p50,
-        dt_p95_ms: dt_p95,
-        dt_p99_ms: dt_p99,
-        dt_max_ms: dt_max,
-        jitter_p50_ms: jit_p50,
-        jitter_p95_ms: jit_p95,
-        jitter_max_ms: jit_max,
-        stutter_gt25_pct: gt25,
-        stutter_gt33_pct: gt33,
-        stutter_gt50_pct: gt50,
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-struct StagePercentilesReport {
-    p50_ms: f64,
-    p95_ms: f64,
-    p99_ms: f64,
-}
-
-impl From<StageSummary> for StagePercentilesReport {
-    fn from(s: StageSummary) -> Self {
-        Self {
-            p50_ms: s.p50_ms,
-            p95_ms: s.p95_ms,
-            p99_ms: s.p99_ms,
-        }
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-struct MtpStageBreakdown {
-    input_to_cap: Option<LatencyPercentiles>,
-    cap_to_enc: Option<LatencyPercentiles>,
-    enc_to_send: Option<LatencyPercentiles>,
-    net: Option<LatencyPercentiles>,
-    dec: Option<LatencyPercentiles>,
-    prs: Option<LatencyPercentiles>,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-struct BenchRemoteReport {
-    host_name: String,
-    peer: String,
-    resolution: String,
-    chroma: String,
-    encoder: String,
-    decoder: String,
-    datagrams_enabled: bool,
-    mode: String,
-    video_driver: String,
-    renderer: String,
-    cursor_rtt: Option<LatencyPercentiles>,
-    cursor_timeouts: usize,
-    motion_to_photon: Option<LatencyPercentiles>,
-    mtp_breakdown: Option<MtpStageBreakdown>,
-    mtp_timeouts: usize,
-    mtp_skipped_reason: Option<String>,
-    smoothness: SmoothnessSummary,
-    encode_ms: Option<StagePercentilesReport>,
-    net_ms: Option<StagePercentilesReport>,
-    decode_ms: Option<StagePercentilesReport>,
-    decode_queue_ms: Option<StagePercentilesReport>,
-    decode_exec_ms: Option<StagePercentilesReport>,
-    present_ms: Option<StagePercentilesReport>,
-    total_ms: Option<StagePercentilesReport>,
-    active_jitter_ms: Option<StagePercentilesReport>,
-    frames_received: u64,
-    queue_overwrites: u64,
-    seq_gap_dropped: u64,
-    decode_errors: u64,
-    quic_rtt_ms: f64,
-    quic_min_rtt_ms: f64,
-    quic_loss_pct: f64,
-    quic_congestion_events: u64,
-    ping_min_rtt_ms: Option<f64>,
-    clock_offset_us: i64,
-}
-
-fn pop_bench_frame(
-    latest: &ViewerLatest,
-    closed: &AtomicBool,
-    wait: Duration,
-) -> Result<Option<(DecodedFrame, FrameTimestamps, u64)>> {
-    latest.wait_and_take_frame(closed, wait)
-}
-
-fn drain_bench_frames_until<F>(
-    deadline: Instant,
-    wait: Duration,
-    latest: &ViewerLatest,
-    closed: &AtomicBool,
-    event_pump: &mut Option<sdl2::EventPump>,
-    mut on_frame: F,
-) -> Result<()>
-where
-    F: FnMut(DecodedFrame, FrameTimestamps, u64) -> Result<()>,
-{
-    while Instant::now() < deadline {
-        if let Some(ep) = event_pump.as_mut() {
-            for ev in ep.poll_iter() {
-                if matches!(ev, Event::Quit { .. }) {
-                    bail!("benchmark window closed by user");
-                }
-            }
-        }
-        if let Some((frame, ts, decode_start_us)) = pop_bench_frame(latest, closed, wait)? {
-            on_frame(frame, ts, decode_start_us)?;
-        } else if closed.load(Ordering::Acquire) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn bench_cursor_snapshot(remote_cursor: &Mutex<RemoteCursorState>) -> (u64, Option<(f32, f32)>) {
-    remote_cursor
-        .lock()
-        .map(|g| (g.pos_version, g.pos))
-        .unwrap_or((0, None))
-}
-
-#[allow(clippy::too_many_arguments)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewerRenderPref {
     Auto,
@@ -2835,14 +2177,14 @@ fn parse_viewer_render_pref(val: Option<&str>) -> ViewerRenderPref {
     }
 }
 
-enum ViewerDisplay {
+pub(super) enum ViewerDisplay {
     Sdl(sdl2::render::Canvas<sdl2::video::Window>),
     #[cfg(target_os = "linux")]
     CudaGl(CudaGlPresenter),
 }
 
 impl ViewerDisplay {
-    fn open(
+    pub(super) fn open(
         video: &sdl2::VideoSubsystem,
         title: &str,
         win_w: u32,
@@ -2899,7 +2241,7 @@ impl ViewerDisplay {
         }
     }
 
-    fn is_cuda_gl(&self) -> bool {
+    pub(super) fn is_cuda_gl(&self) -> bool {
         match self {
             Self::Sdl(_) => false,
             #[cfg(target_os = "linux")]
@@ -2908,629 +2250,7 @@ impl ViewerDisplay {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn classify_decoded_patch(display: Option<&ViewerDisplay>, frame: &DecodedFrame) -> PatchColor {
-    match frame {
-        DecodedFrame::Cpu(raw) => classify_center_patch(raw),
-        #[cfg(target_os = "linux")]
-        DecodedFrame::Cuda(cuda) => {
-            let Some(ViewerDisplay::CudaGl(gl)) = display else {
-                return PatchColor::Other;
-            };
-            gl.sample_cuda_center_rgb(cuda)
-                .map(|(r, g, b)| classify_rgb_patch(u64::from(r), u64::from(g), u64::from(b)))
-                .unwrap_or(PatchColor::Other)
-        }
-    }
-}
 
-pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
-    let _ = tokio::task::spawn_blocking(localdesk_media::prewarm_hw_decoder).await;
-
-    let (session, welcome) = connect_client_session(
-        opts.addr,
-        opts.fingerprint.as_deref(),
-        opts.token.as_deref(),
-        None,
-        false,
-        true,
-        "localdesk-bench",
-    )
-    .await?;
-
-    let info = parse_welcome_info(welcome, "video")?;
-    let decoder = FfmpegH264Decoder::new_for_codec(info.host_codec)
-        .with_context(|| format!("create {:?} decoder", info.host_codec))?;
-    let shared = Arc::new(ViewerUiShared::new(
-        info.host_name.clone(),
-        info.encoder_label.clone(),
-    ));
-    let workers = spawn_session_workers(session, &info, decoder, opts.addr, &shared, true);
-    let ctrl_tx = workers.ctrl_out_tx.clone();
-    let dgram_tx = workers.dgram_out_tx.clone();
-    let datagrams_enabled = workers.datagrams_enabled;
-    let conn_handle = workers.conn_handle.clone();
-    let counters = Arc::clone(&workers.telemetry_counters);
-    let meta = workers.telemetry_meta.clone();
-    let shared_run = Arc::clone(&shared);
-    let opts_run = opts.clone();
-
-    let report = tokio::task::spawn_blocking(move || -> Result<BenchRemoteReport> {
-        let mut recorder = ViewerTelemetryRecorder::new(
-            1,
-            if opts_run.headless { "bench-headless" } else { "bench-sdl" },
-            meta.clone(),
-            conn_handle.clone(),
-            Arc::clone(&counters),
-            Arc::clone(&shared_run.clock_offset_us),
-        );
-
-        let res = (|| -> Result<BenchRemoteReport> {
-            let sdl_state = if !opts_run.headless {
-                let sdl = sdl2::init().map_err(|e| anyhow!("sdl2::init: {e}"))?;
-                for &(key, val) in viewer_sdl_hints() {
-                    let _ = sdl2::hint::set(key, val);
-                }
-                let video = sdl.video().map_err(|e| anyhow!("sdl2 video: {e}"))?;
-                let (win_w, win_h) = fit_window_size(info.stream_w, info.stream_h, 1280, 720);
-                let bench_title = format!(
-                    "LocalDesk Bench | {} ({}x{})",
-                    info.host_name, info.stream_w, info.stream_h
-                );
-                let (display, vdrv, rname) =
-                    ViewerDisplay::open(&video, &bench_title, win_w, win_h, false)?;
-                shared_run
-                    .prefer_cuda_zero_copy
-                    .store(display.is_cuda_gl(), Ordering::Release);
-                let event_pump = sdl.event_pump().map_err(|e| anyhow!("sdl2 event_pump: {e}"))?;
-                Some((sdl, video, display, event_pump, vdrv, rname))
-            } else {
-                None
-            };
-
-            let (video_driver, renderer_name) = sdl_state
-                .as_ref()
-                .map(|(_, _, _, _, vd, rn)| (vd.clone(), rn.clone()))
-                .unwrap_or_else(|| ("headless".to_string(), "none".to_string()));
-
-            let (mut display_opt, mut event_pump_opt) = match sdl_state {
-                Some((_sdl, _video, d, ep, _, _)) => (Some(d), Some(ep)),
-                None => (None, None),
-            };
-            let texture_creator = match display_opt.as_ref() {
-                Some(ViewerDisplay::Sdl(c)) => Some(c.texture_creator()),
-                _ => None,
-            };
-            let mut tex_w = info.stream_w.max(16);
-            let mut tex_h = info.stream_h.max(16);
-            let mut tex_format = PixelFormat::I420;
-            let mut texture_opt = match texture_creator.as_ref() {
-                Some(tc) => Some(
-                    tc.create_texture_streaming(PixelFormatEnum::IYUV, tex_w, tex_h)
-                        .context("create bench SDL2 streaming texture")?,
-                ),
-                None => None,
-            };
-            let mut stream_w = info.stream_w;
-            let mut stream_h = info.stream_h;
-            let last_patch_color = std::cell::Cell::new(None::<PatchColor>);
-
-            let mut handle_frame = |frame: DecodedFrame, mut ts: FrameTimestamps| -> Result<FrameTimestamps> {
-                stream_w = frame.width();
-                stream_h = frame.height();
-                let color = classify_decoded_patch(display_opt.as_ref(), &frame);
-                last_patch_color.set(Some(color));
-                match (display_opt.as_mut(), &frame) {
-                    (Some(ViewerDisplay::Sdl(c)), DecodedFrame::Cpu(raw)) => {
-                        if let (Some(tc), Some(tex)) =
-                            (texture_creator.as_ref(), texture_opt.as_mut())
-                        {
-                            let _ = present_frame(
-                                c,
-                                tc,
-                                tex,
-                                &mut tex_w,
-                                &mut tex_h,
-                                &mut tex_format,
-                                raw,
-                                None,
-                                None,
-                            )?;
-                        }
-                    }
-                    #[cfg(target_os = "linux")]
-                    (Some(ViewerDisplay::CudaGl(gl)), DecodedFrame::Cuda(cuda)) => {
-                        gl.present_cuda(cuda, None, None)?;
-                    }
-                    #[cfg(target_os = "linux")]
-                    (Some(ViewerDisplay::CudaGl(gl)), DecodedFrame::Cpu(raw)) => {
-                        gl.present_cpu(raw, None, None)?;
-                    }
-                    (None, _) => {}
-                    #[cfg(target_os = "linux")]
-                    (Some(ViewerDisplay::Sdl(_)), DecodedFrame::Cuda(_)) => {}
-                }
-                ts.present_us = unix_now_us();
-                if let Some(buf) = frame.into_recyclable_buffer() {
-                    push_recycled_frame_buf(&shared_run.recycle_pool, buf);
-                }
-                Ok(ts)
-            };
-
-            // Warmup: wait for first frame and initial clock sync.
-            let warmup_deadline = Instant::now() + Duration::from_secs(3);
-            let mut got_first = false;
-            while Instant::now() < warmup_deadline && !got_first {
-                if shared_run.ui_closed.load(Ordering::Acquire) {
-                    bail!("session closed during warmup");
-                }
-                drain_bench_frames_until(
-                    Instant::now() + Duration::from_millis(20),
-                    Duration::from_millis(20),
-                    &shared_run.latest,
-                    &shared_run.ui_closed,
-                    &mut event_pump_opt,
-                    |frame, ts, _| {
-                        let _ = handle_frame(frame, ts)?;
-                        got_first = true;
-                        Ok(())
-                    },
-                )?;
-            }
-            if !got_first {
-                bail!("timed out waiting for initial frame from host");
-            }
-            drain_bench_frames_until(
-                Instant::now() + Duration::from_millis(500),
-                Duration::from_millis(10),
-                &shared_run.latest,
-                &shared_run.ui_closed,
-                &mut event_pump_opt,
-                |frame, ts, _| {
-                    let _ = handle_frame(frame, ts)?;
-                    Ok(())
-                },
-            )?;
-
-            let send_probe_move = |x: f32, y: f32| {
-                if let Some(ref tx) = dgram_tx {
-                    if tx.send(DatagramMouseCmd::Move(x, y)).is_ok() {
-                        return;
-                    }
-                }
-                let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }));
-            };
-
-            // Phase A: Cursor-RTT (single-machine monotonic clock).
-            send_probe_move(0.25, 0.70);
-            drain_bench_frames_until(
-                Instant::now() + Duration::from_millis(120),
-                Duration::from_millis(5),
-                &shared_run.latest,
-                &shared_run.ui_closed,
-                &mut event_pump_opt,
-                |frame, ts, _| {
-                    let _ = handle_frame(frame, ts)?;
-                    Ok(())
-                },
-            )?;
-
-            let mut cursor_rtts = Vec::with_capacity(opts_run.cursor_probes);
-            let mut cursor_timeouts = 0usize;
-            for i in 0..opts_run.cursor_probes {
-                let target_x = if i % 2 == 0 { 0.35 } else { 0.45 };
-                let (before_ver, _) = bench_cursor_snapshot(&shared_run.remote_cursor);
-                let t_send = Instant::now();
-                send_probe_move(target_x, 0.70);
-                let probe_deadline = t_send + Duration::from_millis(500);
-                let mut matched = false;
-                while Instant::now() < probe_deadline {
-                    if let Some(ep) = event_pump_opt.as_mut() {
-                        for ev in ep.poll_iter() {
-                            if matches!(ev, Event::Quit { .. }) {
-                                bail!("benchmark window closed by user");
-                            }
-                        }
-                    }
-                    if let Some((frame, ts, _)) = pop_bench_frame(
-                        &shared_run.latest,
-                        &shared_run.ui_closed,
-                        Duration::from_millis(1),
-                    )? {
-                        let _ = handle_frame(frame, ts)?;
-                    }
-                    let (ver, pos) = bench_cursor_snapshot(&shared_run.remote_cursor);
-                    if ver > before_ver
-                        && pos.is_some_and(|(px, _)| (px - target_x).abs() < 0.05)
-                    {
-                        cursor_rtts.push(t_send.elapsed().as_secs_f64() * 1000.0);
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    cursor_timeouts += 1;
-                }
-                drain_bench_frames_until(
-                    t_send + Duration::from_millis(50),
-                    Duration::from_millis(2),
-                    &shared_run.latest,
-                    &shared_run.ui_closed,
-                    &mut event_pump_opt,
-                    |frame, ts, _| {
-                        let _ = handle_frame(frame, ts)?;
-                        Ok(())
-                    },
-                )?;
-            }
-
-            // Phase B: Motion-to-Photon via center Green/Magenta patch detection.
-            let mut stimulus_detected = last_patch_color.get() == Some(PatchColor::Green);
-            if !stimulus_detected {
-                send_probe_move(0.35, 0.50);
-                let detect_deadline = Instant::now() + Duration::from_millis(1500);
-                while Instant::now() < detect_deadline && !stimulus_detected {
-                    drain_bench_frames_until(
-                        Instant::now() + Duration::from_millis(15),
-                        Duration::from_millis(10),
-                        &shared_run.latest,
-                        &shared_run.ui_closed,
-                        &mut event_pump_opt,
-                        |frame, ts, _| {
-                            let _ = handle_frame(frame, ts)?;
-                            if last_patch_color.get() == Some(PatchColor::Green) {
-                                stimulus_detected = true;
-                            }
-                            Ok(())
-                        },
-                    )?;
-                }
-            }
-
-            let mut mtp_samples = Vec::with_capacity(opts_run.mtp_probes);
-            let mut mtp_in_to_cap = Vec::with_capacity(opts_run.mtp_probes);
-            let mut mtp_cap_to_enc = Vec::with_capacity(opts_run.mtp_probes);
-            let mut mtp_enc_to_send = Vec::with_capacity(opts_run.mtp_probes);
-            let mut mtp_net = Vec::with_capacity(opts_run.mtp_probes);
-            let mut mtp_dec = Vec::with_capacity(opts_run.mtp_probes);
-            let mut mtp_prs = Vec::with_capacity(opts_run.mtp_probes);
-            let mut mtp_timeouts = 0usize;
-            let mtp_skipped_reason = if !stimulus_detected && opts_run.mtp_probes > 0 {
-                Some("Windows stimulus patch (Green) not detected at screen center".to_string())
-            } else {
-                None
-            };
-
-            if stimulus_detected && opts_run.mtp_probes > 0 {
-                for i in 0..opts_run.mtp_probes {
-                    let (target_x, expected) = if i % 2 == 0 {
-                        (0.65f32, PatchColor::Magenta)
-                    } else {
-                        (0.35f32, PatchColor::Green)
-                    };
-                    while let Some((frame, ts, _)) =
-                        pop_bench_frame(&shared_run.latest, &shared_run.ui_closed, Duration::ZERO)?
-                    {
-                        let _ = handle_frame(frame, ts)?;
-                    }
-                    let t_send = Instant::now();
-                    let t_send_us = unix_now_us();
-                    send_probe_move(target_x, 0.50);
-                    let mtp_deadline = t_send + Duration::from_millis(600);
-                    let mut flipped = false;
-                    while Instant::now() < mtp_deadline {
-                        if let Some(ep) = event_pump_opt.as_mut() {
-                            for ev in ep.poll_iter() {
-                                if matches!(ev, Event::Quit { .. }) {
-                                    bail!("benchmark window closed by user");
-                                }
-                            }
-                        }
-                        if let Some((frame, ts, _)) = pop_bench_frame(
-                            &shared_run.latest,
-                            &shared_run.ui_closed,
-                            Duration::from_millis(1),
-                        )? {
-                            let ts_done = handle_frame(frame, ts)?;
-                            if last_patch_color.get() == Some(expected) {
-                                mtp_samples.push(t_send.elapsed().as_secs_f64() * 1000.0);
-                                let off_us = shared_run.clock_offset_us.load(Ordering::Acquire);
-                                let cap_in_client = (ts_done.capture_us as i128) - (off_us as i128);
-                                let send_in_client = (ts_done.send_us as i128) - (off_us as i128);
-                                mtp_in_to_cap.push(
-                                    ((cap_in_client - (t_send_us as i128)) as f64 / 1000.0)
-                                        .clamp(-50.0, 500.0),
-                                );
-                                mtp_cap_to_enc.push(
-                                    ts_done.encode_done_us.saturating_sub(ts_done.capture_us)
-                                        as f64
-                                        / 1000.0,
-                                );
-                                mtp_enc_to_send.push(
-                                    ts_done.send_us.saturating_sub(ts_done.encode_done_us) as f64
-                                        / 1000.0,
-                                );
-                                mtp_net.push(
-                                    (((ts_done.recv_us as i128) - send_in_client) as f64 / 1000.0)
-                                        .clamp(-50.0, 500.0),
-                                );
-                                mtp_dec.push(
-                                    ts_done.decode_done_us.saturating_sub(ts_done.recv_us) as f64
-                                        / 1000.0,
-                                );
-                                mtp_prs.push(
-                                    ts_done.present_us.saturating_sub(ts_done.decode_done_us) as f64
-                                        / 1000.0,
-                                );
-                                flipped = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !flipped {
-                        mtp_timeouts += 1;
-                    }
-                    drain_bench_frames_until(
-                        t_send + Duration::from_millis(120),
-                        Duration::from_millis(2),
-                        &shared_run.latest,
-                        &shared_run.ui_closed,
-                        &mut event_pump_opt,
-                        |frame, ts, _| {
-                            let _ = handle_frame(frame, ts)?;
-                            Ok(())
-                        },
-                    )?;
-                }
-            }
-
-            // Phase C: Sustained 60 Hz animation smoothness.
-            send_probe_move(0.50, 0.20);
-            drain_bench_frames_until(
-                Instant::now() + Duration::from_millis(600),
-                Duration::from_millis(4),
-                &shared_run.latest,
-                &shared_run.ui_closed,
-                &mut event_pump_opt,
-                |frame, ts, _| {
-                    let _ = handle_frame(frame, ts)?;
-                    Ok(())
-                },
-            )?;
-
-            let c0 = counters.snapshot();
-            let q0 = conn_handle.stats();
-            let phase_c_start = Instant::now();
-            let phase_c_end = phase_c_start + Duration::from_secs(opts_run.duration_secs.max(1));
-            let mut stats = LatencyStats::new(4096);
-            let mut dt_ms = Vec::with_capacity((opts_run.duration_secs as usize) * 65);
-            let mut last_present_at: Option<Instant> = None;
-
-            drain_bench_frames_until(
-                phase_c_end,
-                Duration::from_millis(2),
-                &shared_run.latest,
-                &shared_run.ui_closed,
-                &mut event_pump_opt,
-                |frame, ts, decode_start_us| {
-                    let ts_done = handle_frame(frame, ts)?;
-                    let now_inst = Instant::now();
-                    if let Some(prev) = last_present_at.replace(now_inst) {
-                        dt_ms.push(now_inst.duration_since(prev).as_secs_f64() * 1000.0);
-                    }
-                    let offset = shared_run.clock_offset_us.load(Ordering::Acquire);
-                    stats.push_timestamps_with_decode_start(ts_done, offset, decode_start_us);
-                    recorder.record_presented(ts_done, offset, decode_start_us);
-                    recorder.maybe_emit_interval();
-                    if shared_run.ui_closed.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
-                    Ok(())
-                },
-            )?;
-
-            let phase_c_elapsed = phase_c_start.elapsed().as_secs_f64();
-            let c1 = counters.snapshot();
-            let q1 = conn_handle.stats();
-            let stage_report = stats.report();
-
-            let sent_delta = q1.sent_packets.saturating_sub(q0.sent_packets);
-            let lost_delta = q1.lost_packets.saturating_sub(q0.lost_packets);
-            let quic_loss_pct = if sent_delta > 0 {
-                lost_delta as f64 * 100.0 / sent_delta as f64
-            } else {
-                0.0
-            };
-            let ping_raw = counters.ping_min_rtt_us.load(Ordering::Acquire);
-
-            let mtp_breakdown = if !mtp_samples.is_empty() {
-                Some(MtpStageBreakdown {
-                    input_to_cap: LatencyPercentiles::from_samples(&mtp_in_to_cap),
-                    cap_to_enc: LatencyPercentiles::from_samples(&mtp_cap_to_enc),
-                    enc_to_send: LatencyPercentiles::from_samples(&mtp_enc_to_send),
-                    net: LatencyPercentiles::from_samples(&mtp_net),
-                    dec: LatencyPercentiles::from_samples(&mtp_dec),
-                    prs: LatencyPercentiles::from_samples(&mtp_prs),
-                })
-            } else {
-                None
-            };
-
-            Ok(BenchRemoteReport {
-                host_name: info.host_name.clone(),
-                peer: opts_run.addr.to_string(),
-                resolution: format!("{stream_w}x{stream_h}"),
-                chroma: chroma_tag(meta.chroma).to_string(),
-                encoder: meta.encoder.clone(),
-                decoder: meta.decoder.lock().map(|g| g.clone()).unwrap_or_default(),
-                datagrams_enabled,
-                mode: if opts_run.headless {
-                    "headless".to_string()
-                } else {
-                    "sdl".to_string()
-                },
-                video_driver,
-                renderer: renderer_name,
-                cursor_rtt: LatencyPercentiles::from_samples(&cursor_rtts),
-                cursor_timeouts,
-                motion_to_photon: LatencyPercentiles::from_samples(&mtp_samples),
-                mtp_breakdown,
-                mtp_timeouts,
-                mtp_skipped_reason,
-                smoothness: summarize_smoothness(&dt_ms, phase_c_elapsed),
-                encode_ms: stage_report.as_ref().map(|r| r.encode.into()),
-                net_ms: stage_report.as_ref().map(|r| r.net.into()),
-                decode_ms: stage_report.as_ref().map(|r| r.decode.into()),
-                decode_queue_ms: stage_report.as_ref().map(|r| r.decode_queue.into()),
-                decode_exec_ms: stage_report.as_ref().map(|r| r.decode_exec.into()),
-                present_ms: stage_report.as_ref().map(|r| r.present.into()),
-                total_ms: stage_report.as_ref().map(|r| r.total.into()),
-                active_jitter_ms: stage_report
-                    .as_ref()
-                    .and_then(|r| r.active_jitter)
-                    .map(Into::into),
-                frames_received: c1.frames_received.saturating_sub(c0.frames_received),
-                queue_overwrites: c1.present_overwritten.saturating_sub(c0.present_overwritten),
-                seq_gap_dropped: c1.seq_gap_dropped.saturating_sub(c0.seq_gap_dropped),
-                decode_errors: c1.decode_errors.saturating_sub(c0.decode_errors),
-                quic_rtt_ms: q1.rtt_us as f64 / 1000.0,
-                quic_min_rtt_ms: q1.min_rtt_us as f64 / 1000.0,
-                quic_loss_pct,
-                quic_congestion_events: q1.congestion_events.saturating_sub(q0.congestion_events),
-                ping_min_rtt_ms: (ping_raw != u64::MAX).then(|| ping_raw as f64 / 1000.0),
-                clock_offset_us: shared_run.clock_offset_us.load(Ordering::Acquire),
-            })
-        })();
-
-        recorder.emit_session_end();
-        res
-    })
-    .await
-    .context("join bench-remote task")?;
-
-    workers.abort_and_close(b"bench-remote complete");
-    let report = report?;
-    print_bench_remote_report(&report, opts.json);
-    Ok(())
-}
-
-fn print_bench_remote_report(r: &BenchRemoteReport, json_out: bool) {
-    if json_out {
-        if let Ok(s) = serde_json::to_string_pretty(r) {
-            println!("{s}");
-        }
-        return;
-    }
-
-    println!("\n=== LocalDesk Remote Quantitative Benchmark ===");
-    println!(
-        "Target: {} ({}) | {} {} [{} -> {}] | mode={} (driver={}, renderer={}, datagrams={})",
-        r.host_name,
-        r.peer,
-        r.resolution,
-        r.chroma,
-        r.encoder,
-        r.decoder,
-        r.mode,
-        r.video_driver,
-        r.renderer,
-        r.datagrams_enabled
-    );
-    println!("--------------------------------------------------------------------------------------");
-    if let Some(ref c) = r.cursor_rtt {
-        println!(
-            "Phase A | Cursor-RTT (n={}, timeouts={})       : P50={:.2}ms  P95={:.2}ms  P99={:.2}ms  max={:.2}ms",
-            c.count, r.cursor_timeouts, c.p50_ms, c.p95_ms, c.p99_ms, c.max_ms
-        );
-    } else {
-        println!("Phase A | Cursor-RTT (timeouts={})            : NO_SAMPLES", r.cursor_timeouts);
-    }
-    if let Some(ref m) = r.motion_to_photon {
-        println!(
-            "Phase B | Motion-to-Photon (n={}, timeouts={}) : P50={:.2}ms  P95={:.2}ms  P99={:.2}ms  max={:.2}ms",
-            m.count, r.mtp_timeouts, m.p50_ms, m.p95_ms, m.p99_ms, m.max_ms
-        );
-        if let Some(ref b) = r.mtp_breakdown {
-            let fmt = |opt: &Option<LatencyPercentiles>| -> String {
-                opt.as_ref()
-                    .map(|p| format!("{:.2}/{:.2}", p.p50_ms, p.p95_ms))
-                    .unwrap_or_else(|| "n/a".to_string())
-            };
-            println!(
-                "        | MTP Stage Breakdown (P50/P95)       : in->cap={}  cap->enc={}  enc->tx={}  net={}  dec={}  prs={}ms",
-                fmt(&b.input_to_cap),
-                fmt(&b.cap_to_enc),
-                fmt(&b.enc_to_send),
-                fmt(&b.net),
-                fmt(&b.dec),
-                fmt(&b.prs),
-            );
-        }
-    } else if let Some(ref reason) = r.mtp_skipped_reason {
-        println!("Phase B | Motion-to-Photon                    : SKIPPED ({reason})");
-    } else {
-        println!("Phase B | Motion-to-Photon (timeouts={})      : NO_SAMPLES", r.mtp_timeouts);
-    }
-    let s = &r.smoothness;
-    println!(
-        "Phase C | Smoothness ({:.2}s, {} frames)     : avg={:.2}fps  5%_low={:.2}fps  1%_low={:.2}fps",
-        s.duration_secs, s.frames, s.avg_fps, s.fps_5pct_low, s.fps_1pct_low
-    );
-    println!(
-        "        | Frame Interval dt                   : P50={:.2}ms  P95={:.2}ms  P99={:.2}ms  max={:.2}ms",
-        s.dt_p50_ms, s.dt_p95_ms, s.dt_p99_ms, s.dt_max_ms
-    );
-    println!(
-        "        | Inter-Frame Jitter |dt[i]-dt[i-1]|  : P50={:.2}ms  P95={:.2}ms  max={:.2}ms",
-        s.jitter_p50_ms, s.jitter_p95_ms, s.jitter_max_ms
-    );
-    println!(
-        "        | Stutter Shares                      : >25ms={:.2}%  >33.3ms={:.2}%  >50ms={:.2}%",
-        s.stutter_gt25_pct, s.stutter_gt33_pct, s.stutter_gt50_pct
-    );
-    println!(
-        "        | Drops & Network                     : rx={}  ow={}  seq_gap={}  dec_err={}  loss={:.2}%  cong={}  rtt={:.2}ms (min={:.2}ms, ping_min={})",
-        r.frames_received,
-        r.queue_overwrites,
-        r.seq_gap_dropped,
-        r.decode_errors,
-        r.quic_loss_pct,
-        r.quic_congestion_events,
-        r.quic_rtt_ms,
-        r.quic_min_rtt_ms,
-        r.ping_min_rtt_ms
-            .map(|v| format!("{v:.2}ms"))
-            .unwrap_or_else(|| "n/a".to_string())
-    );
-    if let (Some(enc), Some(net), Some(dec), Some(prs), Some(tot)) =
-        (&r.encode_ms, &r.net_ms, &r.decode_ms, &r.present_ms, &r.total_ms)
-    {
-        println!(
-            "        | Pipeline Breakdown (offset={}us)  : enc={:.2}/{:.2}  net={:.2}/{:.2}  dec={:.2}/{:.2}  prs={:.2}/{:.2}  tot={:.2}/{:.2}/{:.2}ms (P50/P95/P99)",
-            r.clock_offset_us,
-            enc.p50_ms, enc.p95_ms,
-            net.p50_ms, net.p95_ms,
-            dec.p50_ms, dec.p95_ms,
-            prs.p50_ms, prs.p95_ms,
-            tot.p50_ms, tot.p95_ms, tot.p99_ms
-        );
-        if let (Some(dq), Some(dx)) = (&r.decode_queue_ms, &r.decode_exec_ms) {
-            let aj = r
-                .active_jitter_ms
-                .as_ref()
-                .map(|j| format!("{:.2}/{:.2}/{:.2}ms", j.p50_ms, j.p95_ms, j.p99_ms))
-                .unwrap_or_else(|| "n/a".to_string());
-            println!(
-                "        | Decode Split & Active Jitter        : dec_q={:.2}/{:.2}/{:.2}  dec_exec={:.2}/{:.2}/{:.2}ms  active_jit={aj}",
-                dq.p50_ms, dq.p95_ms, dq.p99_ms,
-                dx.p50_ms, dx.p95_ms, dx.p99_ms,
-            );
-        }
-    }
-    println!("--------------------------------------------------------------------------------------\n");
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_sdl_loop(
     initial_w: u32,
     initial_h: u32,
@@ -3550,11 +2270,11 @@ fn run_sdl_loop(
 }
 
 #[derive(Default)]
-struct RemoteCursorState {
+pub(super) struct RemoteCursorState {
     active: bool,
     visible: bool,
-    pos: Option<(f32, f32)>,
-    pos_version: u64,
+    pub(super) pos: Option<(f32, f32)>,
+    pub(super) pos_version: u64,
     shape: Option<Arc<CursorBitmap>>,
     shape_version: u64,
     dirty: bool,
@@ -3841,7 +2561,7 @@ impl Drop for ViewerCursorController<'_> {
     }
 }
 
-struct ViewCursorOverlay<'tex, 'r> {
+pub(super) struct ViewCursorOverlay<'tex, 'r> {
     tex: &'r sdl2::render::Texture<'tex>,
     shape_w: u32,
     shape_h: u32,
@@ -3851,7 +2571,7 @@ struct ViewCursorOverlay<'tex, 'r> {
     norm_y: f32,
 }
 
-struct ViewOsdOverlay<'tex, 'r> {
+pub(super) struct ViewOsdOverlay<'tex, 'r> {
     tex: &'r sdl2::render::Texture<'tex>,
     width: u32,
     height: u32,
@@ -3897,12 +2617,7 @@ fn format_renderer_label(display: &ViewerDisplay, rname: &str, zero_copy: bool) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_osd_snapshot(
-    now: Instant,
-    shared: &ViewerUiShared,
-    osd_sampler: &mut OsdSampler,
-    renderer: String,
+struct OsdViewState {
     stream_w: u32,
     stream_h: u32,
     fullscreen: bool,
@@ -3911,7 +2626,25 @@ fn collect_osd_snapshot(
     host_locked: bool,
     reconnect_banner: Option<String>,
     input_block_reason: Option<String>,
+}
+
+fn collect_osd_snapshot(
+    now: Instant,
+    shared: &ViewerUiShared,
+    osd_sampler: &mut OsdSampler,
+    renderer: String,
+    view: OsdViewState,
 ) -> OsdSnapshot {
+    let OsdViewState {
+        stream_w,
+        stream_h,
+        fullscreen,
+        grabbed,
+        one_to_one,
+        host_locked,
+        reconnect_banner,
+        input_block_reason,
+    } = view;
     let (host_name, encoder_label, monitor_badge) = shared
         .display_meta
         .lock()
@@ -3932,17 +2665,17 @@ fn collect_osd_snapshot(
 
     if let Some(src) = src_opt {
         let total_dropped = src.seq_gap_dropped.saturating_add(src.present_overwritten);
-        let rates = osd_sampler.sample_rates(
+        let rates = osd_sampler.sample_rates(OsdCounterSample {
             now,
-            src.session_id,
-            src.video_bytes,
-            src.quic.udp_rx_bytes,
-            src.quic.udp_tx_bytes,
-            src.presented_frames,
-            total_dropped,
-            src.pli_requests,
-            src.decode_errors,
-        );
+            session_id: src.session_id,
+            video_bytes: src.video_bytes,
+            udp_rx_bytes: src.quic.udp_rx_bytes,
+            udp_tx_bytes: src.quic.udp_tx_bytes,
+            presented_frames: src.presented_frames,
+            frames_dropped: total_dropped,
+            pli_requests: src.pli_requests,
+            codec_errors: src.decode_errors,
+        });
         let report = osd_sampler.latency_report(now);
         OsdSnapshot {
             width: if stream_w > 0 { stream_w } else { src.width },
@@ -4035,7 +2768,6 @@ fn set_viewer_stream_paused(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_sdl_inner(
     initial_w: u32,
     initial_h: u32,
@@ -4205,7 +2937,7 @@ fn run_sdl_inner(
             osd_force_refresh = true;
         }
         let banner_changed = cur_banner != last_banner || cur_conn_state != last_conn_state;
-        if cur_conn_state == CONN_RECONNECTING && last_conn_state != CONN_RECONNECTING {
+        if cur_conn_state == ConnState::Reconnecting && last_conn_state != ConnState::Reconnecting {
             last_rctrl_tap = None;
             if grabbed {
                 grabbed = false;
@@ -4220,7 +2952,9 @@ fn run_sdl_inner(
             if osd_enabled || last_input_block.is_some() {
                 osd_force_refresh = true;
             }
-        } else if cur_conn_state == CONN_CONNECTED && last_conn_state == CONN_RECONNECTING {
+        } else if cur_conn_state == ConnState::Connected
+            && last_conn_state == ConnState::Reconnecting
+        {
             let _ = tracker.release_all();
             stats.clear();
             osd_sampler.reset();
@@ -4235,7 +2969,7 @@ fn run_sdl_inner(
             sync_title!(cur_banner.as_deref());
         }
 
-        let is_connected = cur_conn_state == CONN_CONNECTED;
+        let is_connected = cur_conn_state == ConnState::Connected;
 
         for event in pending_first_event.take().into_iter().chain(event_pump.poll_iter()) {
             let now = Instant::now();
@@ -4763,14 +3497,16 @@ fn run_sdl_inner(
                     shared,
                     &mut osd_sampler,
                     renderer,
-                    stream_w,
-                    stream_h,
-                    fullscreen,
-                    grabbed,
-                    one_to_one,
-                    last_host_locked,
-                    cur_banner.clone(),
-                    cur_input_block.clone(),
+                    OsdViewState {
+                        stream_w,
+                        stream_h,
+                        fullscreen,
+                        grabbed,
+                        one_to_one,
+                        host_locked: last_host_locked,
+                        reconnect_banner: cur_banner.clone(),
+                        input_block_reason: cur_input_block.clone(),
+                    },
                 );
                 format_osd_lines(&snap)
             } else {
@@ -4914,11 +3650,13 @@ fn run_sdl_inner(
                     {
                         present_frame(
                             canvas,
-                            tc,
-                            tex,
-                            &mut tex_w,
-                            &mut tex_h,
-                            &mut tex_format,
+                            &mut SdlTexTarget {
+                                creator: tc,
+                                texture: tex,
+                                tex_w: &mut tex_w,
+                                tex_h: &mut tex_h,
+                                tex_format: &mut tex_format,
+                            },
                             &raw,
                             osd_overlay_ref.as_ref(),
                             overlay_ref.as_ref(),
@@ -5002,11 +3740,13 @@ fn run_sdl_inner(
                         } else {
                             let _ = present_frame(
                                 canvas,
-                                tc,
-                                tex,
-                                &mut tex_w,
-                                &mut tex_h,
-                                &mut tex_format,
+                                &mut SdlTexTarget {
+                                    creator: tc,
+                                    texture: tex,
+                                    tex_w: &mut tex_w,
+                                    tex_h: &mut tex_h,
+                                    tex_format: &mut tex_format,
+                                },
                                 frame,
                                 osd_overlay_ref.as_ref(),
                                 overlay_ref.as_ref(),
@@ -5356,30 +4096,40 @@ impl ViewerKeyGrab {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn present_frame<'a, 'ov>(
+pub(super) struct SdlTexTarget<'a, 't> {
+    pub(super) creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+    pub(super) texture: &'t mut sdl2::render::Texture<'a>,
+    pub(super) tex_w: &'t mut u32,
+    pub(super) tex_h: &'t mut u32,
+    pub(super) tex_format: &'t mut PixelFormat,
+}
+
+pub(super) fn present_frame<'a, 'ov>(
     canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
-    texture_creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
-    texture: &mut sdl2::render::Texture<'a>,
-    tex_w: &mut u32,
-    tex_h: &mut u32,
-    tex_format: &mut PixelFormat,
+    target: &mut SdlTexTarget<'a, '_>,
     frame: &RawFrame,
     osd_overlay: Option<&ViewOsdOverlay<'a, 'ov>>,
     cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
 ) -> Result<bool> {
-    if frame.width != *tex_w || frame.height != *tex_h || frame.format != *tex_format {
-        *tex_w = frame.width.max(1);
-        *tex_h = frame.height.max(1);
-        *tex_format = frame.format;
-        let sdl_fmt = match *tex_format {
+    let SdlTexTarget {
+        creator: texture_creator,
+        texture,
+        tex_w,
+        tex_h,
+        tex_format,
+    } = target;
+    if frame.width != **tex_w || frame.height != **tex_h || frame.format != **tex_format {
+        **tex_w = frame.width.max(1);
+        **tex_h = frame.height.max(1);
+        **tex_format = frame.format;
+        let sdl_fmt = match **tex_format {
             PixelFormat::Bgra => PixelFormatEnum::BGRA32,
             PixelFormat::I420 => PixelFormatEnum::IYUV,
             PixelFormat::Nv12 => PixelFormatEnum::NV12,
             other => bail!("unsupported SDL presentation pixel format: {other:?}"),
         };
-        *texture = texture_creator
-            .create_texture_streaming(sdl_fmt, *tex_w, *tex_h)
+        **texture = texture_creator
+            .create_texture_streaming(sdl_fmt, **tex_w, **tex_h)
             .context("recreate SDL2 streaming texture")?;
     }
 
@@ -5574,55 +4324,6 @@ fn toggle_one_to_one(
     let _ = window.set_size(target_w, target_h);
 }
 
-fn send_control_msg(ctrl_slot: &ControlTxSlot, msg: ControlMsg) {
-    if let Ok(guard) = ctrl_slot.lock() {
-        if let Some(ref tx) = *guard {
-            let _ = tx.send(msg);
-        }
-    }
-}
-
-fn emit_input(ctrl_slot: &ControlTxSlot, tracker: &mut InputStateTracker, event: InputEvent) {
-    tracker.apply(&event);
-    send_control_msg(ctrl_slot, ControlMsg::Input(event));
-}
-
-fn emit_ephemeral_mouse_move(
-    ctrl_slot: &ControlTxSlot,
-    dgram_slot: &DatagramTxSlot,
-    tracker: &mut InputStateTracker,
-    x: f32,
-    y: f32,
-) {
-    let ev = InputEvent::MouseMoveAbs { x, y };
-    tracker.apply(&ev);
-    if let Ok(guard) = dgram_slot.lock() {
-        if let Some(ref tx) = *guard {
-            if tx.send(DatagramMouseCmd::Move(x, y)).is_ok() {
-                return;
-            }
-        }
-    }
-    send_control_msg(ctrl_slot, ControlMsg::Input(ev));
-}
-
-fn cancel_dgram_mouse_settle(dgram_slot: &DatagramTxSlot) {
-    if let Ok(guard) = dgram_slot.lock() {
-        if let Some(ref tx) = *guard {
-            let _ = tx.send(DatagramMouseCmd::CancelSettle);
-        }
-    }
-}
-
-fn emit_release_all(
-    ctrl_slot: &ControlTxSlot,
-    dgram_slot: &DatagramTxSlot,
-    tracker: &mut InputStateTracker,
-) {
-    cancel_dgram_mouse_settle(dgram_slot);
-    let _ = tracker.release_all();
-    send_control_msg(ctrl_slot, ControlMsg::Input(InputEvent::ReleaseAll));
-}
 
 fn enqueue_outgoing_png(slot: &(Mutex<Option<Vec<u8>>>, tokio::sync::Notify), png: Vec<u8>) {
     if let Ok(mut guard) = slot.0.lock() {
@@ -5864,117 +4565,8 @@ impl ViewerClipboardSync {
     }
 }
 
-fn sdl_mouse_button(btn: SdlMouseButton) -> Option<MouseButton> {
-    match btn {
-        SdlMouseButton::Left => Some(MouseButton::Left),
-        SdlMouseButton::Right => Some(MouseButton::Right),
-        SdlMouseButton::Middle => Some(MouseButton::Middle),
-        SdlMouseButton::X1 => Some(MouseButton::X1),
-        SdlMouseButton::X2 => Some(MouseButton::X2),
-        SdlMouseButton::Unknown => None,
-    }
-}
 
-/// Computes the aspect-ratio-preserving centered viewport `(x, y, w, h)` inside a window.
-pub(crate) fn compute_viewport_rect(
-    win_w: u32,
-    win_h: u32,
-    stream_w: u32,
-    stream_h: u32,
-) -> (i32, i32, u32, u32) {
-    if win_w == 0 || win_h == 0 || stream_w == 0 || stream_h == 0 {
-        return (0, 0, win_w.max(1), win_h.max(1));
-    }
-    let scale = (win_w as f64 / stream_w as f64).min(win_h as f64 / stream_h as f64);
-    let vp_w = ((stream_w as f64 * scale).round() as u32).clamp(1, win_w);
-    let vp_h = ((stream_h as f64 * scale).round() as u32).clamp(1, win_h);
-    let vp_x = ((win_w - vp_w) / 2) as i32;
-    let vp_y = ((win_h - vp_h) / 2) as i32;
-    (vp_x, vp_y, vp_w, vp_h)
-}
-
-/// Maps window mouse coordinates `(mx, my)` into normalized `[0.0, 1.0]` stream
-/// coordinates relative to the letterboxed viewport, returning `None` inside bars.
-pub(crate) fn window_pos_to_normalized(
-    mx: i32,
-    my: i32,
-    vp: (i32, i32, u32, u32),
-) -> Option<(f32, f32)> {
-    let (vx, vy, vw, vh) = vp;
-    if vw == 0 || vh == 0 {
-        return None;
-    }
-    if mx < vx || my < vy || mx >= vx + vw as i32 || my >= vy + vh as i32 {
-        return None;
-    }
-    let nx = ((mx - vx) as f32 / vw as f32).clamp(0.0, 1.0);
-    let ny = ((my - vy) as f32 / vh as f32).clamp(0.0, 1.0);
-    Some((nx, ny))
-}
-
-/// Rate-limits absolute mouse motion events while preserving latest coordinates
-/// so rapid movement bursts do not saturate the QUIC control stream.
-#[derive(Debug)]
-pub(crate) struct MouseCoalescer {
-    min_interval: Duration,
-    last_sent: Option<Instant>,
-    pending: Option<(f32, f32)>,
-}
-
-impl MouseCoalescer {
-    pub(crate) fn new(min_interval: Duration) -> Self {
-        Self {
-            min_interval,
-            last_sent: None,
-            pending: None,
-        }
-    }
-
-    pub(crate) fn push_move(&mut self, x: f32, y: f32, now: Instant) -> Option<InputEvent> {
-        let ready = self
-            .last_sent
-            .is_none_or(|t| now.duration_since(t) >= self.min_interval);
-        if ready {
-            self.pending = None;
-            self.last_sent = Some(now);
-            Some(InputEvent::MouseMoveAbs { x, y })
-        } else {
-            self.pending = Some((x, y));
-            None
-        }
-    }
-
-    pub(crate) fn flush_pending(&mut self, now: Instant) -> Option<InputEvent> {
-        self.pending.take().map(|(x, y)| {
-            self.last_sent = Some(now);
-            InputEvent::MouseMoveAbs { x, y }
-        })
-    }
-
-    pub(crate) fn poll_due(&mut self, now: Instant) -> Option<InputEvent> {
-        if self.pending.is_some()
-            && self
-                .last_sent
-                .is_none_or(|t| now.duration_since(t) >= self.min_interval)
-        {
-            self.flush_pending(now)
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn next_due_in(&self, now: Instant) -> Option<Duration> {
-        if self.pending.is_none() {
-            return None;
-        }
-        match self.last_sent {
-            Some(last) => Some(self.min_interval.saturating_sub(now.duration_since(last))),
-            None => Some(Duration::ZERO),
-        }
-    }
-}
-
-fn fit_window_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+pub(super) fn fit_window_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w <= max_w && src_h <= max_h {
         return (src_w.max(320), src_h.max(240));
     }
@@ -5991,54 +4583,6 @@ fn fit_window_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32)
 mod tests {
     use super::*;
 
-    #[test]
-    fn letterbox_viewport_centers_and_rejects_black_bars() {
-        // 1920x1080 (16:9) inside a 1000x1000 square window -> 1000x563 centered at y=218.
-        let vp = compute_viewport_rect(1000, 1000, 1920, 1080);
-        assert_eq!(vp, (0, 218, 1000, 563));
-
-        // Top and bottom black bars return None.
-        assert_eq!(window_pos_to_normalized(500, 100, vp), None);
-        assert_eq!(window_pos_to_normalized(500, 900, vp), None);
-
-        // Top-left and center inside viewport normalize accurately.
-        let tl = window_pos_to_normalized(0, 218, vp).unwrap();
-        assert!((tl.0 - 0.0).abs() < 1e-4);
-        assert!((tl.1 - 0.0).abs() < 1e-4);
-
-        let mid = window_pos_to_normalized(500, 218 + 281, vp).unwrap();
-        assert!((mid.0 - 0.5).abs() < 0.01);
-        assert!((mid.1 - 0.5).abs() < 0.01);
-    }
-
-    #[test]
-    fn mouse_coalescer_caps_rate_and_flushes_latest_on_click() {
-        let mut coalescer = MouseCoalescer::new(Duration::from_millis(8));
-        let t0 = Instant::now();
-
-        assert_eq!(
-            coalescer.push_move(0.1, 0.1, t0),
-            Some(InputEvent::MouseMoveAbs { x: 0.1, y: 0.1 })
-        );
-        // Rapid burst within 8ms coalesces to latest coordinate only.
-        assert_eq!(coalescer.push_move(0.2, 0.2, t0 + Duration::from_millis(2)), None);
-        assert_eq!(coalescer.push_move(0.3, 0.4, t0 + Duration::from_millis(5)), None);
-        assert_eq!(coalescer.poll_due(t0 + Duration::from_millis(6)), None);
-
-        // Immediate flush before MouseButtonDown emits the final (0.3, 0.4).
-        assert_eq!(
-            coalescer.flush_pending(t0 + Duration::from_millis(6)),
-            Some(InputEvent::MouseMoveAbs { x: 0.3, y: 0.4 })
-        );
-        assert_eq!(coalescer.flush_pending(t0 + Duration::from_millis(6)), None);
-
-        // Next due poll after interval sends pending trailing move.
-        assert_eq!(coalescer.push_move(0.8, 0.9, t0 + Duration::from_millis(9)), None);
-        assert_eq!(
-            coalescer.poll_due(t0 + Duration::from_millis(15)),
-            Some(InputEvent::MouseMoveAbs { x: 0.8, y: 0.9 })
-        );
-    }
 
     #[test]
     fn scancode_discriminants_match_usb_hid() {
@@ -6176,214 +4720,6 @@ mod tests {
         assert!(st.should_wait_for_frame(false));
     }
 
-    #[test]
-    fn video_reorder_buffer_recovers_out_of_order_p_frames_and_supersedes_on_idr() {
-        let mk_pkt = |seq: u64, is_keyframe: bool| EncodedPacket {
-            header: localdesk_proto::VideoFrameHeader {
-                seq,
-                width: 640,
-                height: 360,
-                codec: VideoCodec::Hevc,
-                chroma: ChromaFormat::Yuv444,
-                is_keyframe,
-                timestamps: FrameTimestamps::default(),
-                payload_len: 1,
-            },
-            payload: vec![0xAAu8].into(),
-        };
-
-        let t0 = Instant::now();
-        let mut buf = VideoReorderBuffer::new(Duration::from_millis(120));
-
-        // In-order start.
-        let o0 = buf.push(mk_pkt(10, true), 10, 40, t0);
-        assert_eq!(o0.ready.len(), 1);
-        assert_eq!(o0.ready[0].header.seq, 10);
-        assert_eq!(buf.stall_deadline(), None);
-
-        // Out-of-order P-frame on stream_idx 12 arrives while waiting for 11 -> buffered, no gap drop yet.
-        let o12 = buf.push(mk_pkt(12, false), 12, 48, t0 + Duration::from_millis(5));
-        assert!(o12.ready.is_empty());
-        assert_eq!(o12.dropped, 0);
-        assert_eq!(o12.supersede_below_stream_id, None);
-        assert_eq!(
-            buf.stall_deadline(),
-            Some(t0 + Duration::from_millis(5) + Duration::from_millis(120))
-        );
-        assert!(!buf.poll_stall_pli(t0 + Duration::from_millis(50)));
-
-        // Missing P-frame on stream_idx 11 arrives -> flushes 11 then 12 in order and clears stall.
-        let o11 = buf.push(mk_pkt(11, false), 11, 44, t0 + Duration::from_millis(12));
-        let ready_seqs: Vec<u64> = o11.ready.iter().map(|p| p.header.seq).collect();
-        assert_eq!(ready_seqs, vec![11, 12]);
-        assert_eq!(o11.dropped, 0);
-        assert_eq!(buf.stall_deadline(), None);
-        assert!(!buf.poll_stall_pli(t0 + Duration::from_millis(300)));
-
-        // Simulate persistent loss on stream_idx 13 while 14 arrives -> triggers PLI at 120ms once.
-        let t_gap = t0 + Duration::from_millis(20);
-        let o14 = buf.push(mk_pkt(14, false), 14, 56, t_gap);
-        assert!(o14.ready.is_empty());
-        assert!(!buf.poll_stall_pli(t_gap + Duration::from_millis(119)));
-        assert!(buf.poll_stall_pli(t_gap + Duration::from_millis(120)));
-        assert!(!buf.poll_stall_pli(t_gap + Duration::from_millis(200)));
-
-        // IDR stream_idx 16 arrives on stream_id 64 -> supersedes 13, 14, 15 and cancels < 64.
-        let o16 = buf.push(mk_pkt(16, true), 16, 64, t_gap + Duration::from_millis(130));
-        assert_eq!(o16.ready.len(), 1);
-        assert_eq!(o16.ready[0].header.seq, 16);
-        assert_eq!(o16.dropped, 3);
-        assert_eq!(o16.supersede_below_stream_id, Some(64));
-        assert_eq!(buf.stall_deadline(), None);
-    }
-
-    #[test]
-    fn video_reorder_buffer_holds_cold_start_p_frame_until_idr_and_ignores_capture_seq_skips() {
-        let mk_pkt = |seq: u64, is_keyframe: bool| EncodedPacket {
-            header: localdesk_proto::VideoFrameHeader {
-                seq,
-                width: 640,
-                height: 360,
-                codec: VideoCodec::Hevc,
-                chroma: ChromaFormat::Yuv444,
-                is_keyframe,
-                timestamps: FrameTimestamps::default(),
-                payload_len: 1,
-            },
-            payload: vec![0xBBu8].into(),
-        };
-
-        let t0 = Instant::now();
-        let mut buf = VideoReorderBuffer::new(Duration::from_millis(300));
-
-        // Cold-start race: smaller P-frame on stream_idx 1 finishes before large IDR on stream_idx 0.
-        let early_p = buf.push(mk_pkt(1, false), 1, 7, t0);
-        assert!(early_p.ready.is_empty());
-        assert_eq!(early_p.dropped, 0);
-        assert!(buf.stall_deadline().is_some());
-
-        // Cold-start IDR arrives on stream_idx 0 -> flushes IDR(0) then P(1) without decoder error.
-        let cold_idr = buf.push(mk_pkt(0, true), 0, 3, t0 + Duration::from_millis(3));
-        let ready_seqs: Vec<u64> = cold_idr.ready.iter().map(|p| p.header.seq).collect();
-        assert_eq!(ready_seqs, vec![0, 1]);
-        assert_eq!(cold_idr.dropped, 0);
-        assert_eq!(cold_idr.supersede_below_stream_id, None);
-        assert_eq!(buf.stall_deadline(), None);
-
-        // Host capture skips frames (pkt.header.seq jumps 1 -> 6) over contiguous QUIC stream_idx 2.
-        let after_skip = buf.push(mk_pkt(6, false), 2, 11, t0 + Duration::from_millis(20));
-        assert_eq!(after_skip.ready.len(), 1);
-        assert_eq!(after_skip.ready[0].header.seq, 6);
-        assert_eq!(after_skip.dropped, 0);
-        assert_eq!(buf.stall_deadline(), None);
-    }
-
-    #[test]
-    fn video_reorder_buffer_caps_pending_while_awaiting_pli_idr() {
-        let mk_pkt = |seq: u64, is_keyframe: bool| EncodedPacket {
-            header: localdesk_proto::VideoFrameHeader {
-                seq,
-                width: 640,
-                height: 360,
-                codec: VideoCodec::Hevc,
-                chroma: ChromaFormat::Yuv444,
-                is_keyframe,
-                timestamps: FrameTimestamps::default(),
-                payload_len: 1,
-            },
-            payload: vec![0xCCu8].into(),
-        };
-
-        let t0 = Instant::now();
-        let mut buf = VideoReorderBuffer::new(Duration::from_millis(500));
-        let start = buf.push(mk_pkt(0, true), 0, 3, t0);
-        assert_eq!(start.ready.len(), 1);
-        assert_eq!(buf.pending_len(), 0);
-        assert!(!buf.pli_sent());
-
-        // Stream 1 stalls; stream 2 arrives and arms stall timer.
-        let o2 = buf.push(mk_pkt(2, false), 2, 11, t0 + Duration::from_millis(10));
-        assert!(o2.ready.is_empty());
-        assert_eq!(buf.pending_len(), 1);
-        assert!(!buf.pli_sent());
-        assert!(buf.poll_stall_pli(t0 + Duration::from_millis(510)));
-        assert!(buf.pli_sent());
-
-        // Once PLI has fired, pushing > MAX_REORDER_QUEUE P-frames must NOT emit orphaned P-frames;
-        // it must keep pending_len() bounded at MAX_REORDER_QUEUE until recovery IDR arrives.
-        let mut total_dropped = 0u64;
-        for idx in 3..=(MAX_REORDER_QUEUE as u64 + 4) {
-            let out = buf.push(
-                mk_pkt(idx, false),
-                idx,
-                3 + idx * 4,
-                t0 + Duration::from_millis(520 + idx),
-            );
-            assert!(out.ready.is_empty());
-            assert!(buf.pending_len() <= MAX_REORDER_QUEUE);
-            total_dropped += out.dropped;
-        }
-        assert_eq!(buf.pending_len(), MAX_REORDER_QUEUE);
-        assert!(total_dropped > 0);
-
-        // Recovery IDR arrives -> supersedes all older streams cleanly and resets pli_sent.
-        let idr_idx = MAX_REORDER_QUEUE as u64 + 5;
-        let idr_sid = 3 + idr_idx * 4;
-        let rec = buf.push(
-            mk_pkt(idr_idx, true),
-            idr_idx,
-            idr_sid,
-            t0 + Duration::from_millis(540),
-        );
-        assert_eq!(rec.ready.len(), 1);
-        assert_eq!(rec.ready[0].header.seq, idr_idx);
-        assert_eq!(rec.supersede_below_stream_id, Some(idr_sid));
-        assert_eq!(buf.pending_len(), 0);
-        assert!(!buf.pli_sent());
-    }
-
-    #[test]
-    fn prop_video_seq_tracker_500_seeds_monotonic_and_overflow_safe() {
-        let mut rng = 0x1234_5678_9abc_def0u64;
-        let mut next_u64 = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
-
-        for _seed in 0..500 {
-            let mut tr = VideoSeqTracker::default();
-            let mut highest = None::<u64>;
-            for _step in 0..50 {
-                let candidate = match next_u64() % 10 {
-                    0 => u64::MAX - (next_u64() % 3),
-                    _ => highest.unwrap_or(0).saturating_add(next_u64() % 5),
-                };
-                // Also inject occasional older seq to verify monotonicity & zero rewind.
-                let seq = if (next_u64() % 7) == 0 && highest.is_some() {
-                    highest.unwrap().saturating_sub((next_u64() % 4) + 1)
-                } else {
-                    candidate
-                };
-                match tr.observe(seq) {
-                    SeqObserve::Accept { gap_dropped } => {
-                        if let Some(prev) = highest {
-                            assert!(seq > prev);
-                            assert_eq!(gap_dropped, seq - prev - 1);
-                        } else {
-                            assert_eq!(gap_dropped, 0);
-                        }
-                        highest = Some(seq);
-                    }
-                    SeqObserve::StaleOutOfOrder => {
-                        let prev = highest.expect("first seq cannot be stale");
-                        assert!(seq <= prev);
-                    }
-                }
-            }
-        }
-    }
 
     #[test]
     fn counterexamples_cursor_pos_nan_rejected_and_bitmap_arc_zero_copy() {
@@ -7022,203 +5358,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn classify_center_patch_detects_bgra_and_i420_colors() {
-        let mk_bgra = |b: u8, g: u8, r: u8| -> RawFrame {
-            let mut data = vec![0u8; 128 * 128 * 4];
-            for px in data.chunks_exact_mut(4) {
-                px[0] = b;
-                px[1] = g;
-                px[2] = r;
-                px[3] = 255;
-            }
-            RawFrame {
-                seq: 1,
-                width: 128,
-                height: 128,
-                stride: 128 * 4,
-                format: PixelFormat::Bgra,
-                data,
-                dirty_rects: Vec::new(),
-                capture_us: 0,
-            }
-        };
-        assert_eq!(classify_center_patch(&mk_bgra(0, 255, 0)), PatchColor::Green);
-        assert_eq!(
-            classify_center_patch(&mk_bgra(255, 0, 255)),
-            PatchColor::Magenta
-        );
-        assert_eq!(
-            classify_center_patch(&mk_bgra(64, 64, 64)),
-            PatchColor::Other
-        );
-
-        let mk_i420 = |y: u8, u: u8, v: u8| -> RawFrame {
-            let y_len = 128 * 128;
-            let uv_len = 64 * 64;
-            let mut data = Vec::with_capacity(y_len + uv_len * 2);
-            data.resize(y_len, y);
-            data.resize(y_len + uv_len, u);
-            data.resize(y_len + uv_len * 2, v);
-            RawFrame {
-                seq: 2,
-                width: 128,
-                height: 128,
-                stride: 128,
-                format: PixelFormat::I420,
-                data,
-                dirty_rects: Vec::new(),
-                capture_us: 0,
-            }
-        };
-        assert_eq!(
-            classify_center_patch(&mk_i420(180, 40, 40)),
-            PatchColor::Green
-        );
-        assert_eq!(
-            classify_center_patch(&mk_i420(110, 200, 200)),
-            PatchColor::Magenta
-        );
-        assert_eq!(
-            classify_center_patch(&mk_i420(128, 128, 128)),
-            PatchColor::Other
-        );
-    }
-
-    #[test]
-    fn summarize_smoothness_computes_lows_jitter_and_stutters() {
-        // 101 intervals (len-1 = 100): 95 at 16.0ms, 4 at 30.0ms (>25ms), 1 at 40.0ms (>33.3ms), 1 at 60.0ms (>50ms)
-        let mut dts = vec![16.0; 95];
-        dts.extend([30.0, 30.0, 30.0, 30.0, 40.0, 60.0]);
-        let total_secs = dts.iter().sum::<f64>() / 1000.0;
-        let s = summarize_smoothness(&dts, total_secs);
-        assert_eq!(s.frames, 102);
-        assert!((s.dt_p50_ms - 16.0).abs() < 1e-6);
-        assert!((s.dt_p95_ms - 30.0).abs() < 1e-6);
-        assert!((s.dt_p99_ms - 40.0).abs() < 1e-6);
-        assert!((s.dt_max_ms - 60.0).abs() < 1e-6);
-        assert!((s.fps_5pct_low - (1000.0 / 30.0)).abs() < 1e-3);
-        assert!((s.fps_1pct_low - 25.0).abs() < 1e-3);
-        assert!((s.stutter_gt25_pct - (600.0 / 101.0)).abs() < 1e-6);
-        assert!((s.stutter_gt33_pct - (200.0 / 101.0)).abs() < 1e-6);
-        assert!((s.stutter_gt50_pct - (100.0 / 101.0)).abs() < 1e-6);
-        assert!((s.jitter_max_ms - 20.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn prop_bench_patch_classifier_and_smoothness_500_seeds() {
-        let mut rng: u64 = 0x517C_C1B7_2722_0A95;
-        let mut next_u64 = || {
-            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = rng;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        };
-
-        for _ in 0..500 {
-            let w = (((next_u64() % 120) + 8) * 2) as usize;
-            let h = (((next_u64() % 120) + 8) * 2) as usize;
-            let y_len = w * h;
-            let uv_w = w / 2;
-            let uv_h = h / 2;
-            let uv_len = uv_w * uv_h;
-
-            for &(y_val, u_val, v_val, expected) in &[
-                (180u8, 40u8, 40u8, PatchColor::Green),
-                (110u8, 200u8, 200u8, PatchColor::Magenta),
-                (128u8, 128u8, 128u8, PatchColor::Other),
-            ] {
-                let mut i420 = Vec::with_capacity(y_len + uv_len * 2);
-                i420.resize(y_len, y_val);
-                i420.resize(y_len + uv_len, u_val);
-                i420.resize(y_len + uv_len * 2, v_val);
-                let f_i420 = RawFrame {
-                    seq: 1,
-                    width: w as u32,
-                    height: h as u32,
-                    stride: w as u32,
-                    format: PixelFormat::I420,
-                    data: i420,
-                    dirty_rects: Vec::new(),
-                    capture_us: 0,
-                };
-                assert_eq!(classify_center_patch(&f_i420), expected);
-
-                let mut nv12 = Vec::with_capacity(y_len + uv_len * 2);
-                nv12.resize(y_len, y_val);
-                for _ in 0..uv_len {
-                    nv12.push(u_val);
-                    nv12.push(v_val);
-                }
-                let f_nv12 = RawFrame {
-                    seq: 2,
-                    width: w as u32,
-                    height: h as u32,
-                    stride: w as u32,
-                    format: PixelFormat::Nv12,
-                    data: nv12,
-                    dirty_rects: Vec::new(),
-                    capture_us: 0,
-                };
-                assert_eq!(classify_center_patch(&f_nv12), expected);
-
-                #[cfg(target_os = "linux")]
-                {
-                    let (r, g, b) = crate::cuda_gl::yuv_pixel_to_rgb(y_val, u_val, v_val, false);
-                    assert_eq!(classify_rgb_patch(r as u64, g as u64, b as u64), expected);
-                }
-            }
-
-            // Truncated or under-sized buffers must never panic.
-            let bad_nv12 = RawFrame {
-                seq: 3,
-                width: w as u32,
-                height: h as u32,
-                stride: w as u32,
-                format: PixelFormat::Nv12,
-                data: vec![128; (next_u64() as usize) % (y_len + uv_len * 2).max(1)],
-                dirty_rects: Vec::new(),
-                capture_us: 0,
-            };
-            let _ = classify_center_patch(&bad_nv12);
-
-            let n = (next_u64() % 200) as usize;
-            let mut dts = Vec::with_capacity(n);
-            for _ in 0..n {
-                dts.push(((next_u64() % 8000) as f64) / 100.0 + 0.1);
-            }
-            let total_secs = dts.iter().sum::<f64>() / 1000.0;
-            let sum = summarize_smoothness(&dts, total_secs);
-            assert_eq!(sum.frames, n + 1);
-            assert!(sum.avg_fps.is_finite() && sum.avg_fps > 0.0);
-            assert!(sum.dt_p50_ms <= sum.dt_p95_ms);
-            assert!(sum.dt_p95_ms <= sum.dt_p99_ms);
-            assert!(sum.dt_p99_ms <= sum.dt_max_ms);
-            assert!(sum.fps_5pct_low >= sum.fps_1pct_low);
-            assert!(sum.stutter_gt25_pct >= sum.stutter_gt33_pct);
-            assert!(sum.stutter_gt33_pct >= sum.stutter_gt50_pct);
-            assert!(sum.stutter_gt25_pct <= 100.0 && sum.stutter_gt50_pct >= 0.0);
-            assert!(sum.jitter_p50_ms <= sum.jitter_p95_ms);
-            assert!(sum.jitter_p95_ms <= sum.jitter_max_ms);
-        }
-    }
 
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "benchmark"]
     fn bench_decode_render_variants_1440p() {
-        use localdesk_core::{ScreenCapturer, SyntheticCapturer, VideoDecoder, VideoEncoder};
+        use super::bench::classify_center_patch;
+        use localdesk_core::{
+            percentile_f64, ScreenCapturer, SyntheticCapturer, VideoDecoder, VideoEncoder,
+        };
         use localdesk_media::{DecodedFrame, EncoderConfig, EncoderPreference, FfmpegH264Decoder, FfmpegH264Encoder};
         use sdl2::pixels::PixelFormatEnum;
-
-        fn pct(sorted: &[f64], q: f64) -> f64 {
-            if sorted.is_empty() {
-                return 0.0;
-            }
-            let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
-            sorted[idx.min(sorted.len() - 1)]
-        }
 
         let _ = sdl2::hint::set("SDL_HINT_RENDER_VSYNC", "0");
         let _ = sdl2::hint::set("SDL_HINT_RENDER_DRIVER", "opengl");
@@ -7294,7 +5444,20 @@ mod tests {
                     let tp0 = Instant::now();
                     let _ = classify_center_patch(&raw);
                     let tp1 = Instant::now();
-                    let _ = present_frame(&mut canvas, &tc, &mut tex, &mut tw, &mut th, &mut tfmt, &raw, None, None).unwrap();
+                    let _ = present_frame(
+                        &mut canvas,
+                        &mut SdlTexTarget {
+                            creator: &tc,
+                            texture: &mut tex,
+                            tex_w: &mut tw,
+                            tex_h: &mut th,
+                            tex_format: &mut tfmt,
+                        },
+                        &raw,
+                        None,
+                        None,
+                    )
+                    .unwrap();
                     canvas.present();
                     let t2 = Instant::now();
                     if idx == warmup {
@@ -7314,10 +5477,10 @@ mod tests {
                 eprintln!(
                     "  {label} [dec={}] : dec P50/P95={:.2}/{:.2}ms  prs P50/P95={:.2}/{:.2}ms  tot P50/P95/P99={:.2}/{:.2}/{:.2}ms  patch_probe P50={:.1}us",
                     dec.name(),
-                    pct(&dec_ms, 0.50), pct(&dec_ms, 0.95),
-                    pct(&prs_ms, 0.50), pct(&prs_ms, 0.95),
-                    pct(&tot_ms, 0.50), pct(&tot_ms, 0.95), pct(&tot_ms, 0.99),
-                    pct(&patch_ns, 0.50) / 1000.0
+                    percentile_f64(&dec_ms, 0.50), percentile_f64(&dec_ms, 0.95),
+                    percentile_f64(&prs_ms, 0.50), percentile_f64(&prs_ms, 0.95),
+                    percentile_f64(&tot_ms, 0.50), percentile_f64(&tot_ms, 0.95), percentile_f64(&tot_ms, 0.99),
+                    percentile_f64(&patch_ns, 0.50) / 1000.0
                 );
             }
             std::env::remove_var("LOCALDESK_DECODE_NV12_DIRECT");
@@ -7378,15 +5541,15 @@ mod tests {
                 eprintln!(
                     "  Variant C (CUDA->GL Zero-Copy) [dec={}] : dec P50/P95={:.2}/{:.2}ms  prs P50/P95={:.2}/{:.2}ms  tot P50/P95/P99={:.2}/{:.2}/{:.2}ms  patch_probe P50={:.1}us",
                     dec.name(),
-                    pct(&dec_ms, 0.50), pct(&dec_ms, 0.95),
-                    pct(&prs_ms, 0.50), pct(&prs_ms, 0.95),
-                    pct(&tot_ms, 0.50), pct(&tot_ms, 0.95), pct(&tot_ms, 0.99),
-                    pct(&patch_ns, 0.50) / 1000.0
+                    percentile_f64(&dec_ms, 0.50), percentile_f64(&dec_ms, 0.95),
+                    percentile_f64(&prs_ms, 0.50), percentile_f64(&prs_ms, 0.95),
+                    percentile_f64(&tot_ms, 0.50), percentile_f64(&tot_ms, 0.95), percentile_f64(&tot_ms, 0.99),
+                    percentile_f64(&patch_ns, 0.50) / 1000.0
                 );
                 if !cpu_via_gl_ms.is_empty() {
                     eprintln!(
                         "  Variant B' (CPU Frame -> CudaGlPresenter::present_cpu) : prs P50/P95={:.2}/{:.2}ms",
-                        pct(&cpu_via_gl_ms, 0.50), pct(&cpu_via_gl_ms, 0.95)
+                        percentile_f64(&cpu_via_gl_ms, 0.50), percentile_f64(&cpu_via_gl_ms, 0.95)
                     );
                 }
             }
@@ -7397,19 +5560,11 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn bench_honest_ab_1440p_444_interleaved_5x() {
-        use localdesk_core::{FineTextCapturer, VideoDecoder, VideoEncoder};
+        use localdesk_core::{percentile_f64, FineTextCapturer, VideoDecoder, VideoEncoder};
         use localdesk_media::{
             DecodedFrame, EncoderConfig, EncoderPreference, FfmpegH264Decoder, FfmpegH264Encoder,
         };
         use sdl2::pixels::PixelFormatEnum;
-
-        fn pct(sorted: &[f64], q: f64) -> f64 {
-            if sorted.is_empty() {
-                return 0.0;
-            }
-            let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
-            sorted[idx.min(sorted.len() - 1)]
-        }
 
         #[derive(Clone)]
         struct RoundStats {
@@ -7452,20 +5607,20 @@ mod tests {
             RoundStats {
                 cold_f0_submit_ms: tot_sub[0],
                 cold_f0_sync_ms: tot_sync[0],
-                dec_p50: pct(&sd, 0.50),
-                dec_p95: pct(&sd, 0.95),
-                prs_sub_p50: pct(&sp, 0.50),
-                prs_sub_p95: pct(&sp, 0.95),
-                gl_fin_p50: pct(&sg, 0.50),
-                gl_fin_p95: pct(&sg, 0.95),
-                tot_sub_p50: pct(&sts, 0.50),
-                tot_sub_p95: pct(&sts, 0.95),
+                dec_p50: percentile_f64(&sd, 0.50),
+                dec_p95: percentile_f64(&sd, 0.95),
+                prs_sub_p50: percentile_f64(&sp, 0.50),
+                prs_sub_p95: percentile_f64(&sp, 0.95),
+                gl_fin_p50: percentile_f64(&sg, 0.50),
+                gl_fin_p95: percentile_f64(&sg, 0.95),
+                tot_sub_p50: percentile_f64(&sts, 0.50),
+                tot_sub_p95: percentile_f64(&sts, 0.95),
                 tot_sub_max: *sts.last().unwrap_or(&0.0),
-                tot_sync_p50: pct(&stf, 0.50),
-                tot_sync_p95: pct(&stf, 0.95),
+                tot_sync_p50: percentile_f64(&stf, 0.50),
+                tot_sync_p95: percentile_f64(&stf, 0.95),
                 tot_sync_max: *stf.last().unwrap_or(&0.0),
-                steady_sub_p50: pct(&st_sub_steady, 0.50),
-                steady_sync_p50: pct(&st_sync_steady, 0.50),
+                steady_sub_p50: percentile_f64(&st_sub_steady, 0.50),
+                steady_sync_p50: percentile_f64(&st_sync_steady, 0.50),
             }
         };
 
@@ -7600,11 +5755,13 @@ mod tests {
                     };
                     let _ = present_frame(
                         &mut canvas,
-                        &tc,
-                        &mut tex,
-                        &mut tw,
-                        &mut th,
-                        &mut tfmt,
+                        &mut SdlTexTarget {
+                            creator: &tc,
+                            texture: &mut tex,
+                            tex_w: &mut tw,
+                            tex_h: &mut th,
+                            tex_format: &mut tfmt,
+                        },
                         &raw,
                         None,
                         Some(&ov),
@@ -7847,11 +6004,13 @@ mod tests {
                 let t0 = Instant::now();
                 let _ = present_frame(
                     &mut canvas,
-                    &tc,
-                    &mut tex,
-                    &mut tw,
-                    &mut th,
-                    &mut tfmt,
+                    &mut SdlTexTarget {
+                        creator: &tc,
+                        texture: &mut tex,
+                        tex_w: &mut tw,
+                        tex_h: &mut th,
+                        tex_format: &mut tfmt,
+                    },
                     &raw,
                     None,
                     Some(&ov),
@@ -7908,11 +6067,13 @@ mod tests {
                 });
                 let _ = present_frame(
                     &mut canvas,
-                    &tc,
-                    &mut tex,
-                    &mut tw,
-                    &mut th,
-                    &mut tfmt,
+                    &mut SdlTexTarget {
+                        creator: &tc,
+                        texture: &mut tex,
+                        tex_w: &mut tw,
+                        tex_h: &mut th,
+                        tex_format: &mut tfmt,
+                    },
                     &raw,
                     osd_ref.as_ref(),
                     Some(&ov),
@@ -8039,84 +6200,4 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn datagram_cancel_settle_suppresses_18ms_echo_retransmit() {
-        use localdesk_transport::{HostIdentity, HostInfo, QuicHost};
-
-        let identity = HostIdentity::generate()
-            .unwrap()
-            .with_token("135790".to_string());
-        let host_info = HostInfo {
-            host_name: "dgram-cancel-host".to_string(),
-            width: 1280,
-            height: 720,
-            codec: VideoCodec::H264,
-            encoder_name: "libx264".to_string(),
-            chroma: ChromaFormat::Yuv420,
-        };
-        let quic_host = QuicHost::bind("127.0.0.1:0".parse().unwrap(), identity.clone(), host_info)
-            .expect("bind QuicHost");
-        let addr = quic_host.local_addr().unwrap();
-
-        let accept_task = tokio::spawn(async move { quic_host.accept().await.unwrap() });
-        let (client, _) =
-            QuicClient::connect(addr, &identity.fingerprint_sha256, "135790", "cancel-test")
-                .await
-                .unwrap();
-        let host_sess = accept_task.await.unwrap();
-
-        let dgram_sender = client.datagram_sender().expect("v2 datagram sender");
-        let h_rx = host_sess
-            .datagram_receiver()
-            .expect("v2 datagram receiver");
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DatagramMouseCmd>();
-        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel::<ControlMsg>();
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let loop_handle = tokio::spawn(run_viewer_mouse_datagram_loop(
-            dgram_sender,
-            cmd_rx,
-            ctrl_tx,
-            Arc::clone(&stop),
-        ));
-
-        // 1. Uncancelled move emits initial datagram + 18ms settle echo with matching seq.
-        cmd_tx.send(DatagramMouseCmd::Move(0.20, 0.30)).unwrap();
-        let first = tokio::time::timeout(Duration::from_millis(200), h_rx.recv_datagram())
-            .await
-            .expect("first datagram")
-            .unwrap();
-        let echo = tokio::time::timeout(Duration::from_millis(200), h_rx.recv_datagram())
-            .await
-            .expect("settle echo datagram")
-            .unwrap();
-        assert_eq!(first, echo);
-        assert!(matches!(
-            first,
-            DatagramMsg::MouseMoveAbs { x, y, .. } if (x - 0.20).abs() < 1e-6 && (y - 0.30).abs() < 1e-6
-        ));
-
-        // 2. Move followed immediately by CancelSettle sends only initial datagram and skips echo.
-        cmd_tx.send(DatagramMouseCmd::Move(0.80, 0.90)).unwrap();
-        cmd_tx.send(DatagramMouseCmd::CancelSettle).unwrap();
-        let second = tokio::time::timeout(Duration::from_millis(200), h_rx.recv_datagram())
-            .await
-            .expect("second datagram")
-            .unwrap();
-        assert!(matches!(
-            second,
-            DatagramMsg::MouseMoveAbs { x, y, .. } if (x - 0.80).abs() < 1e-6 && (y - 0.90).abs() < 1e-6
-        ));
-        let unexpected =
-            tokio::time::timeout(Duration::from_millis(45), h_rx.recv_datagram()).await;
-        assert!(
-            unexpected.is_err(),
-            "CancelSettle must suppress 18ms settle retransmit, got {unexpected:?}"
-        );
-
-        stop.store(true, Ordering::Release);
-        drop(cmd_tx);
-        let _ = loop_handle.await;
-        client.close("done");
-    }
 }

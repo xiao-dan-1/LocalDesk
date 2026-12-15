@@ -30,6 +30,8 @@ const BULK_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const BULK_MAGIC: [u8; 4] = *b"LDBK";
 const BULK_KIND_CLIPBOARD_IMAGE_PNG: u8 = 1;
 
+// rustls 0.23 marks `ring::default_provider()` deprecated (no post-quantum support);
+// retained until Cargo.lock switches to `aws-lc-rs`.
 #[allow(deprecated)]
 fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -471,6 +473,7 @@ struct LocalDeskCertVerifier {
 }
 
 impl LocalDeskCertVerifier {
+    // rustls 0.23 marks `ring::default_provider()` deprecated (no post-quantum support).
     #[allow(deprecated)]
     fn new(mode: CertVerifyMode) -> Self {
         Self {

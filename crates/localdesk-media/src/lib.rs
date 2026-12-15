@@ -761,17 +761,19 @@ fn try_open_encoder_with_hw(
     chroma: ChromaFormat,
     hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
 ) -> Result<AVCodecContext> {
+    let mut spec = EncoderOpenSpec {
+        name,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        chroma,
+        hw_frames_ctx,
+        enable_nvenc_intra_refresh: false,
+    };
     if name == "hevc_nvenc" || name == "h264_nvenc" {
-        match try_open_encoder_with_hw_opts(
-            name,
-            width,
-            height,
-            fps,
-            bitrate_kbps,
-            chroma,
-            hw_frames_ctx,
-            true,
-        ) {
+        spec.enable_nvenc_intra_refresh = true;
+        match try_open_encoder_with_hw_opts(spec) {
             Ok(ctx) => Ok(ctx),
             Err(first_err) => {
                 warn!(
@@ -779,35 +781,18 @@ fn try_open_encoder_with_hw(
                     error = %first_err,
                     "NVENC open with intra-refresh failed; retrying on a fresh context without intra-refresh"
                 );
-                try_open_encoder_with_hw_opts(
-                    name,
-                    width,
-                    height,
-                    fps,
-                    bitrate_kbps,
-                    chroma,
-                    hw_frames_ctx,
-                    false,
-                )
+                spec.enable_nvenc_intra_refresh = false;
+                try_open_encoder_with_hw_opts(spec)
             }
         }
     } else {
-        try_open_encoder_with_hw_opts(
-            name,
-            width,
-            height,
-            fps,
-            bitrate_kbps,
-            chroma,
-            hw_frames_ctx,
-            false,
-        )
+        try_open_encoder_with_hw_opts(spec)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_open_encoder_with_hw_opts(
-    name: &str,
+#[derive(Clone, Copy)]
+struct EncoderOpenSpec<'a> {
+    name: &'a str,
     width: u32,
     height: u32,
     fps: u32,
@@ -815,7 +800,19 @@ fn try_open_encoder_with_hw_opts(
     chroma: ChromaFormat,
     hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
     enable_nvenc_intra_refresh: bool,
-) -> Result<AVCodecContext> {
+}
+
+fn try_open_encoder_with_hw_opts(spec: EncoderOpenSpec<'_>) -> Result<AVCodecContext> {
+    let EncoderOpenSpec {
+        name,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        chroma,
+        hw_frames_ctx,
+        enable_nvenc_intra_refresh,
+    } = spec;
     let cname = CString::new(name)?;
     let codec = AVCodec::find_encoder_by_name(&cname)
         .ok_or_else(|| anyhow!("FFmpeg encoder '{name}' not found"))?;
@@ -1282,15 +1279,24 @@ pub struct FfmpegH264Decoder {
     last_pkt_w: u32,
     last_pkt_h: u32,
     next_decode_pts: i64,
-    // `codec_ctx` MUST be declared before `_hw_state` so `codec_ctx.opaque` stays valid
-    // until `avcodec_free_context` completes on drop.
-    codec_ctx: AVCodecContext,
+    codec_ctx: std::mem::ManuallyDrop<AVCodecContext>,
     _hw_state: Option<Box<HwFormatState>>,
     sw_frame: AVFrame,
     sw_frame_hw_fmt: ffi::AVPixelFormat,
     recycled_bufs: Vec<Vec<u8>>,
     sws_cache: DecoderSwsCache,
     i420_frame: AVFrame,
+}
+
+impl Drop for FfmpegH264Decoder {
+    fn drop(&mut self) {
+        // SAFETY: `codec_ctx` is never moved out or replaced after construction;
+        // dropping it before `_hw_state` guarantees `codec_ctx.opaque` stays
+        // valid until `avcodec_free_context` finishes regardless of field order.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.codec_ctx);
+        }
+    }
 }
 
 // SAFETY: `FfmpegH264Decoder` exclusively owns its FFmpeg contexts and `_hw_state`
@@ -1420,7 +1426,7 @@ impl FfmpegH264Decoder {
             last_pkt_w: 0,
             last_pkt_h: 0,
             next_decode_pts: 0,
-            codec_ctx,
+            codec_ctx: std::mem::ManuallyDrop::new(codec_ctx),
             _hw_state: hw_state,
             sw_frame: AVFrame::new(),
             sw_frame_hw_fmt: ffi::AV_PIX_FMT_NONE,
@@ -1899,14 +1905,10 @@ impl FfmpegH264Decoder {
                 )
             };
             yuv444p_to_bgra_bt601(
-                y_plane,
-                y_stride,
-                u_plane,
-                u_stride,
-                v_plane,
-                v_stride,
-                w,
-                h,
+                YuvPlane { data: y_plane, stride: y_stride },
+                YuvPlane { data: u_plane, stride: u_stride },
+                YuvPlane { data: v_plane, stride: v_stride },
+                (w, h),
                 is_full_range,
                 &mut out,
             );
@@ -2228,16 +2230,17 @@ unsafe fn run_csc_stripe(job: CscJob, worker_id: usize, total_workers: usize) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct YuvPlane<'a> {
+    data: &'a [u8],
+    stride: usize,
+}
+
 fn yuv444p_to_bgra_bt601(
-    y_plane: &[u8],
-    y_stride: usize,
-    u_plane: &[u8],
-    u_stride: usize,
-    v_plane: &[u8],
-    v_stride: usize,
-    width: usize,
-    height: usize,
+    y: YuvPlane<'_>,
+    u: YuvPlane<'_>,
+    v: YuvPlane<'_>,
+    (width, height): (usize, usize),
     is_full_range: bool,
     out_bgra: &mut [u8],
 ) {
@@ -2245,9 +2248,9 @@ fn yuv444p_to_bgra_bt601(
         return;
     }
     let dst_stride = width * 4;
-    assert!(y_plane.len() >= (height - 1) * y_stride + width);
-    assert!(u_plane.len() >= (height - 1) * u_stride + width);
-    assert!(v_plane.len() >= (height - 1) * v_stride + width);
+    assert!(y.data.len() >= (height - 1) * y.stride + width);
+    assert!(u.data.len() >= (height - 1) * u.stride + width);
+    assert!(v.data.len() >= (height - 1) * v.stride + width);
     assert!(out_bgra.len() >= height * dst_stride);
 
     #[cfg(target_arch = "x86_64")]
@@ -2256,12 +2259,12 @@ fn yuv444p_to_bgra_bt601(
     let use_avx2 = false;
 
     let job = CscJob {
-        y_ptr: y_plane.as_ptr() as usize,
-        y_stride,
-        u_ptr: u_plane.as_ptr() as usize,
-        u_stride,
-        v_ptr: v_plane.as_ptr() as usize,
-        v_stride,
+        y_ptr: y.data.as_ptr() as usize,
+        y_stride: y.stride,
+        u_ptr: u.data.as_ptr() as usize,
+        u_stride: u.stride,
+        v_ptr: v.data.as_ptr() as usize,
+        v_stride: v.stride,
         dst_ptr: out_bgra.as_mut_ptr() as usize,
         dst_stride,
         width,
@@ -2957,7 +2960,14 @@ mod tests {
         let u = [128u8, 128, 90, 54, 240];
         let v = [128u8, 128, 240, 34, 110];
         let mut bgra = vec![0u8; 5 * 4];
-        yuv444p_to_bgra_bt601(&y, 5, &u, 5, &v, 5, 5, 1, false, &mut bgra);
+        yuv444p_to_bgra_bt601(
+            YuvPlane { data: &y, stride: 5 },
+            YuvPlane { data: &u, stride: 5 },
+            YuvPlane { data: &v, stride: 5 },
+            (5, 1),
+            false,
+            &mut bgra,
+        );
 
         // White: (255, 255, 255)
         assert_eq!(&bgra[0..4], &[255, 255, 255, 255]);
@@ -3022,14 +3032,10 @@ mod tests {
                 }
                 let mut actual = vec![0u8; w * h * 4];
                 yuv444p_to_bgra_bt601(
-                    &y,
-                    y_stride,
-                    &u,
-                    u_stride,
-                    &v,
-                    v_stride,
-                    w,
-                    h,
+                    YuvPlane { data: &y, stride: y_stride },
+                    YuvPlane { data: &u, stride: u_stride },
+                    YuvPlane { data: &v, stride: v_stride },
+                    (w, h),
                     is_full_range,
                     &mut actual,
                 );
@@ -3307,14 +3313,10 @@ mod tests {
             let t0 = Instant::now();
             for _ in 0..10 {
                 yuv444p_to_bgra_bt601(
-                    std::hint::black_box(&y),
-                    cw,
-                    std::hint::black_box(&u),
-                    cw,
-                    std::hint::black_box(&v),
-                    cw,
-                    cw,
-                    ch,
+                    YuvPlane { data: std::hint::black_box(&y), stride: cw },
+                    YuvPlane { data: std::hint::black_box(&u), stride: cw },
+                    YuvPlane { data: std::hint::black_box(&v), stride: cw },
+                    (cw, ch),
                     false,
                     std::hint::black_box(&mut out_test),
                 );
@@ -3601,7 +3603,14 @@ mod tests {
                 );
             }
             let mut actual = vec![0u8; w * h * 4];
-            yuv444p_to_bgra_bt601(&y, ys, &u, us, &v, vs, w, h, full, &mut actual);
+            yuv444p_to_bgra_bt601(
+                YuvPlane { data: &y, stride: ys },
+                YuvPlane { data: &u, stride: us },
+                YuvPlane { data: &v, stride: vs },
+                (w, h),
+                full,
+                &mut actual,
+            );
             assert_eq!(actual, expected, "mismatch w={w} h={h} full={full}");
         }
     }

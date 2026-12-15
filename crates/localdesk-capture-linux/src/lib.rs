@@ -2090,14 +2090,16 @@ async fn start_pipewire(
         .spawn(move || {
             run_pipewire_loop(
                 fd,
-                node_id,
-                portal_size,
-                cursor_metadata,
+                PwStreamSpec {
+                    node_id,
+                    portal_size,
+                    cursor_metadata,
+                    gen,
+                },
                 latest_bg,
                 cmd_rx,
                 ready_tx,
                 runtime_bg,
-                gen,
             );
         })
         .context("spawn PipeWire capture thread")?;
@@ -3463,18 +3465,28 @@ struct ActiveStream {
     switched_out: Rc<Cell<bool>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct PwStreamSpec {
+    node_id: u32,
+    portal_size: Option<(u32, u32)>,
+    cursor_metadata: bool,
+    gen: u64,
+}
+
 fn connect_active_stream(
     core: &pw::core::CoreRc,
     mainloop: &pw::main_loop::MainLoopRc,
     runtime: &Arc<WaylandRuntime>,
     latest: &Arc<(Mutex<Option<RawFrame>>, Condvar)>,
-    node_id: u32,
-    portal_size: Option<(u32, u32)>,
-    cursor_metadata: bool,
+    spec: PwStreamSpec,
     ready_tx: StreamReadyReply,
-    gen: u64,
 ) -> Result<ActiveStream> {
+    let PwStreamSpec {
+        node_id,
+        portal_size,
+        cursor_metadata,
+        gen,
+    } = spec;
     let stream = pw::stream::StreamRc::new(
         core.clone(),
         "localdesk-wayland-capture",
@@ -3976,18 +3988,16 @@ fn connect_active_stream(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_pipewire_loop(
     fd: std::os::fd::OwnedFd,
-    node_id: u32,
-    portal_size: Option<(u32, u32)>,
-    cursor_metadata: bool,
+    spec: PwStreamSpec,
     latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
     cmd_rx: pw::channel::Receiver<PwCommand>,
     ready_tx: oneshot::Sender<Result<(u32, u32)>>,
     runtime: Arc<WaylandRuntime>,
-    gen: u64,
 ) {
+    let cursor_metadata = spec.cursor_metadata;
+    let gen = spec.gen;
     pw::init();
 
     let res = (|| -> Result<()> {
@@ -4004,11 +4014,8 @@ fn run_pipewire_loop(
             &mainloop,
             &runtime,
             &latest,
-            node_id,
-            portal_size,
-            cursor_metadata,
+            spec,
             StreamReadyReply::Async(ready_tx),
-            gen,
         )?;
         let active_stream: Rc<RefCell<Option<ActiveStream>>> =
             Rc::new(RefCell::new(Some(initial_stream)));
@@ -4069,11 +4076,13 @@ fn run_pipewire_loop(
                         &mainloop,
                         &runtime,
                         &latest,
-                        node_id,
-                        portal_size,
-                        cursor_metadata,
+                        PwStreamSpec {
+                            node_id,
+                            portal_size,
+                            cursor_metadata,
+                            gen,
+                        },
                         StreamReadyReply::Sync(reply_tx.clone()),
-                        gen,
                     ) {
                         Ok(next) => {
                             *active_stream.borrow_mut() = Some(next);
@@ -4470,15 +4479,19 @@ unsafe fn copy_from_wc_memory_avx2(src: &[u8], dst: &mut Vec<u8>) {
     let aligned = &src[prefix..];
     let chunks = aligned.len() / 32;
     if chunks > 0 {
-        let mut in_ptr = aligned.as_ptr() as *const __m256i;
-        let mut out_ptr = dst.as_mut_ptr().add(prefix) as *mut __m256i;
-        for _ in 0..chunks {
-            let v = _mm256_stream_load_si256(in_ptr);
-            _mm256_storeu_si256(out_ptr, v);
-            in_ptr = in_ptr.add(1);
-            out_ptr = out_ptr.add(1);
+        // SAFETY: `in_ptr` starts on a 32-byte boundary (`(src.as_ptr() + prefix) % 32 == 0`)
+        // within `src`, `dst` was reserved for `len` bytes by the caller, and `prefix + chunks * 32 <= len`.
+        unsafe {
+            let mut in_ptr = aligned.as_ptr() as *const __m256i;
+            let mut out_ptr = dst.as_mut_ptr().add(prefix) as *mut __m256i;
+            for _ in 0..chunks {
+                let v = _mm256_stream_load_si256(in_ptr);
+                _mm256_storeu_si256(out_ptr, v);
+                in_ptr = in_ptr.add(1);
+                out_ptr = out_ptr.add(1);
+            }
+            dst.set_len(prefix + chunks * 32);
         }
-        dst.set_len(prefix + chunks * 32);
     }
 
     let tail = &aligned[chunks * 32..];

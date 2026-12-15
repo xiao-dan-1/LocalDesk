@@ -256,16 +256,16 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         HostIdentity::generate().context("generate host TLS identity")?
     };
 
-    Ok(prepare_host_with_capturer_identity(
-        opts.bind,
+    Ok(prepare_host_with_capturer_identity(PrepareHostParams {
+        bind: opts.bind,
         capturer,
-        opts.encoder,
-        opts.chroma,
-        opts.bitrate_kbps,
-        opts.fps,
-        resolved == CaptureSource::Synthetic,
+        encoder_pref: opts.encoder,
+        chroma: opts.chroma,
+        bitrate_kbps: opts.bitrate_kbps,
+        fps: opts.fps,
+        pace_to_fps: resolved == CaptureSource::Synthetic,
         identity,
-    )?
+    })?
     .with_injector(injector)
     .with_clipboard(clipboard))
 }
@@ -280,7 +280,7 @@ pub fn prepare_host_with_capturer(
     pace_to_fps: bool,
 ) -> Result<PreparedHost> {
     let identity = HostIdentity::generate().context("generate host TLS identity")?;
-    prepare_host_with_capturer_identity(
+    prepare_host_with_capturer_identity(PrepareHostParams {
         bind,
         capturer,
         encoder_pref,
@@ -289,11 +289,10 @@ pub fn prepare_host_with_capturer(
         fps,
         pace_to_fps,
         identity,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_host_with_capturer_identity(
+struct PrepareHostParams {
     bind: SocketAddr,
     capturer: Box<dyn ScreenCapturer>,
     encoder_pref: EncoderPreference,
@@ -302,7 +301,19 @@ fn prepare_host_with_capturer_identity(
     fps: u32,
     pace_to_fps: bool,
     identity: HostIdentity,
-) -> Result<PreparedHost> {
+}
+
+fn prepare_host_with_capturer_identity(params: PrepareHostParams) -> Result<PreparedHost> {
+    let PrepareHostParams {
+        bind,
+        capturer,
+        encoder_pref,
+        chroma,
+        bitrate_kbps,
+        fps,
+        pace_to_fps,
+        identity,
+    } = params;
     let (cap_w, cap_h) = capturer.resolution();
     let encoder_cfg = EncoderConfig {
         width: cap_w,
@@ -1286,8 +1297,8 @@ fn dispatch_encoded_frame(
 
 /// Ensures outbound video frame sequence numbers remain strictly monotonic
 /// across monitor switches (where capture streams may reset per-node counters)
-/// and static cached-frame IDR re-encodes so Viewer's `VideoSeqTracker` never
-/// drops post-switch frames as stale.
+/// and static cached-frame IDR re-encodes so Viewer diagnostics and frame
+/// tracking never observe duplicated or rewound sequence numbers.
 fn ensure_monotonic_frame_seq(last_emitted_seq: &mut Option<u64>, frame: &mut CapturedFrame) {
     let mut seq = frame.seq();
     if let Some(prev) = *last_emitted_seq {
@@ -1709,21 +1720,23 @@ async fn serve_sessions_inner(
                     session_mode,
                     new_session,
                     live_meta,
-                    max_bitrate_kbps,
-                    &target_bitrate,
-                    &active_pkt_tx,
-                    &active_ctrl_tx,
-                    &send_initial_cursor,
-                    &send_initial_monitors,
-                    &pending_monitor_switch,
-                    &force_keyframe,
-                    &stream_paused,
-                    &input_guard,
-                    &clipboard_backend,
-                    &capture_state,
-                    &can_unlock_gdm,
-                    single_session,
-                    &unlock_coord,
+                    HostSessionShared {
+                        max_bitrate_kbps,
+                        target_bitrate: &target_bitrate,
+                        active_pkt_tx: &active_pkt_tx,
+                        active_ctrl_tx: &active_ctrl_tx,
+                        send_initial_cursor: &send_initial_cursor,
+                        send_initial_monitors: &send_initial_monitors,
+                        pending_monitor_switch: &pending_monitor_switch,
+                        force_keyframe: &force_keyframe,
+                        stream_paused: &stream_paused,
+                        input_guard: &input_guard,
+                        clipboard_backend: &clipboard_backend,
+                        capture_state: &capture_state,
+                        can_unlock_gdm: &can_unlock_gdm,
+                        single_session,
+                        unlock_coord: &unlock_coord,
+                    },
                 ));
             }
             _ = async {
@@ -1805,30 +1818,49 @@ fn build_monitor_list_msg(capturer: &dyn ScreenCapturer) -> ControlMsg {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct HostSessionShared<'a> {
+    max_bitrate_kbps: u32,
+    target_bitrate: &'a Arc<AtomicU32>,
+    active_pkt_tx:
+        &'a Arc<std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>>,
+    active_ctrl_tx: &'a Arc<std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<ControlMsg>)>>>,
+    send_initial_cursor: &'a Arc<AtomicBool>,
+    send_initial_monitors: &'a Arc<AtomicBool>,
+    pending_monitor_switch: &'a Arc<std::sync::Mutex<Option<usize>>>,
+    force_keyframe: &'a Arc<AtomicBool>,
+    stream_paused: &'a Arc<AtomicBool>,
+    input_guard: &'a Arc<std::sync::Mutex<InputGuard>>,
+    clipboard_backend: &'a Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
+    capture_state: &'a Arc<AtomicU8>,
+    can_unlock_gdm: &'a Arc<AtomicBool>,
+    single_session: bool,
+    unlock_coord: &'a Arc<UnlockCoordinator>,
+}
+
 fn spawn_session_task(
     sid: u64,
     mode: &'static str,
     session: HostSession,
     meta: HostTelemetryMeta,
-    max_bitrate_kbps: u32,
-    target_bitrate: &Arc<AtomicU32>,
-    active_pkt_tx: &Arc<
-        std::sync::Mutex<Option<(u64, mpsc::Sender<EncodedPacket>, Arc<HostSessionCounters>)>>,
-    >,
-    active_ctrl_tx: &Arc<std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<ControlMsg>)>>>,
-    send_initial_cursor: &Arc<AtomicBool>,
-    send_initial_monitors: &Arc<AtomicBool>,
-    pending_monitor_switch: &Arc<std::sync::Mutex<Option<usize>>>,
-    force_keyframe: &Arc<AtomicBool>,
-    stream_paused: &Arc<AtomicBool>,
-    input_guard: &Arc<std::sync::Mutex<InputGuard>>,
-    clipboard_backend: &Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
-    capture_state: &Arc<AtomicU8>,
-    can_unlock_gdm: &Arc<AtomicBool>,
-    single_session: bool,
-    unlock_coord: &Arc<UnlockCoordinator>,
+    shared: HostSessionShared<'_>,
 ) -> ActiveSession {
+    let HostSessionShared {
+        max_bitrate_kbps,
+        target_bitrate,
+        active_pkt_tx,
+        active_ctrl_tx,
+        send_initial_cursor,
+        send_initial_monitors,
+        pending_monitor_switch,
+        force_keyframe,
+        stream_paused,
+        input_guard,
+        clipboard_backend,
+        capture_state,
+        can_unlock_gdm,
+        single_session,
+        unlock_coord,
+    } = shared;
     let session_stop = Arc::new(AtomicBool::new(false));
     let conn = session.handle();
     let dgram_tx = session.datagram_sender();
@@ -3785,10 +3817,12 @@ mod tests {
     }
 
     #[test]
-    fn prop_cec4b85_monotonic_seq_and_video_seq_tracker_500_seeds() {
-        use crate::viewer::{SeqObserve, VideoSeqTracker};
-        use localdesk_core::{CapturedFrame, RawFrame};
-        use localdesk_proto::PixelFormat;
+    fn prop_cec4b85_monotonic_seq_and_reorder_buffer_500_seeds() {
+        use crate::viewer::VideoReorderBuffer;
+        use localdesk_core::{CapturedFrame, EncodedPacket, RawFrame};
+        use localdesk_proto::{
+            ChromaFormat, FrameTimestamps, PixelFormat, VideoCodec, VideoFrameHeader,
+        };
 
         let mut rng: u64 = 0xCEC4_B850_1234_5678;
         let mut next_u64 = || {
@@ -3799,9 +3833,10 @@ mod tests {
             z ^ (z >> 31)
         };
 
+        let base_t = Instant::now();
         for _ in 0..500 {
             let mut last_emitted = None;
-            let mut tracker = VideoSeqTracker::default();
+            let mut reorder = VideoReorderBuffer::new(Duration::from_millis(500));
             let mut prev_observed = 0u64;
             let steps = 20 + (next_u64() % 40) as usize;
             for step in 0..steps {
@@ -3830,21 +3865,50 @@ mod tests {
                         "emitted={emitted} must be strictly > prev={prev_observed} (raw={raw_seq})"
                     );
                 }
-                match tracker.observe(emitted) {
-                    SeqObserve::Accept { .. } => {}
-                    SeqObserve::StaleOutOfOrder => {
-                        panic!("VideoSeqTracker unexpectedly dropped monotonic seq {emitted} after {prev_observed}");
-                    }
-                }
+                let pkt = EncodedPacket {
+                    header: VideoFrameHeader {
+                        seq: emitted,
+                        width: 64,
+                        height: 64,
+                        codec: VideoCodec::Hevc,
+                        chroma: ChromaFormat::Yuv444,
+                        is_keyframe: step == 0,
+                        timestamps: FrameTimestamps::default(),
+                        payload_len: 4,
+                    },
+                    payload: vec![b'a'; 4].into(),
+                };
+                let sidx = step as u64;
+                let out = reorder.push(pkt, sidx, sidx * 4, base_t + Duration::from_millis(sidx));
+                assert_eq!(out.dropped, 0);
+                assert_eq!(out.ready.len(), 1);
+                assert_eq!(out.ready[0].header.seq, emitted);
                 prev_observed = emitted;
             }
 
-            // Directly test out-of-order rejection invariant.
-            let mut raw_tracker = VideoSeqTracker::default();
-            assert_eq!(raw_tracker.observe(10), SeqObserve::Accept { gap_dropped: 0 });
-            assert_eq!(raw_tracker.observe(10), SeqObserve::StaleOutOfOrder);
-            assert_eq!(raw_tracker.observe(0), SeqObserve::StaleOutOfOrder);
-            assert_eq!(raw_tracker.observe(15), SeqObserve::Accept { gap_dropped: 4 });
+            // Directly test stale/out-of-order rejection invariant in VideoReorderBuffer.
+            let mut raw_buf = VideoReorderBuffer::new(Duration::from_millis(500));
+            let mk = |seq: u64, key: bool| EncodedPacket {
+                header: VideoFrameHeader {
+                    seq,
+                    width: 64,
+                    height: 64,
+                    codec: VideoCodec::Hevc,
+                    chroma: ChromaFormat::Yuv444,
+                    is_keyframe: key,
+                    timestamps: FrameTimestamps::default(),
+                    payload_len: 4,
+                },
+                payload: vec![b'a'; 4].into(),
+            };
+            assert_eq!(raw_buf.push(mk(0, true), 0, 0, base_t).ready.len(), 1);
+            assert_eq!(raw_buf.push(mk(10, false), 1, 4, base_t).ready.len(), 1);
+            let stale_dup = raw_buf.push(mk(10, false), 1, 4, base_t);
+            assert!(stale_dup.ready.is_empty());
+            assert_eq!(stale_dup.dropped, 1);
+            let stale_old = raw_buf.push(mk(0, false), 0, 0, base_t);
+            assert!(stale_old.ready.is_empty());
+            assert_eq!(stale_old.dropped, 1);
         }
     }
 
