@@ -45,6 +45,9 @@ mod input;
 mod reorder;
 
 pub use bench::{run_bench_remote, BenchRemoteOptions};
+pub(crate) use bench::BenchRemoteReport;
+#[cfg(test)]
+pub(crate) use bench::SmoothnessSummary;
 pub(crate) use input::{
     compute_viewport_rect, window_pos_to_normalized, ControlTxSlot, DatagramMouseCmd,
     DatagramTxSlot, MouseCoalescer,
@@ -217,7 +220,7 @@ impl Default for ViewerTelemetryCounters {
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct ViewerCounterSnapshot {
-    video_bytes: u64,
+    pub(super) video_bytes: u64,
     pub(super) frames_received: u64,
     idr_frames: u64,
     pub(super) seq_gap_dropped: u64,

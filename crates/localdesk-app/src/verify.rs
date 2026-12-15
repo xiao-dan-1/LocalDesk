@@ -22,10 +22,77 @@ use localdesk_proto::{
 };
 use localdesk_transport::{BulkMessage, ClientSession, QuicClient};
 
+use serde::{Deserialize, Serialize};
+
 use crate::host::{
     prepare_host_with_capturer, serve_sessions, serve_single_session, PreparedHost,
 };
 use crate::observability::{is_hardware_decoder, is_hardware_encoder};
+use crate::sys_metrics::{ProcessResourceMonitor, ResourceSampleSummary};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VerifyCheckItem {
+    pub suite: String,
+    pub metric: String,
+    pub measured: String,
+    pub threshold: String,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VerifyQualitySnapshot {
+    pub ssim_luma: f64,
+    pub psnr_rgb_db: f64,
+    pub stroke_retention_pct: f64,
+    pub chroma_444_db: f64,
+    pub chroma_420_db: f64,
+    pub chroma_gain_db: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VerifyLatencySnapshot {
+    pub chroma: String,
+    pub encoder: String,
+    pub decoder: String,
+    pub hw_accel: bool,
+    pub fps: f64,
+    pub encode_p50_ms: f64,
+    pub encode_p95_ms: f64,
+    pub decode_p50_ms: f64,
+    pub decode_p95_ms: f64,
+    pub total_p50_ms: f64,
+    pub total_p95_ms: f64,
+    pub jitter_p95_ms: f64,
+    pub bitrate_kbps: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VerifyRecoverySnapshot {
+    pub pli_420_ms: f64,
+    pub pli_444_ms: f64,
+    pub static_idle_frames: u64,
+    pub control_rtt_p95_ms: Option<f64>,
+    pub resize_recovery_max_ms: Option<f64>,
+    pub monitor_switch_max_ms: Option<f64>,
+    pub idle_resume_ttff_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VerifySuiteReport {
+    pub width: u32,
+    pub height: u32,
+    pub quality: VerifyQualitySnapshot,
+    pub latency_420: VerifyLatencySnapshot,
+    pub latency_444: VerifyLatencySnapshot,
+    pub recovery: VerifyRecoverySnapshot,
+    pub steady_444_resources: ResourceSampleSummary,
+    pub checks: Vec<VerifyCheckItem>,
+    pub passed_checks: usize,
+    pub total_checks: usize,
+    pub all_passed: bool,
+    #[serde(skip)]
+    pub codec_notes: Vec<String>,
+}
 
 fn decoder_for_welcome(welcome: &ControlMsg) -> Result<FfmpegH264Decoder> {
     let codec = match welcome {
@@ -231,6 +298,18 @@ struct CheckRow {
     passed: bool,
 }
 
+impl From<CheckRow> for VerifyCheckItem {
+    fn from(r: CheckRow) -> Self {
+        Self {
+            suite: r.suite.to_string(),
+            metric: r.metric.to_string(),
+            measured: r.measured,
+            threshold: r.threshold.to_string(),
+            passed: r.passed,
+        }
+    }
+}
+
 struct RecordingCapturer {
     inner: FineTextCapturer,
     recorded: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
@@ -291,12 +370,22 @@ pub async fn run_verify(
     height: u32,
     require_hw: bool,
 ) -> Result<()> {
-    if cfg!(debug_assertions) {
-        eprintln!(
-            "WARNING: localdesk verify is running in debug mode; run with --release for accurate latency numbers."
-        );
-    }
+    let report = run_verify_report(encoder, width, height, require_hw).await?;
+    print_summary_table(width, height, &report.checks, &report.codec_notes);
 
+    let failed = report.total_checks.saturating_sub(report.passed_checks);
+    if failed > 0 {
+        bail!("localdesk verify failed: {failed} check(s) did not meet thresholds");
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_verify_report(
+    encoder: EncoderPreference,
+    width: u32,
+    height: u32,
+    require_hw: bool,
+) -> Result<VerifySuiteReport> {
     let mut rows = Vec::new();
 
     let q420 = measure_text_quality(encoder, ChromaFormat::Yuv420, width, height)
@@ -339,14 +428,35 @@ pub async fn run_verify(
         passed: chroma_gain > 3.0,
     });
 
+    let quality = VerifyQualitySnapshot {
+        ssim_luma: q444.ssim_luma,
+        psnr_rgb_db: q444.psnr_rgb_db,
+        stroke_retention_pct: q444.stroke_retention * 100.0,
+        chroma_444_db: q444.psnr_colored_chroma_db,
+        chroma_420_db: q420.psnr_colored_chroma_db,
+        chroma_gain_db: chroma_gain,
+    };
+
     let mut codec_notes = Vec::new();
+    let mut latency_420: Option<VerifyLatencySnapshot> = None;
+    let mut latency_444: Option<VerifyLatencySnapshot> = None;
+    let mut steady_444_resources: Option<ResourceSampleSummary> = None;
     for (label, chroma_tag, chroma) in [
         ("2. Latency (4:2:0)", "4:2:0", ChromaFormat::Yuv420),
         ("2. Latency (4:4:4)", "4:4:4", ChromaFormat::Yuv444),
     ] {
-        let (rep, enc_name, dec_name) = measure_latency_60fps(encoder, chroma, width, height)
-            .await
-            .with_context(|| format!("{label} benchmark"))?;
+        let monitor = if chroma == ChromaFormat::Yuv444 {
+            Some(ProcessResourceMonitor::start())
+        } else {
+            None
+        };
+        let (rep, enc_name, dec_name, bitrate_kbps) =
+            measure_latency_60fps(encoder, chroma, width, height)
+                .await
+                .with_context(|| format!("{label} benchmark"))?;
+        if let Some(m) = monitor {
+            steady_444_resources = Some(m.finish());
+        }
         let enc_hw = is_hardware_encoder(&enc_name);
         let dec_hw = is_hardware_decoder(dec_name);
         let hw_ok = enc_hw && dec_hw;
@@ -367,6 +477,26 @@ pub async fn run_verify(
             rep.encode.p95_ms,
             rep.jitter.p95_ms,
         ));
+        let snap = VerifyLatencySnapshot {
+            chroma: chroma_tag.to_string(),
+            encoder: enc_name.clone(),
+            decoder: dec_name.to_string(),
+            hw_accel: hw_ok,
+            fps: rep.fps,
+            encode_p50_ms: rep.encode.p50_ms,
+            encode_p95_ms: rep.encode.p95_ms,
+            decode_p50_ms: rep.decode.p50_ms,
+            decode_p95_ms: rep.decode.p95_ms,
+            total_p50_ms: rep.total.p50_ms,
+            total_p95_ms: rep.total.p95_ms,
+            jitter_p95_ms: rep.jitter.p95_ms,
+            bitrate_kbps,
+        };
+        if chroma == ChromaFormat::Yuv420 {
+            latency_420 = Some(snap);
+        } else {
+            latency_444 = Some(snap);
+        }
         if require_hw {
             rows.push(CheckRow {
                 suite: label,
@@ -406,6 +536,8 @@ pub async fn run_verify(
         });
     }
 
+    let mut pli_420_ms = 0.0;
+    let mut pli_444_ms = 0.0;
     for (suite_label, chroma) in [
         ("3. Loss & PLI (4:2:0)", ChromaFormat::Yuv420),
         ("3. Loss & PLI (4:4:4)", ChromaFormat::Yuv444),
@@ -413,6 +545,11 @@ pub async fn run_verify(
         let (pli_ms, recovered_ssim) = measure_pli_recovery(encoder, chroma, width, height)
             .await
             .with_context(|| format!("{suite_label} recovery"))?;
+        if chroma == ChromaFormat::Yuv420 {
+            pli_420_ms = pli_ms;
+        } else {
+            pli_444_ms = pli_ms;
+        }
         rows.push(CheckRow {
             suite: suite_label,
             metric: "Keyframe Recovery Time",
@@ -448,7 +585,7 @@ pub async fn run_verify(
         passed: idle_frames == 0 && cursor_shapes >= 1 && cursor_pos >= 20 && cursor_hash_ok,
     });
 
-    let mut input_rows = measure_input_and_safety(encoder, width, height)
+    let (mut input_rows, rtt_p95_ms) = measure_input_and_safety(encoder, width, height)
         .await
         .context("Suite 5 (input & safety)")?;
     rows.append(&mut input_rows);
@@ -458,7 +595,7 @@ pub async fn run_verify(
         .context("Suite 6 (session lifecycle)")?;
     rows.append(&mut lifecycle_rows);
 
-    let mut dynamic_res_rows = measure_dynamic_resolution(encoder, width, height)
+    let (mut dynamic_res_rows, resize_max_ms) = measure_dynamic_resolution(encoder, width, height)
         .await
         .context("Suite 7 (dynamic resolution)")?;
     rows.append(&mut dynamic_res_rows);
@@ -468,23 +605,44 @@ pub async fn run_verify(
         .context("Suite 8 (congestion & ABR)")?;
     rows.append(&mut abr_rows);
 
-    let mut mon_rows = measure_multi_monitor_switch(encoder, width, height)
+    let (mut mon_rows, switch_max_ms) = measure_multi_monitor_switch(encoder, width, height)
         .await
         .context("Suite 9 (multi-monitor switch)")?;
     rows.append(&mut mon_rows);
 
-    let mut idle_clip_rows = measure_idle_suspend_and_image_clipboard(encoder, width, height)
-        .await
-        .context("Suite 10 (idle suspend & image clipboard)")?;
+    let (mut idle_clip_rows, resume_ttff_ms) =
+        measure_idle_suspend_and_image_clipboard(encoder, width, height)
+            .await
+            .context("Suite 10 (idle suspend & image clipboard)")?;
     rows.append(&mut idle_clip_rows);
 
-    print_summary_table(width, height, &rows, &codec_notes);
+    let checks: Vec<VerifyCheckItem> = rows.into_iter().map(VerifyCheckItem::from).collect();
+    let total_checks = checks.len();
+    let passed_checks = checks.iter().filter(|c| c.passed).count();
 
-    let failed = rows.iter().filter(|r| !r.passed).count();
-    if failed > 0 {
-        bail!("localdesk verify failed: {failed} check(s) did not meet thresholds");
-    }
-    Ok(())
+    Ok(VerifySuiteReport {
+        width,
+        height,
+        quality,
+        latency_420: latency_420.ok_or_else(|| anyhow!("missing 4:2:0 latency snapshot"))?,
+        latency_444: latency_444.ok_or_else(|| anyhow!("missing 4:4:4 latency snapshot"))?,
+        recovery: VerifyRecoverySnapshot {
+            pli_420_ms,
+            pli_444_ms,
+            static_idle_frames: idle_frames as u64,
+            control_rtt_p95_ms: Some(rtt_p95_ms),
+            resize_recovery_max_ms: Some(resize_max_ms),
+            monitor_switch_max_ms: Some(switch_max_ms),
+            idle_resume_ttff_ms: Some(resume_ttff_ms),
+        },
+        steady_444_resources: steady_444_resources
+            .ok_or_else(|| anyhow!("missing 4:4:4 steady resource snapshot"))?,
+        checks,
+        passed_checks,
+        total_checks,
+        all_passed: passed_checks == total_checks,
+        codec_notes,
+    })
 }
 
 async fn measure_text_quality(
@@ -545,7 +703,7 @@ async fn measure_latency_60fps(
     chroma: ChromaFormat,
     width: u32,
     height: u32,
-) -> Result<(localdesk_core::LatencyReport, String, &'static str)> {
+) -> Result<(localdesk_core::LatencyReport, String, &'static str, f64)> {
     let capturer = Box::new(SyntheticCapturer::new(width, height));
     let prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -581,6 +739,8 @@ async fn measure_latency_60fps(
 
     let mut decoder = decoder_for_welcome(&welcome)?;
     let mut stats = LatencyStats::new(SAMPLE_FRAMES);
+    let mut sample_video_bytes: u64 = 0;
+    let mut sample_t0: Option<Instant> = None;
 
     for idx in 0..TOTAL_FRAMES {
         let pkt = pkt_rx
@@ -591,9 +751,19 @@ async fn measure_latency_60fps(
         ts.present_us = unix_now_us();
         decoder.recycle_buffer(raw.data);
         if idx >= WARMUP_FRAMES {
+            if sample_t0.is_none() {
+                sample_t0 = Some(Instant::now());
+            }
+            sample_video_bytes += pkt.payload.len() as u64;
             stats.push_timestamps(ts);
         }
     }
+
+    let sample_secs = sample_t0
+        .map(|t| t.elapsed().as_secs_f64())
+        .unwrap_or(0.0)
+        .max(1e-6);
+    let bitrate_kbps = (sample_video_bytes as f64) * 8.0 / 1000.0 / sample_secs;
 
     let dec_name = decoder.name();
     client.close("verify done");
@@ -603,7 +773,7 @@ async fn measure_latency_60fps(
     let report = stats
         .report()
         .ok_or_else(|| anyhow!("no latency samples recorded"))?;
-    Ok((report, enc_name, dec_name))
+    Ok((report, enc_name, dec_name, bitrate_kbps))
 }
 
 async fn measure_pli_recovery(
@@ -822,7 +992,7 @@ async fn measure_input_and_safety(
     encoder: EncoderPreference,
     width: u32,
     height: u32,
-) -> Result<Vec<CheckRow>> {
+) -> Result<(Vec<CheckRow>, f64)> {
     // Phase A: 200 mouse moves interleaved with 50 discrete key/click/wheel events + 20 Ping/Pong RTTs.
     let (recorder_a, state_a) = RecordingInjector::new();
     let prepared_a = prepare_host_with_capturer(
@@ -983,7 +1153,7 @@ async fn measure_input_and_safety(
         (guard.tracker.active_count(), guard.release_all_calls)
     };
 
-    Ok(vec![
+    Ok((vec![
         CheckRow {
             suite: "5. Input & Safety",
             metric: "Key/Click Order & Drop",
@@ -1005,7 +1175,7 @@ async fn measure_input_and_safety(
             threshold: "== 0",
             passed: held_before == 3 && residual_held == 0 && release_calls >= 1,
         },
-    ])
+    ], rtt_p95_ms))
 }
 
 async fn measure_session_lifecycle(
@@ -1328,7 +1498,7 @@ async fn measure_dynamic_resolution(
     encoder: EncoderPreference,
     width: u32,
     height: u32,
-) -> Result<Vec<CheckRow>> {
+) -> Result<(Vec<CheckRow>, f64)> {
     let (alt_w, alt_h) = if width > 1920 {
         (1920u32, 1080u32)
     } else {
@@ -1494,7 +1664,7 @@ async fn measure_dynamic_resolution(
     let idr_ok = down_idr && up_idr;
     let min_ssim = down_ssim.min(up_ssim);
 
-    Ok(vec![
+    Ok((vec![
         CheckRow {
             suite: "7. Dynamic Resolution",
             metric: "Resize Recovery Time",
@@ -1515,7 +1685,7 @@ async fn measure_dynamic_resolution(
                 && release_calls >= 1
                 && welcome_sync,
         },
-    ])
+    ], max_ms))
 }
 
 async fn measure_congestion_and_abr(
@@ -1888,7 +2058,7 @@ async fn measure_multi_monitor_switch(
     encoder: EncoderPreference,
     width: u32,
     height: u32,
-) -> Result<Vec<CheckRow>> {
+) -> Result<(Vec<CheckRow>, f64)> {
     let (alt_w, alt_h) = if width > 1920 {
         (1920u32, 1080u32)
     } else {
@@ -2054,7 +2224,7 @@ async fn measure_multi_monitor_switch(
     let min_ssim = s1_ssim.min(s2_ssim).min(s0_ssim);
     let all_synced = s1_ok && s2_ok && s0_ok;
 
-    Ok(vec![
+    Ok((vec![
         CheckRow {
             suite: "9. Multi-Monitor Switch",
             metric: "Same/Cross-Res Switch",
@@ -2071,7 +2241,7 @@ async fn measure_multi_monitor_switch(
             threshold: "0 stuck keys",
             passed: held_before == 1 && held_after == 0 && release_calls >= 1,
         },
-    ])
+    ], max_ms))
 }
 
 struct IdleSuspendVerifyCapturer {
@@ -2115,7 +2285,7 @@ async fn measure_idle_suspend_and_image_clipboard(
     encoder: EncoderPreference,
     width: u32,
     height: u32,
-) -> Result<Vec<CheckRow>> {
+) -> Result<(Vec<CheckRow>, f64)> {
     // Part A: Idle & minimized capture suspension + static-desktop resume IDR TTFF <= 200ms.
     let transitions = Arc::new(Mutex::new(Vec::new()));
     let frames_while_paused = Arc::new(AtomicU64::new(0));
@@ -2336,7 +2506,7 @@ async fn measure_idle_suspend_and_image_clipboard(
     session_b.close(0, b"suite 10 part b done");
     vhost_b.shutdown_checked("Suite 10 Part B host").await?;
 
-    Ok(vec![
+    Ok((vec![
         CheckRow {
             suite: "10. Idle & ImgClip",
             metric: "Idle/Paused Suspend & TTFF",
@@ -2362,10 +2532,10 @@ async fn measure_idle_suspend_and_image_clipboard(
                 && invalid_rejected
                 && max_ping_rtt_ms <= 25.0,
         },
-    ])
+    ], resume_ttff_ms))
 }
 
-fn print_summary_table(width: u32, height: u32, rows: &[CheckRow], codec_notes: &[String]) {
+fn print_summary_table(width: u32, height: u32, rows: &[VerifyCheckItem], codec_notes: &[String]) {
     println!();
     println!("=== LocalDesk Automated Verification ({width}x{height} over 127.0.0.1 QUIC) ===");
     for note in codec_notes {

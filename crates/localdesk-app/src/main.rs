@@ -1,3 +1,4 @@
+mod bench_suite;
 #[cfg(target_os = "linux")]
 mod cuda_gl;
 mod host;
@@ -6,6 +7,7 @@ mod linux_clipboard;
 mod observability;
 mod osd;
 mod osd_font;
+mod sys_metrics;
 mod telemetry_check;
 mod verify;
 mod viewer;
@@ -109,6 +111,8 @@ enum Commands {
     GdmUnlockHelper,
     Loopback(LoopbackArgs),
         Verify(VerifyArgs),
+    /// Run unified reproducible benchmark suites (`local`, `remote`, `compare`).
+    Bench(BenchArgs),
     /// Run deterministic quantitative remote benchmark (Cursor-RTT, Motion-to-Photon, 60Hz smoothness).
     BenchRemote(BenchRemoteArgs),
     /// List available capture monitors (DXGI on Windows, Wayland Mutter on Linux).
@@ -357,11 +361,105 @@ struct BenchRemoteArgs {
     json: bool,
 }
 
+#[derive(Args)]
+struct BenchArgs {
+    #[command(subcommand)]
+    action: BenchAction,
+}
+
+#[derive(Subcommand)]
+enum BenchAction {
+    /// Deterministic local QUIC benchmark (quality, 4:4:4/4:2:0 latency, recovery, process resources).
+    Local(BenchLocalArgs),
+    /// Multi-round cross-machine live benchmark (Cursor-RTT, MTP, smoothness, dual resources).
+    Remote(BenchRemoteSuiteArgs),
+    /// Compare two unified benchmark JSON reports (`baseline.json` vs `candidate.json`).
+    Compare(BenchCompareArgs),
+}
+
+#[derive(Args)]
+struct BenchLocalArgs {
+    #[arg(long, value_enum, default_value = "auto")]
+    encoder: EncoderArg,
+    #[arg(long, default_value_t = 1920)]
+    width: u32,
+    #[arg(long, default_value_t = 1080)]
+    height: u32,
+    /// Fail benchmark gates if encoder or decoder falls back to software.
+    #[arg(long, default_value_t = false)]
+    require_hw: bool,
+    /// Number of deterministic local rounds to aggregate.
+    #[arg(long, default_value_t = 3)]
+    rounds: usize,
+    /// Write structured unified JSON report to this path.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Print unified JSON report to stdout instead of formatted summary table.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct BenchRemoteSuiteArgs {
+    /// Host IP:port or saved alias from known_hosts (alternative to --addr).
+    #[arg(value_name = "TARGET")]
+    target: Option<String>,
+    /// Host IP:port or saved alias.
+    #[arg(long, value_name = "TARGET")]
+    addr: Option<String>,
+    #[arg(long)]
+    fingerprint: Option<String>,
+    #[arg(long)]
+    token: Option<String>,
+    /// Duration of sustained 60Hz smoothness phase per round in seconds.
+    #[arg(long, default_value_t = 10)]
+    duration_secs: u64,
+    /// Number of Cursor-RTT round-trip probes per round.
+    #[arg(long, default_value_t = 60)]
+    cursor_probes: usize,
+    /// Number of Motion-to-Photon color-flip probes per round.
+    #[arg(long, default_value_t = 30)]
+    mtp_probes: usize,
+    /// Run without SDL2 window/presentation to isolate network+decode from display/upload.
+    #[arg(long, default_value_t = false)]
+    headless: bool,
+    /// Number of remote rounds to run and aggregate.
+    #[arg(long, default_value_t = 3)]
+    rounds: usize,
+    /// Fail benchmark gates if encoder or decoder falls back to software.
+    #[arg(long, default_value_t = false)]
+    require_hw: bool,
+    /// Optional SSH host alias (e.g. `g16`) to probe remote Host CPU/RSS/GPU/NVENC resources.
+    #[arg(long)]
+    host_ssh: Option<String>,
+    /// Write structured unified JSON report to this path.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Print unified JSON report to stdout instead of formatted summary table.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct BenchCompareArgs {
+    baseline: PathBuf,
+    candidate: PathBuf,
+    /// Exit non-zero if candidate fails gates or any metric regresses significantly.
+    #[arg(long, default_value_t = false)]
+    fail_on_regression: bool,
+    /// Print machine-readable JSON comparison instead of table.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
 #[cfg(target_os = "linux")]
 fn command_wants_viewer_gpu(cmd: &Commands) -> bool {
     match cmd {
         Commands::Viewer(args) => args.headless_frames.is_none(),
         Commands::BenchRemote(args) => !args.headless,
+        Commands::Bench(BenchArgs {
+            action: BenchAction::Remote(args),
+        }) => !args.headless,
         Commands::Loopback(args) => args.headless_frames.is_none(),
         _ => false,
     }
@@ -465,6 +563,17 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(cli: Cli) -> Result<()> {
+    if let Commands::Bench(BenchArgs {
+        action: BenchAction::Compare(args),
+    }) = cli.command
+    {
+        return bench_suite::run_bench_compare(bench_suite::BenchCompareOptions {
+            baseline: args.baseline,
+            candidate: args.candidate,
+            fail_on_regression: args.fail_on_regression,
+            json: args.json,
+        });
+    }
     if let Commands::CheckTelemetry(args) = cli.command {
         return telemetry_check::run_check_telemetry(telemetry_check::CheckTelemetryOptions {
             file: args.file,
@@ -644,6 +753,46 @@ async fn async_main(cli: Cli) -> Result<()> {
         Commands::Verify(args) => {
             verify::run_verify(args.encoder.into(), args.width, args.height, args.require_hw).await
         }
+        Commands::Bench(args) => match args.action {
+            BenchAction::Local(local_args) => {
+                bench_suite::run_bench_local(bench_suite::BenchLocalOptions {
+                    encoder: local_args.encoder.into(),
+                    width: local_args.width,
+                    height: local_args.height,
+                    require_hw: local_args.require_hw,
+                    rounds: local_args.rounds,
+                    out: local_args.out,
+                    json: local_args.json,
+                })
+                .await
+            }
+            BenchAction::Remote(remote_args) => {
+                let kh = load_default_known_hosts()?;
+                let addr = resolve_host_target(
+                    remote_args.target.as_deref(),
+                    remote_args.addr.as_deref(),
+                    kh.as_ref(),
+                )?;
+                bench_suite::run_bench_remote_suite(bench_suite::BenchRemoteSuiteOptions {
+                    addr,
+                    fingerprint: remote_args.fingerprint,
+                    token: remote_args.token,
+                    duration_secs: remote_args.duration_secs,
+                    cursor_probes: remote_args.cursor_probes,
+                    mtp_probes: remote_args.mtp_probes,
+                    headless: remote_args.headless,
+                    rounds: remote_args.rounds,
+                    require_hw: remote_args.require_hw,
+                    host_ssh: remote_args.host_ssh,
+                    out: remote_args.out,
+                    json: remote_args.json,
+                })
+                .await
+            }
+            BenchAction::Compare(_) => {
+                unreachable!("Bench compare is handled before observability initialization")
+            }
+        },
         Commands::BenchRemote(args) => {
             let kh = load_default_known_hosts()?;
             let addr = resolve_host_target(

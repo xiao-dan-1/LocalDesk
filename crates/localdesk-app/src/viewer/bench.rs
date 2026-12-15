@@ -17,6 +17,7 @@ use super::{
     SdlTexTarget, ViewerDisplay, ViewerLatest, ViewerTelemetryRecorder, ViewerUiShared,
 };
 use crate::observability::chroma_tag;
+use crate::sys_metrics::{ProcessResourceMonitor, ResourceSampleSummary};
 
 #[derive(Clone, Debug)]
 pub struct BenchRemoteOptions {
@@ -143,7 +144,7 @@ pub(crate) fn classify_center_patch(frame: &RawFrame) -> PatchColor {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LatencyPercentiles {
     pub count: usize,
     pub p50_ms: f64,
@@ -169,7 +170,7 @@ impl LatencyPercentiles {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SmoothnessSummary {
     pub frames: usize,
     pub duration_secs: f64,
@@ -249,11 +250,11 @@ pub(crate) fn summarize_smoothness(dt_ms: &[f64], duration_secs: f64) -> Smoothn
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-struct StagePercentilesReport {
-    p50_ms: f64,
-    p95_ms: f64,
-    p99_ms: f64,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StagePercentilesReport {
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
 }
 
 impl From<StageSummary> for StagePercentilesReport {
@@ -266,53 +267,55 @@ impl From<StageSummary> for StagePercentilesReport {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-struct MtpStageBreakdown {
-    input_to_cap: Option<LatencyPercentiles>,
-    cap_to_enc: Option<LatencyPercentiles>,
-    enc_to_send: Option<LatencyPercentiles>,
-    net: Option<LatencyPercentiles>,
-    dec: Option<LatencyPercentiles>,
-    prs: Option<LatencyPercentiles>,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MtpStageBreakdown {
+    pub input_to_cap: Option<LatencyPercentiles>,
+    pub cap_to_enc: Option<LatencyPercentiles>,
+    pub enc_to_send: Option<LatencyPercentiles>,
+    pub net: Option<LatencyPercentiles>,
+    pub dec: Option<LatencyPercentiles>,
+    pub prs: Option<LatencyPercentiles>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-struct BenchRemoteReport {
-    host_name: String,
-    peer: String,
-    resolution: String,
-    chroma: String,
-    encoder: String,
-    decoder: String,
-    datagrams_enabled: bool,
-    mode: String,
-    video_driver: String,
-    renderer: String,
-    cursor_rtt: Option<LatencyPercentiles>,
-    cursor_timeouts: usize,
-    motion_to_photon: Option<LatencyPercentiles>,
-    mtp_breakdown: Option<MtpStageBreakdown>,
-    mtp_timeouts: usize,
-    mtp_skipped_reason: Option<String>,
-    smoothness: SmoothnessSummary,
-    encode_ms: Option<StagePercentilesReport>,
-    net_ms: Option<StagePercentilesReport>,
-    decode_ms: Option<StagePercentilesReport>,
-    decode_queue_ms: Option<StagePercentilesReport>,
-    decode_exec_ms: Option<StagePercentilesReport>,
-    present_ms: Option<StagePercentilesReport>,
-    total_ms: Option<StagePercentilesReport>,
-    active_jitter_ms: Option<StagePercentilesReport>,
-    frames_received: u64,
-    queue_overwrites: u64,
-    seq_gap_dropped: u64,
-    decode_errors: u64,
-    quic_rtt_ms: f64,
-    quic_min_rtt_ms: f64,
-    quic_loss_pct: f64,
-    quic_congestion_events: u64,
-    ping_min_rtt_ms: Option<f64>,
-    clock_offset_us: i64,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BenchRemoteReport {
+    pub host_name: String,
+    pub peer: String,
+    pub resolution: String,
+    pub chroma: String,
+    pub encoder: String,
+    pub decoder: String,
+    pub datagrams_enabled: bool,
+    pub mode: String,
+    pub video_driver: String,
+    pub renderer: String,
+    pub cursor_rtt: Option<LatencyPercentiles>,
+    pub cursor_timeouts: usize,
+    pub motion_to_photon: Option<LatencyPercentiles>,
+    pub mtp_breakdown: Option<MtpStageBreakdown>,
+    pub mtp_timeouts: usize,
+    pub mtp_skipped_reason: Option<String>,
+    pub smoothness: SmoothnessSummary,
+    pub encode_ms: Option<StagePercentilesReport>,
+    pub net_ms: Option<StagePercentilesReport>,
+    pub decode_ms: Option<StagePercentilesReport>,
+    pub decode_queue_ms: Option<StagePercentilesReport>,
+    pub decode_exec_ms: Option<StagePercentilesReport>,
+    pub present_ms: Option<StagePercentilesReport>,
+    pub total_ms: Option<StagePercentilesReport>,
+    pub active_jitter_ms: Option<StagePercentilesReport>,
+    pub frames_received: u64,
+    pub queue_overwrites: u64,
+    pub seq_gap_dropped: u64,
+    pub decode_errors: u64,
+    pub video_bitrate_kbps: f64,
+    pub quic_rtt_ms: f64,
+    pub quic_min_rtt_ms: f64,
+    pub quic_loss_pct: f64,
+    pub quic_congestion_events: u64,
+    pub ping_min_rtt_ms: Option<f64>,
+    pub clock_offset_us: i64,
+    pub viewer_resources: ResourceSampleSummary,
 }
 
 fn pop_bench_frame(
@@ -375,6 +378,13 @@ fn classify_decoded_patch(display: Option<&ViewerDisplay>, frame: &DecodedFrame)
 }
 
 pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
+    let json = opts.json;
+    let report = run_bench_remote_report(opts).await?;
+    print_bench_remote_report(&report, json);
+    Ok(())
+}
+
+async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemoteReport> {
     let _ = tokio::task::spawn_blocking(localdesk_media::prewarm_hw_decoder).await;
 
     let (session, welcome) = connect_client_session(
@@ -754,6 +764,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
             let q0 = conn_handle.stats();
             let phase_c_start = Instant::now();
             let phase_c_end = phase_c_start + Duration::from_secs(opts_run.duration_secs.max(1));
+            let res_monitor = ProcessResourceMonitor::start();
             let mut stats = LatencyStats::new(4096);
             let mut dt_ms = Vec::with_capacity((opts_run.duration_secs as usize) * 65);
             let mut last_present_at: Option<Instant> = None;
@@ -784,6 +795,10 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
             let phase_c_elapsed = phase_c_start.elapsed().as_secs_f64();
             let c1 = counters.snapshot();
             let q1 = conn_handle.stats();
+            let viewer_resources = res_monitor.finish();
+            let video_bitrate_kbps =
+                (c1.video_bytes.saturating_sub(c0.video_bytes) as f64) * 8.0 / 1000.0
+                    / phase_c_elapsed.max(1e-6);
             let stage_report = stats.report();
 
             let sent_delta = q1.sent_packets.saturating_sub(q0.sent_packets);
@@ -845,12 +860,14 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                 queue_overwrites: c1.present_overwritten.saturating_sub(c0.present_overwritten),
                 seq_gap_dropped: c1.seq_gap_dropped.saturating_sub(c0.seq_gap_dropped),
                 decode_errors: c1.decode_errors.saturating_sub(c0.decode_errors),
+                video_bitrate_kbps,
                 quic_rtt_ms: q1.rtt_us as f64 / 1000.0,
                 quic_min_rtt_ms: q1.min_rtt_us as f64 / 1000.0,
                 quic_loss_pct,
                 quic_congestion_events: q1.congestion_events.saturating_sub(q0.congestion_events),
                 ping_min_rtt_ms: (ping_raw != u64::MAX).then(|| ping_raw as f64 / 1000.0),
                 clock_offset_us: shared_run.clock_offset_us.load(Ordering::Acquire),
+                viewer_resources,
             })
         })();
 
@@ -861,9 +878,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
     .context("join bench-remote task")?;
 
     workers.abort_and_close(b"bench-remote complete");
-    let report = report?;
-    print_bench_remote_report(&report, opts.json);
-    Ok(())
+    report
 }
 
 fn print_bench_remote_report(r: &BenchRemoteReport, json_out: bool) {
@@ -979,6 +994,21 @@ fn print_bench_remote_report(r: &BenchRemoteReport, json_out: bool) {
             );
         }
     }
+    let fmt_opt = |opt: Option<f64>, unit: &str| -> String {
+        opt.map(|v| format!("{v:.1}{unit}"))
+            .unwrap_or_else(|| "n/a".to_string())
+    };
+    let vr = &r.viewer_resources;
+    println!(
+        "        | Resources & Bitrate                 : bitrate={:.2}Mbps  cpu={}/{}  rss={}  gpu={}  dec={}  vram={}",
+        r.video_bitrate_kbps / 1000.0,
+        fmt_opt(vr.cpu_avg_pct, "%"),
+        fmt_opt(vr.cpu_peak_pct, "%"),
+        fmt_opt(vr.rss_peak_mib, "MiB"),
+        fmt_opt(vr.gpu_util_avg_pct, "%"),
+        fmt_opt(vr.gpu_dec_avg_pct, "%"),
+        fmt_opt(vr.vram_peak_mib, "MiB"),
+    );
     println!("--------------------------------------------------------------------------------------\n");
 }
 
