@@ -123,7 +123,13 @@ impl OsdSampler {
         }
     }
 
-    pub fn record_presented(&mut self, now: Instant, ts: FrameTimestamps, clock_offset_us: i64) {
+    pub fn record_presented(
+        &mut self,
+        now: Instant,
+        ts: FrameTimestamps,
+        clock_offset_us: i64,
+        decode_start_us: u64,
+    ) {
         self.prune_latency(now);
         while self.sample_times.len() >= OSD_LATENCY_CAP {
             self.sample_times.pop_front();
@@ -131,7 +137,7 @@ impl OsdSampler {
         }
         self.sample_times.push_back(now);
         self.latency_stats
-            .push_timestamps_with_offset(ts, clock_offset_us);
+            .push_timestamps_with_decode_start(ts, clock_offset_us, decode_start_us);
     }
 
     pub fn latency_report(&mut self, now: Instant) -> Option<LatencyReport> {
@@ -603,7 +609,7 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
         .map(|r| classify_stage_p95(r.total.p95_ms, 25.0, 45.0))
         .unwrap_or(OsdColor::Muted);
     let jit_col = rep
-        .map(|r| classify_stage_p95(r.jitter.p95_ms, 15.0, 30.0))
+        .map(|r| classify_stage_p95(r.active_jitter.unwrap_or(r.jitter).p95_ms, 15.0, 30.0))
         .unwrap_or(OsdColor::Muted);
     let enc_col = rep
         .map(|r| classify_stage_p95(r.encode.p95_ms, 12.0, 20.0))
@@ -619,7 +625,7 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
         .unwrap_or(OsdColor::Muted);
 
     let tot_cell = format_p50_p95_fixed9(rep.map(|r| (r.total.p50_ms, r.total.p95_ms)));
-    let jit_cell = format_jit_cell5(rep.map(|r| r.jitter.p95_ms));
+    let jit_cell = format_jit_cell5(rep.map(|r| r.active_jitter.unwrap_or(r.jitter).p95_ms));
     rows.push(OsdRow::Text(vec![
         OsdSpan::new("Delay  ", OsdColor::Muted),
         OsdSpan::new("P50/P95 (ms)     ", OsdColor::Muted),
@@ -1330,7 +1336,7 @@ mod tests {
             decode_done_us: 16_000,
             present_us: 16_500,
         };
-        sampler.record_presented(t0, frame_ts, 0);
+        sampler.record_presented(t0, frame_ts, 0, 0);
         let rep = sampler.latency_report(t1).expect("within 2s window");
         assert!((rep.encode.p50_ms - 2.5).abs() < 1e-6);
         assert!((rep.total.p50_ms - 6.5).abs() < 1e-6);

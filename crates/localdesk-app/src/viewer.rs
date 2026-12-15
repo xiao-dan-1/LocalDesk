@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -49,6 +50,9 @@ use crate::observability::{
 };
 
 const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(4);
+const MAX_CONCURRENT_VIDEO_RECV: usize = 3;
+const MAX_REORDER_QUEUE: usize = 4;
+const VIDEO_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(400);
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(500);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_millis(5000);
@@ -251,9 +255,11 @@ impl ViewerTelemetryRecorder {
         }
     }
 
-    fn record_presented(&mut self, ts: FrameTimestamps, offset_us: i64) {
-        self.window_stats.push_timestamps_with_offset(ts, offset_us);
-        self.session_stats.push_timestamps_with_offset(ts, offset_us);
+    fn record_presented(&mut self, ts: FrameTimestamps, offset_us: i64, decode_start_us: u64) {
+        self.window_stats
+            .push_timestamps_with_decode_start(ts, offset_us, decode_start_us);
+        self.session_stats
+            .push_timestamps_with_decode_start(ts, offset_us, decode_start_us);
         self.win_presented += 1;
         self.tot_presented += 1;
     }
@@ -407,10 +413,14 @@ impl ViewerTelemetryRecorder {
         let encode_ms: StageSummary = rep.map(|r| r.encode).unwrap_or_default();
         let net_ms = rep.map(|r| r.net);
         let decode_ms = rep.map(|r| r.decode);
+        let decode_queue_ms = rep.map(|r| r.decode_queue);
+        let decode_exec_ms = rep.map(|r| r.decode_exec);
         let present_ms = rep.map(|r| r.present);
         let total_ms = rep.map(|r| r.total);
         let fps = rep.map(|r| r.fps).unwrap_or(0.0);
         let inter_frame_jitter_ms = rep.map(|r| r.jitter).unwrap_or_default();
+        let active_jitter_ms = rep.and_then(|r| r.active_jitter);
+        let active_jitter_samples = rep.map(|r| r.active_jitter_samples as u64).unwrap_or(0);
         let ping_min_rtt_ms = match self.counters.ping_min_rtt_us.load(Ordering::Acquire) {
             u64::MAX => None,
             us => Some(us as f64 / 1000.0),
@@ -441,6 +451,8 @@ impl ViewerTelemetryRecorder {
             encode_ms,
             net_ms,
             decode_ms,
+            decode_queue_ms,
+            decode_exec_ms,
             present_ms,
             total_ms,
             clock_offset_us: self.clock_offset_us.load(Ordering::Acquire),
@@ -450,6 +462,8 @@ impl ViewerTelemetryRecorder {
             stats_truncated,
             fps,
             inter_frame_jitter_ms,
+            active_jitter_ms,
+            active_jitter_samples,
             backpressure,
             transport,
             log_dropped_events: log_dropped_events(),
@@ -833,8 +847,144 @@ pub(crate) enum SupervisorEvent {
     Stopped(DisconnectKind),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ViewerWakeEvent;
+
+struct ViewerLatest {
+    slot: Mutex<Option<(DecodedFrame, FrameTimestamps, u64)>>,
+    cvar: Condvar,
+    dirty: AtomicBool,
+    sdl_wake_pending: AtomicBool,
+    sdl_sender: Mutex<Option<sdl2::event::EventSender>>,
+}
+
+struct SdlWakeGuard<'a> {
+    latest: &'a ViewerLatest,
+}
+
+impl Drop for SdlWakeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.latest.sdl_sender.lock() {
+            *guard = None;
+        }
+        self.latest.sdl_wake_pending.store(false, Ordering::Release);
+    }
+}
+
+impl ViewerLatest {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            cvar: Condvar::new(),
+            dirty: AtomicBool::new(false),
+            sdl_wake_pending: AtomicBool::new(false),
+            sdl_sender: Mutex::new(None),
+        }
+    }
+
+    fn notify_sdl_only(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
+        if !self.sdl_wake_pending.swap(true, Ordering::SeqCst) {
+            let pushed = self
+                .sdl_sender
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.push_custom_event(ViewerWakeEvent).is_ok()))
+                .unwrap_or(false);
+            if !pushed {
+                self.sdl_wake_pending.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn notify(&self, all: bool) {
+        {
+            let _guard = self.slot.lock();
+            if all {
+                self.cvar.notify_all();
+            } else {
+                self.cvar.notify_one();
+            }
+        }
+        self.notify_sdl_only();
+    }
+
+    fn push(
+        &self,
+        item: (DecodedFrame, FrameTimestamps, u64),
+    ) -> Option<(DecodedFrame, FrameTimestamps, u64)> {
+        let prev = if let Ok(mut guard) = self.slot.lock() {
+            let prev = guard.replace(item);
+            self.cvar.notify_one();
+            prev
+        } else {
+            None
+        };
+        self.notify_sdl_only();
+        prev
+    }
+
+    fn clear_dirty(&self) {
+        self.dirty.store(false, Ordering::SeqCst);
+    }
+
+    fn has_frame(&self) -> bool {
+        self.slot.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn take_frame(&self) -> Result<Option<(DecodedFrame, FrameTimestamps, u64)>> {
+        let mut guard = self
+            .slot
+            .lock()
+            .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
+        Ok(guard.take())
+    }
+
+    fn wait_and_take_frame(
+        &self,
+        closed: &AtomicBool,
+        wait: Duration,
+    ) -> Result<Option<(DecodedFrame, FrameTimestamps, u64)>> {
+        let mut guard = self
+            .slot
+            .lock()
+            .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
+        if guard.is_none() && !closed.load(Ordering::Acquire) && !wait.is_zero() {
+            let (next_guard, _) = self
+                .cvar
+                .wait_timeout(guard, wait)
+                .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
+            guard = next_guard;
+        }
+        Ok(guard.take())
+    }
+
+    fn prepare_sdl_wait(&self, closed: &AtomicBool, redraw_needed: bool) -> bool {
+        if closed.load(Ordering::Acquire)
+            || redraw_needed
+            || self.has_frame()
+            || self.dirty.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.sdl_wake_pending.store(false, Ordering::SeqCst);
+        !(closed.load(Ordering::Acquire)
+            || self.has_frame()
+            || self.dirty.load(Ordering::SeqCst))
+    }
+
+    fn install_sdl_wake(&self, sender: sdl2::event::EventSender) -> SdlWakeGuard<'_> {
+        if let Ok(mut guard) = self.sdl_sender.lock() {
+            *guard = Some(sender);
+        }
+        SdlWakeGuard { latest: self }
+    }
+}
+
+type LatestFrameSlot = Arc<ViewerLatest>;
+
 struct ViewerUiShared {
-    latest: Arc<(Mutex<Option<(DecodedFrame, FrameTimestamps)>>, Condvar)>,
+    latest: LatestFrameSlot,
     recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     prefer_cuda_zero_copy: Arc<AtomicBool>,
     ui_closed: Arc<AtomicBool>,
@@ -857,7 +1007,7 @@ struct ViewerUiShared {
 impl ViewerUiShared {
     fn new(host_name: String, encoder_label: String) -> Self {
         Self {
-            latest: Arc::new((Mutex::new(None), Condvar::new())),
+            latest: Arc::new(ViewerLatest::new()),
             recycle_pool: Arc::new(Mutex::new(Vec::with_capacity(2))),
             prefer_cuda_zero_copy: Arc::new(AtomicBool::new(false)),
             ui_closed: Arc::new(AtomicBool::new(false)),
@@ -1233,43 +1383,118 @@ fn spawn_session_workers(
     let (video_pkt_tx, mut video_pkt_rx) = mpsc::channel::<EncodedPacket>(4);
     let stop_recv = Arc::clone(&session_stop);
     let counters_recv = Arc::clone(&telemetry_counters);
+    let ctrl_pli_recv = ctrl_out_tx.clone();
     let video_recv_task = tokio::spawn(async move {
-        let mut seq_tracker = VideoSeqTracker::default();
+        let mut reorder = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        let mut in_flight = tokio::task::JoinSet::<(u64, u64, Result<EncodedPacket>)>::new();
+        let mut in_flight_cancels: Vec<(u64, tokio::sync::oneshot::Sender<()>)> =
+            Vec::with_capacity(MAX_CONCURRENT_VIDEO_RECV);
+        let mut min_idr_stream_id: Option<u64> = None;
+        let mut accept_closed = false;
+
         loop {
-            if stop_recv.load(Ordering::Acquire) {
+            if stop_recv.load(Ordering::Acquire) || (accept_closed && in_flight.is_empty()) {
                 break;
             }
-            let pkt = match video_rx.recv_video_frame().await {
-                Ok(p) => p,
-                Err(err) => {
-                    debug!(error = %err, "video receive loop ended");
-                    break;
-                }
-            };
+            let stall_deadline = reorder.stall_deadline();
+            let stall_sleep = tokio::time::sleep_until(
+                stall_deadline
+                    .map(tokio::time::Instant::from_std)
+                    .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
+            );
+            tokio::pin!(stall_sleep);
+            let allow_accept = !accept_closed
+                && in_flight.len() < MAX_CONCURRENT_VIDEO_RECV
+                && (in_flight.len() + reorder.pending_len() < MAX_CONCURRENT_VIDEO_RECV
+                    || reorder.pli_sent());
 
-            match seq_tracker.observe(pkt.header.seq) {
-                SeqObserve::Accept { gap_dropped } => {
-                    if gap_dropped > 0 {
-                        counters_recv
-                            .seq_gap_dropped
-                            .fetch_add(gap_dropped, Ordering::Relaxed);
+            tokio::select! {
+                accepted = video_rx.accept_video_stream(),
+                    if allow_accept => {
+                    match accepted {
+                        Ok(mut incoming) => {
+                            let sid = incoming.stream_id();
+                            let sidx = incoming.stream_index();
+                            if min_idr_stream_id.is_some_and(|idr_sid| sid < idr_sid) {
+                                incoming.stop(0);
+                                counters_recv.seq_gap_dropped.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                            in_flight_cancels.push((sid, cancel_tx));
+                            in_flight.spawn(async move {
+                                tokio::select! {
+                                    res = incoming.read_frame() => (sid, sidx, res),
+                                    _ = &mut cancel_rx => {
+                                        incoming.stop(0);
+                                        (sid, sidx, Err(anyhow!("video stream superseded by newer IDR")))
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            debug!(error = %err, "video receive accept ended");
+                            accept_closed = true;
+                        }
                     }
                 }
-                SeqObserve::StaleOutOfOrder => {
-                    counters_recv.seq_gap_dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
+                Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    let (sid, sidx, res) = match joined {
+                        Ok(triple) => triple,
+                        Err(err) => {
+                            warn!(error = %err, "video receive stream task panicked");
+                            continue;
+                        }
+                    };
+                    in_flight_cancels.retain(|(id, _)| *id != sid);
+                    match res {
+                        Ok(pkt) => {
+                            let out = reorder.push(pkt, sidx, sid, Instant::now());
+                            if out.dropped > 0 {
+                                counters_recv
+                                    .seq_gap_dropped
+                                    .fetch_add(out.dropped, Ordering::Relaxed);
+                            }
+                            if let Some(idr_sid) = out.supersede_below_stream_id {
+                                min_idr_stream_id = Some(
+                                    min_idr_stream_id.map_or(idr_sid, |prev| prev.max(idr_sid)),
+                                );
+                                let mut kept = Vec::with_capacity(in_flight_cancels.len());
+                                for (id, tx) in in_flight_cancels.drain(..) {
+                                    if id < idr_sid {
+                                        let _ = tx.send(());
+                                    } else {
+                                        kept.push((id, tx));
+                                    }
+                                }
+                                in_flight_cancels = kept;
+                            }
+                            for ready_pkt in out.ready {
+                                counters_recv
+                                    .video_bytes
+                                    .fetch_add(ready_pkt.payload.len() as u64, Ordering::Relaxed);
+                                counters_recv.frames_received.fetch_add(1, Ordering::Relaxed);
+                                if ready_pkt.header.is_keyframe {
+                                    counters_recv.idr_frames.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if video_pkt_tx.send(ready_pkt).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            debug!(stream_id = sid, error = %err, "video stream read ended");
+                        }
+                    }
                 }
-            }
-            counters_recv
-                .video_bytes
-                .fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
-            counters_recv.frames_received.fetch_add(1, Ordering::Relaxed);
-            if pkt.header.is_keyframe {
-                counters_recv.idr_frames.fetch_add(1, Ordering::Relaxed);
-            }
-
-            if video_pkt_tx.send(pkt).await.is_err() {
-                break;
+                _ = &mut stall_sleep, if stall_deadline.is_some() => {
+                    if reorder.poll_stall_pli(Instant::now()) {
+                        warn!("video stream reorder stall >=500ms; requesting keyframe");
+                        let _ = ctrl_pli_recv.send(ControlMsg::RequestKeyframe {
+                            reason: "video reorder stall".to_string(),
+                        });
+                    }
+                }
             }
         }
     });
@@ -1324,6 +1549,7 @@ fn spawn_session_workers(
                 }
             }
 
+            let decode_start_us = unix_now_us();
             match decoder.decode_frame_with_timestamps(&pkt, prefer_cuda_rx.load(Ordering::Acquire)) {
                 Ok((frame, ts)) => {
                     let cur_name = decoder.name();
@@ -1333,15 +1559,8 @@ fn spawn_session_workers(
                             *slot = decoder_name.clone();
                         }
                     }
-                    let (lock, cvar) = &*latest_rx;
-                    let overwritten = if let Ok(mut guard) = lock.lock() {
-                        let prev = guard.replace((frame, ts));
-                        cvar.notify_one();
-                        prev
-                    } else {
-                        None
-                    };
-                    if let Some((old_frame, _)) = overwritten {
+                    let overwritten = latest_rx.push((frame, ts, decode_start_us));
+                    if let Some((old_frame, _, _)) = overwritten {
                         counters_rx.present_overwritten.fetch_add(1, Ordering::Relaxed);
                         if let Some(buf) = old_frame.into_recyclable_buffer() {
                             push_recycled_frame_buf(&recycle_rx, buf);
@@ -1725,15 +1944,240 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     sdl_res
 }
 
-fn wake_viewer_latest(
-    latest: &(Mutex<Option<(DecodedFrame, FrameTimestamps)>>, Condvar),
-    all: bool,
-) {
-    let _guard = latest.0.lock();
-    if all {
-        latest.1.notify_all();
-    } else {
-        latest.1.notify_one();
+fn wake_viewer_latest(latest: &ViewerLatest, all: bool) {
+    latest.notify(all);
+}
+
+#[derive(Debug)]
+pub(crate) struct ReorderOutput {
+    pub(crate) ready: Vec<EncodedPacket>,
+    pub(crate) dropped: u64,
+    pub(crate) supersede_below_stream_id: Option<u64>,
+}
+
+/// Short-window sequence reorder buffer for concurrent QUIC unidirectional frame streams.
+///
+/// Recovers brief out-of-order P-frame completions without requesting an IDR, triggers
+/// a single PLI when a head-of-line gap persists past `stall_timeout`, and lets any newer
+/// IDR supersede stalled older streams immediately.
+#[derive(Debug)]
+pub(crate) struct VideoReorderBuffer {
+    awaiting_first_keyframe: bool,
+    next_expected: Option<u64>,
+    pending: BTreeMap<u64, (EncodedPacket, u64)>,
+    stall_timeout: Duration,
+    stall_since: Option<Instant>,
+    pli_sent_for_stall: bool,
+}
+
+impl VideoReorderBuffer {
+    pub(crate) fn new(stall_timeout: Duration) -> Self {
+        Self {
+            awaiting_first_keyframe: true,
+            next_expected: None,
+            pending: BTreeMap::new(),
+            stall_timeout,
+            stall_since: None,
+            pli_sent_for_stall: false,
+        }
+    }
+
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn pli_sent(&self) -> bool {
+        self.pli_sent_for_stall
+    }
+
+    pub(crate) fn stall_deadline(&self) -> Option<Instant> {
+        if self.pli_sent_for_stall || self.pending.is_empty() {
+            return None;
+        }
+        self.stall_since.map(|since| since + self.stall_timeout)
+    }
+
+    pub(crate) fn poll_stall_pli(&mut self, now: Instant) -> bool {
+        if !self.pli_sent_for_stall
+            && !self.pending.is_empty()
+            && self
+                .stall_since
+                .is_some_and(|since| now.duration_since(since) >= self.stall_timeout)
+        {
+            self.pli_sent_for_stall = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_contiguous_from(&mut self, mut start_idx: u64, out: &mut Vec<EncodedPacket>) -> u64 {
+        while let Some((pkt, _)) = self.pending.remove(&start_idx) {
+            out.push(pkt);
+            start_idx = start_idx.saturating_add(1);
+        }
+        start_idx
+    }
+
+    fn refresh_stall_state(&mut self, now: Instant) {
+        if self.pending.is_empty() {
+            self.stall_since = None;
+            self.pli_sent_for_stall = false;
+        } else {
+            self.stall_since = Some(now);
+            self.pli_sent_for_stall = false;
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        pkt: EncodedPacket,
+        stream_idx: u64,
+        stream_id: u64,
+        now: Instant,
+    ) -> ReorderOutput {
+        let is_keyframe = pkt.header.is_keyframe;
+
+        if self.awaiting_first_keyframe {
+            if is_keyframe {
+                let mut dropped = 0u64;
+                self.pending.retain(|&k, _| {
+                    if k > stream_idx {
+                        true
+                    } else {
+                        dropped = dropped.saturating_add(1);
+                        false
+                    }
+                });
+                let mut ready = vec![pkt];
+                let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
+                self.awaiting_first_keyframe = false;
+                self.next_expected = Some(next);
+                self.refresh_stall_state(now);
+                return ReorderOutput {
+                    ready,
+                    dropped,
+                    supersede_below_stream_id: (stream_idx > 0).then_some(stream_id),
+                };
+            }
+
+            if self.pending.contains_key(&stream_idx) {
+                return ReorderOutput {
+                    ready: Vec::new(),
+                    dropped: 1,
+                    supersede_below_stream_id: None,
+                };
+            }
+
+            self.pending.insert(stream_idx, (pkt, stream_id));
+            if self.stall_since.is_none() {
+                self.stall_since = Some(now);
+                self.pli_sent_for_stall = false;
+            }
+            let mut dropped = 0u64;
+            while self.pending.len() > MAX_REORDER_QUEUE {
+                if self.pending.pop_first().is_some() {
+                    dropped = dropped.saturating_add(1);
+                }
+            }
+            return ReorderOutput {
+                ready: Vec::new(),
+                dropped,
+                supersede_below_stream_id: None,
+            };
+        }
+
+        let Some(expected) = self.next_expected else {
+            self.next_expected = Some(stream_idx.saturating_add(1));
+            return ReorderOutput {
+                ready: vec![pkt],
+                dropped: 0,
+                supersede_below_stream_id: None,
+            };
+        };
+
+        if stream_idx < expected {
+            return ReorderOutput {
+                ready: Vec::new(),
+                dropped: 1,
+                supersede_below_stream_id: None,
+            };
+        }
+
+        if is_keyframe {
+            let skipped = stream_idx.saturating_sub(expected);
+            self.pending.retain(|&k, _| k > stream_idx);
+            let mut ready = vec![pkt];
+            let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
+            self.next_expected = Some(next);
+            self.refresh_stall_state(now);
+            return ReorderOutput {
+                ready,
+                dropped: skipped,
+                supersede_below_stream_id: Some(stream_id),
+            };
+        }
+
+        if stream_idx == expected {
+            let mut ready = vec![pkt];
+            let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
+            self.next_expected = Some(next);
+            self.refresh_stall_state(now);
+            return ReorderOutput {
+                ready,
+                dropped: 0,
+                supersede_below_stream_id: None,
+            };
+        }
+
+        if self.pending.contains_key(&stream_idx) {
+            return ReorderOutput {
+                ready: Vec::new(),
+                dropped: 1,
+                supersede_below_stream_id: None,
+            };
+        }
+
+        self.pending.insert(stream_idx, (pkt, stream_id));
+        if self.stall_since.is_none() {
+            self.stall_since = Some(now);
+            self.pli_sent_for_stall = false;
+        }
+
+        if self.pli_sent_for_stall {
+            let mut dropped = 0u64;
+            while self.pending.len() > MAX_REORDER_QUEUE {
+                if self.pending.pop_first().is_some() {
+                    dropped = dropped.saturating_add(1);
+                }
+            }
+            return ReorderOutput {
+                ready: Vec::new(),
+                dropped,
+                supersede_below_stream_id: None,
+            };
+        }
+
+        if self.pending.len() >= MAX_REORDER_QUEUE {
+            if let Some(&min_idx) = self.pending.keys().next() {
+                let skipped = min_idx.saturating_sub(expected);
+                let mut ready = Vec::new();
+                let next = self.drain_contiguous_from(min_idx, &mut ready);
+                self.next_expected = Some(next);
+                self.refresh_stall_state(now);
+                return ReorderOutput {
+                    ready,
+                    dropped: skipped,
+                    supersede_below_stream_id: None,
+                };
+            }
+        }
+
+        ReorderOutput {
+            ready: Vec::new(),
+            dropped: 0,
+            supersede_below_stream_id: None,
+        }
     }
 }
 
@@ -1744,17 +2188,20 @@ fn normalize_cursor_pos(x: f32, y: f32) -> Option<(f32, f32)> {
     Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SeqObserve {
     Accept { gap_dropped: u64 },
     StaleOutOfOrder,
 }
 
+#[cfg(test)]
 #[derive(Default, Debug)]
 pub(crate) struct VideoSeqTracker {
     max_seq: Option<u64>,
 }
 
+#[cfg(test)]
 impl VideoSeqTracker {
     pub(crate) fn observe(&mut self, seq: u64) -> SeqObserve {
         let Some(prev) = self.max_seq else {
@@ -1786,7 +2233,7 @@ async fn run_headless_loop(
     mut stream_w: u32,
     mut stream_h: u32,
     encoder_label: String,
-    latest: Arc<(Mutex<Option<(DecodedFrame, FrameTimestamps)>>, Condvar)>,
+    latest: LatestFrameSlot,
     recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     closed: Arc<AtomicBool>,
     clock_offset_us: Arc<AtomicI64>,
@@ -1814,20 +2261,8 @@ async fn run_headless_loop(
                         "headless loopback timed out after receiving {count}/{target_frames} frames"
                     );
                 }
-                let popped = {
-                    let (lock, cvar) = &*latest;
-                    let mut guard = lock
-                        .lock()
-                        .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-                    if guard.is_none() && !closed.load(Ordering::Acquire) {
-                        let (next_guard, _) = cvar
-                            .wait_timeout(guard, Duration::from_millis(50))
-                            .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-                        guard = next_guard;
-                    }
-                    guard.take()
-                };
-                if let Some((frame, mut ts)) = popped {
+                let popped = latest.wait_and_take_frame(&closed, Duration::from_millis(50))?;
+                if let Some((frame, mut ts, decode_start_us)) = popped {
                     let fw = frame.width();
                     let fh = frame.height();
                     if fw != stream_w || fh != stream_h {
@@ -1847,8 +2282,8 @@ async fn run_headless_loop(
                         push_recycled_frame_buf(&recycle_pool, buf);
                     }
                     let offset = clock_offset_us.load(Ordering::Acquire);
-                    stats.push_timestamps_with_offset(ts, offset);
-                    recorder.record_presented(ts, offset);
+                    stats.push_timestamps_with_decode_start(ts, offset, decode_start_us);
+                    recorder.record_presented(ts, offset, decode_start_us);
                     count += 1;
                 } else if closed.load(Ordering::Acquire) {
                     break;
@@ -2172,8 +2607,11 @@ struct BenchRemoteReport {
     encode_ms: Option<StagePercentilesReport>,
     net_ms: Option<StagePercentilesReport>,
     decode_ms: Option<StagePercentilesReport>,
+    decode_queue_ms: Option<StagePercentilesReport>,
+    decode_exec_ms: Option<StagePercentilesReport>,
     present_ms: Option<StagePercentilesReport>,
     total_ms: Option<StagePercentilesReport>,
+    active_jitter_ms: Option<StagePercentilesReport>,
     frames_received: u64,
     queue_overwrites: u64,
     seq_gap_dropped: u64,
@@ -2187,33 +2625,23 @@ struct BenchRemoteReport {
 }
 
 fn pop_bench_frame(
-    latest: &(Mutex<Option<(DecodedFrame, FrameTimestamps)>>, Condvar),
+    latest: &ViewerLatest,
     closed: &AtomicBool,
     wait: Duration,
-) -> Result<Option<(DecodedFrame, FrameTimestamps)>> {
-    let (lock, cvar) = latest;
-    let mut guard = lock
-        .lock()
-        .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-    if guard.is_none() && !closed.load(Ordering::Acquire) && !wait.is_zero() {
-        let (next_guard, _) = cvar
-            .wait_timeout(guard, wait)
-            .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-        guard = next_guard;
-    }
-    Ok(guard.take())
+) -> Result<Option<(DecodedFrame, FrameTimestamps, u64)>> {
+    latest.wait_and_take_frame(closed, wait)
 }
 
 fn drain_bench_frames_until<F>(
     deadline: Instant,
     wait: Duration,
-    latest: &(Mutex<Option<(DecodedFrame, FrameTimestamps)>>, Condvar),
+    latest: &ViewerLatest,
     closed: &AtomicBool,
     event_pump: &mut Option<sdl2::EventPump>,
     mut on_frame: F,
 ) -> Result<()>
 where
-    F: FnMut(DecodedFrame, FrameTimestamps) -> Result<()>,
+    F: FnMut(DecodedFrame, FrameTimestamps, u64) -> Result<()>,
 {
     while Instant::now() < deadline {
         if let Some(ep) = event_pump.as_mut() {
@@ -2223,8 +2651,8 @@ where
                 }
             }
         }
-        if let Some((frame, ts)) = pop_bench_frame(latest, closed, wait)? {
-            on_frame(frame, ts)?;
+        if let Some((frame, ts, decode_start_us)) = pop_bench_frame(latest, closed, wait)? {
+            on_frame(frame, ts, decode_start_us)?;
         } else if closed.load(Ordering::Acquire) {
             break;
         }
@@ -2488,7 +2916,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                     &shared_run.latest,
                     &shared_run.ui_closed,
                     &mut event_pump_opt,
-                    |frame, ts| {
+                    |frame, ts, _| {
                         let _ = handle_frame(frame, ts)?;
                         got_first = true;
                         Ok(())
@@ -2504,7 +2932,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                 &shared_run.latest,
                 &shared_run.ui_closed,
                 &mut event_pump_opt,
-                |frame, ts| {
+                |frame, ts, _| {
                     let _ = handle_frame(frame, ts)?;
                     Ok(())
                 },
@@ -2518,7 +2946,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                 &shared_run.latest,
                 &shared_run.ui_closed,
                 &mut event_pump_opt,
-                |frame, ts| {
+                |frame, ts, _| {
                     let _ = handle_frame(frame, ts)?;
                     Ok(())
                 },
@@ -2544,7 +2972,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                             }
                         }
                     }
-                    if let Some((frame, ts)) = pop_bench_frame(
+                    if let Some((frame, ts, _)) = pop_bench_frame(
                         &shared_run.latest,
                         &shared_run.ui_closed,
                         Duration::from_millis(1),
@@ -2569,7 +2997,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                     &shared_run.latest,
                     &shared_run.ui_closed,
                     &mut event_pump_opt,
-                    |frame, ts| {
+                    |frame, ts, _| {
                         let _ = handle_frame(frame, ts)?;
                         Ok(())
                     },
@@ -2588,7 +3016,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                         &shared_run.latest,
                         &shared_run.ui_closed,
                         &mut event_pump_opt,
-                        |frame, ts| {
+                        |frame, ts, _| {
                             let _ = handle_frame(frame, ts)?;
                             if last_patch_color.get() == Some(PatchColor::Green) {
                                 stimulus_detected = true;
@@ -2620,7 +3048,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                     } else {
                         (0.35f32, PatchColor::Green)
                     };
-                    while let Some((frame, ts)) =
+                    while let Some((frame, ts, _)) =
                         pop_bench_frame(&shared_run.latest, &shared_run.ui_closed, Duration::ZERO)?
                     {
                         let _ = handle_frame(frame, ts)?;
@@ -2641,7 +3069,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                                 }
                             }
                         }
-                        if let Some((frame, ts)) = pop_bench_frame(
+                        if let Some((frame, ts, _)) = pop_bench_frame(
                             &shared_run.latest,
                             &shared_run.ui_closed,
                             Duration::from_millis(1),
@@ -2691,7 +3119,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                         &shared_run.latest,
                         &shared_run.ui_closed,
                         &mut event_pump_opt,
-                        |frame, ts| {
+                        |frame, ts, _| {
                             let _ = handle_frame(frame, ts)?;
                             Ok(())
                         },
@@ -2707,7 +3135,7 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                 &shared_run.latest,
                 &shared_run.ui_closed,
                 &mut event_pump_opt,
-                |frame, ts| {
+                |frame, ts, _| {
                     let _ = handle_frame(frame, ts)?;
                     Ok(())
                 },
@@ -2727,15 +3155,15 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                 &shared_run.latest,
                 &shared_run.ui_closed,
                 &mut event_pump_opt,
-                |frame, ts| {
+                |frame, ts, decode_start_us| {
                     let ts_done = handle_frame(frame, ts)?;
                     let now_inst = Instant::now();
                     if let Some(prev) = last_present_at.replace(now_inst) {
                         dt_ms.push(now_inst.duration_since(prev).as_secs_f64() * 1000.0);
                     }
                     let offset = shared_run.clock_offset_us.load(Ordering::Acquire);
-                    stats.push_timestamps_with_offset(ts_done, offset);
-                    recorder.record_presented(ts_done, offset);
+                    stats.push_timestamps_with_decode_start(ts_done, offset, decode_start_us);
+                    recorder.record_presented(ts_done, offset, decode_start_us);
                     recorder.maybe_emit_interval();
                     if shared_run.ui_closed.load(Ordering::Acquire) {
                         return Ok(());
@@ -2795,8 +3223,14 @@ pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
                 encode_ms: stage_report.as_ref().map(|r| r.encode.into()),
                 net_ms: stage_report.as_ref().map(|r| r.net.into()),
                 decode_ms: stage_report.as_ref().map(|r| r.decode.into()),
+                decode_queue_ms: stage_report.as_ref().map(|r| r.decode_queue.into()),
+                decode_exec_ms: stage_report.as_ref().map(|r| r.decode_exec.into()),
                 present_ms: stage_report.as_ref().map(|r| r.present.into()),
                 total_ms: stage_report.as_ref().map(|r| r.total.into()),
+                active_jitter_ms: stage_report
+                    .as_ref()
+                    .and_then(|r| r.active_jitter)
+                    .map(Into::into),
                 frames_received: c1.frames_received.saturating_sub(c0.frames_received),
                 queue_overwrites: c1.present_overwritten.saturating_sub(c0.present_overwritten),
                 seq_gap_dropped: c1.seq_gap_dropped.saturating_sub(c0.seq_gap_dropped),
@@ -2921,6 +3355,18 @@ fn print_bench_remote_report(r: &BenchRemoteReport, json_out: bool) {
             prs.p50_ms, prs.p95_ms,
             tot.p50_ms, tot.p95_ms, tot.p99_ms
         );
+        if let (Some(dq), Some(dx)) = (&r.decode_queue_ms, &r.decode_exec_ms) {
+            let aj = r
+                .active_jitter_ms
+                .as_ref()
+                .map(|j| format!("{:.2}/{:.2}/{:.2}ms", j.p50_ms, j.p95_ms, j.p99_ms))
+                .unwrap_or_else(|| "n/a".to_string());
+            println!(
+                "        | Decode Split & Active Jitter        : dec_q={:.2}/{:.2}/{:.2}  dec_exec={:.2}/{:.2}/{:.2}ms  active_jit={aj}",
+                dq.p50_ms, dq.p95_ms, dq.p99_ms,
+                dx.p50_ms, dx.p95_ms, dx.p99_ms,
+            );
+        }
     }
     println!("--------------------------------------------------------------------------------------\n");
 }
@@ -2974,8 +3420,13 @@ impl ViewerRedrawState {
         self.needs_redraw = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn should_wait_for_frame(&self, has_pending_frame: bool) -> bool {
         !has_pending_frame && !self.needs_redraw
+    }
+
+    pub(crate) fn needs_redraw(&self) -> bool {
+        self.needs_redraw
     }
 
     pub(crate) fn on_frame_presented(&mut self) {
@@ -3084,17 +3535,25 @@ pub(crate) fn resolve_overlay_cursor_pos(
     }
 }
 
-pub(crate) fn viewer_wait_timeout(
-    enable_input: bool,
-    is_connected: bool,
-    window_focused: bool,
-    _grabbed: bool,
-) -> Duration {
-    if enable_input && is_connected && window_focused {
-        Duration::from_millis(4)
-    } else {
-        Duration::from_millis(16)
+pub(crate) fn viewer_event_wait_ms(
+    mouse_due_in: Option<Duration>,
+    clip_poll_due_in: Option<Duration>,
+    osd_due_in: Option<Duration>,
+) -> u32 {
+    let mut min_dur = Duration::from_millis(100);
+    for d in [mouse_due_in, clip_poll_due_in, osd_due_in]
+        .into_iter()
+        .flatten()
+    {
+        if d < min_dur {
+            min_dur = d;
+        }
     }
+    if min_dur.is_zero() {
+        return 0;
+    }
+    let millis = (min_dur.as_micros() + 999) / 1000;
+    (millis as u32).clamp(1, 100)
 }
 
 struct CachedNativeCursor {
@@ -3511,6 +3970,12 @@ fn run_sdl_inner(
     let mut redraw_state = ViewerRedrawState::default();
 
     let mut event_pump = sdl.event_pump().map_err(|e| anyhow!("sdl2 event_pump: {e}"))?;
+    let ev_sub = sdl.event().map_err(|e| anyhow!("sdl2 event: {e}"))?;
+    ev_sub
+        .register_custom_event::<ViewerWakeEvent>()
+        .map_err(|e| anyhow!("register SDL wake event: {e}"))?;
+    let _wake_guard = latest.install_sdl_wake(ev_sub.event_sender());
+    let mut pending_first_event: Option<Event> = None;
     let mut stats = LatencyStats::new(120);
     let mut last_hud = Instant::now();
     let mut one_to_one = false;
@@ -3561,6 +4026,7 @@ fn run_sdl_inner(
         if closed.load(Ordering::Acquire) {
             break;
         }
+        latest.clear_dirty();
 
         let cur_conn_state = shared.conn_state.load(Ordering::Acquire);
         let cur_banner = shared
@@ -3611,7 +4077,7 @@ fn run_sdl_inner(
 
         let is_connected = cur_conn_state == CONN_CONNECTED;
 
-        for event in event_pump.poll_iter() {
+        for event in pending_first_event.take().into_iter().chain(event_pump.poll_iter()) {
             let now = Instant::now();
             let (cur_win_w, cur_win_h) = display.window().size();
             let vp_win = compute_viewport_rect(cur_win_w, cur_win_h, stream_w, stream_h);
@@ -4183,25 +4649,7 @@ fn run_sdl_inner(
             redraw_state.request_redraw();
         }
 
-        let maybe_frame = {
-            let (lock, cvar) = &**latest;
-            let mut guard = lock
-                .lock()
-                .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-            if redraw_state.should_wait_for_frame(guard.is_some()) {
-                let wait_cap = viewer_wait_timeout(
-                    enable_input,
-                    is_connected,
-                    window_focused,
-                    grabbed,
-                );
-                let (next_guard, _) = cvar
-                    .wait_timeout(guard, wait_cap)
-                    .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-                guard = next_guard;
-            }
-            guard.take()
-        };
+        let maybe_frame = latest.take_frame()?;
 
         let overlay_pos = if show_overlay_cursor {
             resolve_overlay_cursor_pos(control_remote_cursor, local_mouse_pos, cursor_snap.pos)
@@ -4265,7 +4713,7 @@ fn run_sdl_inner(
         };
 
         let mut resolution_changed = false;
-        if let Some((frame, mut ts)) = maybe_frame {
+        if let Some((frame, mut ts, decode_start_us)) = maybe_frame {
             let fw = frame.width();
             let fh = frame.height();
             let old_w = stream_w;
@@ -4352,13 +4800,13 @@ fn run_sdl_inner(
             if uploaded {
                 ts.present_us = unix_now_us();
                 let offset = clock_offset_us.load(Ordering::Acquire);
-                stats.push_timestamps_with_offset(ts, offset);
+                stats.push_timestamps_with_decode_start(ts, offset, decode_start_us);
                 if osd_enabled {
-                    osd_sampler.record_presented(Instant::now(), ts, offset);
+                    osd_sampler.record_presented(Instant::now(), ts, offset, decode_start_us);
                 }
                 if let Ok(mut rec) = shared.recorder_slot.lock() {
                     if let Some(r) = rec.as_mut() {
-                        r.record_presented(ts, offset);
+                        r.record_presented(ts, offset, decode_start_us);
                     }
                 }
             }
@@ -4427,6 +4875,32 @@ fn run_sdl_inner(
             || last_hud.elapsed() >= Duration::from_millis(500)
         {
             sync_title!(cur_banner.as_deref());
+        }
+
+        if latest.prepare_sdl_wait(closed, redraw_state.needs_redraw() || osd_force_refresh) {
+            let now = Instant::now();
+            let mouse_due = if enable_input && is_connected {
+                coalescer.next_due_in(now)
+            } else {
+                None
+            };
+            let clip_due = if enable_input
+                && is_connected
+                && (window_focused || clip_sync.should_poll_unfocused())
+            {
+                Some(Duration::from_millis(250).saturating_sub(now.duration_since(last_clip_poll)))
+            } else {
+                None
+            };
+            let osd_due = if osd_enabled && !stream_paused {
+                Some(OSD_REFRESH_INTERVAL.saturating_sub(now.duration_since(last_osd_refresh)))
+            } else {
+                None
+            };
+            let wait_ms = viewer_event_wait_ms(mouse_due, clip_due, osd_due);
+            if wait_ms > 0 {
+                pending_first_event = event_pump.wait_event_timeout(wait_ms);
+            }
         }
     }
 
@@ -4633,10 +5107,7 @@ struct ViewerKeyGrab {
 
 #[cfg(target_os = "windows")]
 impl ViewerKeyGrab {
-    fn new(
-        window: &sdl2::video::Window,
-        latest: Arc<(Mutex<Option<(DecodedFrame, FrameTimestamps)>>, Condvar)>,
-    ) -> Self {
+    fn new(window: &sdl2::video::Window, latest: LatestFrameSlot) -> Self {
         let viewer_hwnd = sdl_window_hwnd(window);
         if viewer_hwnd.is_none() {
             warn!("SDL_GetWindowWMInfo did not return a Win32 HWND; Windows key-grab will fall back to SDL2 grab");
@@ -4701,10 +5172,7 @@ struct ViewerKeyGrab;
 
 #[cfg(not(target_os = "windows"))]
 impl ViewerKeyGrab {
-    fn new(
-        _window: &sdl2::video::Window,
-        _latest: Arc<(Mutex<Option<(DecodedFrame, FrameTimestamps)>>, Condvar)>,
-    ) -> Self {
+    fn new(_window: &sdl2::video::Window, _latest: LatestFrameSlot) -> Self {
         Self
     }
 
@@ -5295,6 +5763,16 @@ impl MouseCoalescer {
             None
         }
     }
+
+    pub(crate) fn next_due_in(&self, now: Instant) -> Option<Duration> {
+        if self.pending.is_none() {
+            return None;
+        }
+        match self.last_sent {
+            Some(last) => Some(self.min_interval.saturating_sub(now.duration_since(last))),
+            None => Some(Duration::ZERO),
+        }
+    }
 }
 
 fn fit_window_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -5436,9 +5914,13 @@ mod tests {
             encode: StageSummary { p50_ms: 4.1, p95_ms: 6.2, p99_ms: 7.0 },
             net: StageSummary { p50_ms: 0.4, p95_ms: 0.8, p99_ms: 1.0 },
             decode: StageSummary { p50_ms: 2.0, p95_ms: 3.1, p99_ms: 3.5 },
+            decode_queue: StageSummary::default(),
+            decode_exec: StageSummary { p50_ms: 2.0, p95_ms: 3.1, p99_ms: 3.5 },
             present: StageSummary { p50_ms: 0.2, p95_ms: 0.4, p99_ms: 0.5 },
             total: StageSummary { p50_ms: 7.0, p95_ms: 10.5, p99_ms: 11.2 },
             jitter: StageSummary { p50_ms: 0.5, p95_ms: 1.2, p99_ms: 1.5 },
+            active_jitter: Some(StageSummary { p50_ms: 0.5, p95_ms: 1.2, p99_ms: 1.5 }),
+            active_jitter_samples: 28,
         };
         let grabbed_with_stats = format_viewer_title(&ViewerTitleParams {
             one_to_one: true,
@@ -5493,6 +5975,172 @@ mod tests {
         st.request_redraw();
         st.on_frame_presented();
         assert!(st.should_wait_for_frame(false));
+    }
+
+    #[test]
+    fn video_reorder_buffer_recovers_out_of_order_p_frames_and_supersedes_on_idr() {
+        let mk_pkt = |seq: u64, is_keyframe: bool| EncodedPacket {
+            header: localdesk_proto::VideoFrameHeader {
+                seq,
+                width: 640,
+                height: 360,
+                codec: VideoCodec::Hevc,
+                chroma: ChromaFormat::Yuv444,
+                is_keyframe,
+                timestamps: FrameTimestamps::default(),
+                payload_len: 1,
+            },
+            payload: vec![0xAAu8].into(),
+        };
+
+        let t0 = Instant::now();
+        let mut buf = VideoReorderBuffer::new(Duration::from_millis(120));
+
+        // In-order start.
+        let o0 = buf.push(mk_pkt(10, true), 10, 40, t0);
+        assert_eq!(o0.ready.len(), 1);
+        assert_eq!(o0.ready[0].header.seq, 10);
+        assert_eq!(buf.stall_deadline(), None);
+
+        // Out-of-order P-frame on stream_idx 12 arrives while waiting for 11 -> buffered, no gap drop yet.
+        let o12 = buf.push(mk_pkt(12, false), 12, 48, t0 + Duration::from_millis(5));
+        assert!(o12.ready.is_empty());
+        assert_eq!(o12.dropped, 0);
+        assert_eq!(o12.supersede_below_stream_id, None);
+        assert_eq!(
+            buf.stall_deadline(),
+            Some(t0 + Duration::from_millis(5) + Duration::from_millis(120))
+        );
+        assert!(!buf.poll_stall_pli(t0 + Duration::from_millis(50)));
+
+        // Missing P-frame on stream_idx 11 arrives -> flushes 11 then 12 in order and clears stall.
+        let o11 = buf.push(mk_pkt(11, false), 11, 44, t0 + Duration::from_millis(12));
+        let ready_seqs: Vec<u64> = o11.ready.iter().map(|p| p.header.seq).collect();
+        assert_eq!(ready_seqs, vec![11, 12]);
+        assert_eq!(o11.dropped, 0);
+        assert_eq!(buf.stall_deadline(), None);
+        assert!(!buf.poll_stall_pli(t0 + Duration::from_millis(300)));
+
+        // Simulate persistent loss on stream_idx 13 while 14 arrives -> triggers PLI at 120ms once.
+        let t_gap = t0 + Duration::from_millis(20);
+        let o14 = buf.push(mk_pkt(14, false), 14, 56, t_gap);
+        assert!(o14.ready.is_empty());
+        assert!(!buf.poll_stall_pli(t_gap + Duration::from_millis(119)));
+        assert!(buf.poll_stall_pli(t_gap + Duration::from_millis(120)));
+        assert!(!buf.poll_stall_pli(t_gap + Duration::from_millis(200)));
+
+        // IDR stream_idx 16 arrives on stream_id 64 -> supersedes 13, 14, 15 and cancels < 64.
+        let o16 = buf.push(mk_pkt(16, true), 16, 64, t_gap + Duration::from_millis(130));
+        assert_eq!(o16.ready.len(), 1);
+        assert_eq!(o16.ready[0].header.seq, 16);
+        assert_eq!(o16.dropped, 3);
+        assert_eq!(o16.supersede_below_stream_id, Some(64));
+        assert_eq!(buf.stall_deadline(), None);
+    }
+
+    #[test]
+    fn video_reorder_buffer_holds_cold_start_p_frame_until_idr_and_ignores_capture_seq_skips() {
+        let mk_pkt = |seq: u64, is_keyframe: bool| EncodedPacket {
+            header: localdesk_proto::VideoFrameHeader {
+                seq,
+                width: 640,
+                height: 360,
+                codec: VideoCodec::Hevc,
+                chroma: ChromaFormat::Yuv444,
+                is_keyframe,
+                timestamps: FrameTimestamps::default(),
+                payload_len: 1,
+            },
+            payload: vec![0xBBu8].into(),
+        };
+
+        let t0 = Instant::now();
+        let mut buf = VideoReorderBuffer::new(Duration::from_millis(300));
+
+        // Cold-start race: smaller P-frame on stream_idx 1 finishes before large IDR on stream_idx 0.
+        let early_p = buf.push(mk_pkt(1, false), 1, 7, t0);
+        assert!(early_p.ready.is_empty());
+        assert_eq!(early_p.dropped, 0);
+        assert!(buf.stall_deadline().is_some());
+
+        // Cold-start IDR arrives on stream_idx 0 -> flushes IDR(0) then P(1) without decoder error.
+        let cold_idr = buf.push(mk_pkt(0, true), 0, 3, t0 + Duration::from_millis(3));
+        let ready_seqs: Vec<u64> = cold_idr.ready.iter().map(|p| p.header.seq).collect();
+        assert_eq!(ready_seqs, vec![0, 1]);
+        assert_eq!(cold_idr.dropped, 0);
+        assert_eq!(cold_idr.supersede_below_stream_id, None);
+        assert_eq!(buf.stall_deadline(), None);
+
+        // Host capture skips frames (pkt.header.seq jumps 1 -> 6) over contiguous QUIC stream_idx 2.
+        let after_skip = buf.push(mk_pkt(6, false), 2, 11, t0 + Duration::from_millis(20));
+        assert_eq!(after_skip.ready.len(), 1);
+        assert_eq!(after_skip.ready[0].header.seq, 6);
+        assert_eq!(after_skip.dropped, 0);
+        assert_eq!(buf.stall_deadline(), None);
+    }
+
+    #[test]
+    fn video_reorder_buffer_caps_pending_while_awaiting_pli_idr() {
+        let mk_pkt = |seq: u64, is_keyframe: bool| EncodedPacket {
+            header: localdesk_proto::VideoFrameHeader {
+                seq,
+                width: 640,
+                height: 360,
+                codec: VideoCodec::Hevc,
+                chroma: ChromaFormat::Yuv444,
+                is_keyframe,
+                timestamps: FrameTimestamps::default(),
+                payload_len: 1,
+            },
+            payload: vec![0xCCu8].into(),
+        };
+
+        let t0 = Instant::now();
+        let mut buf = VideoReorderBuffer::new(Duration::from_millis(500));
+        let start = buf.push(mk_pkt(0, true), 0, 3, t0);
+        assert_eq!(start.ready.len(), 1);
+        assert_eq!(buf.pending_len(), 0);
+        assert!(!buf.pli_sent());
+
+        // Stream 1 stalls; stream 2 arrives and arms stall timer.
+        let o2 = buf.push(mk_pkt(2, false), 2, 11, t0 + Duration::from_millis(10));
+        assert!(o2.ready.is_empty());
+        assert_eq!(buf.pending_len(), 1);
+        assert!(!buf.pli_sent());
+        assert!(buf.poll_stall_pli(t0 + Duration::from_millis(510)));
+        assert!(buf.pli_sent());
+
+        // Once PLI has fired, pushing > MAX_REORDER_QUEUE P-frames must NOT emit orphaned P-frames;
+        // it must keep pending_len() bounded at MAX_REORDER_QUEUE until recovery IDR arrives.
+        let mut total_dropped = 0u64;
+        for idx in 3..=(MAX_REORDER_QUEUE as u64 + 4) {
+            let out = buf.push(
+                mk_pkt(idx, false),
+                idx,
+                3 + idx * 4,
+                t0 + Duration::from_millis(520 + idx),
+            );
+            assert!(out.ready.is_empty());
+            assert!(buf.pending_len() <= MAX_REORDER_QUEUE);
+            total_dropped += out.dropped;
+        }
+        assert_eq!(buf.pending_len(), MAX_REORDER_QUEUE);
+        assert!(total_dropped > 0);
+
+        // Recovery IDR arrives -> supersedes all older streams cleanly and resets pli_sent.
+        let idr_idx = MAX_REORDER_QUEUE as u64 + 5;
+        let idr_sid = 3 + idr_idx * 4;
+        let rec = buf.push(
+            mk_pkt(idr_idx, true),
+            idr_idx,
+            idr_sid,
+            t0 + Duration::from_millis(540),
+        );
+        assert_eq!(rec.ready.len(), 1);
+        assert_eq!(rec.ready[0].header.seq, idr_idx);
+        assert_eq!(rec.supersede_below_stream_id, Some(idr_sid));
+        assert_eq!(buf.pending_len(), 0);
+        assert!(!buf.pli_sent());
     }
 
     #[test]
@@ -5763,11 +6411,9 @@ mod tests {
         // Confirm IDR frame from reconnected Host #2 arrived.
         let got_reconnected_frame = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Ok(mut g) = shared_a.latest.0.lock() {
-                    if let Some((f, _)) = g.take() {
-                        if f.width() == 320 && f.height() == 240 {
-                            return true;
-                        }
+                if let Ok(Some((f, _, _))) = shared_a.latest.take_frame() {
+                    if f.width() == 320 && f.height() == 240 {
+                        return true;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -6135,26 +6781,45 @@ mod tests {
     }
 
     #[test]
-    fn viewer_wait_timeout_uses_4ms_for_active_focused_input() {
+    fn viewer_event_wait_ms_bounds_coalescer_clip_and_osd() {
+        assert_eq!(viewer_event_wait_ms(None, None, None), 100);
         assert_eq!(
-            viewer_wait_timeout(true, true, true, false),
-            Duration::from_millis(4)
+            viewer_event_wait_ms(Some(Duration::ZERO), Some(Duration::from_millis(50)), None),
+            0
         );
         assert_eq!(
-            viewer_wait_timeout(true, true, true, true),
-            Duration::from_millis(4)
+            viewer_event_wait_ms(Some(Duration::from_micros(400)), None, None),
+            1
         );
         assert_eq!(
-            viewer_wait_timeout(false, true, true, false),
-            Duration::from_millis(16)
+            viewer_event_wait_ms(
+                Some(Duration::from_millis(4)),
+                Some(Duration::from_millis(250)),
+                Some(Duration::from_millis(40))
+            ),
+            4
         );
         assert_eq!(
-            viewer_wait_timeout(true, false, true, false),
-            Duration::from_millis(16)
+            viewer_event_wait_ms(
+                None,
+                Some(Duration::from_millis(250)),
+                Some(Duration::from_millis(40))
+            ),
+            40
+        );
+
+        let t0 = Instant::now();
+        let mut c = MouseCoalescer::new(Duration::from_millis(4));
+        assert_eq!(c.next_due_in(t0), None);
+        assert!(c.push_move(0.1, 0.1, t0).is_some());
+        assert!(c.push_move(0.2, 0.2, t0 + Duration::from_millis(1)).is_none());
+        assert_eq!(
+            c.next_due_in(t0 + Duration::from_millis(1)),
+            Some(Duration::from_millis(3))
         );
         assert_eq!(
-            viewer_wait_timeout(true, true, false, false),
-            Duration::from_millis(16)
+            c.next_due_in(t0 + Duration::from_millis(5)),
+            Some(Duration::ZERO)
         );
     }
 

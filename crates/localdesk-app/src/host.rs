@@ -498,9 +498,34 @@ impl PliThrottle {
     }
 }
 
+fn should_apply_abr_reconfig(
+    applied_kbps: u32,
+    desired_kbps: u32,
+    max_kbps: u32,
+    measured_kbps: u32,
+    backpressure: u64,
+    elapsed_since_apply: Option<Duration>,
+) -> bool {
+    if desired_kbps == applied_kbps {
+        return false;
+    }
+    if desired_kbps < applied_kbps {
+        if backpressure == 0 && desired_kbps > measured_kbps.saturating_mul(115) / 100 {
+            return false;
+        }
+        return backpressure >= 4
+            || desired_kbps <= applied_kbps.saturating_mul(75) / 100
+            || elapsed_since_apply.is_none_or(|d| d >= Duration::from_millis(2500));
+    }
+    elapsed_since_apply.is_none_or(|d| d >= Duration::from_millis(3000))
+        && (desired_kbps == max_kbps || desired_kbps >= applied_kbps.saturating_mul(145) / 100)
+}
+
 struct HostAbrLoop {
     abr: AbrController,
     max_bitrate_kbps: u32,
+    applied_bitrate_kbps: u32,
+    last_apply_at: Option<Instant>,
     target_bitrate: Arc<AtomicU32>,
     prev_quic: QuicStatsSnapshot,
     prev_frames: u64,
@@ -514,10 +539,13 @@ impl HostAbrLoop {
         target_bitrate: Arc<AtomicU32>,
         initial_quic: QuicStatsSnapshot,
     ) -> Self {
-        target_bitrate.store(max_bitrate_kbps.max(500), Ordering::Release);
+        let initial_kbps = max_bitrate_kbps.max(500);
+        target_bitrate.store(initial_kbps, Ordering::Release);
         Self {
             abr: AbrController::new(max_bitrate_kbps),
-            max_bitrate_kbps: max_bitrate_kbps.max(500),
+            max_bitrate_kbps: initial_kbps,
+            applied_bitrate_kbps: initial_kbps,
+            last_apply_at: None,
             target_bitrate,
             prev_quic: initial_quic,
             prev_frames: 0,
@@ -551,6 +579,24 @@ impl HostAbrLoop {
             active_frames: d_frames,
         };
         if let Some(dec) = self.abr.update(sample) {
+            let now = Instant::now();
+            let measured_kbps = ((qd.udp_tx_bytes.saturating_mul(8))
+                / (ABR_TICK_INTERVAL.as_millis() as u64))
+                .min(u64::from(u32::MAX)) as u32;
+            let elapsed = self.last_apply_at.map(|t| now.duration_since(t));
+            if !should_apply_abr_reconfig(
+                self.applied_bitrate_kbps,
+                dec.new_bitrate_kbps,
+                self.max_bitrate_kbps,
+                measured_kbps,
+                d_qbp,
+                elapsed,
+            ) {
+                return;
+            }
+            let prev_applied = self.applied_bitrate_kbps;
+            self.applied_bitrate_kbps = dec.new_bitrate_kbps;
+            self.last_apply_at = Some(now);
             self.target_bitrate
                 .store(dec.new_bitrate_kbps, Ordering::Release);
             let loss_pct = if qd.sent_packets > 0 {
@@ -559,9 +605,10 @@ impl HostAbrLoop {
                 0.0
             };
             info!(
-                old_kbps = dec.old_bitrate_kbps,
+                old_kbps = prev_applied,
                 new_kbps = dec.new_bitrate_kbps,
                 max_kbps = self.max_bitrate_kbps,
+                measured_kbps,
                 reason = dec.reason,
                 rtt_ms = qd.rtt_us as f64 / 1000.0,
                 min_rtt_ms = qd.min_rtt_us as f64 / 1000.0,
@@ -736,6 +783,11 @@ impl HostTelemetryRecorder {
         let rep = stats.report();
         let encode_ms: StageSummary = rep.as_ref().map(|r| r.encode).unwrap_or_default();
         let jitter_ms: StageSummary = rep.as_ref().map(|r| r.jitter).unwrap_or_default();
+        let active_jitter_ms = rep.as_ref().and_then(|r| r.active_jitter);
+        let active_jitter_samples = rep
+            .as_ref()
+            .map(|r| r.active_jitter_samples as u64)
+            .unwrap_or(0);
         let fps = rep.as_ref().map(|r| r.fps).unwrap_or(0.0);
         let stats_samples = stats.len() as u64;
         let stats_truncated = frames > stats_samples;
@@ -759,6 +811,8 @@ impl HostTelemetryRecorder {
             encode_ms,
             net_ms: None,
             decode_ms: None,
+            decode_queue_ms: None,
+            decode_exec_ms: None,
             present_ms: None,
             total_ms: None,
             clock_offset_us: 0,
@@ -768,6 +822,8 @@ impl HostTelemetryRecorder {
             stats_truncated,
             fps,
             inter_frame_jitter_ms: jitter_ms,
+            active_jitter_ms,
+            active_jitter_samples,
             backpressure: BackpressureSummary {
                 frames_dropped: counters.send_dropped,
                 queue_overwrites: 0,
@@ -3909,5 +3965,60 @@ mod tests {
         drop(viewer);
         stop.store(true, Ordering::Release);
         let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+    }
+
+    #[test]
+    fn abr_reconfig_gate_skips_redundant_and_oscillating_steps() {
+        // Equal bitrate never applies.
+        assert!(!should_apply_abr_reconfig(12_000, 12_000, 12_000, 5_000, 0, None));
+
+        // Drop when stream already sits well below desired cap and backpressure=0: skip NVENC IDR churn.
+        assert!(!should_apply_abr_reconfig(12_000, 8_400, 12_000, 5_000, 0, None));
+
+        // Drop when measured bitrate approaches/exceeds desired cap, or queue backpressure hits >=4: apply.
+        assert!(should_apply_abr_reconfig(12_000, 8_400, 12_000, 8_000, 0, None));
+        assert!(should_apply_abr_reconfig(12_000, 10_200, 12_000, 5_000, 4, None));
+        assert!(should_apply_abr_reconfig(
+            12_000,
+            8_400,
+            12_000,
+            7_500,
+            0,
+            Some(Duration::from_millis(500))
+        ));
+
+        // Recovery requires >=3000ms cooldown AND (>=1.45x jump OR reaching max_kbps).
+        assert!(!should_apply_abr_reconfig(
+            6_000,
+            12_000,
+            12_000,
+            4_000,
+            0,
+            Some(Duration::from_millis(2999))
+        ));
+        assert!(!should_apply_abr_reconfig(
+            6_000,
+            7_500,
+            12_000,
+            4_000,
+            0,
+            Some(Duration::from_millis(4000))
+        ));
+        assert!(should_apply_abr_reconfig(
+            6_000,
+            8_700,
+            12_000,
+            4_000,
+            0,
+            Some(Duration::from_millis(3000))
+        ));
+        assert!(should_apply_abr_reconfig(
+            8_400,
+            12_000,
+            12_000,
+            5_000,
+            0,
+            Some(Duration::from_millis(3000))
+        ));
     }
 }

@@ -694,13 +694,13 @@ fn apply_bitrate_to_ctx(ctx: &mut AVCodecContext, target_kbps: u32, max_bitrate_
         if target_kbps >= max_bitrate_kbps {
             ctx.deref_mut().rc_max_rate = i64::from(target_kbps) * 1350;
             ctx.deref_mut().rc_buffer_size = i64::from(target_kbps)
-                .saturating_mul(750)
-                .clamp(125_000, i64::from(i32::MAX)) as i32;
+                .saturating_mul(200)
+                .clamp(100_000, i64::from(i32::MAX)) as i32;
         } else {
             ctx.deref_mut().rc_max_rate =
                 (i64::from(target_kbps) * 1050).min(i64::from(max_bitrate_kbps) * 1350);
             ctx.deref_mut().rc_buffer_size = i64::from(target_kbps)
-                .saturating_mul(350)
+                .saturating_mul(125)
                 .clamp(100_000, i64::from(i32::MAX)) as i32;
         }
     }
@@ -712,6 +712,33 @@ fn periodic_gop_frames(fps: u32) -> i32 {
     fps.max(1)
         .saturating_mul(PERIODIC_GOP_SECS)
         .min(i32::MAX as u32) as i32
+}
+
+fn build_nvenc_opts(name: &str, chroma: ChromaFormat, enable_intra_refresh: bool) -> AVDictionary {
+    let mut base = AVDictionary::new(c"preset", c"p1", 0)
+        .set(c"tune", c"ull", 0)
+        .set(c"zerolatency", c"1", 0)
+        .set(c"delay", c"0", 0)
+        .set(c"rc-lookahead", c"0", 0)
+        .set(c"forced-idr", c"1", 0)
+        .set(c"no-scenecut", c"1", 0)
+        .set(c"rc", c"vbr", 0)
+        .set(c"cq", c"18", 0);
+    if enable_intra_refresh {
+        base = base.set(c"intra-refresh", c"1", 0);
+    }
+    match chroma {
+        ChromaFormat::Yuv420 => base.set(c"rgb_mode", c"yuv420", 0),
+        ChromaFormat::Yuv444 => {
+            let profile = if name == "hevc_nvenc" {
+                c"rext"
+            } else {
+                c"high444p"
+            };
+            base.set(c"profile", profile, 0)
+                .set(c"rgb_mode", c"yuv444", 0)
+        }
+    }
 }
 
 fn try_open_encoder(
@@ -733,6 +760,61 @@ fn try_open_encoder_with_hw(
     bitrate_kbps: u32,
     chroma: ChromaFormat,
     hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
+) -> Result<AVCodecContext> {
+    if name == "hevc_nvenc" || name == "h264_nvenc" {
+        match try_open_encoder_with_hw_opts(
+            name,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            chroma,
+            hw_frames_ctx,
+            true,
+        ) {
+            Ok(ctx) => Ok(ctx),
+            Err(first_err) => {
+                warn!(
+                    encoder = name,
+                    error = %first_err,
+                    "NVENC open with intra-refresh failed; retrying on a fresh context without intra-refresh"
+                );
+                try_open_encoder_with_hw_opts(
+                    name,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    chroma,
+                    hw_frames_ctx,
+                    false,
+                )
+            }
+        }
+    } else {
+        try_open_encoder_with_hw_opts(
+            name,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            chroma,
+            hw_frames_ctx,
+            false,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_open_encoder_with_hw_opts(
+    name: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    chroma: ChromaFormat,
+    hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
+    enable_nvenc_intra_refresh: bool,
 ) -> Result<AVCodecContext> {
     let cname = CString::new(name)?;
     let codec = AVCodec::find_encoder_by_name(&cname)
@@ -776,35 +858,17 @@ fn try_open_encoder_with_hw(
     ctx.set_gop_size(periodic_gop_frames(fps));
     ctx.set_max_b_frames(0);
     ctx.set_bit_rate(i64::from(bitrate_kbps) * 1000);
-    // SAFETY: configure capped VBR rate control (`maxrate = 1.35x target`, `bufsize = 0.75s`)
-    // so crisp text/IDR frames retain headroom without multi-x burst overshoot over LAN/Wi-Fi.
+    // SAFETY: configure tight capped VBR rate control (`maxrate = 1.35x target`, `bufsize = 200 ms`)
+    // so crisp text and PLI frames retain headroom while eliminating multi-frame Wi-Fi bursts.
     unsafe {
         ctx.deref_mut().rc_max_rate = i64::from(bitrate_kbps) * 1350;
-        ctx.deref_mut().rc_buffer_size = (bitrate_kbps as i32).saturating_mul(750).max(125_000);
+        ctx.deref_mut().rc_buffer_size = i64::from(bitrate_kbps)
+            .saturating_mul(200)
+            .clamp(100_000, i64::from(i32::MAX)) as i32;
     }
 
     let opts = if name == "hevc_nvenc" || name == "h264_nvenc" {
-        let preset = c"p1";
-        let base = AVDictionary::new(c"preset", preset, 0)
-            .set(c"tune", c"ull", 0)
-            .set(c"zerolatency", c"1", 0)
-            .set(c"delay", c"0", 0)
-            .set(c"rc-lookahead", c"0", 0)
-            .set(c"forced-idr", c"1", 0)
-            .set(c"rc", c"vbr", 0)
-            .set(c"cq", c"18", 0);
-        match chroma {
-            ChromaFormat::Yuv420 => base.set(c"rgb_mode", c"yuv420", 0),
-            ChromaFormat::Yuv444 => {
-                let profile = if name == "hevc_nvenc" {
-                    c"rext"
-                } else {
-                    c"high444p"
-                };
-                base.set(c"profile", profile, 0)
-                    .set(c"rgb_mode", c"yuv444", 0)
-            }
-        }
+        build_nvenc_opts(name, chroma, enable_nvenc_intra_refresh)
     } else {
         let base = AVDictionary::new(c"preset", c"ultrafast", 0)
             .set(c"tune", c"zerolatency", 0)
@@ -3884,6 +3948,50 @@ mod tests {
         vals.sort_unstable();
         let idx = ((vals.len() - 1) * pct) / 100;
         vals[idx] as f64 / 1000.0
+    }
+
+    #[test]
+    fn nvenc_intra_refresh_suppresses_periodic_idr_and_honors_forced_idr() {
+        if !available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
+            return;
+        }
+        let mut cap = SyntheticCapturer::new(640, 360);
+        let Ok(mut enc) = FfmpegH264Encoder::new(EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate_kbps: 8000,
+            preference: EncoderPreference::HevcNvenc,
+            chroma: ChromaFormat::Yuv444,
+        }) else {
+            return;
+        };
+        let mut dec =
+            FfmpegH264Decoder::new_for_codec(VideoCodec::Hevc).expect("init HEVC decoder");
+
+        let mut keyframe_seqs = Vec::new();
+        for seq in 0..90u64 {
+            let mut raw = cap.next_frame().unwrap().unwrap();
+            raw.seq = seq;
+            let force = seq == 45;
+            let pkt = enc.encode(&raw, force).expect("encode frame");
+            if pkt.header.is_keyframe {
+                keyframe_seqs.push(seq);
+            }
+            let (decoded, _) = dec
+                .decode_frame_with_timestamps(&pkt, cfg!(target_os = "linux"))
+                .expect("decode NVENC intra-refresh frame");
+            match decoded {
+                DecodedFrame::Cpu(r) => assert_eq!(r.seq, seq),
+                #[cfg(target_os = "linux")]
+                DecodedFrame::Cuda(c) => assert_eq!(c.seq, seq),
+            }
+        }
+        assert_eq!(
+            keyframe_seqs,
+            vec![0, 45],
+            "NVENC with intra-refresh + no-scenecut should only emit IDRs at seq 0 and explicit PLI (seq 45)"
+        );
     }
 
     #[test]

@@ -653,6 +653,8 @@ pub struct TelemetrySummary {
     pub encode_ms: StageSummary,
     pub net_ms: Option<StageSummary>,
     pub decode_ms: Option<StageSummary>,
+    pub decode_queue_ms: Option<StageSummary>,
+    pub decode_exec_ms: Option<StageSummary>,
     pub present_ms: Option<StageSummary>,
     pub total_ms: Option<StageSummary>,
     pub clock_offset_us: i64,
@@ -662,6 +664,8 @@ pub struct TelemetrySummary {
     pub stats_truncated: bool,
     pub fps: f64,
     pub inter_frame_jitter_ms: StageSummary,
+    pub active_jitter_ms: Option<StageSummary>,
+    pub active_jitter_samples: u64,
     pub backpressure: BackpressureSummary,
     pub transport: TransportSummary,
     pub log_dropped_events: u64,
@@ -694,6 +698,10 @@ pub(crate) struct LatencyBreakdownJson {
     pub encode: StageSummaryJson,
     pub net: Option<StageSummaryJson>,
     pub decode: Option<StageSummaryJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_queue: Option<StageSummaryJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_exec: Option<StageSummaryJson>,
     pub present: Option<StageSummaryJson>,
     pub total: Option<StageSummaryJson>,
 }
@@ -745,6 +753,10 @@ pub(crate) struct TelemetryJsonRecord {
     pub fps: f64,
     #[serde(default)]
     pub inter_frame_jitter_ms: StageSummaryJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_jitter_ms: Option<StageSummaryJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_jitter_samples: Option<u64>,
     pub backpressure: BackpressureSummary,
     pub transport: TransportSummary,
     #[serde(default)]
@@ -805,6 +817,8 @@ impl TelemetrySummary {
                 encode: self.encode_ms.into(),
                 net: self.net_ms.map(Into::into),
                 decode: self.decode_ms.map(Into::into),
+                decode_queue: self.decode_queue_ms.map(Into::into),
+                decode_exec: self.decode_exec_ms.map(Into::into),
                 present: self.present_ms.map(Into::into),
                 total: self.total_ms.map(Into::into),
             },
@@ -815,6 +829,8 @@ impl TelemetrySummary {
             stats_truncated: Some(self.stats_truncated),
             fps: self.fps,
             inter_frame_jitter_ms: self.inter_frame_jitter_ms.into(),
+            active_jitter_ms: self.active_jitter_ms.map(Into::into),
+            active_jitter_samples: Some(self.active_jitter_samples),
             backpressure: self.backpressure.clone(),
             transport: self.transport.clone(),
             log_dropped_events: self.log_dropped_events,
@@ -1014,6 +1030,16 @@ mod tests {
                 p95_ms: 8.0,
                 p99_ms: 9.0,
             }),
+            decode_queue_ms: Some(StageSummary {
+                p50_ms: 1.0,
+                p95_ms: 2.0,
+                p99_ms: 2.5,
+            }),
+            decode_exec_ms: Some(StageSummary {
+                p50_ms: 4.0,
+                p95_ms: 6.0,
+                p99_ms: 6.5,
+            }),
             present_ms: Some(StageSummary {
                 p50_ms: 0.4,
                 p95_ms: 0.9,
@@ -1035,6 +1061,12 @@ mod tests {
                 p95_ms: 1.2,
                 p99_ms: 1.8,
             },
+            active_jitter_ms: Some(StageSummary {
+                p50_ms: 0.4,
+                p95_ms: 0.9,
+                p99_ms: 1.3,
+            }),
+            active_jitter_samples: 298,
             backpressure: BackpressureSummary::default(),
             transport: TransportSummary {
                 video_bytes: 7_500_000,

@@ -578,12 +578,16 @@ impl VideoSender {
             .open_uni()
             .await
             .context("open unidirectional video stream")?;
-        send.write_all(&header_bytes)
+        if packet.header.is_keyframe {
+            let _ = send.set_priority(2);
+        }
+        let mut chunks = [
+            Bytes::copy_from_slice(&header_bytes),
+            packet.payload.clone(),
+        ];
+        send.write_all_chunks(&mut chunks)
             .await
-            .context("write video frame header")?;
-        send.write_all(&packet.payload)
-            .await
-            .context("write video frame payload")?;
+            .context("write video frame chunks")?;
         send.finish().context("finish video stream")?;
         Ok(())
     }
@@ -615,16 +619,47 @@ async fn read_exact_bounded(recv: &mut quinn::RecvStream, target_len: usize) -> 
     Ok(out)
 }
 
+/// Accepted unidirectional QUIC video stream awaiting header + payload read.
+pub struct IncomingVideoStream {
+    recv: quinn::RecvStream,
+}
+
+impl IncomingVideoStream {
+    /// Returns the numeric QUIC stream ID (monotonically increasing in `open_uni()` order).
+    pub fn stream_id(&self) -> u64 {
+        u64::from(self.recv.id())
+    }
+
+    /// Returns the contiguous 0-based QUIC stream index for server-initiated uni streams.
+    pub fn stream_index(&self) -> u64 {
+        self.recv.id().index()
+    }
+
+    /// Reads the framed video header and payload, stamping `recv_us = unix_now_us()`.
+    pub async fn read_frame(&mut self) -> Result<EncodedPacket> {
+        VideoReceiver::read_video_stream(&mut self.recv).await
+    }
+
+    /// Sends QUIC `STOP_SENDING(code)` to cancel a superseded video stream.
+    pub fn stop(&mut self, code: u32) {
+        let _ = self.recv.stop(quinn::VarInt::from_u32(code));
+    }
+}
+
 impl VideoReceiver {
-    /// Accepts the next unidirectional video stream, reads the framed header
-    /// and payload, and stamps `recv_us = unix_now_us()`.
-    pub async fn recv_video_frame(&self) -> Result<EncodedPacket> {
-        let mut recv = self
+    /// Accepts the next incoming unidirectional video stream without reading its body.
+    pub async fn accept_video_stream(&self) -> Result<IncomingVideoStream> {
+        let recv = self
             .conn
             .accept_uni()
             .await
             .context("accept unidirectional video stream")?;
+        Ok(IncomingVideoStream { recv })
+    }
 
+    /// Reads the framed header and payload from an accepted unidirectional video stream,
+    /// stamping `recv_us = unix_now_us()` upon completion.
+    pub(crate) async fn read_video_stream(recv: &mut quinn::RecvStream) -> Result<EncodedPacket> {
         let mut len_buf = [0u8; 4];
         recv.read_exact(&mut len_buf)
             .await
@@ -657,7 +692,7 @@ impl VideoReceiver {
             );
         }
 
-        let payload = read_exact_bounded(&mut recv, payload_len)
+        let payload = read_exact_bounded(recv, payload_len)
             .await
             .context("read video frame payload")?;
 
@@ -667,6 +702,13 @@ impl VideoReceiver {
             header,
             payload: Bytes::from(payload),
         })
+    }
+
+    /// Accepts the next unidirectional video stream, reads the framed header
+    /// and payload, and stamps `recv_us = unix_now_us()`.
+    pub async fn recv_video_frame(&self) -> Result<EncodedPacket> {
+        let mut incoming = self.accept_video_stream().await?;
+        incoming.read_frame().await
     }
 }
 

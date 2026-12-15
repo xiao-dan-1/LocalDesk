@@ -618,15 +618,22 @@ impl ClockOffsetEstimator {
     }
 }
 
+/// Maximum inter-frame capture gap (100 ms / 10 Hz) considered continuous active motion.
+/// Gaps above this threshold are treated as static-desktop idle pauses and reset active jitter tracking.
+pub const ACTIVE_FRAME_GAP_THRESHOLD_US: u64 = 100_000;
+
 /// Single-frame latency breakdown derived from `FrameTimestamps`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatencySample {
     pub encode_us: u64,
     pub net_us: u64,
     pub decode_us: u64,
+    pub decode_queue_us: u64,
+    pub decode_exec_us: u64,
     pub present_stage_us: u64,
     pub total_us: u64,
     pub present_us: u64,
+    pub capture_us: u64,
 }
 
 impl LatencySample {
@@ -638,8 +645,25 @@ impl LatencySample {
     /// Builds a latency sample subtracting `host_minus_client_us` from Host-side
     /// timestamps (`capture_us`, `send_us`) to remove cross-machine clock skew.
     pub fn from_timestamps_with_offset(ts: FrameTimestamps, host_minus_client_us: i64) -> Self {
+        Self::from_timestamps_with_decode_start(ts, host_minus_client_us, 0)
+    }
+
+    /// Builds a latency sample with explicit `decode_start_us` (viewer-side monotonic wall clock
+    /// immediately before `decoder.decode_frame_with_timestamps`) to split `decode_us` into
+    /// queue wait (`recv_us -> decode_start_us`) and decode execution (`decode_start_us -> decode_done_us`).
+    pub fn from_timestamps_with_decode_start(
+        ts: FrameTimestamps,
+        host_minus_client_us: i64,
+        decode_start_us: u64,
+    ) -> Self {
         let encode_us = ts.encode_done_us.saturating_sub(ts.capture_us);
         let decode_us = ts.decode_done_us.saturating_sub(ts.recv_us);
+        let (decode_queue_us, decode_exec_us) =
+            if decode_start_us > 0 && decode_start_us >= ts.recv_us && ts.decode_done_us >= decode_start_us {
+                (decode_start_us - ts.recv_us, ts.decode_done_us - decode_start_us)
+            } else {
+                (0, decode_us)
+            };
         let present_stage_us = ts.present_us.saturating_sub(ts.decode_done_us);
         let send_in_client = shift_host_to_client_us(ts.send_us, host_minus_client_us);
         let capture_in_client = shift_host_to_client_us(ts.capture_us, host_minus_client_us);
@@ -649,9 +673,12 @@ impl LatencySample {
             encode_us,
             net_us,
             decode_us,
+            decode_queue_us,
+            decode_exec_us,
             present_stage_us,
             total_us,
             present_us: ts.present_us,
+            capture_us: ts.capture_us,
         }
     }
 }
@@ -683,9 +710,13 @@ pub struct LatencyReport {
     pub encode: StageSummary,
     pub net: StageSummary,
     pub decode: StageSummary,
+    pub decode_queue: StageSummary,
+    pub decode_exec: StageSummary,
     pub present: StageSummary,
     pub total: StageSummary,
     pub jitter: StageSummary,
+    pub active_jitter: Option<StageSummary>,
+    pub active_jitter_samples: usize,
 }
 
 /// Sliding-window latency statistics recorder (default capacity: 120 frames).
@@ -725,6 +756,19 @@ impl LatencyStats {
         ));
     }
 
+    pub fn push_timestamps_with_decode_start(
+        &mut self,
+        ts: FrameTimestamps,
+        host_minus_client_us: i64,
+        decode_start_us: u64,
+    ) {
+        self.push_sample(LatencySample::from_timestamps_with_decode_start(
+            ts,
+            host_minus_client_us,
+            decode_start_us,
+        ));
+    }
+
     pub fn push_sample(&mut self, sample: LatencySample) {
         if self.samples.len() == self.capacity {
             self.samples.pop_front();
@@ -754,7 +798,18 @@ impl LatencyStats {
             return None;
         }
 
-        let (encode, net, decode, present, total, jitter) = self.exact_summaries();
+        let (
+            encode,
+            net,
+            decode,
+            decode_queue,
+            decode_exec,
+            present,
+            total,
+            jitter,
+            active_jitter,
+            active_jitter_samples,
+        ) = self.exact_summaries();
 
         let fps = if self.samples.len() >= 2 {
             // Sum valid forward inter-frame intervals so any backward NTP clock jump
@@ -787,12 +842,17 @@ impl LatencyStats {
             encode,
             net,
             decode,
+            decode_queue,
+            decode_exec,
             present,
             total,
             jitter,
+            active_jitter,
+            active_jitter_samples,
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn exact_summaries(
         &self,
     ) -> (
@@ -802,10 +862,16 @@ impl LatencyStats {
         StageSummary,
         StageSummary,
         StageSummary,
+        StageSummary,
+        StageSummary,
+        Option<StageSummary>,
+        usize,
     ) {
         let encode = summarize_stage(self.samples.iter().map(|s| s.encode_us));
         let net = summarize_stage(self.samples.iter().map(|s| s.net_us));
         let decode = summarize_stage(self.samples.iter().map(|s| s.decode_us));
+        let decode_queue = summarize_stage(self.samples.iter().map(|s| s.decode_queue_us));
+        let decode_exec = summarize_stage(self.samples.iter().map(|s| s.decode_exec_us));
         let present = summarize_stage(self.samples.iter().map(|s| s.present_stage_us));
         let total = summarize_stage(self.samples.iter().map(|s| s.total_us));
 
@@ -831,7 +897,59 @@ impl LatencyStats {
         } else {
             StageSummary::default()
         };
-        (encode, net, decode, present, total, jitter)
+
+        let (active_jitter, active_jitter_samples) = if self.samples.len() >= 3 {
+            let mut active_jitters = Vec::with_capacity(self.samples.len() - 2);
+            let mut iter = self.samples.iter();
+            let first = iter.next().unwrap();
+            let mut prev_present_us = first.present_us;
+            let mut prev_capture_us = first.capture_us;
+            let mut prev_active_present_dt: Option<u64> = None;
+            for cur in iter {
+                if cur.present_us <= prev_present_us {
+                    prev_active_present_dt = None;
+                } else {
+                    let present_dt = cur.present_us - prev_present_us;
+                    let is_active_step = if cur.capture_us > 0 && prev_capture_us > 0 {
+                        if cur.capture_us <= prev_capture_us {
+                            false
+                        } else {
+                            (cur.capture_us - prev_capture_us) <= ACTIVE_FRAME_GAP_THRESHOLD_US
+                        }
+                    } else {
+                        present_dt <= ACTIVE_FRAME_GAP_THRESHOLD_US
+                    };
+                    if is_active_step {
+                        if let Some(pdt) = prev_active_present_dt {
+                            active_jitters.push(present_dt.abs_diff(pdt));
+                        }
+                        prev_active_present_dt = Some(present_dt);
+                    } else {
+                        prev_active_present_dt = None;
+                    }
+                }
+                prev_present_us = cur.present_us;
+                prev_capture_us = cur.capture_us;
+            }
+            let n = active_jitters.len();
+            let summary = (!active_jitters.is_empty()).then(|| summarize_stage(active_jitters.into_iter()));
+            (summary, n)
+        } else {
+            (None, 0)
+        };
+
+        (
+            encode,
+            net,
+            decode,
+            decode_queue,
+            decode_exec,
+            present,
+            total,
+            jitter,
+            active_jitter,
+            active_jitter_samples,
+        )
     }
 }
 
@@ -1099,6 +1217,103 @@ mod tests {
         stats.clear();
         assert!(stats.is_empty());
         assert!(stats.report().is_none());
+    }
+
+    #[test]
+    fn active_jitter_filters_static_idle_gaps_but_catches_real_network_stalls() {
+        let mut stats = LatencyStats::new(64);
+        let mut cap_t = 1_000_000u64;
+        let mut pres_t = 1_010_000u64;
+        let push = |stats: &mut LatencyStats, c: u64, p: u64| {
+            stats.push_timestamps(FrameTimestamps {
+                capture_us: c,
+                encode_done_us: c + 2_000,
+                send_us: c + 2_100,
+                recv_us: p - 2_000,
+                decode_done_us: p - 500,
+                present_us: p,
+            });
+        };
+
+        // Steady 60 Hz burst (10 frames)
+        push(&mut stats, cap_t, pres_t);
+        for _ in 0..9 {
+            cap_t += 16_667;
+            pres_t += 16_667;
+            push(&mut stats, cap_t, pres_t);
+        }
+        // Static desktop idle pause of 800 ms
+        cap_t += 800_000;
+        pres_t += 800_000;
+        push(&mut stats, cap_t, pres_t);
+        // Resume steady 60 Hz burst (10 frames)
+        for _ in 0..9 {
+            cap_t += 16_667;
+            pres_t += 16_667;
+            push(&mut stats, cap_t, pres_t);
+        }
+
+        let rep = stats.report().expect("report after idle gap");
+        assert!(
+            rep.jitter.p95_ms > 500.0,
+            "raw jitter must reflect the 800ms pause for legacy parity, got {}",
+            rep.jitter.p95_ms
+        );
+        let active = rep.active_jitter.expect("active_jitter present");
+        assert!(
+            active.p95_ms < 1.0,
+            "active_jitter must filter static idle pause, got {}",
+            active.p95_ms
+        );
+        assert_eq!(rep.active_jitter_samples, 16);
+
+        // Now simulate continuous 60 Hz capture where one frame stalls 120 ms in transit.
+        let mut stall_stats = LatencyStats::new(32);
+        let mut c = 2_000_000u64;
+        let mut p = 2_010_000u64;
+        push(&mut stall_stats, c, p);
+        for i in 0..10 {
+            c += 16_667;
+            if i == 5 {
+                p += 136_667; // 120 ms network stall while capture remained 60 Hz
+            } else if i == 6 {
+                p += 2_000; // burst recovery
+            } else {
+                p += 16_667;
+            }
+            push(&mut stall_stats, c, p);
+        }
+        let stall_rep = stall_stats.report().expect("stall report");
+        let stall_active = stall_rep.active_jitter.expect("stall active_jitter");
+        assert!(
+            stall_active.p99_ms >= 100.0,
+            "active_jitter must catch real active-motion network stall, got {}",
+            stall_active.p99_ms
+        );
+    }
+
+    #[test]
+    fn decode_queue_and_exec_split_accurately_and_handles_invalid_start() {
+        let ts = FrameTimestamps {
+            capture_us: 100,
+            encode_done_us: 500,
+            send_us: 600,
+            recv_us: 1_000,
+            decode_done_us: 9_500,
+            present_us: 10_000,
+        };
+        let split = LatencySample::from_timestamps_with_decode_start(ts, 0, 6_000);
+        assert_eq!(split.decode_us, 8_500);
+        assert_eq!(split.decode_queue_us, 5_000);
+        assert_eq!(split.decode_exec_us, 3_500);
+
+        let fallback_zero = LatencySample::from_timestamps_with_decode_start(ts, 0, 0);
+        assert_eq!(fallback_zero.decode_queue_us, 0);
+        assert_eq!(fallback_zero.decode_exec_us, 8_500);
+
+        let fallback_oob = LatencySample::from_timestamps_with_decode_start(ts, 0, 12_000);
+        assert_eq!(fallback_oob.decode_queue_us, 0);
+        assert_eq!(fallback_oob.decode_exec_us, 8_500);
     }
 
     #[test]
@@ -1458,13 +1673,18 @@ mod tests {
         }
         assert_eq!(stats.len(), 600);
         let rep = stats.report().unwrap();
-        let (ex_enc, ex_net, ex_dec, ex_pres, ex_tot, ex_jit) = stats.exact_summaries();
+        let (ex_enc, ex_net, ex_dec, ex_dq, ex_dx, ex_pres, ex_tot, ex_jit, ex_aj, ex_aj_n) =
+            stats.exact_summaries();
         assert_eq!(rep.encode, ex_enc);
         assert_eq!(rep.net, ex_net);
         assert_eq!(rep.decode, ex_dec);
+        assert_eq!(rep.decode_queue, ex_dq);
+        assert_eq!(rep.decode_exec, ex_dx);
         assert_eq!(rep.present, ex_pres);
         assert_eq!(rep.total, ex_tot);
         assert_eq!(rep.jitter, ex_jit);
+        assert_eq!(rep.active_jitter, ex_aj);
+        assert_eq!(rep.active_jitter_samples, ex_aj_n);
         for s in [rep.encode, rep.net, rep.decode, rep.present, rep.total, rep.jitter] {
             assert!(s.p50_ms <= s.p95_ms && s.p95_ms <= s.p99_ms);
         }

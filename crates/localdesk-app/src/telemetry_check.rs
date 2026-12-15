@@ -48,12 +48,16 @@ struct TelemetryRecord {
     elapsed_ms: u64,
     window_ms: u64,
     encode: StageSummaryJson,
+    decode_queue: Option<StageSummaryJson>,
+    decode_exec: Option<StageSummaryJson>,
     present: Option<StageSummaryJson>,
     total: Option<StageSummaryJson>,
     frames: u64,
     stats_samples: Option<u64>,
     stats_truncated: Option<bool>,
     jitter: StageSummaryJson,
+    active_jitter: Option<StageSummaryJson>,
+    active_jitter_samples: Option<u64>,
     frames_dropped: u64,
     codec_errors: u64,
     quic_lost_packets: u64,
@@ -82,12 +86,16 @@ impl TelemetryRecord {
             elapsed_ms: raw.elapsed_ms,
             window_ms: raw.window_ms,
             encode: raw.latency_ms.encode,
+            decode_queue: raw.latency_ms.decode_queue,
+            decode_exec: raw.latency_ms.decode_exec,
             present: raw.latency_ms.present,
             total: raw.latency_ms.total,
             frames: raw.frames,
             stats_samples: raw.stats_samples,
             stats_truncated: raw.stats_truncated,
             jitter: raw.inter_frame_jitter_ms,
+            active_jitter: raw.active_jitter_ms,
+            active_jitter_samples: raw.active_jitter_samples,
             frames_dropped: raw.backpressure.frames_dropped,
             codec_errors: raw.backpressure.codec_errors,
             quic_lost_packets: raw.transport.quic_lost_packets,
@@ -190,10 +198,14 @@ struct EvaluatedSession {
     frames: u64,
     duration_ms: u64,
     encode_p95: Option<StageAggregate>,
+    decode_queue_p95: Option<StageAggregate>,
+    decode_exec_p95: Option<StageAggregate>,
     total_p95: Option<StageAggregate>,
     total_p99: Option<StageAggregate>,
     present_p95: Option<StageAggregate>,
     jitter_p95: Option<StageAggregate>,
+    active_jitter_p95: Option<StageAggregate>,
+    has_active_jitter_telemetry: bool,
     frames_dropped: u64,
     codec_errors: u64,
     quic_lost_packets: u64,
@@ -255,6 +267,11 @@ fn evaluate_session_group(
         }
 
         let active_data = end.frames > 0;
+        let has_active_jitter_telemetry =
+            end.active_jitter_samples.is_some() || end.active_jitter.is_some();
+        if end.role == "viewer" {
+            notes.push("NOTE: viewer QUIC loss reflects viewer->host control packets; check host telemetry for host->viewer video packet loss".to_string());
+        }
         return Ok(EvaluatedSession {
             source_label: format!("session_end ({})", end.ts_utc),
             role: end.role.clone(),
@@ -273,6 +290,18 @@ fn evaluate_session_group(
                 worst: end.encode.p95,
                 median: end.encode.p95,
             }),
+            decode_queue_p95: active_data
+                .then_some(end.decode_queue.map(|d| StageAggregate {
+                    worst: d.p95,
+                    median: d.p95,
+                }))
+                .flatten(),
+            decode_exec_p95: active_data
+                .then_some(end.decode_exec.map(|d| StageAggregate {
+                    worst: d.p95,
+                    median: d.p95,
+                }))
+                .flatten(),
             total_p95: active_data
                 .then_some(end.total.map(|t| StageAggregate {
                     worst: t.p95,
@@ -295,6 +324,13 @@ fn evaluate_session_group(
                 worst: end.jitter.p95,
                 median: end.jitter.p95,
             }),
+            active_jitter_p95: active_data
+                .then_some(end.active_jitter.map(|j| StageAggregate {
+                    worst: j.p95,
+                    median: j.p95,
+                }))
+                .flatten(),
+            has_active_jitter_telemetry,
             frames_dropped: end.frames_dropped,
             codec_errors: end.codec_errors,
             quic_lost_packets: end.quic_lost_packets,
@@ -331,6 +367,18 @@ fn evaluate_session_group(
     };
 
     let encode_p95 = aggregate_stage(&active.iter().map(|r| r.encode.p95).collect::<Vec<_>>());
+    let decode_queue_p95 = aggregate_stage(
+        &active
+            .iter()
+            .filter_map(|r| r.decode_queue.map(|d| d.p95))
+            .collect::<Vec<_>>(),
+    );
+    let decode_exec_p95 = aggregate_stage(
+        &active
+            .iter()
+            .filter_map(|r| r.decode_exec.map(|d| d.p95))
+            .collect::<Vec<_>>(),
+    );
     let total_p95 = aggregate_stage(
         &active
             .iter()
@@ -356,13 +404,25 @@ fn evaluate_session_group(
             .map(|r| r.jitter.p95)
             .collect::<Vec<_>>(),
     );
+    let has_active_jitter_telemetry = selected
+        .iter()
+        .any(|r| r.active_jitter_samples.is_some() || r.active_jitter.is_some());
+    let active_jitter_p95 = aggregate_stage(
+        &active
+            .iter()
+            .filter_map(|r| r.active_jitter.map(|j| j.p95))
+            .collect::<Vec<_>>(),
+    );
 
-    let notes = vec![format!(
+    let mut notes = vec![format!(
         "NOTE: aggregated from {}/{} active 5s interval windows (latency/jitter show worst active window; session elapsed={}ms)",
         active.len(),
         selected.len(),
         last.elapsed_ms
     )];
+    if last.role == "viewer" {
+        notes.push("NOTE: viewer QUIC loss reflects viewer->host control packets; check host telemetry for host->viewer video packet loss".to_string());
+    }
 
     Ok(EvaluatedSession {
         source_label: format!(
@@ -384,10 +444,14 @@ fn evaluate_session_group(
         frames: total_frames,
         duration_ms,
         encode_p95,
+        decode_queue_p95,
+        decode_exec_p95,
         total_p95,
         total_p99,
         present_p95,
         jitter_p95,
+        active_jitter_p95,
+        has_active_jitter_telemetry,
         frames_dropped,
         codec_errors,
         quic_lost_packets,
@@ -522,19 +586,68 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
                 passed: true,
             });
         }
+
+        if let Some(ref dq) = eval.decode_queue_p95 {
+            rows.push(GateRow {
+                metric: "Decode Queue P95",
+                measured: format_stage_measured(Some(dq), is_interval),
+                threshold: "diagnostic".to_string(),
+                status: "INFO",
+                passed: true,
+            });
+        }
+        if let Some(ref dx) = eval.decode_exec_p95 {
+            rows.push(GateRow {
+                metric: "Decode Exec P95",
+                measured: format_stage_measured(Some(dx), is_interval),
+                threshold: "diagnostic".to_string(),
+                status: "INFO",
+                passed: true,
+            });
+        }
     }
 
-    let jitter_ok = eval
-        .jitter_p95
-        .as_ref()
-        .is_some_and(|a| a.worst <= opts.max_jitter_p95_ms);
-    rows.push(GateRow {
-        metric: "Inter-Frame Jitter P95",
-        measured: format_stage_measured(eval.jitter_p95.as_ref(), is_interval),
-        threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
-        status: if jitter_ok { "PASS" } else { "FAIL" },
-        passed: jitter_ok,
-    });
+    if eval.has_active_jitter_telemetry {
+        if let Some(ref aj) = eval.active_jitter_p95 {
+            let jitter_ok = aj.worst <= opts.max_jitter_p95_ms;
+            rows.push(GateRow {
+                metric: "Active Jitter P95",
+                measured: format_stage_measured(Some(aj), is_interval),
+                threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
+                status: if jitter_ok { "PASS" } else { "FAIL" },
+                passed: jitter_ok,
+            });
+        } else {
+            rows.push(GateRow {
+                metric: "Active Jitter P95",
+                measured: "N/A (static/idle)".to_string(),
+                threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
+                status: "SKIP",
+                passed: true,
+            });
+        }
+        if eval.jitter_p95.is_some() {
+            rows.push(GateRow {
+                metric: "Raw Frame Jitter P95",
+                measured: format_stage_measured(eval.jitter_p95.as_ref(), is_interval),
+                threshold: "raw (incl idle)".to_string(),
+                status: "INFO",
+                passed: true,
+            });
+        }
+    } else {
+        let jitter_ok = eval
+            .jitter_p95
+            .as_ref()
+            .is_some_and(|a| a.worst <= opts.max_jitter_p95_ms);
+        rows.push(GateRow {
+            metric: "Inter-Frame Jitter P95",
+            measured: format_stage_measured(eval.jitter_p95.as_ref(), is_interval),
+            threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
+            status: if jitter_ok { "PASS" } else { "FAIL" },
+            passed: jitter_ok,
+        });
+    }
 
     rows.push(GateRow {
         metric: "Dropped Frames",
@@ -826,6 +939,8 @@ mod tests {
             encode_ms: StageSummary { p50_ms: 6.1, p95_ms: 8.25, p99_ms: 9.0 },
             net_ms: None,
             decode_ms: None,
+            decode_queue_ms: None,
+            decode_exec_ms: None,
             present_ms: None,
             total_ms: None,
             clock_offset_us: 0,
@@ -835,6 +950,8 @@ mod tests {
             stats_truncated: false,
             fps: 60.0,
             inter_frame_jitter_ms: StageSummary { p50_ms: 0.5, p95_ms: 1.5, p99_ms: 2.0 },
+            active_jitter_ms: Some(StageSummary { p50_ms: 0.4, p95_ms: 1.2, p99_ms: 1.8 }),
+            active_jitter_samples: 298,
             backpressure: BackpressureSummary::default(),
             transport: TransportSummary::default(),
             log_dropped_events: 0,
@@ -957,6 +1074,61 @@ mod tests {
         let opts = default_opts();
         let selected = select_session(&sessions, &opts).expect("select latest active");
         assert_eq!(selected.records[0].session_id, 1);
+    }
+
+    #[test]
+    fn active_jitter_preferred_over_polluted_raw_jitter_on_static_pause_sessions() {
+        use crate::observability::{BackpressureSummary, TelemetrySummary, TransportSummary};
+        use localdesk_core::StageSummary;
+
+        let summary = TelemetrySummary {
+            schema_version: 1,
+            ts_utc: "2026-12-15T10:00:00.000Z".into(),
+            event: "interval",
+            session_id: 1,
+            version: "1.8.0",
+            role: "viewer",
+            mode: "sdl",
+            peer: "10.100.50.102:9443".into(),
+            width: 2560,
+            height: 1440,
+            chroma: "4:4:4",
+            encoder: "hevc_nvenc".into(),
+            decoder: Some("hevc-cuda".into()),
+            elapsed_ms: 5000,
+            window_ms: 5000,
+            encode_ms: StageSummary { p50_ms: 5.0, p95_ms: 6.0, p99_ms: 7.0 },
+            net_ms: Some(StageSummary { p50_ms: 6.0, p95_ms: 10.0, p99_ms: 12.0 }),
+            decode_ms: Some(StageSummary { p50_ms: 3.0, p95_ms: 4.0, p99_ms: 5.0 }),
+            decode_queue_ms: Some(StageSummary { p50_ms: 0.1, p95_ms: 0.3, p99_ms: 0.5 }),
+            decode_exec_ms: Some(StageSummary { p50_ms: 2.9, p95_ms: 3.7, p99_ms: 4.5 }),
+            present_ms: Some(StageSummary { p50_ms: 0.9, p95_ms: 1.2, p99_ms: 1.5 }),
+            total_ms: Some(StageSummary { p50_ms: 15.0, p95_ms: 21.0, p99_ms: 25.0 }),
+            clock_offset_us: 0,
+            ping_min_rtt_ms: Some(4.0),
+            frames: 90,
+            stats_samples: 90,
+            stats_truncated: false,
+            fps: 18.0,
+            inter_frame_jitter_ms: StageSummary { p50_ms: 12.0, p95_ms: 850.0, p99_ms: 1200.0 },
+            active_jitter_ms: Some(StageSummary { p50_ms: 1.1, p95_ms: 3.2, p99_ms: 4.8 }),
+            active_jitter_samples: 80,
+            backpressure: BackpressureSummary::default(),
+            transport: TransportSummary::default(),
+            log_dropped_events: 0,
+        };
+        let line = summary.to_json_line();
+        let rec = TelemetryRecord::from_json_line(&line).expect("parse P0 telemetry");
+        let sessions = group_sessions(vec![rec]);
+        let mut opts = default_opts();
+        opts.role = Some("viewer".to_string());
+        let eval = evaluate_session_group(&sessions[0], None).expect("evaluate");
+        let rows = evaluate_gates(&eval, &opts);
+        assert!(rows.iter().all(|r| r.passed), "expected pass: {rows:?}");
+        assert!(rows.iter().any(|r| r.metric == "Active Jitter P95" && r.status == "PASS"));
+        assert!(rows.iter().any(|r| r.metric == "Decode Queue P95" && r.status == "INFO"));
+        assert!(rows.iter().any(|r| r.metric == "Decode Exec P95" && r.status == "INFO"));
+        assert!(eval.notes.iter().any(|n| n.contains("viewer->host control packets")));
     }
 
     #[test]
