@@ -3,8 +3,12 @@ use std::time::{Duration, Instant};
 
 use localdesk_core::EncodedPacket;
 
-pub(super) const MAX_CONCURRENT_VIDEO_RECV: usize = 3;
+// Let the normal three-frame window drain before looking ahead for an IDR.
+const NORMAL_WINDOW: usize = 3;
+const LOOKAHEAD_GRACE: Duration = Duration::from_millis(1);
+pub(super) const MAX_CONCURRENT_VIDEO_RECV: usize = 4;
 const MAX_REORDER_QUEUE: usize = 4;
+const MAX_BUFFERED_VIDEO_FRAMES: usize = NORMAL_WINDOW + MAX_REORDER_QUEUE;
 pub(super) const VIDEO_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
@@ -14,78 +18,94 @@ pub(crate) struct ReorderOutput {
     pub(crate) supersede_below_stream_id: Option<u64>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct StallAction {
+    pub(super) cancel_oldest: bool,
+    pub(super) request_keyframe: bool,
+}
+
 /// Short-window sequence reorder buffer for concurrent QUIC unidirectional frame streams.
 ///
 /// Recovers brief out-of-order P-frame completions without requesting an IDR, triggers
-/// a single PLI when a head-of-line gap persists past `stall_timeout`, and lets any newer
-/// IDR supersede stalled older streams immediately.
+/// a PLI on timeout or reference eviction, and lets a newer IDR supersede older streams.
 #[derive(Debug)]
 pub(crate) struct VideoReorderBuffer {
-    awaiting_first_keyframe: bool,
     next_expected: Option<u64>,
-    pending: BTreeMap<u64, (EncodedPacket, u64)>,
+    pending: BTreeMap<u64, EncodedPacket>,
+    evicted_in_gap: u64,
     stall_timeout: Duration,
-    stall_since: Option<Instant>,
+    lookahead_at: Option<Instant>,
+    gap_deadline: Option<Instant>,
+    full_deadline: Option<Instant>,
     pli_sent_for_stall: bool,
 }
 
 impl VideoReorderBuffer {
     pub(crate) fn new(stall_timeout: Duration) -> Self {
         Self {
-            awaiting_first_keyframe: true,
             next_expected: None,
             pending: BTreeMap::new(),
+            evicted_in_gap: 0,
             stall_timeout,
-            stall_since: None,
+            lookahead_at: None,
+            gap_deadline: None,
+            full_deadline: None,
             pli_sent_for_stall: false,
         }
     }
 
-    pub(crate) fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
-    pub(crate) fn pli_sent(&self) -> bool {
-        self.pli_sent_for_stall
-    }
-
-    pub(crate) fn stall_deadline(&self) -> Option<Instant> {
-        if self.pli_sent_for_stall || self.pending.is_empty() {
-            return None;
+    /// Decide admission and its next wakeup using the same clock sample.
+    pub(super) fn receive_plan(&mut self, reading: usize, now: Instant) -> (bool, Option<Instant>) {
+        let total = reading + self.pending.len();
+        if reading >= MAX_CONCURRENT_VIDEO_RECV || total >= MAX_BUFFERED_VIDEO_FRAMES {
+            // A full set of unfinished reads has no completed packet to start a gap timer.
+            self.full_deadline.get_or_insert(now + self.stall_timeout);
+            return (false, self.stall_deadline());
         }
-        self.stall_since.map(|since| since + self.stall_timeout)
+        self.full_deadline = None;
+        if total < NORMAL_WINDOW || self.pli_sent_for_stall {
+            self.lookahead_at = None;
+            return (true, self.gap_deadline);
+        }
+        // One grace period per gap, not per accepted stream. No wait on the normal path.
+        let at = *self.lookahead_at.get_or_insert(now + LOOKAHEAD_GRACE);
+        if now < at {
+            (false, Some(self.gap_deadline.map_or(at, |t| t.min(at))))
+        } else {
+            (true, self.gap_deadline)
+        }
     }
 
-    pub(crate) fn poll_stall_pli(&mut self, now: Instant) -> bool {
-        if !self.pli_sent_for_stall
-            && !self.pending.is_empty()
-            && self
-                .stall_since
-                .is_some_and(|since| now.duration_since(since) >= self.stall_timeout)
-        {
-            self.pli_sent_for_stall = true;
-            true
-        } else {
-            false
+    fn stall_deadline(&self) -> Option<Instant> {
+        match (self.gap_deadline, self.full_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (gap, full) => gap.or(full),
+        }
+    }
+
+    pub(super) fn poll_stall(&mut self, now: Instant) -> StallAction {
+        if self.stall_deadline().is_none_or(|t| now < t) {
+            return StallAction::default();
+        }
+        let cancel_oldest = self.full_deadline.is_some_and(|t| now >= t);
+        if cancel_oldest {
+            self.full_deadline = None;
+        }
+        let request_keyframe = !self.pli_sent_for_stall;
+        self.pli_sent_for_stall = true;
+        self.gap_deadline = None;
+        StallAction {
+            cancel_oldest,
+            request_keyframe,
         }
     }
 
     fn drain_contiguous_from(&mut self, mut start_idx: u64, out: &mut Vec<EncodedPacket>) -> u64 {
-        while let Some((pkt, _)) = self.pending.remove(&start_idx) {
+        while let Some(pkt) = self.pending.remove(&start_idx) {
             out.push(pkt);
             start_idx = start_idx.saturating_add(1);
         }
         start_idx
-    }
-
-    fn refresh_stall_state(&mut self, now: Instant) {
-        if self.pending.is_empty() {
-            self.stall_since = None;
-            self.pli_sent_for_stall = false;
-        } else {
-            self.stall_since = Some(now);
-            self.pli_sent_for_stall = false;
-        }
     }
 
     pub(crate) fn push(
@@ -95,67 +115,8 @@ impl VideoReorderBuffer {
         stream_id: u64,
         now: Instant,
     ) -> ReorderOutput {
-        let is_keyframe = pkt.header.is_keyframe;
-
-        if self.awaiting_first_keyframe {
-            if is_keyframe {
-                let mut dropped = 0u64;
-                self.pending.retain(|&k, _| {
-                    if k > stream_idx {
-                        true
-                    } else {
-                        dropped = dropped.saturating_add(1);
-                        false
-                    }
-                });
-                let mut ready = vec![pkt];
-                let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
-                self.awaiting_first_keyframe = false;
-                self.next_expected = Some(next);
-                self.refresh_stall_state(now);
-                return ReorderOutput {
-                    ready,
-                    dropped,
-                    supersede_below_stream_id: (stream_idx > 0).then_some(stream_id),
-                };
-            }
-
-            if self.pending.contains_key(&stream_idx) {
-                return ReorderOutput {
-                    ready: Vec::new(),
-                    dropped: 1,
-                    supersede_below_stream_id: None,
-                };
-            }
-
-            self.pending.insert(stream_idx, (pkt, stream_id));
-            if self.stall_since.is_none() {
-                self.stall_since = Some(now);
-                self.pli_sent_for_stall = false;
-            }
-            let mut dropped = 0u64;
-            while self.pending.len() > MAX_REORDER_QUEUE {
-                if self.pending.pop_first().is_some() {
-                    dropped = dropped.saturating_add(1);
-                }
-            }
-            return ReorderOutput {
-                ready: Vec::new(),
-                dropped,
-                supersede_below_stream_id: None,
-            };
-        }
-
-        let Some(expected) = self.next_expected else {
-            self.next_expected = Some(stream_idx.saturating_add(1));
-            return ReorderOutput {
-                ready: vec![pkt],
-                dropped: 0,
-                supersede_below_stream_id: None,
-            };
-        };
-
-        if stream_idx < expected {
+        self.full_deadline = None;
+        if self.next_expected.is_some_and(|expected| stream_idx < expected) {
             return ReorderOutput {
                 ready: Vec::new(),
                 dropped: 1,
@@ -163,29 +124,29 @@ impl VideoReorderBuffer {
             };
         }
 
-        if is_keyframe {
-            let skipped = stream_idx.saturating_sub(expected);
-            self.pending.retain(|&k, _| k > stream_idx);
+        let is_keyframe = pkt.header.is_keyframe;
+        if is_keyframe || (self.evicted_in_gap == 0 && self.next_expected == Some(stream_idx)) {
+            let mut dropped = 0;
+            if is_keyframe {
+                let before = self.pending.len();
+                self.pending.retain(|&k, _| k > stream_idx);
+                // Evictions are reported immediately, not again when the IDR skips this gap.
+                dropped = match self.next_expected {
+                    Some(n) => (stream_idx - n).saturating_sub(self.evicted_in_gap),
+                    None => (before - self.pending.len()) as u64,
+                };
+                self.evicted_in_gap = 0;
+            }
             let mut ready = vec![pkt];
             let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
             self.next_expected = Some(next);
-            self.refresh_stall_state(now);
+            self.lookahead_at = None;
+            self.pli_sent_for_stall = false;
+            self.gap_deadline = (!self.pending.is_empty()).then(|| now + self.stall_timeout);
             return ReorderOutput {
                 ready,
-                dropped: skipped,
-                supersede_below_stream_id: Some(stream_id),
-            };
-        }
-
-        if stream_idx == expected {
-            let mut ready = vec![pkt];
-            let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
-            self.next_expected = Some(next);
-            self.refresh_stall_state(now);
-            return ReorderOutput {
-                ready,
-                dropped: 0,
-                supersede_below_stream_id: None,
+                dropped,
+                supersede_below_stream_id: (is_keyframe && stream_idx > 0).then_some(stream_id),
             };
         }
 
@@ -197,44 +158,23 @@ impl VideoReorderBuffer {
             };
         }
 
-        self.pending.insert(stream_idx, (pkt, stream_id));
-        if self.stall_since.is_none() {
-            self.stall_since = Some(now);
-            self.pli_sent_for_stall = false;
+        self.pending.insert(stream_idx, pkt);
+        let overflow = self.pending.len() > MAX_REORDER_QUEUE;
+        if overflow {
+            // Losing a reference makes this gap irrecoverable without a fresh IDR.
+            self.pending.pop_first();
+            self.evicted_in_gap += 1;
         }
-
-        if self.pli_sent_for_stall {
-            let mut dropped = 0u64;
-            while self.pending.len() > MAX_REORDER_QUEUE {
-                if self.pending.pop_first().is_some() {
-                    dropped = dropped.saturating_add(1);
-                }
-            }
-            return ReorderOutput {
-                ready: Vec::new(),
-                dropped,
-                supersede_below_stream_id: None,
-            };
-        }
-
-        if self.pending.len() >= MAX_REORDER_QUEUE {
-            if let Some(&min_idx) = self.pending.keys().next() {
-                let skipped = min_idx.saturating_sub(expected);
-                let mut ready = Vec::new();
-                let next = self.drain_contiguous_from(min_idx, &mut ready);
-                self.next_expected = Some(next);
-                self.refresh_stall_state(now);
-                return ReorderOutput {
-                    ready,
-                    dropped: skipped,
-                    supersede_below_stream_id: None,
-                };
+        if !self.pli_sent_for_stall {
+            if overflow {
+                self.gap_deadline = Some(now);
+            } else {
+                self.gap_deadline.get_or_insert(now + self.stall_timeout);
             }
         }
-
         ReorderOutput {
             ready: Vec::new(),
-            dropped: 0,
+            dropped: u64::from(overflow),
             supersede_below_stream_id: None,
         }
     }
@@ -245,9 +185,8 @@ mod tests {
     use super::*;
     use localdesk_proto::{ChromaFormat, FrameTimestamps, VideoCodec};
 
-    #[test]
-    fn video_reorder_buffer_recovers_out_of_order_p_frames_and_supersedes_on_idr() {
-        let mk_pkt = |seq: u64, is_keyframe: bool| EncodedPacket {
+    fn mk_pkt(seq: u64, is_keyframe: bool) -> EncodedPacket {
+        EncodedPacket {
             header: localdesk_proto::VideoFrameHeader {
                 seq,
                 width: 640,
@@ -259,8 +198,111 @@ mod tests {
                 payload_len: 1,
             },
             payload: vec![0xAAu8].into(),
-        };
+        }
+    }
 
+    #[test]
+    fn full_reorder_window_never_releases_frames_across_a_gap() {
+        let t0 = Instant::now();
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        buf.push(mk_pkt(0, true), 0, 3, t0);
+        for idx in 2..=5 {
+            let out = buf.push(mk_pkt(idx, false), idx, 3 + idx * 4, t0);
+            assert!(out.ready.is_empty(), "released P{idx} without P1");
+            assert_eq!(out.dropped, 0);
+        }
+        assert_eq!(buf.pending.len(), MAX_REORDER_QUEUE);
+        let out = buf.push(mk_pkt(1, false), 1, 7, t0 + Duration::from_millis(40));
+        let ready: Vec<_> = out.ready.iter().map(|pkt| pkt.header.seq).collect();
+        assert_eq!(ready, [1, 2, 3, 4, 5]);
+        assert_eq!(buf.stall_deadline(), None);
+    }
+
+    #[test]
+    fn lookahead_uses_one_grace_period_across_out_of_order_completions() {
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        let now = Instant::now();
+        let at = now + LOOKAHEAD_GRACE;
+        buf.push(mk_pkt(0, true), 0, 3, now);
+        assert_eq!(buf.receive_plan(2, now), (true, None));
+        assert_eq!(buf.receive_plan(3, now), (false, Some(at)));
+        let later = now + LOOKAHEAD_GRACE / 2;
+        buf.push(mk_pkt(2, false), 2, 11, later);
+        buf.push(mk_pkt(3, false), 3, 15, later);
+        assert_eq!(buf.receive_plan(1, later), (false, Some(at)));
+        assert_eq!(buf.poll_stall(at), StallAction::default());
+        assert_eq!(buf.receive_plan(1, at), (true, Some(later + VIDEO_STALL_TIMEOUT)));
+        buf.push(mk_pkt(4, true), 4, 19, at);
+        assert_eq!(buf.receive_plan(0, at), (true, None));
+    }
+
+    #[test]
+    fn reader_saturation_times_out_without_pending_packets_but_idle_does_not() {
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        let now = Instant::now();
+        let deadline = now + VIDEO_STALL_TIMEOUT;
+        assert_eq!(buf.receive_plan(0, now), (true, None));
+        assert_eq!(buf.receive_plan(4, now), (false, Some(deadline)));
+        assert_eq!(
+            buf.receive_plan(4, now + Duration::from_millis(200)),
+            (false, Some(deadline))
+        );
+        assert_eq!(
+            buf.poll_stall(deadline - Duration::from_millis(1)),
+            StallAction::default()
+        );
+        assert_eq!(
+            buf.poll_stall(deadline),
+            StallAction { cancel_oldest: true, request_keyframe: true }
+        );
+        assert_eq!(buf.receive_plan(3, deadline), (true, None));
+        assert!(!buf.receive_plan(4, deadline).0);
+        assert_eq!(
+            buf.poll_stall(deadline + VIDEO_STALL_TIMEOUT),
+            StallAction { cancel_oldest: true, request_keyframe: false }
+        );
+        buf.push(mk_pkt(5, true), 5, 23, deadline + VIDEO_STALL_TIMEOUT);
+        assert_eq!(buf.stall_deadline(), None);
+        assert!(!buf.pli_sent_for_stall);
+    }
+
+    #[test]
+    fn overflow_requests_recovery_once_and_preserves_the_total_budget() {
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        let now = Instant::now();
+        buf.push(mk_pkt(0, true), 0, 3, now);
+        for idx in 2..=5 {
+            buf.push(mk_pkt(idx, false), idx, 3 + idx * 4, now);
+            assert_eq!(buf.poll_stall(now), StallAction::default());
+        }
+        assert!(!buf.receive_plan(2, now).0);
+        let now = now + LOOKAHEAD_GRACE;
+        assert!(buf.receive_plan(2, now).0);
+        assert!(!buf.receive_plan(3, now).0);
+        for idx in 6..=12 {
+            let out = buf.push(mk_pkt(idx, false), idx, 3 + idx * 4, now);
+            assert!(out.ready.is_empty());
+            assert_eq!(out.dropped, 1);
+            assert_eq!(buf.pending.len(), MAX_REORDER_QUEUE);
+            let action = buf.poll_stall(now);
+            assert_eq!(action.request_keyframe, idx == 6);
+            assert!(!action.cancel_oldest);
+        }
+        // P1 can no longer restore the evicted P2. It must not rearm the same PLI.
+        let late = buf.push(mk_pkt(1, false), 1, 7, now);
+        assert!(late.ready.is_empty());
+        assert_eq!(late.dropped, 1);
+        assert_eq!(buf.stall_deadline(), None);
+        let idr = buf.push(mk_pkt(13, true), 13, 55, now);
+        assert_eq!(idr.ready.len(), 1);
+        assert_eq!(idr.ready[0].header.seq, 13);
+        assert_eq!(idr.dropped, 4);
+        assert_eq!(buf.stall_deadline(), None);
+        assert_eq!(buf.push(mk_pkt(14, false), 14, 59, now).ready.len(), 1);
+    }
+
+    #[test]
+    fn video_reorder_buffer_recovers_out_of_order_p_frames_and_supersedes_on_idr() {
         let t0 = Instant::now();
         let mut buf = VideoReorderBuffer::new(Duration::from_millis(120));
 
@@ -279,7 +321,7 @@ mod tests {
             buf.stall_deadline(),
             Some(t0 + Duration::from_millis(5) + Duration::from_millis(120))
         );
-        assert!(!buf.poll_stall_pli(t0 + Duration::from_millis(50)));
+        assert!(!buf.poll_stall(t0 + Duration::from_millis(50)).request_keyframe);
 
         // Missing P-frame on stream_idx 11 arrives -> flushes 11 then 12 in order and clears stall.
         let o11 = buf.push(mk_pkt(11, false), 11, 44, t0 + Duration::from_millis(12));
@@ -287,15 +329,15 @@ mod tests {
         assert_eq!(ready_seqs, vec![11, 12]);
         assert_eq!(o11.dropped, 0);
         assert_eq!(buf.stall_deadline(), None);
-        assert!(!buf.poll_stall_pli(t0 + Duration::from_millis(300)));
+        assert!(!buf.poll_stall(t0 + Duration::from_millis(300)).request_keyframe);
 
         // Simulate persistent loss on stream_idx 13 while 14 arrives -> triggers PLI at 120ms once.
         let t_gap = t0 + Duration::from_millis(20);
         let o14 = buf.push(mk_pkt(14, false), 14, 56, t_gap);
         assert!(o14.ready.is_empty());
-        assert!(!buf.poll_stall_pli(t_gap + Duration::from_millis(119)));
-        assert!(buf.poll_stall_pli(t_gap + Duration::from_millis(120)));
-        assert!(!buf.poll_stall_pli(t_gap + Duration::from_millis(200)));
+        assert!(!buf.poll_stall(t_gap + Duration::from_millis(119)).request_keyframe);
+        assert!(buf.poll_stall(t_gap + Duration::from_millis(120)).request_keyframe);
+        assert!(!buf.poll_stall(t_gap + Duration::from_millis(200)).request_keyframe);
 
         // IDR stream_idx 16 arrives on stream_id 64 -> supersedes 13, 14, 15 and cancels < 64.
         let o16 = buf.push(mk_pkt(16, true), 16, 64, t_gap + Duration::from_millis(130));
@@ -308,20 +350,6 @@ mod tests {
 
     #[test]
     fn video_reorder_buffer_holds_cold_start_p_frame_until_idr_and_ignores_capture_seq_skips() {
-        let mk_pkt = |seq: u64, is_keyframe: bool| EncodedPacket {
-            header: localdesk_proto::VideoFrameHeader {
-                seq,
-                width: 640,
-                height: 360,
-                codec: VideoCodec::Hevc,
-                chroma: ChromaFormat::Yuv444,
-                is_keyframe,
-                timestamps: FrameTimestamps::default(),
-                payload_len: 1,
-            },
-            payload: vec![0xBBu8].into(),
-        };
-
         let t0 = Instant::now();
         let mut buf = VideoReorderBuffer::new(Duration::from_millis(300));
 
@@ -349,37 +377,23 @@ mod tests {
 
     #[test]
     fn video_reorder_buffer_caps_pending_while_awaiting_pli_idr() {
-        let mk_pkt = |seq: u64, is_keyframe: bool| EncodedPacket {
-            header: localdesk_proto::VideoFrameHeader {
-                seq,
-                width: 640,
-                height: 360,
-                codec: VideoCodec::Hevc,
-                chroma: ChromaFormat::Yuv444,
-                is_keyframe,
-                timestamps: FrameTimestamps::default(),
-                payload_len: 1,
-            },
-            payload: vec![0xCCu8].into(),
-        };
-
         let t0 = Instant::now();
         let mut buf = VideoReorderBuffer::new(Duration::from_millis(500));
         let start = buf.push(mk_pkt(0, true), 0, 3, t0);
         assert_eq!(start.ready.len(), 1);
-        assert_eq!(buf.pending_len(), 0);
-        assert!(!buf.pli_sent());
+        assert!(buf.pending.is_empty());
+        assert!(!buf.pli_sent_for_stall);
 
         // Stream 1 stalls; stream 2 arrives and arms stall timer.
         let o2 = buf.push(mk_pkt(2, false), 2, 11, t0 + Duration::from_millis(10));
         assert!(o2.ready.is_empty());
-        assert_eq!(buf.pending_len(), 1);
-        assert!(!buf.pli_sent());
-        assert!(buf.poll_stall_pli(t0 + Duration::from_millis(510)));
-        assert!(buf.pli_sent());
+        assert_eq!(buf.pending.len(), 1);
+        assert!(!buf.pli_sent_for_stall);
+        assert!(buf.poll_stall(t0 + Duration::from_millis(510)).request_keyframe);
+        assert!(buf.pli_sent_for_stall);
 
         // Once PLI has fired, pushing > MAX_REORDER_QUEUE P-frames must NOT emit orphaned P-frames;
-        // it must keep pending_len() bounded at MAX_REORDER_QUEUE until recovery IDR arrives.
+        // it must keep the queue bounded until the recovery IDR arrives.
         let mut total_dropped = 0u64;
         for idx in 3..=(MAX_REORDER_QUEUE as u64 + 4) {
             let out = buf.push(
@@ -389,10 +403,10 @@ mod tests {
                 t0 + Duration::from_millis(520 + idx),
             );
             assert!(out.ready.is_empty());
-            assert!(buf.pending_len() <= MAX_REORDER_QUEUE);
+            assert!(buf.pending.len() <= MAX_REORDER_QUEUE);
             total_dropped += out.dropped;
         }
-        assert_eq!(buf.pending_len(), MAX_REORDER_QUEUE);
+        assert_eq!(buf.pending.len(), MAX_REORDER_QUEUE);
         assert!(total_dropped > 0);
 
         // Recovery IDR arrives -> supersedes all older streams cleanly and resets pli_sent.
@@ -407,7 +421,7 @@ mod tests {
         assert_eq!(rec.ready.len(), 1);
         assert_eq!(rec.ready[0].header.seq, idr_idx);
         assert_eq!(rec.supersede_below_stream_id, Some(idr_sid));
-        assert_eq!(buf.pending_len(), 0);
-        assert!(!buf.pli_sent());
+        assert!(buf.pending.is_empty());
+        assert!(!buf.pli_sent_for_stall);
     }
 }

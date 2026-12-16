@@ -1476,48 +1476,18 @@ pub(super) fn spawn_session_workers(
             if stop_recv.load(Ordering::Acquire) || (accept_closed && in_flight.is_empty()) {
                 break;
             }
-            let stall_deadline = reorder.stall_deadline();
-            let stall_sleep = tokio::time::sleep_until(
-                stall_deadline
+            let (allow_accept, wakeup) = reorder.receive_plan(in_flight.len(), Instant::now());
+            let recv_sleep = tokio::time::sleep_until(
+                wakeup
                     .map(tokio::time::Instant::from_std)
                     .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
             );
-            tokio::pin!(stall_sleep);
-            let allow_accept = !accept_closed
-                && in_flight.len() < MAX_CONCURRENT_VIDEO_RECV
-                && (in_flight.len() + reorder.pending_len() < MAX_CONCURRENT_VIDEO_RECV
-                    || reorder.pli_sent());
+            tokio::pin!(recv_sleep);
 
+            // Drain already completed reads before timing out or opening another stream.
+            // This branch can run at most MAX_CONCURRENT_VIDEO_RECV times without an accept.
             tokio::select! {
-                accepted = video_rx.accept_video_stream(),
-                    if allow_accept => {
-                    match accepted {
-                        Ok(mut incoming) => {
-                            let sid = incoming.stream_id();
-                            let sidx = incoming.stream_index();
-                            if min_idr_stream_id.is_some_and(|idr_sid| sid < idr_sid) {
-                                incoming.stop(0);
-                                counters_recv.seq_gap_dropped.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-                            in_flight_cancels.push((sid, cancel_tx));
-                            in_flight.spawn(async move {
-                                tokio::select! {
-                                    res = incoming.read_frame() => (sid, sidx, res),
-                                    _ = &mut cancel_rx => {
-                                        incoming.stop(0);
-                                        (sid, sidx, Err(anyhow!("video stream superseded by newer IDR")))
-                                    }
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            debug!(error = %err, "video receive accept ended");
-                            accept_closed = true;
-                        }
-                    }
-                }
+                biased;
                 Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
                     let (sid, sidx, res) = match joined {
                         Ok(triple) => triple,
@@ -1527,6 +1497,10 @@ pub(super) fn spawn_session_workers(
                         }
                     };
                     in_flight_cancels.retain(|(id, _)| *id != sid);
+                    // The IDR already accounted for these streams, even if read won the cancel race.
+                    if min_idr_stream_id.is_some_and(|idr_sid| sid < idr_sid) {
+                        continue;
+                    }
                     match res {
                         Ok(pkt) => {
                             let out = reorder.push(pkt, sidx, sid, Instant::now());
@@ -1567,12 +1541,46 @@ pub(super) fn spawn_session_workers(
                         }
                     }
                 }
-                _ = &mut stall_sleep, if stall_deadline.is_some() => {
-                    if reorder.poll_stall_pli(Instant::now()) {
-                        warn!("video stream reorder stall >=500ms; requesting keyframe");
+                _ = &mut recv_sleep, if wakeup.is_some() => {
+                    let action = reorder.poll_stall(Instant::now());
+                    if action.cancel_oldest && !in_flight_cancels.is_empty() {
+                        // QUIC accepts in stream order. Free one slot, not the entire window.
+                        let (sid, cancel) = in_flight_cancels.remove(0);
+                        debug!(stream_id = sid, "releasing stalled video reader");
+                        let _ = cancel.send(());
+                    }
+                    if action.request_keyframe {
+                        warn!("video stream reorder stall; requesting keyframe");
                         let _ = ctrl_pli_recv.send(ControlMsg::RequestKeyframe {
                             reason: "video reorder stall".to_string(),
                         });
+                    }
+                }
+                accepted = video_rx.accept_video_stream(), if !accept_closed && allow_accept => {
+                    match accepted {
+                        Ok(mut incoming) => {
+                            let sid = incoming.stream_id();
+                            let sidx = incoming.stream_index();
+                            if min_idr_stream_id.is_some_and(|idr_sid| sid < idr_sid) {
+                                incoming.stop(0);
+                                continue;
+                            }
+                            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                            in_flight_cancels.push((sid, cancel_tx));
+                            in_flight.spawn(async move {
+                                tokio::select! {
+                                    res = incoming.read_frame() => (sid, sidx, res),
+                                    _ = &mut cancel_rx => {
+                                        incoming.stop(0);
+                                        (sid, sidx, Err(anyhow!("video stream cancelled")))
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            debug!(error = %err, "video receive accept ended");
+                            accept_closed = true;
+                        }
                     }
                 }
             }
@@ -4807,6 +4815,135 @@ mod tests {
         });
         assert!(title.starts_with("[RECONNECTING #2 (1.0s) | Esc=Quit]"));
         assert!(title.contains("msi (1920x1080)"));
+    }
+
+    async fn check_recovery_idr(
+        key: usize,
+        held_p_frames: usize,
+        expected_plis: usize,
+    ) -> Result<()> {
+        use localdesk_core::{ScreenCapturer, SyntheticCapturer, VideoEncoder};
+        use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
+        use localdesk_proto::encode_video_header_fixed;
+        use localdesk_transport::{HostIdentity, HostInfo, QuicHost};
+
+        let mut capture = SyntheticCapturer::new(320, 192);
+        let mut encoder = FfmpegH264Encoder::new(EncoderConfig {
+            width: 320,
+            height: 192,
+            fps: 60,
+            bitrate_kbps: 1_200,
+            preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
+        })?;
+        let mut packets = Vec::new();
+        for seq in 0..=key {
+            let mut frame = capture.next_frame()?.unwrap();
+            frame.seq = seq as u64;
+            let packet = encoder.encode(&frame, seq == key)?;
+            assert_eq!(packet.header.is_keyframe, seq == 0 || seq == key);
+            packets.push(packet);
+        }
+
+        let id = HostIdentity::generate()?;
+        let host = QuicHost::bind(
+            "127.0.0.1:0".parse()?,
+            id.clone(),
+            HostInfo {
+                host_name: "reorder-test".into(),
+                width: 320,
+                height: 192,
+                codec: VideoCodec::H264,
+                encoder_name: "libx264".into(),
+                chroma: ChromaFormat::Yuv420,
+            },
+        )?;
+        let addr = host.local_addr()?;
+        let (mut server, (client, welcome)) = tokio::try_join!(
+            host.accept(),
+            QuicClient::connect(addr, &id.fingerprint_sha256, &id.pairing_token, "viewer-test"),
+        )?;
+        let info = parse_welcome_info(welcome, "libx264")?;
+        let shared = ViewerUiShared::new(info.host_name.clone(), info.encoder_label.clone());
+        let workers =
+            spawn_session_workers(client, &info, FfmpegH264Decoder::new()?, addr, &shared, true);
+        let next_seq = || async {
+            loop {
+                if let Some((frame, _, _)) = shared.latest.take_frame()? {
+                    return Ok::<_, anyhow::Error>(frame.seq());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            server.video.send_video_frame(&packets[0]).await?;
+            anyhow::ensure!(next_seq().await? == 0, "missing initial IDR");
+            // Hold the last byte until the next IDR decodes: no P-frame can pass P1.
+            let mut held = Vec::new();
+            for (i, pkt) in packets[1..key].iter().enumerate() {
+                if i < held_p_frames {
+                    let mut stream = server.conn.open_uni().await?;
+                    stream.write_all(&encode_video_header_fixed(&pkt.header)).await?;
+                    stream.write_all(&pkt.payload[..pkt.payload.len() - 1]).await?;
+                    held.push(stream);
+                } else {
+                    server.video.send_video_frame(pkt).await?;
+                }
+            }
+            server.video.send_video_frame(&packets[key]).await?;
+            while next_seq().await? != key as u64 {
+                anyhow::ensure!(held_p_frames == 0, "dependent frame escaped the gap");
+            }
+            // A marker on the same ordered control channel fences all earlier requests.
+            workers.ctrl_out_tx.send(ControlMsg::Ping { client_us: 0 })?;
+            let mut requests = Vec::new();
+            loop {
+                match server.control_rx.recv_control().await? {
+                    ControlMsg::RequestKeyframe { reason } => requests.push(reason),
+                    ControlMsg::Ping { client_us: 0 } => break,
+                    _ => {}
+                }
+            }
+            anyhow::ensure!(requests.len() == expected_plis, "unexpected PLIs: {requests:?}");
+            let counters = workers.telemetry_counters.snapshot();
+            anyhow::ensure!(counters.decode_errors == 0);
+            anyhow::ensure!(held_p_frames == 0 || counters.frames_received == 2);
+            anyhow::ensure!(
+                counters.frames_received + counters.seq_gap_dropped == key as u64 + 1,
+                "received {}, skipped {}",
+                counters.frames_received,
+                counters.seq_gap_dropped
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        workers.abort_and_close(b"reorder test done");
+        result.context("recovery IDR never reached the viewer")?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_idr_counts_superseded_frames_once_in_a_complete_burst() -> Result<()> {
+        check_recovery_idr(4, 0, 0).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_idr_passes_a_gap_with_two_pending_frames() -> Result<()> {
+        check_recovery_idr(4, 1, 0).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_idr_passes_three_incomplete_streams() -> Result<()> {
+        check_recovery_idr(4, 3, 0).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_idr_passes_a_full_reorder_window() -> Result<()> {
+        check_recovery_idr(6, 1, 0).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_idr_after_all_readers_stall_needs_one_request() -> Result<()> {
+        check_recovery_idr(5, 4, 1).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

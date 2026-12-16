@@ -342,6 +342,7 @@ pub struct AbrController {
     current_bitrate_kbps: u32,
     clean_ticks: u32,
     cooldown_ticks: u32,
+    recovery_ready: bool,
     rtt_streak: u32,
     bp_streak: u8,
     win_cur_min_rtt_us: Option<u64>,
@@ -363,6 +364,7 @@ impl AbrController {
             current_bitrate_kbps: max,
             clean_ticks: 0,
             cooldown_ticks: 0,
+            recovery_ready: false,
             rtt_streak: 0,
             bp_streak: 0,
             win_cur_min_rtt_us: None,
@@ -383,7 +385,13 @@ impl AbrController {
         self.min_bitrate_kbps
     }
 
+    /// The latest sample permits a previously deferred increase, even at the bitrate cap.
+    pub fn recovery_ready(&self) -> bool {
+        self.recovery_ready
+    }
+
     pub fn update(&mut self, sample: AbrSample) -> Option<AbrDecision> {
+        self.recovery_ready = false;
         let loss_rate = if sample.sent_packets >= 10 {
             sample.lost_packets as f64 / sample.sent_packets as f64
         } else {
@@ -487,7 +495,8 @@ impl AbrController {
                 return None;
             }
             self.clean_ticks = self.clean_ticks.saturating_add(1);
-            if self.clean_ticks >= 4
+            self.recovery_ready = self.clean_ticks >= 4;
+            if self.recovery_ready
                 && (self.clean_ticks - 4) % 2 == 0
                 && current < self.max_bitrate_kbps
             {

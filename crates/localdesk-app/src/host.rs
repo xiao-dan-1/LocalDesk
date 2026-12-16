@@ -566,6 +566,10 @@ impl HostAbrLoop {
     }
 
     fn step(&mut self, cur_quic: QuicStatsSnapshot, counters: &HostSessionCounters) {
+        self.step_at(cur_quic, counters, Instant::now());
+    }
+
+    fn step_at(&mut self, cur_quic: QuicStatsSnapshot, counters: &HostSessionCounters, now: Instant) {
         let qd = cur_quic.delta_since(&self.prev_quic);
         self.prev_quic = cur_quic;
 
@@ -589,15 +593,24 @@ impl HostAbrLoop {
             send_dropped: d_drop,
             active_frames: d_frames,
         };
-        if let Some(dec) = self.abr.update(sample) {
-            let now = Instant::now();
+        let decision = self.abr.update(sample);
+        let desired_kbps = self.abr.current_bitrate_kbps();
+        // Recheck the current target, never replay a stale increase or a suppressed drop.
+        let reason = if desired_kbps > self.applied_bitrate_kbps {
+            self.abr.recovery_ready().then_some(
+                decision.map_or("deferred_recovery", |dec| dec.reason),
+            )
+        } else {
+            decision.map(|dec| dec.reason)
+        };
+        if let Some(reason) = reason {
             let measured_kbps = ((qd.udp_tx_bytes.saturating_mul(8))
                 / (ABR_TICK_INTERVAL.as_millis() as u64))
                 .min(u64::from(u32::MAX)) as u32;
             let elapsed = self.last_apply_at.map(|t| now.duration_since(t));
             if !should_apply_abr_reconfig(
                 self.applied_bitrate_kbps,
-                dec.new_bitrate_kbps,
+                desired_kbps,
                 self.max_bitrate_kbps,
                 measured_kbps,
                 d_qbp,
@@ -606,10 +619,9 @@ impl HostAbrLoop {
                 return;
             }
             let prev_applied = self.applied_bitrate_kbps;
-            self.applied_bitrate_kbps = dec.new_bitrate_kbps;
+            self.applied_bitrate_kbps = desired_kbps;
             self.last_apply_at = Some(now);
-            self.target_bitrate
-                .store(dec.new_bitrate_kbps, Ordering::Release);
+            self.target_bitrate.store(desired_kbps, Ordering::Release);
             let loss_pct = if qd.sent_packets > 0 {
                 (qd.lost_packets as f64 * 100.0) / qd.sent_packets as f64
             } else {
@@ -617,10 +629,10 @@ impl HostAbrLoop {
             };
             info!(
                 old_kbps = prev_applied,
-                new_kbps = dec.new_bitrate_kbps,
+                new_kbps = desired_kbps,
                 max_kbps = self.max_bitrate_kbps,
                 measured_kbps,
-                reason = dec.reason,
+                reason,
                 rtt_ms = qd.rtt_us as f64 / 1000.0,
                 min_rtt_ms = qd.min_rtt_us as f64 / 1000.0,
                 loss_pct = format!("{loss_pct:.2}"),
@@ -1384,6 +1396,7 @@ async fn serve_sessions_inner(
         .name("localdesk-host-encode".to_string())
         .spawn(move || {
             let mut last_frame: Option<CapturedFrame> = None;
+            let mut deferred_for = None;
             let mut last_emitted_seq: Option<u64> = None;
             let mut was_available = init_available;
             let mut prev_state = init_state;
@@ -1534,7 +1547,7 @@ async fn serve_sessions_inner(
                 let slot_opt = tx_slot_cap
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|(_, tx, c)| (tx.clone(), Arc::clone(c))));
+                    .and_then(|g| g.as_ref().map(|(sid, tx, c)| (*sid, tx.clone(), Arc::clone(c))));
 
                 match cap_res {
                     Ok(Some(raw)) => {
@@ -1594,7 +1607,8 @@ async fn serve_sessions_inner(
                                 capturer.recycle_frame_buffer(buf);
                             }
                         }
-                        if let Some((tx, counters)) = slot_opt {
+                        deferred_for = None;
+                        if let Some((sid, tx, counters)) = slot_opt {
                             let key = fk_cap.swap(false, Ordering::AcqRel);
                             let send_stalled = !key
                                 && tx.capacity() == 0
@@ -1603,6 +1617,8 @@ async fn serve_sessions_inner(
                                     started if started != 0 && unix_now_us().saturating_sub(started) >= STALE_SEND_STALL_US
                                 );
                             if send_stalled {
+                                // A damage-driven desktop may never produce another update.
+                                deferred_for = Some(sid);
                                 counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
                             } else if let Some(frame_ref) = last_frame.as_mut() {
                                 ensure_monotonic_frame_seq(&mut last_emitted_seq, frame_ref);
@@ -1628,14 +1644,22 @@ async fn serve_sessions_inner(
                         }
                     }
                     Ok(None) => {
-                        if let Some((tx, counters)) = slot_opt {
-                            if fk_cap.swap(false, Ordering::AcqRel) {
+                        if let Some((sid, tx, counters)) = slot_opt {
+                            let key = fk_cap.swap(false, Ordering::AcqRel);
+                            let pending = deferred_for == Some(sid);
+                            if key || (pending && tx.capacity() > 0 && capturer.is_available()
+                                && !stream_paused_cap.load(Ordering::Acquire))
+                            {
                                 if let Some(cached) = last_frame.as_mut() {
+                                    deferred_for = None;
                                     ensure_monotonic_frame_seq(&mut last_emitted_seq, cached);
-                                    cached.set_capture_us(unix_now_us());
-                                    let res = encoder.encode_captured(cached, true);
-                                    dispatch_encoded_frame(&tx, &counters, &fk_cap, res, true);
-                                } else {
+                                    // A deferred update is a first delivery, not a replay.
+                                    if !pending {
+                                        cached.set_capture_us(unix_now_us());
+                                    }
+                                    let res = encoder.encode_captured(cached, key);
+                                    dispatch_encoded_frame(&tx, &counters, &fk_cap, res, key);
+                                } else if key {
                                     fk_cap.store(true, Ordering::Release);
                                 }
                             }
@@ -2721,6 +2745,87 @@ mod tests {
         drop(good);
         stop.store(true, Ordering::Release);
         let _ = host_task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_send_delivers_last_update_once_when_capture_goes_idle() -> Result<()> {
+        const LAST: u64 = 12;
+        struct FiniteCapture {
+            source: SyntheticCapturer,
+            last_us: Option<u64>,
+            idle: Option<tokio::sync::oneshot::Sender<u64>>,
+        }
+        impl ScreenCapturer for FiniteCapture {
+            fn resolution(&self) -> (u32, u32) {
+                self.source.resolution()
+            }
+
+            fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+                if let Some(ts) = self.last_us {
+                    if let Some(idle) = self.idle.take() {
+                        let _ = idle.send(ts);
+                    }
+                    return Ok(None);
+                }
+                let frame = self.source.next_frame()?.expect("synthetic frame");
+                if frame.seq == LAST {
+                    self.last_us = Some(frame.capture_us);
+                }
+                Ok(Some(frame))
+            }
+        }
+
+        let (idle, idle_rx) = tokio::sync::oneshot::channel();
+        let prepared = prepare_host_with_capturer(
+            "127.0.0.1:0".parse()?,
+            Box::new(FiniteCapture {
+                source: SyntheticCapturer::new(320, 180),
+                last_us: None,
+                idle: Some(idle),
+            }),
+            EncoderPreference::X264,
+            ChromaFormat::Yuv420,
+            2000,
+            60,
+            true,
+        )?;
+        let addr = prepared.local_addr()?;
+        let fp = prepared.fingerprint().to_owned();
+        let token = prepared.pairing_token().to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let host = tokio::spawn(serve_single_session(prepared, stop.clone()));
+        let (client, _) = QuicClient::connect(addr, &fp, &token, "static-tail").await?;
+
+        // Withhold stream credit until the last capture has passed the full send queue.
+        let timeout = Duration::from_secs(2);
+        let observed = tokio::time::timeout(timeout, async {
+            let last_us = idle_rx.await?;
+            let mut seqs = Vec::new();
+            let last = loop {
+                let header = client.video.recv_video_frame().await?.header;
+                seqs.push(header.seq);
+                if header.seq == LAST {
+                    break header;
+                }
+            };
+            let extra = tokio::time::timeout(
+                Duration::from_millis(100),
+                client.video.recv_video_frame(),
+            )
+            .await;
+            Ok::<_, anyhow::Error>((seqs, last, last_us, extra))
+        })
+        .await;
+        client.close("done");
+        stop.store(true, Ordering::Release);
+        tokio::time::timeout(timeout, host).await???;
+        let (seqs, last, last_us, extra) = observed.context("static update timed out")??;
+        assert_eq!(last.timestamps.capture_us, last_us);
+        assert!(!last.is_keyframe, "ordinary update forced a keyframe");
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(seqs.len() < LAST as usize + 1, "send stall did not shed any frames");
+        assert!(extra.is_err(), "duplicate update on static desktop");
+        Ok(())
     }
 
     #[tokio::test]
@@ -4106,6 +4211,148 @@ mod tests {
         drop(viewer);
         stop.store(true, Ordering::Release);
         let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+    }
+
+    // Feed cumulative session counters, not decisions, through the real publication gate.
+    fn abr_trace(ticks: &[AbrSample]) -> Vec<(u32, u32)> {
+        let published = Arc::new(AtomicU32::new(0));
+        let mut stats = QuicStatsSnapshot::default();
+        let mut host = HostAbrLoop::new(12_000, published.clone(), stats);
+        let counters = HostSessionCounters::default();
+        let start = Instant::now();
+        let mut targets = Vec::new();
+        for (i, tick) in ticks.iter().enumerate() {
+            stats.rtt_us = tick.rtt_us;
+            stats.min_rtt_us = tick.min_rtt_us;
+            stats.sent_packets += tick.sent_packets;
+            stats.lost_packets += tick.lost_packets;
+            stats.congestion_events += tick.congestion_events;
+            stats.udp_tx_bytes += tick.sent_packets * 625;
+            counters
+                .frames_sent
+                .fetch_add(tick.active_frames, Ordering::Relaxed);
+            counters
+                .queue_backpressure
+                .fetch_add(tick.queue_backpressure, Ordering::Relaxed);
+            counters
+                .send_dropped
+                .fetch_add(tick.send_dropped, Ordering::Relaxed);
+            host.step_at(stats, &counters, start + ABR_TICK_INTERVAL * i as u32);
+            targets.push((
+                host.abr.current_bitrate_kbps(),
+                published.load(Ordering::Acquire),
+            ));
+        }
+        targets
+    }
+
+    fn clean_abr_tick() -> AbrSample {
+        AbrSample {
+            active_frames: 30,
+            sent_packets: 1_000,
+            rtt_us: 3_000,
+            min_rtt_us: 3_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn abr_reconfig_rechecks_recovery_at_first_clean_tick_after_cooldown() {
+        let mut ticks = [clean_abr_tick(); 11];
+        ticks[0].lost_packets = 10;
+        let trace = abr_trace(&ticks);
+        assert_eq!(trace[0], (10_200, 10_200));
+        assert_eq!(trace[5], (12_000, 10_200)); // 2.5 s: still cooling down
+        assert_eq!(trace[6], (12_000, 12_000)); // 3.0 s: no new controller change
+        assert_eq!(trace[10], (12_000, 12_000));
+
+        ticks[1..=2].fill(AbrSample::default());
+        let delayed = abr_trace(&ticks);
+        assert_eq!(delayed[6], (10_200, 10_200));
+        assert_eq!(delayed[7], (12_000, 12_000));
+    }
+
+    #[test]
+    fn abr_reconfig_defers_on_idle_or_noise_and_discards_stale_recovery() {
+        let clean = clean_abr_tick();
+        let mut ticks = [clean; 8];
+        ticks[0].lost_packets = 10;
+        for blocked in [
+            AbrSample::default(),
+            AbrSample { lost_packets: 1, ..clean },
+            AbrSample { rtt_us: 25_000, ..clean },
+            AbrSample { queue_backpressure: 1, ..clean },
+        ] {
+            ticks[6] = blocked;
+            let trace = abr_trace(&ticks);
+            assert_eq!(trace[6], (12_000, 10_200), "{blocked:?}");
+            assert_eq!(trace[7], (12_000, 12_000), "{blocked:?}");
+        }
+
+        ticks[6] = AbrSample { send_dropped: 1, ..clean };
+        let congested = abr_trace(&ticks);
+        assert_eq!(congested[6], (8_400, 8_400));
+        assert_eq!(congested[7], (8_400, 8_400));
+    }
+
+    #[test]
+    fn abr_reconfig_does_not_replay_a_suppressed_low_traffic_drop() {
+        let clean = clean_abr_tick();
+        let quiet_loss = AbrSample { sent_packets: 100, lost_packets: 1, ..clean };
+        assert_eq!(abr_trace(&[quiet_loss, clean]), [(10_200, 12_000); 2]);
+    }
+
+    #[test]
+    #[ignore = "requires HEVC NVENC 4:4:4; run with --nocapture for recovery metrics"]
+    fn abr_nvenc_recovery_preserves_1440p_text() -> Result<()> {
+        use localdesk_core::{evaluate_bgra_quality, FineTextCapturer, VideoDecoder};
+        use localdesk_media::{raw_frame_to_bgra, FfmpegH264Decoder};
+
+        let mut ticks = [clean_abr_tick(); 9];
+        ticks[0].lost_packets = 10;
+        let targets = abr_trace(&ticks);
+        assert_eq!(targets[0].1, 10_200);
+        assert_eq!(targets[5].1, 10_200);
+        assert_eq!(targets[6].1, 12_000);
+
+        let (width, height) = (2560, 1440);
+        let mut encoder = FfmpegH264Encoder::new(EncoderConfig {
+            width,
+            height,
+            fps: 60,
+            bitrate_kbps: 12_000,
+            preference: EncoderPreference::HevcNvenc,
+            chroma: ChromaFormat::Yuv444,
+        })?;
+        let mut decoder = FfmpegH264Decoder::new_for_codec(encoder.codec())?;
+        // Replay identical 30-frame windows at nominal 60 Hz. Byte counts are
+        // encoded payload, not measured link throughput or wall-clock latency.
+        let published = std::iter::once(12_000).chain(targets.iter().map(|&(_, rate)| rate));
+        for (window, rate) in published.enumerate() {
+            encoder.set_bitrate_kbps(rate);
+            let mut source = FineTextCapturer::new(width, height);
+            let mut bytes = 0;
+            for offset in 0..30 {
+                let mut frame = source.next_frame()?.expect("active fine-text source");
+                frame.seq = (window * 30 + offset) as u64;
+                let packet = encoder.encode(&frame, false)?;
+                bytes += packet.payload.len();
+                let decoded = decoder.decode(&packet)?;
+                assert_eq!((decoded.seq, decoded.width, decoded.height), (frame.seq, width, height));
+                if window == 7 && matches!(offset, 0 | 4 | 29) {
+                    let bgra = raw_frame_to_bgra(&decoded)?;
+                    let q = evaluate_bgra_quality(&frame.data, &bgra, width, height);
+                    eprintln!(
+                        "recovery seq={} key={} bytes={} {q:?}",
+                        frame.seq, packet.header.is_keyframe, packet.payload.len()
+                    );
+                    assert!(q.ssim_luma >= 0.96 && q.psnr_rgb_db >= 32.0 && q.stroke_retention >= 0.90);
+                }
+                decoder.recycle_buffer(decoded.data);
+            }
+            eprintln!("window={window} target_kbps={rate} payload_bytes={bytes}");
+        }
+        Ok(())
     }
 
     #[test]
