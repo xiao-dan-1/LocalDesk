@@ -53,8 +53,8 @@ pub(crate) use input::{
     DatagramTxSlot, MouseCoalescer,
 };
 use input::{
-    cancel_dgram_mouse_settle, emit_ephemeral_mouse_move, emit_input, emit_release_all,
-    run_viewer_mouse_datagram_loop, sdl_mouse_button, send_control_msg, MOUSE_COALESCE_INTERVAL,
+    emit_ephemeral_mouse_move, emit_input, run_viewer_mouse_datagram_loop, sdl_mouse_button,
+    send_control_msg, ControlTx, MOUSE_COALESCE_INTERVAL,
 };
 pub(crate) use reorder::VideoReorderBuffer;
 use reorder::{MAX_CONCURRENT_VIDEO_RECV, VIDEO_STALL_TIMEOUT};
@@ -1043,7 +1043,7 @@ impl ViewerUiShared {
 
 pub(super) struct SessionWorkers {
     pub(super) conn_handle: SessionHandle,
-    pub(super) ctrl_out_tx: mpsc::UnboundedSender<ControlMsg>,
+    pub(super) ctrl_out_tx: ControlTx,
     pub(super) dgram_out_tx: Option<mpsc::UnboundedSender<DatagramMouseCmd>>,
     pub(super) datagrams_enabled: bool,
     pub(super) telemetry_meta: ViewerTelemetryMeta,
@@ -1136,7 +1136,7 @@ pub(super) fn spawn_session_workers(
     let mut control_rx = session.control_rx;
     let video_rx = session.video;
 
-    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let (ctrl_out_tx, mut ctrl_out_rx) = ControlTx::channel();
 
     let (dgram_out_tx, dgram_send_task) = if let Some(tx) = dgram_tx {
         let (dtx, drx) = mpsc::unbounded_channel::<DatagramMouseCmd>();
@@ -1190,13 +1190,17 @@ pub(super) fn spawn_session_workers(
     let stop_ctrl_tx = Arc::clone(&session_stop);
     let counters_ctrl_tx = Arc::clone(&telemetry_counters);
     let ctrl_send_task = tokio::spawn(async move {
-        while let Some(msg) = ctrl_out_rx.recv().await {
-            if matches!(msg, ControlMsg::RequestKeyframe { .. }) {
-                counters_ctrl_tx.pli_requests.fetch_add(1, Ordering::Relaxed);
-            }
-            if control_tx.send_control(&msg).await.is_err() {
-                stop_ctrl_tx.store(true, Ordering::Release);
-                break;
+        while let Some(item) = ctrl_out_rx.recv().await {
+            for msg in item.into_messages() {
+                if matches!(msg, ControlMsg::RequestKeyframe { .. }) {
+                    counters_ctrl_tx
+                        .pli_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if control_tx.send_control(&msg).await.is_err() {
+                    stop_ctrl_tx.store(true, Ordering::Release);
+                    return;
+                }
             }
         }
     });
@@ -2890,6 +2894,8 @@ fn run_sdl_inner(
     let mut window_focused = true;
     let mut mouse_in_viewport = true;
     let mut local_mouse_pos: Option<(f32, f32)> = None;
+    let sdl_version = sdl2::version::version();
+    let wheel_has_position = (sdl_version.major, sdl_version.minor) >= (2, 26);
     let mouse_util = sdl.mouse();
     let mut cursor_ctrl = ViewerCursorController::new(&mouse_util);
     let mut overlay_cursor: Option<CachedOverlayCursor<'_>> = None;
@@ -3053,7 +3059,7 @@ fn run_sdl_inner(
                             sync_title!(cur_banner.as_deref());
                         }
                         if enable_input {
-                            emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                            coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                         }
                     }
                     WindowEvent::Minimized | WindowEvent::Hidden => {
@@ -3076,7 +3082,7 @@ fn run_sdl_inner(
                             sync_title!(cur_banner.as_deref());
                         }
                         if enable_input {
-                            emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                            coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                         }
                     }
                     _ => {}
@@ -3090,7 +3096,7 @@ fn run_sdl_inner(
                 } => {
                     if is_osd_toggle_shortcut(enable_input, grabbed, repeat, keycode, keymod) {
                         if enable_input && is_connected {
-                            emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                            coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                         }
                         osd_enabled = !osd_enabled;
                         if osd_enabled {
@@ -3169,7 +3175,7 @@ fn run_sdl_inner(
                     {
                         match keycode {
                             Some(Keycode::K) => {
-                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 send_control_msg(
                                     ctrl_tx,
                                     ControlMsg::RequestKeyframe {
@@ -3179,7 +3185,7 @@ fn run_sdl_inner(
                                 continue;
                             }
                             Some(Keycode::Num1) => {
-                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 toggle_one_to_one(
                                     display.window_mut(),
                                     &mut one_to_one,
@@ -3193,7 +3199,7 @@ fn run_sdl_inner(
                                 continue;
                             }
                             Some(Keycode::F) => {
-                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 toggle_fullscreen(
                                     display.window_mut(),
                                     &mut fullscreen,
@@ -3205,7 +3211,7 @@ fn run_sdl_inner(
                                 continue;
                             }
                             Some(Keycode::M) => {
-                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 if let Some(target_idx) =
                                     next_monitor_from_meta(&shared.display_meta)
                                 {
@@ -3229,7 +3235,7 @@ fn run_sdl_inner(
                                 grabbed = !grabbed;
                                 osd_force_refresh = true;
                                 key_grab.set_grabbed(display.window_mut(), grabbed);
-                                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                                 info!(grabbed, "viewer keyboard grab state changed");
                                 sync_title!(cur_banner.as_deref());
                                 continue;
@@ -3298,16 +3304,12 @@ fn run_sdl_inner(
                         if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
                             mouse_in_viewport = true;
                             local_mouse_pos = Some((nx, ny));
-                            let _ = coalescer.flush_pending(now);
-                            cancel_dgram_mouse_settle(dgram_tx);
-                            emit_input(
+                            coalescer.emit_pointer_action(
                                 ctrl_tx,
+                                dgram_tx,
                                 &mut tracker,
-                                InputEvent::MouseMoveAbs { x: nx, y: ny },
-                            );
-                            emit_input(
-                                ctrl_tx,
-                                &mut tracker,
+                                now,
+                                local_mouse_pos,
                                 InputEvent::MouseButton {
                                     button: btn,
                                     pressed: true,
@@ -3320,19 +3322,16 @@ fn run_sdl_inner(
                     mouse_btn, x, y, ..
                 } if enable_input && is_connected => {
                     if let Some(btn) = sdl_mouse_button(mouse_btn) {
-                        cancel_dgram_mouse_settle(dgram_tx);
-                        if let Some((nx, ny)) = window_pos_to_normalized(x, y, vp_win) {
-                            local_mouse_pos = Some((nx, ny));
-                            let _ = coalescer.flush_pending(now);
-                            emit_input(
-                                ctrl_tx,
-                                &mut tracker,
-                                InputEvent::MouseMoveAbs { x: nx, y: ny },
-                            );
+                        let position = window_pos_to_normalized(x, y, vp_win);
+                        if position.is_some() {
+                            local_mouse_pos = position;
                         }
-                        emit_input(
+                        coalescer.emit_pointer_action(
                             ctrl_tx,
+                            dgram_tx,
                             &mut tracker,
+                            now,
+                            position,
                             InputEvent::MouseButton {
                                 button: btn,
                                 pressed: false,
@@ -3341,18 +3340,31 @@ fn run_sdl_inner(
                     }
                 }
                 Event::MouseWheel {
-                    x, y, direction, ..
+                    x,
+                    y,
+                    mouse_x,
+                    mouse_y,
+                    direction,
+                    ..
                 } if enable_input && is_connected => {
-                    if let Some(ev) = coalescer.flush_pending(now) {
-                        cancel_dgram_mouse_settle(dgram_tx);
-                        emit_input(ctrl_tx, &mut tracker, ev);
-                    }
                     let (dx, dy) = match direction {
                         MouseWheelDirection::Flipped => (-x, -y),
                         _ => (x, y),
                     };
                     if dx != 0 || dy != 0 {
-                        emit_input(ctrl_tx, &mut tracker, InputEvent::MouseWheel { dx, dy });
+                        let position = if wheel_has_position {
+                            window_pos_to_normalized(mouse_x, mouse_y, vp_win)
+                        } else {
+                            local_mouse_pos
+                        };
+                        coalescer.emit_pointer_action(
+                            ctrl_tx,
+                            dgram_tx,
+                            &mut tracker,
+                            now,
+                            position,
+                            InputEvent::MouseWheel { dx, dy },
+                        );
                     }
                 }
                 Event::ClipboardUpdate { .. } if enable_input && is_connected => {
@@ -3390,7 +3402,7 @@ fn run_sdl_inner(
                     info!("viewer keyboard grab released on foreground change");
                     sync_title!(cur_banner.as_deref());
                 }
-                emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
             }
 
             if let Some(InputEvent::MouseMoveAbs { x: mx, y: my }) =
@@ -3645,7 +3657,7 @@ fn run_sdl_inner(
                     }
                 }
                 if enable_input {
-                    emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                    coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
                 }
                 if one_to_one {
                     let _ = display.window_mut().set_size(stream_w, stream_h);
@@ -3824,7 +3836,7 @@ fn run_sdl_inner(
         if grabbed {
             key_grab.set_grabbed(display.window_mut(), false);
         }
-        emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+        coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
     }
 
     Ok(())

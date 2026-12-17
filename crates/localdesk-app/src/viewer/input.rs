@@ -14,13 +14,48 @@ pub(crate) enum DatagramMouseCmd {
     CancelSettle,
 }
 
-pub(crate) type ControlTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<ControlMsg>>>>;
+pub(crate) type ControlTxSlot = Arc<Mutex<Option<ControlTx>>>;
 pub(crate) type DatagramTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<DatagramMouseCmd>>>>;
+
+#[derive(Clone)]
+pub(crate) struct ControlTx(mpsc::UnboundedSender<QueuedControl>);
+
+pub(super) enum QueuedControl {
+    Single(ControlMsg),
+    Pointer { x: f32, y: f32, action: InputEvent },
+}
+
+impl QueuedControl {
+    pub(super) fn into_messages(self) -> impl Iterator<Item = ControlMsg> {
+        let (position, msg) = match self {
+            Self::Single(msg) => (None, msg),
+            Self::Pointer { x, y, action } => (
+                Some(ControlMsg::Input(InputEvent::MouseMoveAbs { x, y })),
+                ControlMsg::Input(action),
+            ),
+        };
+        position.into_iter().chain(std::iter::once(msg))
+    }
+}
+
+impl ControlTx {
+    pub(super) fn channel() -> (Self, mpsc::UnboundedReceiver<QueuedControl>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self(tx), rx)
+    }
+
+    pub(super) fn send(
+        &self,
+        msg: ControlMsg,
+    ) -> Result<(), mpsc::error::SendError<QueuedControl>> {
+        self.0.send(QueuedControl::Single(msg))
+    }
+}
 
 pub(super) async fn run_viewer_mouse_datagram_loop(
     tx: localdesk_transport::DatagramSender,
     mut rx: mpsc::UnboundedReceiver<DatagramMouseCmd>,
-    ctrl_fallback: mpsc::UnboundedSender<ControlMsg>,
+    ctrl_fallback: ControlTx,
     stop: Arc<AtomicBool>,
 ) {
     const MOUSE_SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
@@ -60,12 +95,7 @@ pub(super) async fn run_viewer_mouse_datagram_loop(
                             }
                         }
                     }
-                    DatagramMouseCmd::CancelSettle => {
-                        // Cancel any pending 18ms datagram settle retransmit when the reliable
-                        // control stream sends a newer pointer position or release_all so a lost
-                        // datagram cannot warp the Host cursor backwards after a click/drag/wheel.
-                        pending_settle = None;
-                    }
+                    DatagramMouseCmd::CancelSettle => pending_settle = None,
                 }
             }
             _ = &mut settle_sleep, if pending_settle.is_some() => {
@@ -78,9 +108,13 @@ pub(super) async fn run_viewer_mouse_datagram_loop(
 }
 
 pub(super) fn send_control_msg(ctrl_slot: &ControlTxSlot, msg: ControlMsg) {
+    enqueue_control(ctrl_slot, QueuedControl::Single(msg));
+}
+
+fn enqueue_control(ctrl_slot: &ControlTxSlot, item: QueuedControl) {
     if let Ok(guard) = ctrl_slot.lock() {
         if let Some(ref tx) = *guard {
-            let _ = tx.send(msg);
+            let _ = tx.0.send(item);
         }
     }
 }
@@ -109,22 +143,12 @@ pub(super) fn emit_ephemeral_mouse_move(
     send_control_msg(ctrl_slot, ControlMsg::Input(ev));
 }
 
-pub(super) fn cancel_dgram_mouse_settle(dgram_slot: &DatagramTxSlot) {
+fn cancel_dgram_mouse_settle(dgram_slot: &DatagramTxSlot) {
     if let Ok(guard) = dgram_slot.lock() {
         if let Some(ref tx) = *guard {
             let _ = tx.send(DatagramMouseCmd::CancelSettle);
         }
     }
-}
-
-pub(super) fn emit_release_all(
-    ctrl_slot: &ControlTxSlot,
-    dgram_slot: &DatagramTxSlot,
-    tracker: &mut InputStateTracker,
-) {
-    cancel_dgram_mouse_settle(dgram_slot);
-    let _ = tracker.release_all();
-    send_control_msg(ctrl_slot, ControlMsg::Input(InputEvent::ReleaseAll));
 }
 
 pub(super) fn sdl_mouse_button(btn: SdlMouseButton) -> Option<MouseButton> {
@@ -207,11 +231,49 @@ impl MouseCoalescer {
         }
     }
 
+    fn take_pending(&mut self, now: Instant) -> Option<(f32, f32)> {
+        let position = self.pending.take()?;
+        self.last_sent = Some(now);
+        Some(position)
+    }
+
     pub(crate) fn flush_pending(&mut self, now: Instant) -> Option<InputEvent> {
-        self.pending.take().map(|(x, y)| {
-            self.last_sent = Some(now);
-            InputEvent::MouseMoveAbs { x, y }
-        })
+        self.take_pending(now)
+            .map(|(x, y)| InputEvent::MouseMoveAbs { x, y })
+    }
+
+    pub(super) fn emit_release_all(
+        &mut self,
+        ctrl: &ControlTxSlot,
+        dgram: &DatagramTxSlot,
+        tracker: &mut InputStateTracker,
+    ) {
+        self.pending = None;
+        cancel_dgram_mouse_settle(dgram);
+        emit_input(ctrl, tracker, InputEvent::ReleaseAll);
+    }
+
+    pub(super) fn emit_pointer_action(
+        &mut self,
+        ctrl: &ControlTxSlot,
+        dgram: &DatagramTxSlot,
+        tracker: &mut InputStateTracker,
+        now: Instant,
+        position: Option<(f32, f32)>,
+        action: InputEvent,
+    ) {
+        cancel_dgram_mouse_settle(dgram);
+        tracker.apply(&action);
+        let pending = self.take_pending(now);
+        let position = match action {
+            InputEvent::MouseWheel { .. } => position.or(pending),
+            _ => position,
+        };
+        let item = match position {
+            Some((x, y)) => QueuedControl::Pointer { x, y, action },
+            None => QueuedControl::Single(ControlMsg::Input(action)),
+        };
+        enqueue_control(ctrl, item);
     }
 
     pub(crate) fn poll_due(&mut self, now: Instant) -> Option<InputEvent> {
@@ -242,6 +304,110 @@ mod tests {
     use super::*;
     use localdesk_proto::{ChromaFormat, DatagramMsg, VideoCodec};
     use localdesk_transport::QuicClient;
+
+    #[test]
+    fn pointer_action_queues_one_item_and_releases_outside_the_viewport() {
+        let (tx, mut rx) = ControlTx::channel();
+        let ctrl = Arc::new(Mutex::new(Some(tx.clone())));
+        let (moves, mut commands) = mpsc::unbounded_channel();
+        let dgram = Arc::new(Mutex::new(Some(moves)));
+        let mut tracker = InputStateTracker::new();
+        let mut mouse = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
+        let now = Instant::now();
+        let button = |pressed| InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed,
+        };
+        assert!(mouse.push_move(0.0, 0.0, now).is_some());
+        assert!(mouse.push_move(0.1, 0.2, now).is_none());
+        mouse.emit_pointer_action(
+            &ctrl,
+            &dgram,
+            &mut tracker,
+            now,
+            Some((0.75, 0.5)),
+            button(true),
+        );
+        let fallback = ControlMsg::Input(InputEvent::MouseMoveAbs { x: 0.2, y: 0.3 });
+        tx.send(fallback.clone()).unwrap();
+        assert_eq!(commands.try_recv().unwrap(), DatagramMouseCmd::CancelSettle);
+        assert_eq!(tracker.active_count(), 1);
+        assert_eq!(mouse.next_due_in(now), None);
+        assert_eq!(
+            rx.try_recv().unwrap().into_messages().collect::<Vec<_>>(),
+            [
+                ControlMsg::Input(InputEvent::MouseMoveAbs { x: 0.75, y: 0.5 }),
+                ControlMsg::Input(button(true)),
+            ]
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().into_messages().collect::<Vec<_>>(),
+            [fallback]
+        );
+
+        assert!(mouse.push_move(0.2, 0.3, now).is_none());
+        mouse.emit_pointer_action(&ctrl, &dgram, &mut tracker, now, None, button(false));
+        assert_eq!(commands.try_recv().unwrap(), DatagramMouseCmd::CancelSettle);
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(mouse.poll_due(now + MOUSE_COALESCE_INTERVAL), None);
+        assert_eq!(
+            rx.try_recv().unwrap().into_messages().collect::<Vec<_>>(),
+            [ControlMsg::Input(button(false))]
+        );
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn wheel_prefers_event_position_and_falls_back_to_pending_motion() {
+        let (tx, mut rx) = ControlTx::channel();
+        let ctrl = Arc::new(Mutex::new(Some(tx)));
+        let dgram = Arc::new(Mutex::new(None));
+        let mut tracker = InputStateTracker::new();
+        let mut mouse = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
+        let now = Instant::now();
+        let wheel = InputEvent::MouseWheel { dx: 0, dy: 1 };
+        let event_pos = (0.75, 0.5);
+        let pending_pos = (0.25, 0.5);
+        assert!(mouse.push_move(0.0, 0.0, now).is_some());
+        for (position, (x, y)) in [(Some(event_pos), event_pos), (None, pending_pos)] {
+            assert!(mouse.push_move(pending_pos.0, pending_pos.1, now).is_none());
+            mouse.emit_pointer_action(&ctrl, &dgram, &mut tracker, now, position, wheel.clone());
+            assert_eq!(
+                rx.try_recv().unwrap().into_messages().collect::<Vec<_>>(),
+                [
+                    ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }),
+                    ControlMsg::Input(wheel.clone()),
+                ]
+            );
+            assert!(rx.is_empty());
+            assert_eq!(mouse.poll_due(now + MOUSE_COALESCE_INTERVAL), None);
+        }
+    }
+
+    #[test]
+    fn release_all_clears_both_pending_moves() {
+        let (tx, mut rx) = ControlTx::channel();
+        let ctrl = Arc::new(Mutex::new(Some(tx)));
+        let (moves, mut commands) = mpsc::unbounded_channel();
+        let dgram = Arc::new(Mutex::new(Some(moves)));
+        let mut tracker = InputStateTracker::new();
+        let mut mouse = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
+        let now = Instant::now();
+        assert!(mouse.push_move(0.1, 0.1, now).is_some());
+        assert!(mouse.push_move(0.2, 0.2, now).is_none());
+        tracker.apply(&InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        mouse.emit_release_all(&ctrl, &dgram, &mut tracker);
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(commands.try_recv().unwrap(), DatagramMouseCmd::CancelSettle);
+        assert_eq!(
+            rx.try_recv().unwrap().into_messages().collect::<Vec<_>>(),
+            [ControlMsg::Input(InputEvent::ReleaseAll)]
+        );
+        assert_eq!(mouse.poll_due(now + MOUSE_COALESCE_INTERVAL), None);
+    }
 
     #[test]
     fn letterbox_viewport_centers_and_rejects_black_bars() {
@@ -317,7 +483,7 @@ mod tests {
             .datagram_receiver()
             .expect("v2 datagram receiver");
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DatagramMouseCmd>();
-        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel::<ControlMsg>();
+        let (ctrl_tx, _ctrl_rx) = ControlTx::channel();
         let stop = Arc::new(AtomicBool::new(false));
 
         let loop_handle = tokio::spawn(run_viewer_mouse_datagram_loop(

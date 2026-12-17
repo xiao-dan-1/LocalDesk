@@ -1177,6 +1177,69 @@ async fn measure_input_and_safety(
     ], rtt_p95_ms))
 }
 
+#[tokio::test]
+async fn late_mouse_datagram_cannot_retarget_reliable_pointer_actions() -> Result<()> {
+    let (recorder, state) = RecordingInjector::new();
+    let prepared = prepare_host_with_capturer(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Box::new(SyntheticCapturer::new(320, 192)),
+        EncoderPreference::X264,
+        ChromaFormat::Yuv420,
+        2000,
+        20,
+        true,
+    )?
+    .with_injector(Some(Box::new(recorder)));
+    let host = VerifyHost::spawn(prepared, false)?;
+    let (mut client, _) = host.connect("pointer-order").await?;
+    let datagrams = client.datagram_sender().context("datagrams required")?;
+    let left = |pressed| InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed,
+    };
+    let expected = [
+        ((0.75, 0.25), left(true)),
+        ((0.50, 0.75), left(false)),
+        ((0.25, 1.00), InputEvent::MouseWheel { dx: -1, dy: 2 }),
+    ];
+    for &((x, y), ref action) in &expected {
+        client
+            .control_tx
+            .send_control(&ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }))
+            .await?;
+        ping_barrier(&mut client, "pointer positioned").await?;
+
+        // Force the first delivery of an older move between the reliable position and action.
+        datagrams.send_mouse_move(0.25, 0.50)?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let late = InputEvent::MouseMoveAbs { x: 0.25, y: 0.50 };
+            while state.lock().unwrap().events.last() != Some(&late) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("interleaved datagram did not reach the injector")?;
+        client
+            .control_tx
+            .send_control(&ControlMsg::Input(action.clone()))
+            .await?;
+    }
+    ping_barrier(&mut client, "pointer actions injected").await?;
+    client.close("done");
+    host.shutdown_checked("pointer-order").await?;
+
+    let mut pos = None;
+    let mut actual = Vec::new();
+    for event in &state.lock().unwrap().events {
+        match *event {
+            InputEvent::MouseMoveAbs { x, y } => pos = Some((x, y)),
+            _ => actual.push((pos.expect("position before action"), event.clone())),
+        }
+    }
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
 async fn measure_session_lifecycle(
     encoder: EncoderPreference,
     width: u32,

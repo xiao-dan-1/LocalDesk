@@ -399,9 +399,16 @@ pub async fn run_host(opts: HostOptions) -> Result<()> {
     serve_sessions(prepared, stop).await
 }
 
+struct PointerTarget {
+    x: f32,
+    y: f32,
+    positioned: bool,
+}
+
 struct InputGuard {
     injector: Option<Box<dyn InputInjector>>,
     tracker: InputStateTracker,
+    pointer_target: Option<PointerTarget>,
 }
 
 impl InputGuard {
@@ -409,23 +416,59 @@ impl InputGuard {
         Self {
             injector,
             tracker: InputStateTracker::new(),
+            pointer_target: None,
         }
     }
 
-    fn handle(&mut self, event: &InputEvent) {
-        if matches!(event, InputEvent::ReleaseAll) {
-            self.release_all();
-            return;
+    fn handle_datagram_move(&mut self, x: f32, y: f32) {
+        let moved = self.inject(&InputEvent::MouseMoveAbs { x, y });
+        if let Some(target) = &mut self.pointer_target {
+            target.positioned = moved && (x, y) == (target.x, target.y);
         }
+    }
+
+    fn position_pointer(&mut self, x: f32, y: f32) -> bool {
+        x.is_finite() && y.is_finite() && self.inject(&InputEvent::MouseMoveAbs { x, y })
+    }
+
+    fn handle_control(&mut self, event: &InputEvent) {
+        // A datagram can arrive between the Viewer's reliable move and its action.
+        // Restore that move under the same lock only for the adjacent input.
+        let target = self.pointer_target.take();
+        match *event {
+            InputEvent::MouseMoveAbs { x, y } => {
+                let positioned = self.position_pointer(x, y);
+                self.pointer_target = Some(PointerTarget { x, y, positioned });
+                return;
+            }
+            InputEvent::MouseButton { .. } | InputEvent::MouseWheel { .. } => {
+                if let Some(target) = target.filter(|pos| !pos.positioned) {
+                    if !self.position_pointer(target.x, target.y)
+                        && !matches!(event, InputEvent::MouseButton { pressed: false, .. })
+                    {
+                        return;
+                    }
+                }
+            }
+            InputEvent::ReleaseAll => return self.release_all(),
+            InputEvent::Key { .. } => {}
+        }
+        self.inject(event);
+    }
+
+    fn inject(&mut self, event: &InputEvent) -> bool {
         self.tracker.apply(event);
         if let Some(inj) = self.injector.as_mut() {
             if let Err(err) = inj.inject(event) {
                 warn!(error = %err, "input injection failed");
+                return false;
             }
         }
+        true
     }
 
     fn release_all(&mut self) {
+        self.pointer_target = None;
         let released = self.tracker.release_all();
         if let Some(inj) = self.injector.as_mut() {
             for ev in &released {
@@ -1926,7 +1969,7 @@ fn spawn_session_task(
                             let cx = x.clamp(0.0, 1.0);
                             let cy = y.clamp(0.0, 1.0);
                             if let Ok(mut guard) = guard_dgram_rx.lock() {
-                                guard.handle(&InputEvent::MouseMoveAbs { x: cx, y: cy });
+                                guard.handle_datagram_move(cx, cy);
                             }
                         }
                     }
@@ -2215,7 +2258,7 @@ fn spawn_session_task(
                 }
                 Ok(ControlMsg::Input(event)) => {
                     if let Ok(mut guard) = guard_ctrl.lock() {
-                        guard.handle(&event);
+                        guard.handle_control(&event);
                     }
                 }
                 Ok(ControlMsg::ClipboardText(text)) => {
@@ -2494,6 +2537,87 @@ mod tests {
             let _ = g.tracker.release_all();
             Ok(())
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct PointerRecorder {
+        events: Arc<Mutex<Vec<InputEvent>>>,
+        reject_moves: Arc<AtomicBool>,
+    }
+
+    impl PointerRecorder {
+        fn take_events(&self) -> Vec<InputEvent> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    impl InputInjector for PointerRecorder {
+        fn inject(&mut self, event: &InputEvent) -> Result<()> {
+            if matches!(event, InputEvent::MouseMoveAbs { .. })
+                && self.reject_moves.load(Ordering::Relaxed)
+            {
+                bail!("simulated motion failure");
+            }
+            self.events.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+
+        fn release_all(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn left_button(pressed: bool) -> InputEvent {
+        InputEvent::MouseButton {
+            button: localdesk_proto::MouseButton::Left,
+            pressed,
+        }
+    }
+
+    #[test]
+    fn pointer_target_is_consumed_once_and_cleared_on_release() {
+        let recorder = PointerRecorder::default();
+        let mut guard = InputGuard::new(Some(Box::new(recorder.clone())));
+        let target = InputEvent::MouseMoveAbs { x: 0.75, y: 0.5 };
+        let drag = InputEvent::MouseMoveAbs { x: 0.25, y: 0.5 };
+        guard.handle_control(&target);
+        guard.handle_control(&left_button(true));
+        guard.handle_datagram_move(0.25, 0.5);
+        guard.handle_control(&left_button(false));
+        assert_eq!(
+            recorder.take_events(),
+            [target.clone(), left_button(true), drag, left_button(false)]
+        );
+
+        guard.handle_control(&target);
+        guard.handle_datagram_move(0.25, 0.5);
+        guard.handle_control(&InputEvent::ReleaseAll);
+        recorder.take_events();
+        guard.handle_control(&left_button(true));
+        guard.release_all();
+        assert_eq!(
+            recorder.take_events(),
+            [left_button(true), left_button(false)]
+        );
+    }
+
+    #[test]
+    fn pointer_target_failure_blocks_press_and_wheel_but_never_release() {
+        let recorder = PointerRecorder::default();
+        let mut guard = InputGuard::new(Some(Box::new(recorder.clone())));
+        let target = InputEvent::MouseMoveAbs { x: 0.75, y: 0.5 };
+        guard.handle_control(&left_button(true));
+        guard.handle_control(&target);
+        guard.handle_datagram_move(0.25, 0.5);
+        recorder.reject_moves.store(true, Ordering::Relaxed);
+        recorder.take_events();
+        guard.handle_control(&left_button(false));
+        guard.handle_control(&target);
+        guard.handle_control(&left_button(true));
+        guard.handle_control(&target);
+        guard.handle_control(&InputEvent::MouseWheel { dx: 0, dy: 1 });
+        assert_eq!(recorder.take_events(), [left_button(false)]);
+        assert_eq!(guard.tracker.active_count(), 0);
     }
 
     #[tokio::test]
