@@ -239,7 +239,6 @@ pub struct MonitorInfoMsg {
 }
 
 /// Control messages exchanged over the reliable bidirectional QUIC control stream.
-// IMPORTANT: Always append new variants at the end to preserve bincode wire discriminants.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMsg {
     Hello {
@@ -1093,6 +1092,13 @@ mod tests {
         assert_eq!(dec, msg);
     }
 
+    // A length prefix and each enclosing enum tag occupy four bytes on the wire.
+    fn assert_wire_tag(msg: &ControlMsg, offset: usize, expected: u32) {
+        let framed = encode_framed(msg, MAX_CONTROL_MSG_LEN).expect("encode variant");
+        let actual = u32::from_le_bytes(framed[offset..offset + 4].try_into().unwrap());
+        assert_eq!(actual, expected, "wire discriminant drifted for {msg:?}");
+    }
+
     #[test]
     fn control_msg_wire_discriminants_are_append_only() {
         let variants = vec![
@@ -1165,8 +1171,6 @@ mod tests {
         ];
 
         for (expected_idx, msg) in variants.iter().enumerate() {
-            // Exhaustive match forces compile failure if any new variant is added without
-            // updating this discriminant-lock test.
             let canonical_idx = match msg {
                 ControlMsg::Hello { .. } => 0,
                 ControlMsg::Welcome { .. } => 1,
@@ -1187,12 +1191,58 @@ mod tests {
                 ControlMsg::InputBlockStatus { .. } => 16,
             };
             assert_eq!(canonical_idx, expected_idx);
-            let framed = encode_framed(msg, MAX_CONTROL_MSG_LEN).expect("encode variant");
-            let wire_idx = u32::from_le_bytes([framed[4], framed[5], framed[6], framed[7]]);
-            assert_eq!(
-                wire_idx, expected_idx as u32,
-                "wire discriminant drifted for {msg:?}"
-            );
+            assert_wire_tag(msg, 4, expected_idx as u32);
+        }
+    }
+
+    #[test]
+    fn input_event_wire_discriminants_are_append_only() {
+        let events = [
+            InputEvent::Key {
+                scancode: 4,
+                pressed: true,
+            },
+            InputEvent::MouseMoveAbs { x: 0.25, y: 0.75 },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            InputEvent::MouseWheel { dx: -1, dy: 2 },
+            InputEvent::ReleaseAll,
+        ];
+        for event in events {
+            let expected = match event {
+                InputEvent::Key { .. } => 0,
+                InputEvent::MouseMoveAbs { .. } => 1,
+                InputEvent::MouseButton { .. } => 2,
+                InputEvent::MouseWheel { .. } => 3,
+                InputEvent::ReleaseAll => 4,
+            };
+            assert_wire_tag(&ControlMsg::Input(event), 8, expected);
+        }
+    }
+
+    #[test]
+    fn mouse_button_wire_discriminants_are_append_only() {
+        for button in [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::X1,
+            MouseButton::X2,
+        ] {
+            let expected = match button {
+                MouseButton::Left => 0,
+                MouseButton::Right => 1,
+                MouseButton::Middle => 2,
+                MouseButton::X1 => 3,
+                MouseButton::X2 => 4,
+            };
+            let event = InputEvent::MouseButton {
+                button,
+                pressed: true,
+            };
+            assert_wire_tag(&ControlMsg::Input(event), 12, expected);
         }
     }
 
