@@ -980,19 +980,16 @@ mod tests {
         let mut host_guard = ClipboardGuard::new();
         let mut viewer_guard = ClipboardGuard::new();
 
-        // Viewer copies "hello" -> Host applies -> Host local poll sees "hello" -> suppressed!
         let outgoing = viewer_guard.should_send_local("hello").expect("send hello");
         let to_apply = host_guard.accept_remote(&outgoing).expect("host accept");
         assert_eq!(to_apply, "hello");
         assert!(host_guard.should_send_local(&to_apply).is_none());
 
-        // Host copies "world" -> Viewer applies -> Viewer local poll sees "world" -> suppressed!
         let back = host_guard.should_send_local("world").expect("send world");
         let v_apply = viewer_guard.accept_remote(&back).expect("viewer accept");
         assert_eq!(v_apply, "world");
         assert!(viewer_guard.should_send_local(&v_apply).is_none());
 
-        // Empty and > 256 KiB payloads are ignored cleanly.
         assert!(viewer_guard.should_send_local("").is_none());
         let oversized = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
         assert!(viewer_guard.should_send_local(&oversized).is_none());
@@ -1268,13 +1265,11 @@ mod tests {
         assert!(!host.should_send_local(&oversized));
         assert!(!host.accept_remote(&oversized));
 
-        // Viewer -> Host -> must not echo back
         assert!(viewer.should_send_local(&png_a));
         assert!(!viewer.should_send_local(&png_a));
         assert!(host.accept_remote(&png_a));
         assert!(!host.should_send_local(&png_a));
 
-        // Host -> Viewer -> must not echo back
         assert!(host.should_send_local(&png_b));
         assert!(viewer.accept_remote(&png_b));
         assert!(!viewer.should_send_local(&png_b));

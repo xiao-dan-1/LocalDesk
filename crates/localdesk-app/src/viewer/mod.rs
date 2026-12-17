@@ -1790,9 +1790,7 @@ async fn supervise_session_lifecycle(
             _ = &mut workers.decode_task => {}
             _ = &mut workers.ctrl_recv_task => {}
             _ = &mut workers.ctrl_send_task => {}
-            res = ui_closed_rx.changed(), if !*ui_closed_rx.borrow() => {
-                let _ = res;
-            }
+            _ = ui_closed_rx.changed(), if !*ui_closed_rx.borrow() => {}
         }
 
         let kind = workers.conn_handle.disconnect_kind();

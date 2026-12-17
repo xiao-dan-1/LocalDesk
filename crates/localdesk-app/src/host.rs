@@ -4357,7 +4357,6 @@ mod tests {
 
     #[test]
     fn abr_reconfig_gate_skips_redundant_and_oscillating_steps() {
-        // Equal bitrate never applies.
         assert!(!should_apply_abr_reconfig(12_000, 12_000, 12_000, 5_000, 0, None));
 
         // Drop when stream already sits well below desired cap and backpressure=0: skip NVENC IDR churn.

@@ -306,7 +306,6 @@ mod tests {
         let t0 = Instant::now();
         let mut buf = VideoReorderBuffer::new(Duration::from_millis(120));
 
-        // In-order start.
         let o0 = buf.push(mk_pkt(10, true), 10, 40, t0);
         assert_eq!(o0.ready.len(), 1);
         assert_eq!(o0.ready[0].header.seq, 10);
@@ -323,7 +322,6 @@ mod tests {
         );
         assert!(!buf.poll_stall(t0 + Duration::from_millis(50)).request_keyframe);
 
-        // Missing P-frame on stream_idx 11 arrives -> flushes 11 then 12 in order and clears stall.
         let o11 = buf.push(mk_pkt(11, false), 11, 44, t0 + Duration::from_millis(12));
         let ready_seqs: Vec<u64> = o11.ready.iter().map(|p| p.header.seq).collect();
         assert_eq!(ready_seqs, vec![11, 12]);
@@ -339,7 +337,6 @@ mod tests {
         assert!(buf.poll_stall(t_gap + Duration::from_millis(120)).request_keyframe);
         assert!(!buf.poll_stall(t_gap + Duration::from_millis(200)).request_keyframe);
 
-        // IDR stream_idx 16 arrives on stream_id 64 -> supersedes 13, 14, 15 and cancels < 64.
         let o16 = buf.push(mk_pkt(16, true), 16, 64, t_gap + Duration::from_millis(130));
         assert_eq!(o16.ready.len(), 1);
         assert_eq!(o16.ready[0].header.seq, 16);
@@ -359,7 +356,6 @@ mod tests {
         assert_eq!(early_p.dropped, 0);
         assert!(buf.stall_deadline().is_some());
 
-        // Cold-start IDR arrives on stream_idx 0 -> flushes IDR(0) then P(1) without decoder error.
         let cold_idr = buf.push(mk_pkt(0, true), 0, 3, t0 + Duration::from_millis(3));
         let ready_seqs: Vec<u64> = cold_idr.ready.iter().map(|p| p.header.seq).collect();
         assert_eq!(ready_seqs, vec![0, 1]);
@@ -409,7 +405,6 @@ mod tests {
         assert_eq!(buf.pending.len(), MAX_REORDER_QUEUE);
         assert!(total_dropped > 0);
 
-        // Recovery IDR arrives -> supersedes all older streams cleanly and resets pli_sent.
         let idr_idx = MAX_REORDER_QUEUE as u64 + 5;
         let idr_sid = 3 + idr_idx * 4;
         let rec = buf.push(

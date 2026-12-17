@@ -245,15 +245,12 @@ mod tests {
 
     #[test]
     fn letterbox_viewport_centers_and_rejects_black_bars() {
-        // 1920x1080 (16:9) inside a 1000x1000 square window -> 1000x563 centered at y=218.
         let vp = compute_viewport_rect(1000, 1000, 1920, 1080);
         assert_eq!(vp, (0, 218, 1000, 563));
 
-        // Top and bottom black bars return None.
         assert_eq!(window_pos_to_normalized(500, 100, vp), None);
         assert_eq!(window_pos_to_normalized(500, 900, vp), None);
 
-        // Top-left and center inside viewport normalize accurately.
         let tl = window_pos_to_normalized(0, 218, vp).unwrap();
         assert!((tl.0 - 0.0).abs() < 1e-4);
         assert!((tl.1 - 0.0).abs() < 1e-4);
@@ -272,19 +269,16 @@ mod tests {
             coalescer.push_move(0.1, 0.1, t0),
             Some(InputEvent::MouseMoveAbs { x: 0.1, y: 0.1 })
         );
-        // Rapid burst within 8ms coalesces to latest coordinate only.
         assert_eq!(coalescer.push_move(0.2, 0.2, t0 + Duration::from_millis(2)), None);
         assert_eq!(coalescer.push_move(0.3, 0.4, t0 + Duration::from_millis(5)), None);
         assert_eq!(coalescer.poll_due(t0 + Duration::from_millis(6)), None);
 
-        // Immediate flush before MouseButtonDown emits the final (0.3, 0.4).
         assert_eq!(
             coalescer.flush_pending(t0 + Duration::from_millis(6)),
             Some(InputEvent::MouseMoveAbs { x: 0.3, y: 0.4 })
         );
         assert_eq!(coalescer.flush_pending(t0 + Duration::from_millis(6)), None);
 
-        // Next due poll after interval sends pending trailing move.
         assert_eq!(coalescer.push_move(0.8, 0.9, t0 + Duration::from_millis(9)), None);
         assert_eq!(
             coalescer.poll_due(t0 + Duration::from_millis(15)),

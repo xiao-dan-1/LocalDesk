@@ -871,7 +871,6 @@ async fn measure_static_idle_frames(
 
     let (mut client, _) = vhost.connect("verify-idle").await?;
 
-    // Receive 3 active frames first, then switch capturer into static/idle mode.
     for _ in 0..3 {
         let _ = tokio::time::timeout(Duration::from_secs(5), client.video.recv_video_frame())
             .await
@@ -1561,7 +1560,6 @@ async fn measure_dynamic_resolution(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // Switch to alternate resolution.
     let down_started = Instant::now();
     use_alt.store(true, Ordering::Release);
     let mut down_ms = 0.0;
@@ -1601,7 +1599,6 @@ async fn measure_dynamic_resolution(
         (guard.tracker.active_count(), guard.release_all_calls)
     };
 
-    // Switch back to original resolution within the same active session.
     let up_started = Instant::now();
     use_alt.store(false, Ordering::Release);
     let mut up_ms = 0.0;
@@ -2152,7 +2149,6 @@ async fn measure_multi_monitor_switch(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // 1. Same-res switch 0 -> 1.
     client
         .control_tx
         .send_control(&ControlMsg::SwitchMonitor { index: 1 })
@@ -2177,7 +2173,6 @@ async fn measure_multi_monitor_switch(
         (guard.tracker.active_count(), guard.release_all_calls)
     };
 
-    // 2. Cross-res switch 1 -> 2.
     client
         .control_tx
         .send_control(&ControlMsg::SwitchMonitor { index: 2 })
@@ -2195,7 +2190,6 @@ async fn measure_multi_monitor_switch(
     )
     .await?;
 
-    // 3. Cross-res switch back 2 -> 0.
     client
         .control_tx
         .send_control(&ControlMsg::SwitchMonitor { index: 0 })
