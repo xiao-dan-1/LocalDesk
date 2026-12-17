@@ -173,7 +173,7 @@ fn read_cpu_model() -> String {
     "unknown".to_string()
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn parse_linux_cpuinfo_model(contents: &str) -> Option<String> {
     for line in contents.lines() {
         if let Some((k, v)) = line.split_once(':') {
