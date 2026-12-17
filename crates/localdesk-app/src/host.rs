@@ -22,15 +22,17 @@ use localdesk_core::{
 use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ClipboardImageGuard, ControlMsg, DatagramMsg,
-    DatagramSeqGuard, InputEvent, InputStateTracker, MonitorInfoMsg, VideoFrameHeader,
-    MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
+    MonitorInfoMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     BulkMessage, HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
-    CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL,
+    CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL, CLOSE_CODE_PROTOCOL_ERROR,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+mod input;
+use input::InputGuard;
 
 use crate::observability::{
     chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
@@ -397,109 +399,6 @@ pub async fn run_host(opts: HostOptions) -> Result<()> {
         stop_sig.store(true, Ordering::Release);
     });
     serve_sessions(prepared, stop).await
-}
-
-struct PointerTarget {
-    x: f32,
-    y: f32,
-    positioned: bool,
-}
-
-struct InputGuard {
-    injector: Option<Box<dyn InputInjector>>,
-    tracker: InputStateTracker,
-    pointer_target: Option<PointerTarget>,
-}
-
-impl InputGuard {
-    fn new(injector: Option<Box<dyn InputInjector>>) -> Self {
-        Self {
-            injector,
-            tracker: InputStateTracker::new(),
-            pointer_target: None,
-        }
-    }
-
-    fn handle_datagram_move(&mut self, x: f32, y: f32) {
-        let moved = self.inject(&InputEvent::MouseMoveAbs { x, y });
-        if let Some(target) = &mut self.pointer_target {
-            target.positioned = moved && (x, y) == (target.x, target.y);
-        }
-    }
-
-    fn position_pointer(&mut self, x: f32, y: f32) -> bool {
-        x.is_finite() && y.is_finite() && self.inject(&InputEvent::MouseMoveAbs { x, y })
-    }
-
-    fn handle_control(&mut self, event: &InputEvent) {
-        // A datagram can arrive between the Viewer's reliable move and its action.
-        // Restore that move under the same lock only for the adjacent input.
-        let target = self.pointer_target.take();
-        match *event {
-            InputEvent::MouseMoveAbs { x, y } => {
-                let positioned = self.position_pointer(x, y);
-                self.pointer_target = Some(PointerTarget { x, y, positioned });
-                return;
-            }
-            InputEvent::MouseButton { .. } | InputEvent::MouseWheel { .. } => {
-                if let Some(target) = target.filter(|pos| !pos.positioned) {
-                    if !self.position_pointer(target.x, target.y)
-                        && !matches!(event, InputEvent::MouseButton { pressed: false, .. })
-                    {
-                        return;
-                    }
-                }
-            }
-            InputEvent::ReleaseAll => return self.release_all(),
-            InputEvent::Key { .. } => {}
-        }
-        self.inject(event);
-    }
-
-    fn inject(&mut self, event: &InputEvent) -> bool {
-        self.tracker.apply(event);
-        if let Some(inj) = self.injector.as_mut() {
-            if let Err(err) = inj.inject(event) {
-                warn!(error = %err, "input injection failed");
-                return false;
-            }
-        }
-        true
-    }
-
-    fn release_all(&mut self) {
-        self.pointer_target = None;
-        let released = self.tracker.release_all();
-        if let Some(inj) = self.injector.as_mut() {
-            for ev in &released {
-                if let Err(err) = inj.inject(ev) {
-                    warn!(error = %err, "release_all inject failed");
-                }
-            }
-            if let Err(err) = inj.release_all() {
-                warn!(error = %err, "injector release_all failed");
-            }
-        }
-    }
-
-    fn poll_input_block_status(&mut self) -> InputBlockStatus {
-        self.injector
-            .as_mut()
-            .map(|inj| inj.poll_input_block_status())
-            .unwrap_or_default()
-    }
-}
-
-impl Drop for InputGuard {
-    fn drop(&mut self) {
-        if self.tracker.active_count() > 0 {
-            debug!(
-                held = self.tracker.active_count(),
-                "releasing held inputs on disconnect"
-            );
-            self.release_all();
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -1813,11 +1712,12 @@ async fn serve_sessions_inner(
                     std::future::pending::<()>().await;
                 }
             }, if active.is_some() => {
-                active = None;
-                stream_paused.store(false, Ordering::Release);
-                if let Ok(mut guard) = input_guard.lock() {
-                    guard.release_all();
+                if let Some(finished) = active.take() {
+                    if let Ok(mut guard) = input_guard.lock() {
+                        guard.end_session(finished.id);
+                    }
                 }
+                stream_paused.store(false, Ordering::Release);
                 if single_session {
                     break;
                 }
@@ -1930,6 +1830,9 @@ fn spawn_session_task(
     } = shared;
     let session_stop = Arc::new(AtomicBool::new(false));
     let conn = session.handle();
+    if let Ok(mut guard) = input_guard.lock() {
+        guard.begin_session(sid, session.ordered_pointer_enabled());
+    }
     let dgram_tx = session.datagram_sender();
     let dgram_rx = session.datagram_receiver();
     let bulk_tx = session.bulk_sender();
@@ -1958,19 +1861,14 @@ fn spawn_session_task(
     let guard_dgram_rx = Arc::clone(input_guard);
     let dgram_recv_task = dgram_rx.map(|rx| {
         tokio::spawn(async move {
-            let mut seq_guard = DatagramSeqGuard::default();
             loop {
                 if stop_dgram_rx.load(Ordering::Relaxed) {
                     break;
                 }
                 match rx.recv_datagram().await {
-                    Ok(DatagramMsg::MouseMoveAbs { seq, x, y }) => {
-                        if x.is_finite() && y.is_finite() && seq_guard.accept(seq) {
-                            let cx = x.clamp(0.0, 1.0);
-                            let cy = y.clamp(0.0, 1.0);
-                            if let Ok(mut guard) = guard_dgram_rx.lock() {
-                                guard.handle_datagram_move(cx, cy);
-                            }
+                    Ok(DatagramMsg::MouseMoveAbs(movement)) => {
+                        if let Ok(mut guard) = guard_dgram_rx.lock() {
+                            guard.handle_datagram_move(sid, movement);
                         }
                     }
                     Ok(DatagramMsg::CursorPos { .. }) => {}
@@ -1995,20 +1893,12 @@ fn spawn_session_task(
     });
     let stop_send = Arc::clone(&session_stop);
     let ctrl_send_task = tokio::spawn(async move {
-        const CURSOR_SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
         let mut last_cursor_visible: Option<bool> = None;
         let mut pending_settle: Option<(u32, f32, f32, bool, tokio::time::Instant)> = None;
         loop {
             if stop_send.load(Ordering::Relaxed) {
                 break;
             }
-            let settle_sleep = tokio::time::sleep_until(
-                pending_settle
-                    .map(|(_, _, _, _, deadline)| deadline)
-                    .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
-            );
-            tokio::pin!(settle_sleep);
-
             tokio::select! {
                 maybe_msg = ctrl_out_rx.recv() => {
                     let Some(msg) = maybe_msg else { break; };
@@ -2024,7 +1914,7 @@ fn spawn_session_task(
                                         x,
                                         y,
                                         visible,
-                                        tokio::time::Instant::now() + CURSOR_SETTLE_ECHO_DELAY,
+                                        tokio::time::Instant::now() + crate::deadline::SETTLE_ECHO_DELAY,
                                     ));
                                     continue;
                                 }
@@ -2038,7 +1928,7 @@ fn spawn_session_task(
                         break;
                     }
                 }
-                _ = &mut settle_sleep, if pending_settle.is_some() => {
+                _ = crate::deadline::wait_until(pending_settle.map(|(_, _, _, _, at)| at)) => {
                     if let Some((seq, x, y, visible, _)) = pending_settle.take() {
                         if let Some(ref tx) = dgram_tx {
                             let _ = tx.resend_cursor_pos(seq, x, y, visible);
@@ -2082,42 +1972,25 @@ fn spawn_session_task(
     let img_guard_bulk_rx = Arc::clone(&img_guard);
     let clip_backend_bulk_rx = Arc::clone(clipboard_backend);
     let bulk_recv_task = tokio::spawn(async move {
-        loop {
-            if stop_bulk_rx.load(Ordering::Acquire) {
-                break;
+        while let Some(png) = crate::bulk::next_image(&bulk_rx, &stop_bulk_rx, "host").await {
+            let accepted = img_guard_bulk_rx
+                .lock()
+                .ok()
+                .is_some_and(|mut g| g.accept_remote(&png));
+            if !accepted {
+                continue;
             }
-            match bulk_rx.recv_bulk().await {
-                Ok(BulkMessage::ClipboardImagePng(png)) => {
-                    let accepted = img_guard_bulk_rx
-                        .lock()
-                        .ok()
-                        .is_some_and(|mut g| g.accept_remote(&png));
-                    if accepted {
-                        let png_len = png.len();
-                        if let Ok(mut cb_slot) = clip_backend_bulk_rx.lock() {
-                            if let Some(cb) = cb_slot.as_mut() {
-                                if let Err(err) = cb.set_image_png(&png) {
-                                    warn!(error = %err, "host clipboard set_image_png failed");
-                                } else {
-                                    info!(
-                                        bytes = png_len,
-                                        direction = "viewer->host",
-                                        "applied remote clipboard image"
-                                    );
-                                }
-                            }
-                        }
+            if let Ok(mut cb_slot) = clip_backend_bulk_rx.lock() {
+                if let Some(cb) = cb_slot.as_mut() {
+                    if let Err(err) = cb.set_image_png(&png) {
+                        warn!(error = %err, "host clipboard set_image_png failed");
+                    } else {
+                        info!(
+                            bytes = png.len(),
+                            direction = "viewer->host",
+                            "applied remote clipboard image"
+                        );
                     }
-                }
-                Err(err) => {
-                    if stop_bulk_rx.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let msg = err.to_string();
-                    if msg.contains("closed") || msg.contains("connection") || msg.contains("EOF") {
-                        break;
-                    }
-                    warn!(error = %err, "ignored invalid host bulk stream");
                 }
             }
         }
@@ -2231,6 +2104,7 @@ fn spawn_session_task(
     });
 
     let stop_ctrl = Arc::clone(&session_stop);
+    let conn_ctrl = conn.clone();
     let fk_ctrl = Arc::clone(force_keyframe);
     let stream_paused_ctrl = Arc::clone(stream_paused);
     let guard_ctrl = Arc::clone(input_guard);
@@ -2256,9 +2130,13 @@ fn spawn_session_task(
                         debug!(%reason, "throttled burst keyframe request (PLI)");
                     }
                 }
-                Ok(ControlMsg::Input(event)) => {
+                Ok(msg @ (ControlMsg::Input(_) | ControlMsg::Pointer { .. })) => {
                     if let Ok(mut guard) = guard_ctrl.lock() {
-                        guard.handle_control(&event);
+                        if let Err(err) = guard.handle_input(sid, &msg) {
+                            warn!(error = %err, "invalid pointer command");
+                            conn_ctrl.close(CLOSE_CODE_PROTOCOL_ERROR, b"invalid pointer command");
+                            break;
+                        }
                     }
                 }
                 Ok(ControlMsg::ClipboardText(text)) => {
@@ -2314,7 +2192,7 @@ fn spawn_session_task(
             }
         }
         if let Ok(mut guard) = guard_ctrl.lock() {
-            guard.release_all();
+            guard.end_session(sid);
         }
     });
 
@@ -2407,7 +2285,7 @@ fn spawn_session_task(
             let _ = t.await;
         }
         if let Ok(mut guard) = guard_cleanup.lock() {
-            guard.release_all();
+            guard.end_session(sid);
         }
     });
 
@@ -2430,6 +2308,9 @@ async fn teardown_active_session(
     input_guard: &Arc<std::sync::Mutex<InputGuard>>,
 ) {
     cur.session_stop.store(true, Ordering::Release);
+    if let Ok(mut guard) = input_guard.lock() {
+        guard.end_session(cur.id);
+    }
     cur.conn.close(close_code, close_reason);
     if let Ok(mut slot) = active_pkt_tx.lock() {
         if slot.as_ref().is_some_and(|(id, _, _)| *id == cur.id) {
@@ -2447,9 +2328,6 @@ async fn teardown_active_session(
     {
         cur.handle.abort();
         let _ = cur.handle.await;
-    }
-    if let Ok(mut guard) = input_guard.lock() {
-        guard.release_all();
     }
 }
 
@@ -2470,11 +2348,11 @@ fn hostname_string() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use localdesk_core::RawFrame;
+    use localdesk_proto::{InputEvent, InputStateTracker, PixelFormat};
+    use localdesk_transport::QuicClient;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Mutex;
-    use localdesk_core::RawFrame;
-    use localdesk_proto::PixelFormat;
-    use localdesk_transport::QuicClient;
 
     struct ToggleCapturer {
         width: u32,
@@ -2537,87 +2415,6 @@ mod tests {
             let _ = g.tracker.release_all();
             Ok(())
         }
-    }
-
-    #[derive(Clone, Default)]
-    struct PointerRecorder {
-        events: Arc<Mutex<Vec<InputEvent>>>,
-        reject_moves: Arc<AtomicBool>,
-    }
-
-    impl PointerRecorder {
-        fn take_events(&self) -> Vec<InputEvent> {
-            std::mem::take(&mut *self.events.lock().unwrap())
-        }
-    }
-
-    impl InputInjector for PointerRecorder {
-        fn inject(&mut self, event: &InputEvent) -> Result<()> {
-            if matches!(event, InputEvent::MouseMoveAbs { .. })
-                && self.reject_moves.load(Ordering::Relaxed)
-            {
-                bail!("simulated motion failure");
-            }
-            self.events.lock().unwrap().push(event.clone());
-            Ok(())
-        }
-
-        fn release_all(&mut self) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    fn left_button(pressed: bool) -> InputEvent {
-        InputEvent::MouseButton {
-            button: localdesk_proto::MouseButton::Left,
-            pressed,
-        }
-    }
-
-    #[test]
-    fn pointer_target_is_consumed_once_and_cleared_on_release() {
-        let recorder = PointerRecorder::default();
-        let mut guard = InputGuard::new(Some(Box::new(recorder.clone())));
-        let target = InputEvent::MouseMoveAbs { x: 0.75, y: 0.5 };
-        let drag = InputEvent::MouseMoveAbs { x: 0.25, y: 0.5 };
-        guard.handle_control(&target);
-        guard.handle_control(&left_button(true));
-        guard.handle_datagram_move(0.25, 0.5);
-        guard.handle_control(&left_button(false));
-        assert_eq!(
-            recorder.take_events(),
-            [target.clone(), left_button(true), drag, left_button(false)]
-        );
-
-        guard.handle_control(&target);
-        guard.handle_datagram_move(0.25, 0.5);
-        guard.handle_control(&InputEvent::ReleaseAll);
-        recorder.take_events();
-        guard.handle_control(&left_button(true));
-        guard.release_all();
-        assert_eq!(
-            recorder.take_events(),
-            [left_button(true), left_button(false)]
-        );
-    }
-
-    #[test]
-    fn pointer_target_failure_blocks_press_and_wheel_but_never_release() {
-        let recorder = PointerRecorder::default();
-        let mut guard = InputGuard::new(Some(Box::new(recorder.clone())));
-        let target = InputEvent::MouseMoveAbs { x: 0.75, y: 0.5 };
-        guard.handle_control(&left_button(true));
-        guard.handle_control(&target);
-        guard.handle_datagram_move(0.25, 0.5);
-        recorder.reject_moves.store(true, Ordering::Relaxed);
-        recorder.take_events();
-        guard.handle_control(&left_button(false));
-        guard.handle_control(&target);
-        guard.handle_control(&left_button(true));
-        guard.handle_control(&target);
-        guard.handle_control(&InputEvent::MouseWheel { dx: 0, dy: 1 });
-        assert_eq!(recorder.take_events(), [left_button(false)]);
-        assert_eq!(guard.tracker.active_count(), 0);
     }
 
     #[tokio::test]

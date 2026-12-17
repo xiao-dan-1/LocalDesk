@@ -12,7 +12,7 @@ use localdesk_core::StageSummary;
 use localdesk_proto::ChromaFormat;
 use localdesk_transport::{default_config_dir, ensure_private_dir, QuicStatsSnapshot};
 use serde::{Deserialize, Serialize};
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::{writer::EitherWriter, MakeWriter};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
@@ -410,10 +410,17 @@ fn spawn_rotating_writer(
     Ok((handle, managed))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsoleLog {
+    Stdout,
+    Stderr,
+}
+
 /// Initializes terminal + non-blocking rotating file logging and the JSONL telemetry sink.
 pub fn init_observability(
     log_level: Option<&str>,
     explicit_log_dir: Option<PathBuf>,
+    console: ConsoleLog,
 ) -> Result<ObservabilityGuard> {
     let filter = match log_level {
         Some(lvl) => EnvFilter::try_new(lvl)
@@ -477,10 +484,15 @@ pub fn init_observability(
             .with_writer(NonBlockingRotatingMakeWriter { handle })
     });
 
-    let stdout_ansi = console_ansi_enabled();
+    let terminal = tracing_subscriber::fmt::layer()
+        .with_ansi(console_ansi_enabled())
+        .with_writer(move || match console {
+            ConsoleLog::Stdout => EitherWriter::A(io::stdout()),
+            ConsoleLog::Stderr => EitherWriter::B(io::stderr()),
+        });
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_ansi(stdout_ansi))
+        .with(terminal)
         .with(file_layer)
         .try_init()
         .context("initialize tracing subscriber")?;
@@ -1125,8 +1137,8 @@ mod tests {
             unix_now_ms()
         );
         let dir = std::env::temp_dir().join(unique);
-        let g1 = init_observability(Some("warn"), Some(dir.clone()));
-        let g2 = init_observability(Some("warn"), Some(dir.clone()));
+        let g1 = init_observability(Some("warn"), Some(dir.clone()), ConsoleLog::Stdout);
+        let g2 = init_observability(Some("warn"), Some(dir.clone()), ConsoleLog::Stderr);
         // Whichever call loses the global tracing init race must fail cleanly and clean its threads.
         assert!(g1.is_ok() || g2.is_ok());
         assert!(g1.is_err() || g2.is_err());

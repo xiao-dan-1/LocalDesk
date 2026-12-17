@@ -155,6 +155,16 @@ pub struct CursorBitmap {
     pub rgba: Vec<u8>,
 }
 
+/// Invert the Viewer's `pixel / extent` input coordinates. At a different
+/// resolution use the nearest pixel, keeping the far edge inside the surface.
+pub fn input_pixel(position: f32, extent: u32) -> u32 {
+    if !position.is_finite() {
+        return 0;
+    }
+    let pixel = (position.clamp(0.0, 1.0) * extent as f32).round() as u32;
+    pixel.min(extent.saturating_sub(1))
+}
+
 /// Incremental out-of-band cursor state produced by a `ScreenCapturer`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CursorUpdate {

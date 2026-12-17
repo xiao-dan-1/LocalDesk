@@ -1,6 +1,8 @@
 mod bench_suite;
+mod bulk;
 #[cfg(target_os = "linux")]
 mod cuda_gl;
+mod deadline;
 mod host;
 #[cfg(target_os = "linux")]
 mod linux_clipboard;
@@ -25,6 +27,7 @@ use host::{prepare_host, run_host, serve_single_session, CaptureSource, HostOpti
 use localdesk_media::EncoderPreference;
 use localdesk_proto::ChromaFormat;
 use localdesk_transport::{default_config_dir, KnownHosts};
+use observability::ConsoleLog;
 use viewer::{run_bench_remote, run_unlock, run_viewer, BenchRemoteOptions, UnlockOptions, ViewerOptions};
 
 #[derive(Parser)]
@@ -414,10 +417,10 @@ struct BenchRemoteSuiteArgs {
     /// Duration of sustained 60Hz smoothness phase per round in seconds.
     #[arg(long, default_value_t = 10)]
     duration_secs: u64,
-    /// Number of Cursor-RTT round-trip probes per round.
+    /// Cursor round trips per round. Use 0 to skip, otherwise each round needs a sample.
     #[arg(long, default_value_t = 60)]
     cursor_probes: usize,
-    /// Number of Motion-to-Photon color-flip probes per round.
+    /// Color flips per round. Use 0 to skip, otherwise each round needs a sample.
     #[arg(long, default_value_t = 30)]
     mtp_probes: usize,
     /// Run without SDL2 window/presentation to isolate network+decode from display/upload.
@@ -444,12 +447,31 @@ struct BenchRemoteSuiteArgs {
 struct BenchCompareArgs {
     baseline: PathBuf,
     candidate: PathBuf,
-    /// Exit non-zero if candidate fails gates or any metric regresses significantly.
+    /// Exit non-zero for incomplete comparisons, failed candidate gates or regressions.
     #[arg(long, default_value_t = false)]
     fail_on_regression: bool,
     /// Print machine-readable JSON comparison instead of table.
     #[arg(long, default_value_t = false)]
     json: bool,
+}
+
+impl Commands {
+    fn console_log(&self) -> ConsoleLog {
+        let json = match self {
+            Self::BenchRemote(args) => args.json,
+            Self::Bench(args) => match &args.action {
+                BenchAction::Local(local) => local.json,
+                BenchAction::Remote(remote) => remote.json,
+                BenchAction::Compare(compare) => compare.json,
+            },
+            _ => false,
+        };
+        if json {
+            ConsoleLog::Stderr
+        } else {
+            ConsoleLog::Stdout
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -634,8 +656,11 @@ async fn async_main(cli: Cli) -> Result<()> {
         return run_hosts(args);
     }
 
-    let _obs_guard =
-        observability::init_observability(cli.log_level.as_deref(), cli.log_dir.clone())?;
+    let _obs_guard = observability::init_observability(
+        cli.log_level.as_deref(),
+        cli.log_dir,
+        cli.command.console_log(),
+    )?;
 
     match cli.command {
         Commands::Host(args) => {
@@ -1221,6 +1246,25 @@ async fn run_doctor() -> Result<()> {
 mod tests {
     use super::*;
     use localdesk_transport::KnownHostEntry;
+
+    #[test]
+    fn only_json_output_reserves_stdout_for_benchmark_results() {
+        for args in [
+            &["bench", "local"][..],
+            &["bench", "local", "--out", "report.json"],
+            &["bench", "remote", "127.0.0.1:9443", "--headless"],
+            &["bench-remote", "127.0.0.1:9443"],
+            &["bench", "compare", "a.json", "b.json"],
+        ] {
+            let command = std::iter::once("localdesk").chain(args.iter().copied());
+            let text = Cli::try_parse_from(command.clone()).unwrap();
+            let json = Cli::try_parse_from(command.chain(["--json"])).unwrap();
+            assert_eq!(text.command.console_log(), ConsoleLog::Stdout);
+            assert_eq!(json.command.console_log(), ConsoleLog::Stderr);
+        }
+        let verify = Cli::try_parse_from(["localdesk", "verify"]).unwrap();
+        assert_eq!(verify.command.console_log(), ConsoleLog::Stdout);
+    }
 
     #[test]
     fn resolve_host_target_handles_addr_alias_and_errors() {

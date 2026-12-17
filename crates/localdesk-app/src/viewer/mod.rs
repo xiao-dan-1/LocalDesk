@@ -23,8 +23,8 @@ use localdesk_media::{DecodedFrame, FfmpegH264Decoder};
 use localdesk_proto::keymap::{hid_to_evdev, is_gui_key, HID_KEY_RIGHT_CTRL};
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ClipboardImageGuard, ControlMsg, DatagramMsg,
-    DatagramSeqGuard, FrameTimestamps, InputEvent, InputStateTracker, MonitorInfoMsg,
-    PixelFormat, VideoCodec, MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
+    DatagramSeqGuard, FrameTimestamps, InputEvent, InputStateTracker, MonitorInfoMsg, PixelFormat,
+    PointerAction, VideoCodec, MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
     default_config_dir, sanitize_host_alias, validate_host_alias, BulkMessage, ClientSession,
@@ -45,16 +45,15 @@ mod input;
 mod reorder;
 
 pub use bench::{run_bench_remote, BenchRemoteOptions};
-pub(crate) use bench::BenchRemoteReport;
+pub(crate) use bench::{BenchRemoteReport, LatencyPercentiles};
 #[cfg(test)]
 pub(crate) use bench::SmoothnessSummary;
 pub(crate) use input::{
-    compute_viewport_rect, window_pos_to_normalized, ControlTxSlot, DatagramMouseCmd,
-    DatagramTxSlot, MouseCoalescer,
+    compute_viewport_rect, window_pos_to_normalized, ControlTxSlot, MouseCoalescer,
 };
 use input::{
-    emit_ephemeral_mouse_move, emit_input, run_viewer_mouse_datagram_loop, sdl_mouse_button,
-    send_control_msg, ControlTx, MOUSE_COALESCE_INTERVAL,
+    emit_ephemeral_mouse_move, emit_key, run_control_writer, sdl_mouse_button, send_control_msg,
+    ControlTx, MOUSE_COALESCE_INTERVAL,
 };
 pub(crate) use reorder::VideoReorderBuffer;
 use reorder::{MAX_CONCURRENT_VIDEO_RECV, VIDEO_STALL_TIMEOUT};
@@ -1002,7 +1001,6 @@ pub(super) struct ViewerUiShared {
     outgoing_clip_png_slot: Arc<(Mutex<Option<Vec<u8>>>, tokio::sync::Notify)>,
     pub(super) remote_cursor: Arc<Mutex<RemoteCursorState>>,
     ctrl_slot: ControlTxSlot,
-    dgram_slot: DatagramTxSlot,
     conn_state: Arc<AtomicConnState>,
     reconnect_banner: Arc<Mutex<Option<String>>>,
     display_meta: Arc<Mutex<ViewerDisplayMeta>>,
@@ -1026,7 +1024,6 @@ impl ViewerUiShared {
             outgoing_clip_png_slot: Arc::new((Mutex::new(None), tokio::sync::Notify::new())),
             remote_cursor: Arc::new(Mutex::new(RemoteCursorState::default())),
             ctrl_slot: Arc::new(Mutex::new(None)),
-            dgram_slot: Arc::new(Mutex::new(None)),
             conn_state: Arc::new(AtomicConnState::new(ConnState::Connected)),
             reconnect_banner: Arc::new(Mutex::new(None)),
             display_meta: Arc::new(Mutex::new(ViewerDisplayMeta {
@@ -1044,14 +1041,12 @@ impl ViewerUiShared {
 pub(super) struct SessionWorkers {
     pub(super) conn_handle: SessionHandle,
     pub(super) ctrl_out_tx: ControlTx,
-    pub(super) dgram_out_tx: Option<mpsc::UnboundedSender<DatagramMouseCmd>>,
     pub(super) datagrams_enabled: bool,
     pub(super) telemetry_meta: ViewerTelemetryMeta,
     pub(super) telemetry_counters: Arc<ViewerTelemetryCounters>,
     session_stop: Arc<AtomicBool>,
     ctrl_send_task: tokio::task::JoinHandle<()>,
     ctrl_recv_task: tokio::task::JoinHandle<()>,
-    dgram_send_task: Option<tokio::task::JoinHandle<()>>,
     dgram_recv_task: Option<tokio::task::JoinHandle<()>>,
     bulk_send_task: tokio::task::JoinHandle<()>,
     bulk_recv_task: tokio::task::JoinHandle<()>,
@@ -1067,9 +1062,6 @@ impl SessionWorkers {
         self.video_recv_task.abort();
         self.decode_task.abort();
         self.ping_task.abort();
-        if let Some(ref t) = self.dgram_send_task {
-            t.abort();
-        }
         if let Some(ref t) = self.dgram_recv_task {
             t.abort();
         }
@@ -1115,9 +1107,8 @@ pub(super) fn spawn_session_workers(
 ) -> SessionWorkers {
     let mut decoder_name = decoder.name().to_string();
     let conn_handle = session.handle();
-    let dgram_tx = session.datagram_sender();
     let dgram_rx = session.datagram_receiver();
-    let datagrams_enabled = dgram_tx.is_some();
+    let datagrams_enabled = session.datagrams_enabled();
     let bulk_tx = session.bulk_sender();
     let bulk_rx = session.bulk_receiver();
     let decoder_slot = Arc::new(Mutex::new(decoder_name.clone()));
@@ -1132,26 +1123,11 @@ pub(super) fn spawn_session_workers(
     let telemetry_counters = Arc::new(ViewerTelemetryCounters::default());
     let session_stop = Arc::new(AtomicBool::new(false));
 
-    let mut control_tx = session.control_tx;
+    let control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
     let video_rx = session.video;
 
-    let (ctrl_out_tx, mut ctrl_out_rx) = ControlTx::channel();
-
-    let (dgram_out_tx, dgram_send_task) = if let Some(tx) = dgram_tx {
-        let (dtx, drx) = mpsc::unbounded_channel::<DatagramMouseCmd>();
-        let stop_dgram_tx = Arc::clone(&session_stop);
-        let ctrl_fallback = ctrl_out_tx.clone();
-        let task = tokio::spawn(run_viewer_mouse_datagram_loop(
-            tx,
-            drx,
-            ctrl_fallback,
-            stop_dgram_tx,
-        ));
-        (Some(dtx), Some(task))
-    } else {
-        (None, None)
-    };
+    let (ctrl_out_tx, ctrl_out_rx) = ControlTx::channel();
 
     let stop_dgram_rx = Arc::clone(&session_stop);
     let cursor_dgram_rx = Arc::clone(&shared.remote_cursor);
@@ -1180,30 +1156,19 @@ pub(super) fn spawn_session_workers(
                             );
                         }
                     }
-                    Ok(DatagramMsg::MouseMoveAbs { .. }) => {}
+                    Ok(DatagramMsg::MouseMoveAbs(_)) => {}
                     Err(_) => break,
                 }
             }
         })
     });
 
-    let stop_ctrl_tx = Arc::clone(&session_stop);
-    let counters_ctrl_tx = Arc::clone(&telemetry_counters);
-    let ctrl_send_task = tokio::spawn(async move {
-        while let Some(item) = ctrl_out_rx.recv().await {
-            for msg in item.into_messages() {
-                if matches!(msg, ControlMsg::RequestKeyframe { .. }) {
-                    counters_ctrl_tx
-                        .pli_requests
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                if control_tx.send_control(&msg).await.is_err() {
-                    stop_ctrl_tx.store(true, Ordering::Release);
-                    return;
-                }
-            }
-        }
-    });
+    let ctrl_send_task = tokio::spawn(run_control_writer(
+        control_tx,
+        ctrl_out_rx,
+        Arc::clone(&session_stop),
+        Arc::clone(&telemetry_counters),
+    ));
 
     let stop_bulk_tx = Arc::clone(&session_stop);
     let out_png_slot = Arc::clone(&shared.outgoing_clip_png_slot);
@@ -1233,28 +1198,11 @@ pub(super) fn spawn_session_workers(
     let in_png_slot = Arc::clone(&shared.incoming_clip_png);
     let latest_bulk_rx = Arc::clone(&shared.latest);
     let bulk_recv_task = tokio::spawn(async move {
-        loop {
-            if stop_bulk_rx.load(Ordering::Acquire) {
-                break;
+        while let Some(png) = crate::bulk::next_image(&bulk_rx, &stop_bulk_rx, "viewer").await {
+            if let Ok(mut guard) = in_png_slot.lock() {
+                *guard = Some(png);
             }
-            match bulk_rx.recv_bulk().await {
-                Ok(BulkMessage::ClipboardImagePng(png)) => {
-                    if let Ok(mut guard) = in_png_slot.lock() {
-                        *guard = Some(png);
-                    }
-                    wake_viewer_latest(&latest_bulk_rx, false);
-                }
-                Err(err) => {
-                    if stop_bulk_rx.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let msg = err.to_string();
-                    if msg.contains("closed") || msg.contains("connection") || msg.contains("EOF") {
-                        break;
-                    }
-                    warn!(error = %err, "ignored invalid viewer bulk stream");
-                }
-            }
+            wake_viewer_latest(&latest_bulk_rx, false);
         }
     });
 
@@ -1481,13 +1429,6 @@ pub(super) fn spawn_session_workers(
                 break;
             }
             let (allow_accept, wakeup) = reorder.receive_plan(in_flight.len(), Instant::now());
-            let recv_sleep = tokio::time::sleep_until(
-                wakeup
-                    .map(tokio::time::Instant::from_std)
-                    .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600)),
-            );
-            tokio::pin!(recv_sleep);
-
             // Drain already completed reads before timing out or opening another stream.
             // This branch can run at most MAX_CONCURRENT_VIDEO_RECV times without an accept.
             tokio::select! {
@@ -1545,7 +1486,7 @@ pub(super) fn spawn_session_workers(
                         }
                     }
                 }
-                _ = &mut recv_sleep, if wakeup.is_some() => {
+                _ = crate::deadline::wait_until(wakeup.map(tokio::time::Instant::from_std)) => {
                     let action = reorder.poll_stall(Instant::now());
                     if action.cancel_oldest && !in_flight_cancels.is_empty() {
                         // QUIC accepts in stream order. Free one slot, not the entire window.
@@ -1683,14 +1624,12 @@ pub(super) fn spawn_session_workers(
     SessionWorkers {
         conn_handle,
         ctrl_out_tx,
-        dgram_out_tx,
         datagrams_enabled,
         telemetry_meta,
         telemetry_counters,
         session_stop,
         ctrl_send_task,
         ctrl_recv_task,
-        dgram_send_task,
         dgram_recv_task,
         bulk_send_task,
         bulk_recv_task,
@@ -1766,9 +1705,6 @@ async fn supervise_session_lifecycle(
         if let Ok(mut slot) = shared.ctrl_slot.lock() {
             *slot = Some(workers.ctrl_out_tx.clone());
         }
-        if let Ok(mut slot) = shared.dgram_slot.lock() {
-            *slot = workers.dgram_out_tx.clone();
-        }
         if shared.stream_paused.load(Ordering::Acquire) {
             let _ = workers
                 .ctrl_out_tx
@@ -1800,9 +1736,6 @@ async fn supervise_session_lifecycle(
         let kind = workers.conn_handle.disconnect_kind();
         workers.abort_and_close(b"viewer session ended");
         if let Ok(mut slot) = shared.ctrl_slot.lock() {
-            *slot = None;
-        }
-        if let Ok(mut slot) = shared.dgram_slot.lock() {
             *slot = None;
         }
         if let Ok(mut rec) = shared.recorder_slot.lock() {
@@ -2415,15 +2348,57 @@ pub(crate) fn should_hide_local_cursor(
     enable_input && mouse_in_viewport && window_focused && !host_locked && remote_cursor_active
 }
 
-pub(crate) fn resolve_overlay_cursor_pos(
-    use_local_prediction: bool,
-    local_pos: Option<(f32, f32)>,
-    remote_pos: Option<(f32, f32)>,
-) -> Option<(f32, f32)> {
-    if use_local_prediction {
-        local_pos.or(remote_pos)
-    } else {
-        remote_pos
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum OverlayPosition {
+    Predicted(f32, f32),
+    Reported(f32, f32),
+}
+
+impl OverlayPosition {
+    fn resolve(
+        use_local_prediction: bool,
+        local_pos: Option<(f32, f32)>,
+        remote_pos: Option<(f32, f32)>,
+    ) -> Option<Self> {
+        if let Some((x, y)) = local_pos.filter(|_| use_local_prediction) {
+            return Some(Self::Predicted(x, y));
+        }
+        remote_pos.map(|(x, y)| Self::Reported(x, y))
+    }
+
+    fn in_viewport(self, frame: (u32, u32), viewport: (i32, i32, u32, u32)) -> (i32, i32) {
+        // Cursor reports use pixel / (extent - 1), input uses pixel / extent.
+        // Recover the source pixel before scaling into the output viewport.
+        let reported = |n: f32, extent: u32| {
+            (n * extent.saturating_sub(1) as f32).round() / extent.max(1) as f32
+        };
+        let (x, y) = match self {
+            Self::Predicted(x, y) => (x, y),
+            Self::Reported(x, y) => (reported(x, frame.0), reported(y, frame.1)),
+        };
+        let (vx, vy, vw, vh) = viewport;
+        (
+            vx + localdesk_core::input_pixel(x, vw) as i32,
+            vy + localdesk_core::input_pixel(y, vh) as i32,
+        )
+    }
+
+    pub(crate) fn cursor_rect(
+        self,
+        frame: (u32, u32),
+        viewport: (i32, i32, u32, u32),
+        shape: (u32, u32),
+        hotspot: (i32, i32),
+    ) -> Rect {
+        let (cx, cy) = self.in_viewport(frame, viewport);
+        let scale_x = |px: f64| (px * f64::from(viewport.2) / f64::from(frame.0.max(1))).round();
+        let scale_y = |px: f64| (px * f64::from(viewport.3) / f64::from(frame.1.max(1))).round();
+        Rect::new(
+            cx.saturating_sub(scale_x(f64::from(hotspot.0)) as i32),
+            cy.saturating_sub(scale_y(f64::from(hotspot.1)) as i32),
+            scale_x(f64::from(shape.0)) as u32,
+            scale_y(f64::from(shape.1)) as u32,
+        )
     }
 }
 
@@ -2580,8 +2555,7 @@ pub(super) struct ViewCursorOverlay<'tex, 'r> {
     shape_h: u32,
     hotspot_x: i32,
     hotspot_y: i32,
-    norm_x: f32,
-    norm_y: f32,
+    position: OverlayPosition,
 }
 
 pub(super) struct ViewOsdOverlay<'tex, 'r> {
@@ -2794,7 +2768,6 @@ fn run_sdl_inner(
     let closed = &shared.ui_closed;
     let host_locked = &shared.host_locked;
     let ctrl_tx = &shared.ctrl_slot;
-    let dgram_tx = &shared.dgram_slot;
     let clock_offset_us = &shared.clock_offset_us;
     let incoming_clip = &shared.incoming_clip;
     let incoming_clip_png = &shared.incoming_clip_png;
@@ -3059,7 +3032,7 @@ fn run_sdl_inner(
                             sync_title!(cur_banner.as_deref());
                         }
                         if enable_input {
-                            coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                            coalescer.emit_release_all(ctrl_tx, &mut tracker);
                         }
                     }
                     WindowEvent::Minimized | WindowEvent::Hidden => {
@@ -3082,7 +3055,7 @@ fn run_sdl_inner(
                             sync_title!(cur_banner.as_deref());
                         }
                         if enable_input {
-                            coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                            coalescer.emit_release_all(ctrl_tx, &mut tracker);
                         }
                     }
                     _ => {}
@@ -3096,7 +3069,7 @@ fn run_sdl_inner(
                 } => {
                     if is_osd_toggle_shortcut(enable_input, grabbed, repeat, keycode, keymod) {
                         if enable_input && is_connected {
-                            coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                            coalescer.emit_release_all(ctrl_tx, &mut tracker);
                         }
                         osd_enabled = !osd_enabled;
                         if osd_enabled {
@@ -3175,7 +3148,7 @@ fn run_sdl_inner(
                     {
                         match keycode {
                             Some(Keycode::K) => {
-                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, &mut tracker);
                                 send_control_msg(
                                     ctrl_tx,
                                     ControlMsg::RequestKeyframe {
@@ -3185,7 +3158,7 @@ fn run_sdl_inner(
                                 continue;
                             }
                             Some(Keycode::Num1) => {
-                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, &mut tracker);
                                 toggle_one_to_one(
                                     display.window_mut(),
                                     &mut one_to_one,
@@ -3199,7 +3172,7 @@ fn run_sdl_inner(
                                 continue;
                             }
                             Some(Keycode::F) => {
-                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, &mut tracker);
                                 toggle_fullscreen(
                                     display.window_mut(),
                                     &mut fullscreen,
@@ -3211,7 +3184,7 @@ fn run_sdl_inner(
                                 continue;
                             }
                             Some(Keycode::M) => {
-                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, &mut tracker);
                                 if let Some(target_idx) =
                                     next_monitor_from_meta(&shared.display_meta)
                                 {
@@ -3235,7 +3208,7 @@ fn run_sdl_inner(
                                 grabbed = !grabbed;
                                 osd_force_refresh = true;
                                 key_grab.set_grabbed(display.window_mut(), grabbed);
-                                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                                coalescer.emit_release_all(ctrl_tx, &mut tracker);
                                 info!(grabbed, "viewer keyboard grab state changed");
                                 sync_title!(cur_banner.as_deref());
                                 continue;
@@ -3248,14 +3221,7 @@ fn run_sdl_inner(
                         if should_forward_sdl_key(grabbed, key_grab.is_hook_active(), hid)
                             && hid_to_evdev(hid).is_some()
                         {
-                            emit_input(
-                                ctrl_tx,
-                                &mut tracker,
-                                InputEvent::Key {
-                                    scancode: hid,
-                                    pressed: true,
-                                },
-                            );
+                            emit_key(ctrl_tx, &mut tracker, hid, true);
                         }
                     }
                 }
@@ -3268,14 +3234,7 @@ fn run_sdl_inner(
                     if should_forward_sdl_key(grabbed, key_grab.is_hook_active(), hid)
                         && hid_to_evdev(hid).is_some()
                     {
-                        emit_input(
-                            ctrl_tx,
-                            &mut tracker,
-                            InputEvent::Key {
-                                scancode: hid,
-                                pressed: false,
-                            },
-                        );
+                        emit_key(ctrl_tx, &mut tracker, hid, false);
                     }
                 }
                 Event::MouseMotion { x, y, .. } if enable_input && is_connected => {
@@ -3290,7 +3249,7 @@ fn run_sdl_inner(
                         if let Some(InputEvent::MouseMoveAbs { x: mx, y: my }) =
                             coalescer.push_move(nx, ny, now)
                         {
-                            emit_ephemeral_mouse_move(ctrl_tx, dgram_tx, &mut tracker, mx, my);
+                            emit_ephemeral_mouse_move(ctrl_tx, mx, my);
                         }
                     } else {
                         mouse_in_viewport = false;
@@ -3306,11 +3265,10 @@ fn run_sdl_inner(
                             local_mouse_pos = Some((nx, ny));
                             coalescer.emit_pointer_action(
                                 ctrl_tx,
-                                dgram_tx,
                                 &mut tracker,
                                 now,
                                 local_mouse_pos,
-                                InputEvent::MouseButton {
+                                PointerAction::Button {
                                     button: btn,
                                     pressed: true,
                                 },
@@ -3328,11 +3286,10 @@ fn run_sdl_inner(
                         }
                         coalescer.emit_pointer_action(
                             ctrl_tx,
-                            dgram_tx,
                             &mut tracker,
                             now,
                             position,
-                            InputEvent::MouseButton {
+                            PointerAction::Button {
                                 button: btn,
                                 pressed: false,
                             },
@@ -3359,11 +3316,10 @@ fn run_sdl_inner(
                         };
                         coalescer.emit_pointer_action(
                             ctrl_tx,
-                            dgram_tx,
                             &mut tracker,
                             now,
                             position,
-                            InputEvent::MouseWheel { dx, dy },
+                            PointerAction::Wheel { dx, dy },
                         );
                     }
                 }
@@ -3381,14 +3337,7 @@ fn run_sdl_inner(
             if grabbed && window_focused && !release_needed {
                 for &(hid, pressed) in &hook_events {
                     if hid_to_evdev(hid).is_some() {
-                        emit_input(
-                            ctrl_tx,
-                            &mut tracker,
-                            InputEvent::Key {
-                                scancode: hid,
-                                pressed,
-                            },
-                        );
+                        emit_key(ctrl_tx, &mut tracker, hid, pressed);
                     }
                 }
             }
@@ -3402,13 +3351,13 @@ fn run_sdl_inner(
                     info!("viewer keyboard grab released on foreground change");
                     sync_title!(cur_banner.as_deref());
                 }
-                coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                coalescer.emit_release_all(ctrl_tx, &mut tracker);
             }
 
             if let Some(InputEvent::MouseMoveAbs { x: mx, y: my }) =
                 coalescer.poll_due(Instant::now())
             {
-                emit_ephemeral_mouse_move(ctrl_tx, dgram_tx, &mut tracker, mx, my);
+                emit_ephemeral_mouse_move(ctrl_tx, mx, my);
             }
             clip_sync.apply_remote(&video, incoming_clip, incoming_clip_png);
             if (window_focused || clip_sync.should_poll_unfocused())
@@ -3576,19 +3525,18 @@ fn run_sdl_inner(
         let maybe_frame = latest.take_frame()?;
 
         let overlay_pos = if show_overlay_cursor {
-            resolve_overlay_cursor_pos(control_remote_cursor, local_mouse_pos, cursor_snap.pos)
+            OverlayPosition::resolve(control_remote_cursor, local_mouse_pos, cursor_snap.pos)
         } else {
             None
         };
         let overlay_ref = match (show_overlay_cursor, overlay_cursor.as_ref(), overlay_pos) {
-            (true, Some(c), Some((nx, ny))) => Some(ViewCursorOverlay {
+            (true, Some(c), Some(position)) => Some(ViewCursorOverlay {
                 tex: &c.texture,
                 shape_w: c.width,
                 shape_h: c.height,
                 hotspot_x: c.hotspot_x,
                 hotspot_y: c.hotspot_y,
-                norm_x: nx,
-                norm_y: ny,
+                position,
             }),
             _ => None,
         };
@@ -3598,15 +3546,14 @@ fn run_sdl_inner(
             cursor_snap.shape.as_deref(),
             overlay_pos,
         ) {
-            (true, Some(bmp), Some((nx, ny))) => Some(GlCursorOverlay {
+            (true, Some(bmp), Some(position)) => Some(GlCursorOverlay {
                 shape_version: cursor_snap.shape_version,
                 width: bmp.width,
                 height: bmp.height,
                 rgba: &bmp.rgba,
                 hotspot_x: bmp.hotspot_x,
                 hotspot_y: bmp.hotspot_y,
-                norm_x: nx,
-                norm_y: ny,
+                position,
             }),
             _ => None,
         };
@@ -3657,7 +3604,7 @@ fn run_sdl_inner(
                     }
                 }
                 if enable_input {
-                    coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+                    coalescer.emit_release_all(ctrl_tx, &mut tracker);
                 }
                 if one_to_one {
                     let _ = display.window_mut().set_size(stream_w, stream_h);
@@ -3836,7 +3783,7 @@ fn run_sdl_inner(
         if grabbed {
             key_grab.set_grabbed(display.window_mut(), false);
         }
-        coalescer.emit_release_all(ctrl_tx, dgram_tx, &mut tracker);
+        coalescer.emit_release_all(ctrl_tx, &mut tracker);
     }
 
     Ok(())
@@ -4279,16 +4226,14 @@ fn render_viewport_with_cursor<'a, 'ov>(
             .map_err(|e| anyhow!("SDL2 OSD overlay copy failed: {e}"))?;
     }
     if let Some(ov) = cursor_overlay {
-        let scale_x = vw as f32 / frame_w.max(1) as f32;
-        let scale_y = vh as f32 / frame_h.max(1) as f32;
-        let dst_w = ((ov.shape_w as f32 * scale_x).round() as i32).max(1) as u32;
-        let dst_h = ((ov.shape_h as f32 * scale_y).round() as i32).max(1) as u32;
-        let hx = (ov.hotspot_x as f32 * scale_x).round() as i32;
-        let hy = (ov.hotspot_y as f32 * scale_y).round() as i32;
-        let cx = vx + (ov.norm_x.clamp(0.0, 1.0) * (vw.saturating_sub(1) as f32)).round() as i32;
-        let cy = vy + (ov.norm_y.clamp(0.0, 1.0) * (vh.saturating_sub(1) as f32)).round() as i32;
+        let dst = ov.position.cursor_rect(
+            (frame_w, frame_h),
+            (vx, vy, vw, vh),
+            (ov.shape_w, ov.shape_h),
+            (ov.hotspot_x, ov.hotspot_y),
+        );
         canvas
-            .copy(ov.tex, None, Some(Rect::new(cx - hx, cy - hy, dst_w, dst_h)))
+            .copy(ov.tex, None, Some(dst))
             .map_err(|e| anyhow!("SDL2 cursor overlay copy failed: {e}"))?;
     }
     canvas.present();
@@ -5459,10 +5404,72 @@ mod tests {
     fn overlay_cursor_pos_uses_local_prediction_only_when_controlling() {
         let local = Some((0.25, 0.75));
         let remote = Some((0.80, 0.20));
-        assert_eq!(resolve_overlay_cursor_pos(true, local, remote), local);
-        assert_eq!(resolve_overlay_cursor_pos(true, None, remote), remote);
-        assert_eq!(resolve_overlay_cursor_pos(false, local, remote), remote);
-        assert_eq!(resolve_overlay_cursor_pos(false, local, None), None);
+        let predicted = Some(OverlayPosition::Predicted(0.25, 0.75));
+        let reported = Some(OverlayPosition::Reported(0.80, 0.20));
+        assert_eq!(OverlayPosition::resolve(true, local, remote), predicted);
+        assert_eq!(OverlayPosition::resolve(true, None, remote), reported);
+        assert_eq!(OverlayPosition::resolve(false, local, remote), reported);
+        assert_eq!(OverlayPosition::resolve(false, local, None), None);
+    }
+
+    #[test]
+    fn overlay_cursor_round_trips_window_and_reported_pixels() {
+        for (view, extent) in [
+            (1, 1),
+            (1920, 1920),
+            (1280, 2560),
+            (1280, 3840),
+            (2560, 1280),
+            (1365, 1920),
+        ] {
+            let viewport = (100, 20, view, view);
+            let frame = (extent, extent);
+            for i in 0..view {
+                let point = (100 + i as i32, 20 + i as i32);
+                let (x, y) = window_pos_to_normalized(point.0, point.1, viewport).unwrap();
+                let local = OverlayPosition::Predicted(x, y);
+                assert_eq!(local.in_viewport(frame, viewport), point);
+
+                let pixel = (i * extent + view / 2) / view;
+                let pixel = pixel.min(extent - 1);
+                assert_eq!(localdesk_core::input_pixel(x, extent), pixel);
+                let n = pixel as f32 / (extent - 1).max(1) as f32;
+                let remote = OverlayPosition::Reported(n, n);
+                let offset = ((pixel * view + extent / 2) / extent).min(view - 1) as i32;
+                assert_eq!(
+                    remote.in_viewport(frame, viewport),
+                    (100 + offset, 20 + offset)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_rect_rounds_half_pixels_before_clipping_or_flipping_the_y_axis() {
+        let frame = (2560, 1440);
+        let viewport = (0, 40, 1280, 720);
+        for position in [
+            OverlayPosition::Predicted(32.0 / 1280.0, 32.0 / 720.0),
+            OverlayPosition::Reported(64.0 / 2559.0, 64.0 / 1439.0),
+        ] {
+            assert_eq!(
+                position.cursor_rect(frame, viewport, (23, 25), (1, 5)),
+                Rect::new(31, 69, 12, 13)
+            );
+        }
+        let edge = OverlayPosition::Predicted(0.0, 0.0);
+        assert_eq!(
+            edge.cursor_rect(frame, viewport, (24, 24), (7, 13)),
+            Rect::new(-4, 33, 12, 12)
+        );
+        assert_eq!(
+            edge.cursor_rect(frame, (0, 0, 320, 180), (1, 1), (0, 0)),
+            Rect::new(0, 0, 1, 1)
+        );
+    }
+
+    fn benchmark_cursor_position(i: usize) -> OverlayPosition {
+        OverlayPosition::Reported((i % 100) as f32 / 100.0, ((i * 3) % 100) as f32 / 100.0)
     }
 
     #[test]
@@ -5900,8 +5907,7 @@ mod tests {
                         shape_h: 32,
                         hotspot_x: 2,
                         hotspot_y: 2,
-                        norm_x: ((i % 100) as f32) / 100.0,
-                        norm_y: (((i * 3) % 100) as f32) / 100.0,
+                        position: benchmark_cursor_position(i),
                     };
                     let _ = present_frame(
                         &mut canvas,
@@ -5978,8 +5984,7 @@ mod tests {
                         rgba: &cursor_rgba,
                         hotspot_x: 2,
                         hotspot_y: 2,
-                        norm_x: ((i % 100) as f32) / 100.0,
-                        norm_y: (((i * 3) % 100) as f32) / 100.0,
+                        position: benchmark_cursor_position(i),
                     };
                     gl.present_cuda(&cu, None, Some(&ov)).unwrap();
                     let t2 = Instant::now();
@@ -6148,8 +6153,7 @@ mod tests {
                     shape_h: 32,
                     hotspot_x: 2,
                     hotspot_y: 2,
-                    norm_x: ((i % 100) as f32) / 100.0,
-                    norm_y: (((i * 3) % 100) as f32) / 100.0,
+                    position: benchmark_cursor_position(i),
                 };
                 let t0 = Instant::now();
                 let _ = present_frame(
@@ -6184,8 +6188,7 @@ mod tests {
                     shape_h: 32,
                     hotspot_x: 2,
                     hotspot_y: 2,
-                    norm_x: ((i % 100) as f32) / 100.0,
-                    norm_y: (((i * 3) % 100) as f32) / 100.0,
+                    position: benchmark_cursor_position(i),
                 };
                 let t0 = Instant::now();
                 if i % 30 == 0 {
@@ -6270,8 +6273,7 @@ mod tests {
                             rgba: &cursor_rgba,
                             hotspot_x: 2,
                             hotspot_y: 2,
-                            norm_x: ((i % 100) as f32) / 100.0,
-                            norm_y: (((i * 3) % 100) as f32) / 100.0,
+                            position: benchmark_cursor_position(i),
                         };
                         let t0 = Instant::now();
                         match frame {
@@ -6301,8 +6303,7 @@ mod tests {
                             rgba: &cursor_rgba,
                             hotspot_x: 2,
                             hotspot_y: 2,
-                            norm_x: ((i % 100) as f32) / 100.0,
-                            norm_y: (((i * 3) % 100) as f32) / 100.0,
+                            position: benchmark_cursor_position(i),
                         };
                         let t0 = Instant::now();
                         if i % 30 == 0 {

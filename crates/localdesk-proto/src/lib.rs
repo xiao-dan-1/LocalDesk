@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod keymap;
+mod pointer;
+
+pub use pointer::{BoundaryMoves, PointerAction, PointerCommand, PointerMove, PointerOrder};
 
 /// Maximum serialized byte size of a single control message or frame header.
 pub const MAX_CONTROL_MSG_LEN: usize = 1024 * 1024;
@@ -108,6 +111,9 @@ pub enum ProtoError {
 
     #[error("framed message truncated: expected {expected} bytes, got {actual}")]
     Truncated { expected: usize, actual: usize },
+
+    #[error("expected pointer epoch {expected}, got {actual}")]
+    PointerEpoch { expected: u32, actual: u32 },
 
     #[error("bincode error: {0}")]
     Bincode(#[from] bincode::Error),
@@ -315,6 +321,11 @@ pub enum ControlMsg {
         blocked: bool,
         reason: String,
     },
+    Pointer {
+        epoch: u32,
+        command: PointerCommand,
+        previous: Option<PointerMove>,
+    },
 }
 
 impl std::fmt::Debug for ControlMsg {
@@ -345,6 +356,16 @@ impl std::fmt::Debug for ControlMsg {
             Self::RequestKeyframe { reason } => f
                 .debug_struct("RequestKeyframe")
                 .field("reason", reason)
+                .finish(),
+            Self::Pointer {
+                epoch,
+                command,
+                previous,
+            } => f
+                .debug_struct("Pointer")
+                .field("epoch", epoch)
+                .field("command", command)
+                .field("previous", previous)
                 .finish(),
             Self::Input(ev) => f.debug_tuple("Input").field(ev).finish(),
             Self::CursorPos { x, y, visible } => f
@@ -462,10 +483,9 @@ impl InputStateTracker {
         }
     }
 
-    /// Releases all currently held keys and buttons, returning synthetic
-    /// release events for each one in deterministic order.
-    pub fn release_all(&mut self) -> Vec<InputEvent> {
-        let mut keys: Vec<u32> = self.pressed_keys.drain().collect();
+    /// Plan deterministic releases without forgetting inputs a device may refuse to release.
+    pub fn pending_releases(&self) -> Vec<InputEvent> {
+        let mut keys: Vec<u32> = self.pressed_keys.iter().copied().collect();
         keys.sort_unstable();
 
         let mut events: Vec<InputEvent> = keys
@@ -483,7 +503,7 @@ impl InputStateTracker {
             MouseButton::X1,
             MouseButton::X2,
         ] {
-            if self.pressed_buttons.remove(&button) {
+            if self.pressed_buttons.contains(&button) {
                 events.push(InputEvent::MouseButton {
                     button,
                     pressed: false,
@@ -492,6 +512,16 @@ impl InputStateTracker {
         }
 
         events
+    }
+
+    pub fn release_all(&mut self) -> Vec<InputEvent> {
+        let events = self.pending_releases();
+        self.apply(&InputEvent::ReleaseAll);
+        events
+    }
+
+    pub fn has_pressed_buttons(&self) -> bool {
+        !self.pressed_buttons.is_empty()
     }
 
     /// Returns the number of currently held keys and mouse buttons.
@@ -719,21 +749,17 @@ pub fn decode_video_header_body(body: &[u8; 77]) -> Result<VideoFrameHeader, Pro
 
 /// Magic prefix for unreliable QUIC datagrams (`"LD"`).
 pub const DATAGRAM_MAGIC: [u8; 2] = *b"LD";
-/// Wire kind byte for [`DatagramMsg::MouseMoveAbs`].
-pub const DATAGRAM_KIND_MOUSE_MOVE: u8 = 1;
+/// Kind 1 was v2 motion without an epoch. Reject it even on a v3 connection.
+pub const DATAGRAM_KIND_MOUSE_MOVE: u8 = 3;
 /// Wire kind byte for [`DatagramMsg::CursorPos`].
 pub const DATAGRAM_KIND_CURSOR_POS: u8 = 2;
 /// Maximum fixed wire byte length across all [`DatagramMsg`] variants.
-pub const DATAGRAM_MAX_WIRE_LEN: usize = 16;
+pub const DATAGRAM_MAX_WIRE_LEN: usize = 19;
 
 /// Compact fixed-layout messages sent over unreliable QUIC datagrams (RFC 9221).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DatagramMsg {
-    MouseMoveAbs {
-        seq: u32,
-        x: f32,
-        y: f32,
-    },
+    MouseMoveAbs(PointerMove),
     CursorPos {
         seq: u32,
         x: f32,
@@ -747,12 +773,13 @@ pub fn encode_datagram(msg: DatagramMsg) -> ([u8; DATAGRAM_MAX_WIRE_LEN], usize)
     let mut buf = [0u8; DATAGRAM_MAX_WIRE_LEN];
     buf[0..2].copy_from_slice(&DATAGRAM_MAGIC);
     match msg {
-        DatagramMsg::MouseMoveAbs { seq, x, y } => {
+        DatagramMsg::MouseMoveAbs(m) => {
             buf[2] = DATAGRAM_KIND_MOUSE_MOVE;
-            buf[3..7].copy_from_slice(&seq.to_le_bytes());
-            buf[7..11].copy_from_slice(&x.to_le_bytes());
-            buf[11..15].copy_from_slice(&y.to_le_bytes());
-            (buf, 15)
+            buf[3..7].copy_from_slice(&m.epoch.to_le_bytes());
+            buf[7..11].copy_from_slice(&m.seq.to_le_bytes());
+            buf[11..15].copy_from_slice(&m.x.to_le_bytes());
+            buf[15..19].copy_from_slice(&m.y.to_le_bytes());
+            (buf, 19)
         }
         DatagramMsg::CursorPos {
             seq,
@@ -776,14 +803,15 @@ pub fn decode_datagram(bytes: &[u8]) -> Option<DatagramMsg> {
         return None;
     }
     match bytes[2] {
-        DATAGRAM_KIND_MOUSE_MOVE if bytes.len() == 15 => {
-            let seq = u32::from_le_bytes(bytes[3..7].try_into().ok()?);
-            let x = f32::from_le_bytes(bytes[7..11].try_into().ok()?);
-            let y = f32::from_le_bytes(bytes[11..15].try_into().ok()?);
+        DATAGRAM_KIND_MOUSE_MOVE if bytes.len() == 19 => {
+            let epoch = u32::from_le_bytes(bytes[3..7].try_into().ok()?);
+            let seq = u32::from_le_bytes(bytes[7..11].try_into().ok()?);
+            let x = f32::from_le_bytes(bytes[11..15].try_into().ok()?);
+            let y = f32::from_le_bytes(bytes[15..19].try_into().ok()?);
             if !x.is_finite() || !y.is_finite() {
                 return None;
             }
-            Some(DatagramMsg::MouseMoveAbs { seq, x, y })
+            Some(DatagramMsg::MouseMoveAbs(PointerMove { epoch, seq, x, y }))
         }
         DATAGRAM_KIND_CURSOR_POS if bytes.len() == 16 => {
             let seq = u32::from_le_bytes(bytes[3..7].try_into().ok()?);
@@ -815,11 +843,15 @@ pub struct DatagramSeqGuard {
 }
 
 impl DatagramSeqGuard {
+    fn newer(seq: u32, previous: u32) -> bool {
+        (seq.wrapping_sub(previous) as i32) > 0
+    }
+
     /// Returns `true` and advances the watermark only when `seq` is strictly newer than `last`.
     pub fn accept(&mut self, seq: u32) -> bool {
         let newer = match self.last {
             None => true,
-            Some(prev) => (seq.wrapping_sub(prev) as i32) > 0,
+            Some(prev) => Self::newer(seq, prev),
         };
         if newer {
             self.last = Some(seq);
@@ -952,7 +984,10 @@ mod tests {
         });
         assert_eq!(tracker.active_count(), 3);
 
+        let pending = tracker.pending_releases();
+        assert_eq!(tracker.active_count(), 3);
         let released = tracker.release_all();
+        assert_eq!(pending, released);
         assert_eq!(tracker.active_count(), 0);
         assert_eq!(
             released,
@@ -1168,6 +1203,11 @@ mod tests {
                 blocked: true,
                 reason: "UIPI: v2rayN.exe (High IL) > Host (Medium IL)".to_string(),
             },
+            ControlMsg::Pointer {
+                epoch: 1,
+                command: PointerCommand::ReleaseAll,
+                previous: None,
+            },
         ];
 
         for (expected_idx, msg) in variants.iter().enumerate() {
@@ -1189,9 +1229,74 @@ mod tests {
                 ControlMsg::SwitchMonitor { .. } => 14,
                 ControlMsg::SetStreaming { .. } => 15,
                 ControlMsg::InputBlockStatus { .. } => 16,
+                ControlMsg::Pointer { .. } => 17,
             };
             assert_eq!(canonical_idx, expected_idx);
             assert_wire_tag(msg, 4, expected_idx as u32);
+        }
+    }
+
+    #[test]
+    fn pointer_commands_preserve_targets_and_wire_ids() {
+        let button = PointerAction::Button {
+            button: MouseButton::X2,
+            pressed: false,
+        };
+        let wheel = PointerAction::Wheel { dx: -1, dy: 2 };
+        for command in [
+            PointerCommand::Move { x: 0.25, y: 0.75 },
+            PointerCommand::Action {
+                position: None,
+                action: button,
+            },
+            PointerCommand::Action {
+                position: Some((0.75, 0.5)),
+                action: wheel,
+            },
+            PointerCommand::ReleaseAll,
+        ] {
+            let previous =
+                matches!(command, PointerCommand::Action { .. }).then_some(PointerMove {
+                    epoch: 41,
+                    seq: 123,
+                    x: 0.25,
+                    y: 0.5,
+                });
+            let message = ControlMsg::Pointer {
+                epoch: 42,
+                command,
+                previous,
+            };
+            let tag = match command {
+                PointerCommand::Move { .. } => 0,
+                PointerCommand::Action { position, action } => {
+                    let action_id = match action {
+                        PointerAction::Button { .. } => 0,
+                        PointerAction::Wheel { .. } => 1,
+                    };
+                    assert_wire_tag(
+                        &message,
+                        if position.is_some() { 25 } else { 17 },
+                        action_id,
+                    );
+                    1
+                }
+                PointerCommand::ReleaseAll => 2,
+            };
+            assert_wire_tag(&message, 12, tag);
+            let raw = encode_framed(&message, MAX_CONTROL_MSG_LEN).unwrap();
+            if previous.is_some() {
+                assert_eq!(
+                    &raw[raw.len() - 17..],
+                    b"\x01\x29\0\0\0\x7b\0\0\0\0\0\x80\x3e\0\0\0\x3f"
+                );
+            } else {
+                assert_eq!(raw.last(), Some(&0));
+            }
+            assert_eq!(
+                decode_framed::<ControlMsg>(&raw, MAX_CONTROL_MSG_LEN).unwrap(),
+                message
+            );
         }
     }
 
@@ -1358,13 +1463,17 @@ mod tests {
 
     #[test]
     fn datagram_wire_roundtrip_validation_and_seq_guard() {
-        let mv = DatagramMsg::MouseMoveAbs {
+        let mv = DatagramMsg::MouseMoveAbs(PointerMove {
+            epoch: 0x04030201,
             seq: 42,
             x: 0.25,
             y: 0.75,
-        };
+        });
         let (buf, len) = encode_datagram(mv);
-        assert_eq!(len, 15);
+        assert_eq!(len, 19);
+        assert_eq!(&buf[..11], b"LD\x03\x01\x02\x03\x04\x2a\0\0\0");
+        assert_eq!(&buf[11..15], &0.25f32.to_le_bytes());
+        assert_eq!(&buf[15..], &0.75f32.to_le_bytes());
         assert_eq!(decode_datagram(&buf[..len]), Some(mv));
 
         let cp = DatagramMsg::CursorPos {
@@ -1375,6 +1484,7 @@ mod tests {
         };
         let (buf2, len2) = encode_datagram(cp);
         assert_eq!(len2, 16);
+        assert_eq!(&buf2[..7], b"LD\x02\xff\xff\xff\xff");
         assert_eq!(decode_datagram(&buf2[..len2]), Some(cp));
 
         // Reject invalid magic, truncated/oversized lengths, bad bool, and NaN/Inf.
@@ -1382,17 +1492,24 @@ mod tests {
         bad_magic[0] = b'X';
         assert_eq!(decode_datagram(&bad_magic[..len]), None);
         assert_eq!(decode_datagram(&buf[..len - 1]), None);
-        assert_eq!(decode_datagram(&buf), None);
+        let mut oversized = buf.to_vec();
+        oversized.push(0);
+        assert_eq!(decode_datagram(&oversized), None);
+        let mut legacy = buf;
+        legacy[2] = 1;
+        assert_eq!(decode_datagram(&legacy[..15]), None);
+        assert_eq!(decode_datagram(&legacy), None);
 
         let mut bad_bool = buf2;
         bad_bool[15] = 2;
         assert_eq!(decode_datagram(&bad_bool[..len2]), None);
 
-        let (nan_buf, nan_len) = encode_datagram(DatagramMsg::MouseMoveAbs {
+        let (nan_buf, nan_len) = encode_datagram(DatagramMsg::MouseMoveAbs(PointerMove {
+            epoch: 0,
             seq: 1,
             x: f32::NAN,
             y: 0.5,
-        });
+        }));
         assert_eq!(decode_datagram(&nan_buf[..nan_len]), None);
         let (inf_buf, inf_len) = encode_datagram(DatagramMsg::CursorPos {
             seq: 1,

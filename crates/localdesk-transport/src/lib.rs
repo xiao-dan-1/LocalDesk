@@ -12,8 +12,9 @@ use localdesk_core::EncodedPacket;
 use localdesk_proto::{
     decode_datagram, decode_framed, decode_video_header_body, encode_datagram, encode_framed,
     encode_video_header_fixed, is_valid_png_header, unix_now_us, ChromaFormat, ControlMsg,
-    DatagramMsg, VideoCodec, DATAGRAM_MAX_WIRE_LEN, MAX_CLIPBOARD_IMAGE_BYTES,
-    MAX_CONTROL_MSG_LEN, MAX_VIDEO_PAYLOAD_LEN, VIDEO_FRAME_HEADER_FRAMED_LEN,
+    DatagramMsg, PointerAction, PointerCommand, PointerMove, VideoCodec, DATAGRAM_MAX_WIRE_LEN,
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CONTROL_MSG_LEN, MAX_VIDEO_PAYLOAD_LEN,
+    VIDEO_FRAME_HEADER_FRAMED_LEN,
 };
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
 use rand::Rng;
@@ -23,9 +24,29 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
 
-const ALPN_LOCALDESK: &[u8] = b"localdesk-v1";
-const ALPN_LOCALDESK_V2: &[u8] = b"localdesk-v2";
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const ALPN_LOCALDESK_V1: &[u8] = b"localdesk-v1";
+const ALPN_LOCALDESK_V3: &[u8] = b"localdesk-v3";
+
+// v2 motion cannot be ordered against a click. Mixed peers use reliable v1.
+fn supported_protocols() -> Vec<Vec<u8>> {
+    vec![ALPN_LOCALDESK_V3.to_vec(), ALPN_LOCALDESK_V1.to_vec()]
+}
+
+#[derive(Clone, Copy)]
+struct EndpointSettings {
+    handshake_timeout: Duration,
+    datagrams: bool,
+}
+
+impl Default for EndpointSettings {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Duration::from_secs(5),
+            datagrams: true,
+        }
+    }
+}
+
 const BULK_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const BULK_MAGIC: [u8; 4] = *b"LDBK";
 const BULK_KIND_CLIPBOARD_IMAGE_PNG: u8 = 1;
@@ -604,7 +625,10 @@ pub struct VideoReceiver {
     conn: quinn::Connection,
 }
 
-async fn read_exact_bounded(recv: &mut quinn::RecvStream, target_len: usize) -> Result<Vec<u8>> {
+async fn read_exact_bounded(
+    recv: &mut quinn::RecvStream,
+    target_len: usize,
+) -> Result<Vec<u8>, quinn::ReadExactError> {
     const INITIAL_ALLOC_CAP: usize = 256 * 1024;
     if target_len <= INITIAL_ALLOC_CAP {
         let mut buf = vec![0u8; target_len];
@@ -618,7 +642,7 @@ async fn read_exact_bounded(recv: &mut quinn::RecvStream, target_len: usize) -> 
         let n = recv
             .read(&mut scratch[..want])
             .await?
-            .ok_or_else(|| anyhow!("unexpected EOF after {}/{} payload bytes", out.len(), target_len))?;
+            .ok_or(quinn::ReadExactError::FinishedEarly(out.len()))?;
         out.extend_from_slice(&scratch[..n]);
     }
     Ok(out)
@@ -825,6 +849,77 @@ impl BulkSender {
     }
 }
 
+/// Only a stream-local error leaves the connection usable for another transfer.
+#[derive(Debug, thiserror::Error)]
+pub enum BulkReceiveError {
+    #[error("bulk session ended")]
+    Closed,
+    #[error("bulk connection failed: {0}")]
+    Connection(#[source] quinn::ConnectionError),
+    #[error("bulk stream failed: {0:#}")]
+    Stream(#[source] anyhow::Error),
+}
+
+impl From<quinn::ConnectionError> for BulkReceiveError {
+    fn from(err: quinn::ConnectionError) -> Self {
+        use quinn::ConnectionError::*;
+        match err {
+            LocallyClosed => Self::Closed,
+            ApplicationClosed(ref close)
+                if close.error_code == CLOSE_CODE_NORMAL.into()
+                    || close.error_code == CLOSE_CODE_EVICTED_TAKEOVER.into() =>
+            {
+                Self::Closed
+            }
+            ConnectionClosed(ref close)
+                if close.error_code == quinn::TransportErrorCode::NO_ERROR =>
+            {
+                Self::Closed
+            }
+            _ => Self::Connection(err),
+        }
+    }
+}
+
+impl From<quinn::ReadExactError> for BulkReceiveError {
+    fn from(err: quinn::ReadExactError) -> Self {
+        match err {
+            quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(cause)) => {
+                cause.into()
+            }
+            other => Self::Stream(other.into()),
+        }
+    }
+}
+
+fn bulk_payload_len(header: [u8; 9]) -> Result<usize> {
+    if header[..4] != BULK_MAGIC {
+        bail!("invalid bulk stream magic");
+    }
+    let kind = header[4];
+    if kind != BULK_KIND_CLIPBOARD_IMAGE_PNG {
+        bail!("unsupported bulk stream message kind {kind}");
+    }
+    let len = u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    if !(1..=MAX_CLIPBOARD_IMAGE_BYTES).contains(&len) {
+        bail!("bulk payload length {len} out of bounds (1..={MAX_CLIPBOARD_IMAGE_BYTES})");
+    }
+    Ok(len)
+}
+
+async fn read_bulk(recv: &mut quinn::RecvStream) -> Result<BulkMessage, BulkReceiveError> {
+    let mut header = [0u8; 9];
+    recv.read_exact(&mut header).await?;
+    let len = bulk_payload_len(header).map_err(BulkReceiveError::Stream)?;
+    let payload = read_exact_bounded(recv, len).await?;
+    if !is_valid_png_header(&payload) {
+        return Err(BulkReceiveError::Stream(anyhow!(
+            "bulk clipboard image missing PNG signature"
+        )));
+    }
+    Ok(BulkMessage::ClipboardImagePng(payload))
+}
+
 /// Receives out-of-band bulk payloads on dedicated bidirectional QUIC streams.
 #[derive(Clone)]
 pub struct BulkReceiver {
@@ -832,73 +927,196 @@ pub struct BulkReceiver {
 }
 
 impl BulkReceiver {
-    pub async fn recv_bulk(&self) -> Result<BulkMessage> {
-        let (mut send, mut recv) = self
-            .conn
-            .accept_bi()
+    pub async fn recv_bulk(&self) -> Result<BulkMessage, BulkReceiveError> {
+        let (mut send, mut recv) = self.conn.accept_bi().await?;
+        let result = tokio::time::timeout(BULK_STREAM_TIMEOUT, read_bulk(&mut recv))
             .await
-            .context("accept bulk bidirectional stream")?;
-
-        let read_res = tokio::time::timeout(BULK_STREAM_TIMEOUT, async {
-            let mut header = [0u8; 9];
-            recv.read_exact(&mut header)
-                .await
-                .context("read bulk stream header")?;
-            if header[..4] != BULK_MAGIC {
-                bail!("invalid bulk stream magic");
-            }
-            let kind = header[4];
-            if kind != BULK_KIND_CLIPBOARD_IMAGE_PNG {
-                bail!("unsupported bulk stream message kind {kind}");
-            }
-            let payload_len =
-                u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
-            if payload_len == 0 || payload_len > MAX_CLIPBOARD_IMAGE_BYTES {
-                bail!(
-                    "bulk payload length {payload_len} out of bounds (1..={MAX_CLIPBOARD_IMAGE_BYTES})"
-                );
-            }
-            let payload = read_exact_bounded(&mut recv, payload_len)
-                .await
-                .context("read bulk stream payload")?;
-            if !is_valid_png_header(&payload) {
-                bail!("bulk clipboard image missing PNG signature");
-            }
-            Ok::<BulkMessage, anyhow::Error>(BulkMessage::ClipboardImagePng(payload))
-        })
-        .await;
-
-        let msg = match read_res {
-            Ok(Ok(msg)) => msg,
-            Ok(Err(err)) => {
-                let _ = recv.stop(0u32.into());
-                let _ = send.finish();
-                return Err(err);
-            }
-            Err(_) => {
-                let _ = recv.stop(0u32.into());
-                let _ = send.finish();
-                bail!("bulk receive timed out");
-            }
-        };
+            .unwrap_or_else(|_| Err(BulkReceiveError::Stream(anyhow!("bulk receive timed out"))));
+        if result.is_err() {
+            let _ = recv.stop(0u32.into());
+        }
         let _ = send.finish();
-        Ok(msg)
+        result
     }
 }
 
-fn negotiated_datagrams(conn: &quinn::Connection) -> bool {
-    let alpn_v2 = conn
-        .handshake_data()
-        .and_then(|hs| hs.downcast::<HandshakeData>().ok())
-        .and_then(|hs| hs.protocol)
-        .is_some_and(|proto| proto.as_slice() == ALPN_LOCALDESK_V2);
-    alpn_v2
-        && conn
-            .max_datagram_size()
-            .is_some_and(|sz| sz >= DATAGRAM_MAX_WIRE_LEN)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerProtocol {
+    V1,
+    V3 { datagrams: bool },
 }
 
-/// Unreliable QUIC datagram sender for ephemeral cursor position and motion updates.
+impl EndpointSettings {
+    fn pointer_protocol(self, conn: &quinn::Connection) -> PointerProtocol {
+        let alpn = conn
+            .handshake_data()
+            .and_then(|hs| hs.downcast::<HandshakeData>().ok())
+            .and_then(|hs| hs.protocol);
+        if alpn.as_deref() != Some(ALPN_LOCALDESK_V3) {
+            return PointerProtocol::V1;
+        }
+        // Quinn can report the peer's maximum even when the local endpoint disabled datagrams.
+        let datagrams = self.datagrams
+            && conn
+                .max_datagram_size()
+                .is_some_and(|sz| sz >= DATAGRAM_MAX_WIRE_LEN);
+        PointerProtocol::V3 { datagrams }
+    }
+}
+
+fn send_datagram(conn: &quinn::Connection, msg: DatagramMsg) -> Result<()> {
+    let (buf, len) = encode_datagram(msg);
+    conn.send_datagram(Bytes::copy_from_slice(&buf[..len]))
+        .context("send unreliable QUIC datagram")
+}
+
+struct SentMotion {
+    movement: PointerMove,
+    echoed: bool,
+}
+
+struct PointerStream {
+    epoch: u32,
+    datagrams: Option<quinn::Connection>,
+    last_motion: Option<SentMotion>,
+}
+
+impl PointerStream {
+    fn next_motion(&self, x: f32, y: f32) -> PointerMove {
+        PointerMove {
+            epoch: self.epoch,
+            seq: self
+                .last_motion
+                .as_ref()
+                .map_or(0, |last| last.movement.seq.wrapping_add(1)),
+            x,
+            y,
+        }
+    }
+
+    fn try_send_motion(&mut self, x: f32, y: f32) -> Option<PointerMove> {
+        let conn = self.datagrams.as_ref()?;
+        let movement = self.next_motion(x, y);
+        send_datagram(conn, DatagramMsg::MouseMoveAbs(movement)).ok()?;
+        self.last_motion = Some(SentMotion {
+            movement,
+            echoed: false,
+        });
+        Some(movement)
+    }
+}
+
+/// One owner sequences reliable commands, movements and fallback writes in
+/// submission order. A retry retains both numbers of the original datagram.
+pub struct ClientControlSender {
+    reliable: ControlSender,
+    pointer: Option<PointerStream>,
+}
+
+impl ClientControlSender {
+    fn new(reliable: ControlSender, conn: &quinn::Connection, settings: EndpointSettings) -> Self {
+        let pointer = match settings.pointer_protocol(conn) {
+            PointerProtocol::V1 => None,
+            PointerProtocol::V3 { datagrams } => Some(PointerStream {
+                epoch: 0,
+                datagrams: datagrams.then(|| conn.clone()),
+                last_motion: None,
+            }),
+        };
+        Self { reliable, pointer }
+    }
+
+    pub async fn send_control(&mut self, msg: &ControlMsg) -> Result<()> {
+        match msg {
+            ControlMsg::Pointer { .. } => bail!("use send_pointer to assign the session epoch"),
+            ControlMsg::Input(event) => {
+                if let Some(command) = PointerCommand::from_input(event) {
+                    return self.send_pointer(command).await;
+                }
+            }
+            _ => {}
+        }
+        self.reliable.send_control(msg).await
+    }
+
+    pub async fn send_pointer(&mut self, command: PointerCommand) -> Result<()> {
+        self.write_pointer(command, None).await
+    }
+
+    /// A drag sample still in the Viewer coalescer belongs to the outgoing
+    /// epoch. Carry it on the action itself without racing another datagram.
+    pub async fn send_pointer_action(
+        &mut self,
+        action: PointerAction,
+        position: Option<(f32, f32)>,
+        pending_drag: Option<(f32, f32)>,
+    ) -> Result<()> {
+        self.write_pointer(PointerCommand::Action { position, action }, pending_drag)
+            .await
+    }
+
+    async fn write_pointer(
+        &mut self,
+        command: PointerCommand,
+        pending_drag: Option<(f32, f32)>,
+    ) -> Result<()> {
+        if let Some(stream) = &mut self.pointer {
+            let epoch = stream.epoch.wrapping_add(1);
+            let previous = match command {
+                PointerCommand::Action { .. } => pending_drag
+                    .map(|(x, y)| stream.next_motion(x, y))
+                    .or_else(|| stream.last_motion.as_ref().map(|last| last.movement)),
+                PointerCommand::Move { .. } | PointerCommand::ReleaseAll => None,
+            };
+            self.reliable
+                .send_control(&ControlMsg::Pointer {
+                    epoch,
+                    command,
+                    previous,
+                })
+                .await?;
+            stream.epoch = epoch;
+            stream.last_motion = None;
+            return Ok(());
+        }
+
+        let (position, event) = command.into_events();
+        for (x, y) in pending_drag.into_iter().chain(position) {
+            self.reliable
+                .send_control(&ControlMsg::Input(
+                    localdesk_proto::InputEvent::MouseMoveAbs { x, y },
+                ))
+                .await?;
+        }
+        self.reliable.send_control(&ControlMsg::Input(event)).await
+    }
+
+    /// A reliable fallback is itself a barrier for older in-flight movements.
+    pub async fn send_mouse_move(&mut self, x: f32, y: f32) -> Result<Option<PointerMove>> {
+        let sent = self.pointer.as_mut().and_then(|p| p.try_send_motion(x, y));
+        if sent.is_none() {
+            self.send_pointer(PointerCommand::Move { x, y }).await?;
+        }
+        Ok(sent)
+    }
+
+    /// Only the last successfully sent datagram can be echoed, at most once.
+    pub fn resend_mouse_move(&mut self) -> Result<bool> {
+        let Some(stream) = &mut self.pointer else {
+            return Ok(false);
+        };
+        let (Some(conn), Some(last)) = (&stream.datagrams, &mut stream.last_motion) else {
+            return Ok(false);
+        };
+        if last.echoed {
+            return Ok(false);
+        }
+        last.echoed = true;
+        send_datagram(conn, DatagramMsg::MouseMoveAbs(last.movement))?;
+        Ok(true)
+    }
+}
+
 #[derive(Clone)]
 pub struct DatagramSender {
     conn: quinn::Connection,
@@ -906,42 +1124,14 @@ pub struct DatagramSender {
 }
 
 impl DatagramSender {
-    fn send_msg(&self, msg: DatagramMsg) -> Result<()> {
-        let (buf, len) = encode_datagram(msg);
-        self.conn
-            .send_datagram(Bytes::copy_from_slice(&buf[..len]))
-            .context("send unreliable QUIC datagram")?;
-        Ok(())
-    }
-
-    pub fn send_mouse_move(&self, x: f32, y: f32) -> Result<u32> {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        self.send_msg(DatagramMsg::MouseMoveAbs { seq, x, y })?;
-        Ok(seq)
-    }
-
-    pub fn resend_mouse_move(&self, seq: u32, x: f32, y: f32) -> Result<()> {
-        self.send_msg(DatagramMsg::MouseMoveAbs { seq, x, y })
-    }
-
     pub fn send_cursor_pos(&self, x: f32, y: f32, visible: bool) -> Result<u32> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        self.send_msg(DatagramMsg::CursorPos {
-            seq,
-            x,
-            y,
-            visible,
-        })?;
+        send_datagram(&self.conn, DatagramMsg::CursorPos { seq, x, y, visible })?;
         Ok(seq)
     }
 
     pub fn resend_cursor_pos(&self, seq: u32, x: f32, y: f32, visible: bool) -> Result<()> {
-        self.send_msg(DatagramMsg::CursorPos {
-            seq,
-            x,
-            y,
-            visible,
-        })
+        send_datagram(&self.conn, DatagramMsg::CursorPos { seq, x, y, visible })
     }
 }
 
@@ -1085,6 +1275,8 @@ impl SessionHandle {
 /// Authenticated QUIC session on the Host (screen-sharing) side.
 pub struct HostSession {
     pub client_name: String,
+    pointer_protocol: PointerProtocol,
+    next_cursor_seq: Arc<AtomicU32>,
     pub video: VideoSender,
     pub control_tx: ControlSender,
     pub control_rx: ControlReceiver,
@@ -1110,14 +1302,21 @@ impl HostSession {
         }
     }
 
+    pub fn ordered_pointer_enabled(&self) -> bool {
+        matches!(self.pointer_protocol, PointerProtocol::V3 { .. })
+    }
+
     pub fn datagrams_enabled(&self) -> bool {
-        negotiated_datagrams(&self.conn)
+        matches!(
+            self.pointer_protocol,
+            PointerProtocol::V3 { datagrams: true }
+        )
     }
 
     pub fn datagram_sender(&self) -> Option<DatagramSender> {
         self.datagrams_enabled().then(|| DatagramSender {
             conn: self.conn.clone(),
-            next_seq: Arc::new(AtomicU32::new(0)),
+            next_seq: Arc::clone(&self.next_cursor_seq),
         })
     }
 
@@ -1139,7 +1338,7 @@ impl HostSession {
 /// Authenticated QUIC session on the Viewer (controlling) side.
 pub struct ClientSession {
     pub video: VideoReceiver,
-    pub control_tx: ControlSender,
+    pub control_tx: ClientControlSender,
     pub control_rx: ControlReceiver,
     pub conn: quinn::Connection,
 }
@@ -1164,14 +1363,10 @@ impl ClientSession {
     }
 
     pub fn datagrams_enabled(&self) -> bool {
-        negotiated_datagrams(&self.conn)
-    }
-
-    pub fn datagram_sender(&self) -> Option<DatagramSender> {
-        self.datagrams_enabled().then(|| DatagramSender {
-            conn: self.conn.clone(),
-            next_seq: Arc::new(AtomicU32::new(0)),
-        })
+        self.control_tx
+            .pointer
+            .as_ref()
+            .is_some_and(|p| p.datagrams.is_some())
     }
 
     pub fn datagram_receiver(&self) -> Option<DatagramReceiver> {
@@ -1192,12 +1387,22 @@ impl ClientSession {
 /// QUIC server listening for incoming viewer sessions.
 pub struct QuicHost {
     endpoint: quinn::Endpoint,
+    settings: EndpointSettings,
     identity: HostIdentity,
     host_info: RwLock<HostInfo>,
 }
 
 impl QuicHost {
     pub fn bind(addr: SocketAddr, identity: HostIdentity, host_info: HostInfo) -> Result<Self> {
+        Self::bind_with_settings(addr, identity, host_info, EndpointSettings::default())
+    }
+
+    fn bind_with_settings(
+        addr: SocketAddr,
+        identity: HostIdentity,
+        host_info: HostInfo,
+        settings: EndpointSettings,
+    ) -> Result<Self> {
         ensure_crypto_provider();
 
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
@@ -1205,18 +1410,19 @@ impl QuicHost {
             .with_no_client_auth()
             .with_single_cert(vec![identity.cert_der.clone()], key_der)
             .context("build rustls server config")?;
-        server_crypto.alpn_protocols = vec![ALPN_LOCALDESK_V2.to_vec(), ALPN_LOCALDESK.to_vec()];
+        server_crypto.alpn_protocols = supported_protocols();
 
         let quic_crypto = QuicServerConfig::try_from(server_crypto)
             .context("build quinn server crypto config")?;
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-        server_config.transport_config(default_transport_config());
+        server_config.transport_config(transport_config(settings));
 
         let endpoint = quinn::Endpoint::server(server_config, addr)
             .with_context(|| format!("bind QUIC host endpoint on {addr}"))?;
 
         Ok(Self {
             endpoint,
+            settings,
             identity,
             host_info: RwLock::new(host_info),
         })
@@ -1267,7 +1473,7 @@ impl QuicHost {
 
     /// Completes QUIC + `Hello`/`Welcome` pairing handshake with a bounded timeout.
     pub async fn complete_handshake(&self, incoming: quinn::Incoming) -> Result<HostSession> {
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+        tokio::time::timeout(self.settings.handshake_timeout, async move {
             let conn = incoming.await.context("complete QUIC handshake")?;
 
             let (send, recv) = conn
@@ -1309,6 +1515,8 @@ impl QuicHost {
 
                     Ok(HostSession {
                         client_name,
+                        pointer_protocol: self.settings.pointer_protocol(&conn),
+                        next_cursor_seq: Arc::new(AtomicU32::new(0)),
                         video: VideoSender { conn: conn.clone() },
                         control_tx,
                         control_rx,
@@ -1350,7 +1558,14 @@ impl QuicClient {
     ) -> Result<(ClientSession, ControlMsg)> {
         ensure_crypto_provider();
         let verifier = Arc::new(LocalDeskCertVerifier::pinned(expected_fingerprint)?);
-        Self::connect_with_verifier(addr, verifier, pairing_token, client_name).await
+        Self::connect_with_verifier(
+            addr,
+            verifier,
+            pairing_token,
+            client_name,
+            EndpointSettings::default(),
+        )
+        .await
     }
 
     /// Connects to `addr` without a pre-shared fingerprint (Trust-On-First-Use),
@@ -1368,6 +1583,7 @@ impl QuicClient {
             Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>,
             pairing_token,
             client_name,
+            EndpointSettings::default(),
         )
         .await?;
         let fp = verifier
@@ -1381,35 +1597,19 @@ impl QuicClient {
         verifier: Arc<dyn ServerCertVerifier>,
         pairing_token: &str,
         client_name: &str,
+        settings: EndpointSettings,
     ) -> Result<(ClientSession, ControlMsg)> {
-        Self::connect_with_verifier_timeout(
-            addr,
-            verifier,
-            pairing_token,
-            client_name,
-            HANDSHAKE_TIMEOUT,
-        )
-        .await
-    }
-
-    async fn connect_with_verifier_timeout(
-        addr: SocketAddr,
-        verifier: Arc<dyn ServerCertVerifier>,
-        pairing_token: &str,
-        client_name: &str,
-        timeout_dur: Duration,
-    ) -> Result<(ClientSession, ControlMsg)> {
-        tokio::time::timeout(timeout_dur, async move {
+        tokio::time::timeout(settings.handshake_timeout, async move {
             let mut client_crypto = rustls::ClientConfig::builder()
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth();
-            client_crypto.alpn_protocols = vec![ALPN_LOCALDESK_V2.to_vec(), ALPN_LOCALDESK.to_vec()];
+            client_crypto.alpn_protocols = supported_protocols();
 
             let quic_crypto = QuicClientConfig::try_from(client_crypto)
                 .context("build quinn client crypto config")?;
             let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
-            client_config.transport_config(default_transport_config());
+            client_config.transport_config(transport_config(settings));
 
             let bind_addr = match addr {
                 SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -1459,7 +1659,7 @@ impl QuicClient {
                 ControlMsg::Welcome { .. } => Ok((
                     ClientSession {
                         video: VideoReceiver { conn: conn.clone() },
-                        control_tx,
+                        control_tx: ClientControlSender::new(control_tx, &conn, settings),
                         control_rx,
                         conn,
                     },
@@ -1488,7 +1688,7 @@ fn quic_use_bbr_from_env(val: Option<&str>) -> bool {
     matches!(val.map(str::trim), Some(s) if s.eq_ignore_ascii_case("bbr"))
 }
 
-fn default_transport_config() -> Arc<quinn::TransportConfig> {
+fn transport_config(settings: EndpointSettings) -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
     // Bound in-flight per-frame unidirectional streams and flow-control windows so
     // sudden congestion cannot build multi-second QUIC stream backlogs.
@@ -1497,7 +1697,7 @@ fn default_transport_config() -> Arc<quinn::TransportConfig> {
     cfg.send_window(1_048_576);
     cfg.receive_window((2u32 * 1024 * 1024).into());
     cfg.stream_receive_window((1024u32 * 1024).into());
-    cfg.datagram_receive_buffer_size(Some(64 * 1024));
+    cfg.datagram_receive_buffer_size(settings.datagrams.then_some(64 * 1024));
     cfg.datagram_send_buffer_size(64 * 1024);
     cfg.initial_rtt(Duration::from_millis(15));
     // Default to CUBIC: quinn-proto's experimental BBR triggers Mode::ProbeRtt (200 ms cwnd clamp)
@@ -1542,6 +1742,7 @@ fn hex_decode_32(hex: &str) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use localdesk_proto::{InputEvent, MouseButton};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -1700,12 +1901,15 @@ mod tests {
         let addr = udp.local_addr().unwrap();
         let verifier = Arc::new(LocalDeskCertVerifier::tofu());
         let started = std::time::Instant::now();
-        let err = QuicClient::connect_with_verifier_timeout(
+        let err = QuicClient::connect_with_verifier(
             addr,
             verifier,
             "123456",
             "timeout-test",
-            Duration::from_millis(150),
+            EndpointSettings {
+                handshake_timeout: Duration::from_millis(150),
+                ..EndpointSettings::default()
+            },
         )
         .await
         .err()
@@ -1757,8 +1961,7 @@ mod tests {
         assert!(classify_close_reason(None).is_retryable());
     }
 
-    #[tokio::test]
-    async fn bulk_stream_transfers_png_bidirectionally_and_isolates_control() {
+    async fn bulk_sessions() -> (ClientSession, HostSession) {
         let identity = HostIdentity::generate()
             .unwrap()
             .with_token("654321".to_string());
@@ -1775,11 +1978,90 @@ mod tests {
         let addr = quic_host.local_addr().unwrap();
 
         let host_task = tokio::spawn(async move { quic_host.accept().await.unwrap() });
-        let (mut client_session, _) =
+        let (client_session, _) =
             QuicClient::connect(addr, &identity.fingerprint_sha256, "654321", "viewer")
                 .await
                 .unwrap();
-        let mut host_session = host_task.await.unwrap();
+        (client_session, host_task.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn bulk_accept_distinguishes_session_end_from_connection_failure() {
+        for code in [
+            CLOSE_CODE_NORMAL,
+            CLOSE_CODE_EVICTED_TAKEOVER,
+            CLOSE_CODE_PROTOCOL_ERROR,
+        ] {
+            let (client, host) = bulk_sessions().await;
+            let local = host.bulk_receiver();
+            let peer = client.bulk_receiver();
+            host.handle().close(code, b"same reason for all three");
+            assert!(matches!(
+                local.recv_bulk().await,
+                Err(BulkReceiveError::Closed)
+            ));
+            let result = tokio::time::timeout(Duration::from_secs(2), peer.recv_bulk())
+                .await
+                .unwrap();
+            if code == CLOSE_CODE_PROTOCOL_ERROR {
+                assert!(matches!(result, Err(BulkReceiveError::Connection(_))));
+            } else {
+                assert!(matches!(result, Err(BulkReceiveError::Closed)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_close_during_header_or_payload_is_terminal() {
+        for prefix in [
+            &b"LDB"[..],
+            b"LDBK\x01\x08\0\0\0part",
+            b"LDBK\x01\0\0\x08\0part",
+        ] {
+            let (client, host) = bulk_sessions().await;
+            let (mut send, _) = client.conn.open_bi().await.unwrap();
+            send.write_all(prefix).await.unwrap();
+            let (_, mut recv) = host.conn.accept_bi().await.unwrap();
+            client.close("normal end");
+            let result = tokio::time::timeout(Duration::from_secs(2), read_bulk(&mut recv))
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, Err(BulkReceiveError::Closed)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_stream_errors_allow_the_next_transfer() {
+        let (client, host) = bulk_sessions().await;
+        let rx = host.bulk_receiver();
+        for bad in [
+            &b"LDB"[..],
+            b"LDBK\x02\x08\0\0\0",
+            b"LDBK\x01\0\0\0\0",
+            b"LDBK\x01\xff\xff\xff\xff",
+            b"LDBK\x01\x08\0\0\0part",
+            b"LDBK\x01\0\0\x08\0part",
+            b"LDBK\x01\x08\0\0\0notapng!",
+        ] {
+            let (mut send, _) = client.conn.open_bi().await.unwrap();
+            send.write_all(bad).await.unwrap();
+            send.finish().unwrap();
+            assert!(matches!(
+                rx.recv_bulk().await,
+                Err(BulkReceiveError::Stream(_))
+            ));
+        }
+        let png = BulkMessage::ClipboardImagePng(localdesk_proto::PNG_SIGNATURE.to_vec());
+        client.bulk_sender().send_bulk(&png).await.unwrap();
+        assert_eq!(rx.recv_bulk().await.unwrap(), png);
+    }
+
+    #[tokio::test]
+    async fn bulk_stream_transfers_png_bidirectionally_and_isolates_control() {
+        let (mut client_session, mut host_session) = bulk_sessions().await;
 
         let mut png_h2c = localdesk_proto::PNG_SIGNATURE.to_vec();
         png_h2c.extend_from_slice(&vec![0x5Au8; 64 * 1024]);
@@ -1793,15 +2075,16 @@ mod tests {
 
         let msg_h2c = BulkMessage::ClipboardImagePng(png_h2c.clone());
         let msg_c2h = BulkMessage::ClipboardImagePng(png_c2h.clone());
-        let (r_h2c, r_c2h, _, _) = tokio::try_join!(
+        let (r_h2c, r_c2h, sent_h2c, sent_c2h) = tokio::join!(
             client_bulk_rx.recv_bulk(),
             host_bulk_rx.recv_bulk(),
             host_bulk_tx.send_bulk(&msg_h2c),
             client_bulk_tx.send_bulk(&msg_c2h),
-        )
-        .expect("bidirectional bulk transfer");
-        assert_eq!(r_h2c, BulkMessage::ClipboardImagePng(png_h2c));
-        assert_eq!(r_c2h, BulkMessage::ClipboardImagePng(png_c2h));
+        );
+        sent_h2c.unwrap();
+        sent_c2h.unwrap();
+        assert_eq!(r_h2c.unwrap(), BulkMessage::ClipboardImagePng(png_h2c));
+        assert_eq!(r_c2h.unwrap(), BulkMessage::ClipboardImagePng(png_c2h));
 
         // Control stream remains responsive alongside bulk sends.
         client_session
@@ -1819,7 +2102,10 @@ mod tests {
         let (mut bad_send, _bad_recv) = bad_conn.open_bi().await.unwrap();
         bad_send.write_all(b"BAD!12345").await.unwrap();
         bad_send.finish().unwrap();
-        assert!(host_bulk_rx.recv_bulk().await.is_err());
+        assert!(matches!(
+            host_bulk_rx.recv_bulk().await,
+            Err(BulkReceiveError::Stream(_))
+        ));
 
         // Reject oversized PNG before sending.
         let mut oversized = localdesk_proto::PNG_SIGNATURE.to_vec();
@@ -1838,14 +2124,12 @@ mod tests {
         assert!(!quic_use_bbr_from_env(Some(" CUBIC ")));
         assert!(quic_use_bbr_from_env(Some("bbr")));
         assert!(quic_use_bbr_from_env(Some(" BBR ")));
-        let _cfg = default_transport_config();
     }
 
-    #[tokio::test]
-    async fn datagram_negotiates_on_v2_and_disables_on_v1_peer() {
-        let identity = HostIdentity::generate()
-            .unwrap()
-            .with_token("246810".to_string());
+    fn pointer_test_host(
+        settings: EndpointSettings,
+    ) -> Result<(QuicHost, HostIdentity, SocketAddr)> {
+        let identity = HostIdentity::generate()?.with_token("246810".to_string());
         let host_info = HostInfo {
             host_name: "dgram-host".to_string(),
             width: 1920,
@@ -1854,39 +2138,204 @@ mod tests {
             encoder_name: "hevc_nvenc".to_string(),
             chroma: ChromaFormat::Yuv444,
         };
-        let quic_host = Arc::new(
-            QuicHost::bind("127.0.0.1:0".parse().unwrap(), identity.clone(), host_info)
-                .expect("bind QuicHost"),
-        );
-        let addr = quic_host.local_addr().unwrap();
+        let host = QuicHost::bind_with_settings(
+            "127.0.0.1:0".parse()?,
+            identity.clone(),
+            host_info,
+            settings,
+        )?;
+        let addr = host.local_addr()?;
+        Ok((host, identity, addr))
+    }
 
-        // 1. P2 <-> P2 negotiates ALPN localdesk-v2 and round-trips datagrams.
-        let host_task = tokio::spawn({
-            let quic_host = Arc::clone(&quic_host);
-            async move { quic_host.accept().await.unwrap() }
-        });
-        let (client_v2, _) =
-            QuicClient::connect(addr, &identity.fingerprint_sha256, "246810", "viewer-v2")
-                .await
-                .unwrap();
-        let host_v2 = host_task.await.unwrap();
+    #[tokio::test]
+    async fn v3_uses_reliable_motion_when_either_endpoint_disables_datagrams() -> Result<()> {
+        let enabled = EndpointSettings::default();
+        let disabled = EndpointSettings {
+            datagrams: false,
+            ..enabled
+        };
+        for (server_settings, client_settings) in [
+            (enabled, disabled),
+            (disabled, enabled),
+            (disabled, disabled),
+        ] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (server, identity, addr) = pointer_test_host(server_settings)?;
+                let verifier =
+                    Arc::new(LocalDeskCertVerifier::pinned(&identity.fingerprint_sha256)?);
+                let ((mut client, _), mut host) = tokio::try_join!(
+                    QuicClient::connect_with_verifier(
+                        addr,
+                        verifier,
+                        "246810",
+                        "viewer-reliable",
+                        client_settings,
+                    ),
+                    server.accept(),
+                )?;
+                assert!(host.ordered_pointer_enabled());
+                assert!(!client.datagrams_enabled());
+                assert!(!host.datagrams_enabled());
+                assert!(client.datagram_receiver().is_none());
+                assert!(host.datagram_sender().is_none());
+                assert!(host.datagram_receiver().is_none());
+                assert!(client
+                    .control_tx
+                    .send_mouse_move(0.5, 0.25)
+                    .await?
+                    .is_none());
+                assert!(!client.control_tx.resend_mouse_move()?);
+                assert_eq!(
+                    host.control_rx.recv_control().await?,
+                    ControlMsg::Pointer {
+                        epoch: 1,
+                        command: PointerCommand::Move { x: 0.5, y: 0.25 },
+                        previous: None,
+                    }
+                );
+                let action = PointerAction::Button {
+                    button: MouseButton::Left,
+                    pressed: false,
+                };
+                client
+                    .control_tx
+                    .send_pointer_action(action, None, Some((0.75, 0.5)))
+                    .await?;
+                assert_eq!(
+                    host.control_rx.recv_control().await?,
+                    ControlMsg::Pointer {
+                        epoch: 2,
+                        command: PointerCommand::Action {
+                            position: None,
+                            action,
+                        },
+                        previous: Some(PointerMove {
+                            epoch: 1,
+                            seq: 0,
+                            x: 0.75,
+                            y: 0.5,
+                        }),
+                    }
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
 
-        assert!(client_v2.datagrams_enabled());
-        assert!(host_v2.datagrams_enabled());
-        let c_tx = client_v2.datagram_sender().expect("client datagram_sender");
-        let c_rx = client_v2
+    #[tokio::test]
+    async fn v3_orders_datagrams_and_reliable_pointer_commands() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), check_v3_pointer_stream()).await?
+    }
+
+    async fn check_v3_pointer_stream() -> Result<()> {
+        let (server, identity, addr) = pointer_test_host(EndpointSettings::default())?;
+        let ((mut client, _), mut host) = tokio::try_join!(
+            QuicClient::connect(addr, &identity.fingerprint_sha256, "246810", "viewer-v3"),
+            server.accept(),
+        )?;
+        assert!(client.datagrams_enabled());
+        assert!(host.datagrams_enabled());
+        assert!(host.ordered_pointer_enabled());
+        let c_rx = client
             .datagram_receiver()
             .expect("client datagram_receiver");
-        let h_tx = host_v2.datagram_sender().expect("host datagram_sender");
-        let h_rx = host_v2.datagram_receiver().expect("host datagram_receiver");
+        let h_tx = host.datagram_sender().expect("host datagram_sender");
+        let h_rx = host.datagram_receiver().expect("host datagram_receiver");
 
-        let seq_m = c_tx.send_mouse_move(0.35, 0.70).expect("send mouse move");
+        assert!(!client.control_tx.resend_mouse_move()?);
+        let first = client
+            .control_tx
+            .send_mouse_move(0.35, 0.70)
+            .await?
+            .unwrap();
         assert_eq!(
-            h_rx.recv_datagram().await.unwrap(),
-            DatagramMsg::MouseMoveAbs {
-                seq: seq_m,
+            first,
+            PointerMove {
+                epoch: 0,
+                seq: 0,
                 x: 0.35,
-                y: 0.70,
+                y: 0.70
+            }
+        );
+        assert_eq!(
+            h_rx.recv_datagram().await?,
+            DatagramMsg::MouseMoveAbs(first)
+        );
+        assert!(client.control_tx.resend_mouse_move()?);
+        assert!(!client.control_tx.resend_mouse_move()?);
+        assert_eq!(
+            h_rx.recv_datagram().await?,
+            DatagramMsg::MouseMoveAbs(first)
+        );
+
+        let latest = client.control_tx.send_mouse_move(0.6, 0.4).await?.unwrap();
+        assert!(client.control_tx.resend_mouse_move()?);
+        for _ in 0..2 {
+            assert_eq!(
+                h_rx.recv_datagram().await?,
+                DatagramMsg::MouseMoveAbs(latest)
+            );
+        }
+
+        let command = PointerCommand::Action {
+            position: Some((0.65, 0.40)),
+            action: PointerAction::Button {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+        };
+        client.control_tx.send_pointer(command).await?;
+        assert_eq!(
+            host.control_rx.recv_control().await?,
+            ControlMsg::Pointer {
+                epoch: 1,
+                command,
+                previous: Some(latest)
+            }
+        );
+        assert!(!client.control_tx.resend_mouse_move()?);
+        let drag = client
+            .control_tx
+            .send_mouse_move(0.10, 0.25)
+            .await?
+            .unwrap();
+        assert_eq!(
+            drag,
+            PointerMove {
+                epoch: 1,
+                seq: 0,
+                x: 0.10,
+                y: 0.25
+            }
+        );
+        assert_eq!(h_rx.recv_datagram().await?, DatagramMsg::MouseMoveAbs(drag));
+
+        client
+            .control_tx
+            .send_pointer(PointerCommand::Move { x: 0.5, y: 0.25 })
+            .await?;
+        assert!(!client.control_tx.resend_mouse_move()?);
+        assert_eq!(
+            host.control_rx.recv_control().await?,
+            ControlMsg::Pointer {
+                epoch: 2,
+                command: PointerCommand::Move { x: 0.5, y: 0.25 },
+                previous: None,
+            }
+        );
+        client
+            .control_tx
+            .send_control(&ControlMsg::Input(InputEvent::ReleaseAll))
+            .await?;
+        assert_eq!(
+            host.control_rx.recv_control().await?,
+            ControlMsg::Pointer {
+                epoch: 3,
+                command: PointerCommand::ReleaseAll,
+                previous: None,
             }
         );
 
@@ -1894,7 +2343,7 @@ mod tests {
             .send_cursor_pos(0.65, 0.40, true)
             .expect("send cursor pos");
         assert_eq!(
-            c_rx.recv_datagram().await.unwrap(),
+            c_rx.recv_datagram().await?,
             DatagramMsg::CursorPos {
                 seq: seq_c,
                 x: 0.65,
@@ -1903,39 +2352,120 @@ mod tests {
             }
         );
 
-        client_v2.close("v2 done");
-        drop(host_v2);
+        let second_sender = host.datagram_sender().unwrap();
+        assert_eq!(
+            second_sender.send_cursor_pos(0.5, 0.4, false).unwrap(),
+            seq_c.wrapping_add(1)
+        );
+        client.close("v3 done");
+        Ok(())
+    }
 
-        // 2. Legacy localdesk-v1-only client falls back cleanly with datagrams disabled.
-        let host_v1_task = tokio::spawn(async move { quic_host.accept().await.unwrap() });
-        let verifier = Arc::new(LocalDeskCertVerifier::pinned(&identity.fingerprint_sha256).unwrap());
-        let mut client_crypto = rustls::ClientConfig::builder()
+    #[tokio::test]
+    async fn legacy_offers_use_only_reliable_v1_pointer_messages() -> Result<()> {
+        for offer in [
+            vec![ALPN_LOCALDESK_V1.to_vec()],
+            vec![b"localdesk-v2".to_vec(), ALPN_LOCALDESK_V1.to_vec()],
+        ] {
+            tokio::time::timeout(Duration::from_secs(5), check_legacy_pointer_stream(offer))
+                .await??;
+        }
+        Ok(())
+    }
+
+    async fn check_legacy_pointer_stream(offer: Vec<Vec<u8>>) -> Result<()> {
+        let (server, identity, addr) = pointer_test_host(EndpointSettings::default())?;
+        let verifier = Arc::new(LocalDeskCertVerifier::pinned(&identity.fingerprint_sha256)?);
+        let mut tls = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
-        client_crypto.alpn_protocols = vec![ALPN_LOCALDESK.to_vec()];
-        let quic_crypto = QuicClientConfig::try_from(client_crypto).unwrap();
-        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-        client_cfg.transport_config(default_transport_config());
-        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        ep.set_default_client_config(client_cfg);
-        let conn_v1 = ep.connect(addr, "localdesk.local").unwrap().await.unwrap();
-        let (send, recv) = conn_v1.open_bi().await.unwrap();
-        let mut ctrl_tx = ControlSender { send };
-        let mut ctrl_rx = ControlReceiver { recv };
-        ctrl_tx
-            .send_control(&ControlMsg::Hello {
+        tls.alpn_protocols = offer;
+        let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+        let settings = EndpointSettings::default();
+        cfg.transport_config(transport_config(settings));
+        let ep = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+        let connect = async {
+            let conn = ep.connect_with(cfg, addr, "localdesk.local")?.await?;
+            let (send, recv) = conn.open_bi().await?;
+            let mut tx = ClientControlSender::new(ControlSender { send }, &conn, settings);
+            tx.send_control(&ControlMsg::Hello {
                 pairing_token: "246810".to_string(),
-                client_name: "viewer-v1".to_string(),
+                client_name: "viewer-legacy".to_string(),
+            })
+            .await?;
+            let mut rx = ControlReceiver { recv };
+            assert!(matches!(
+                rx.recv_control().await?,
+                ControlMsg::Welcome { .. }
+            ));
+            Ok::<_, anyhow::Error>((conn, tx, rx))
+        };
+        let ((conn, mut tx, _rx), mut host) = tokio::try_join!(connect, server.accept())?;
+        let negotiated = conn
+            .handshake_data()
+            .unwrap()
+            .downcast::<HandshakeData>()
+            .unwrap();
+        assert_eq!(negotiated.protocol.as_deref(), Some(ALPN_LOCALDESK_V1));
+        assert!(!host.ordered_pointer_enabled());
+        assert_eq!(settings.pointer_protocol(&conn), PointerProtocol::V1);
+        assert!(!host.datagrams_enabled());
+        assert!(host.datagram_sender().is_none());
+        assert!(host.datagram_receiver().is_none());
+        assert!(tx
+            .send_control(&ControlMsg::Pointer {
+                epoch: 1,
+                command: PointerCommand::ReleaseAll,
+                previous: None,
             })
             .await
-            .unwrap();
-        let _ = ctrl_rx.recv_control().await.unwrap();
-
-        let host_v1 = host_v1_task.await.unwrap();
-        assert!(!negotiated_datagrams(&conn_v1));
-        assert!(!host_v1.datagrams_enabled());
-        assert!(host_v1.datagram_sender().is_none());
-        assert!(host_v1.datagram_receiver().is_none());
+            .is_err());
+        assert!(tx.send_mouse_move(0.1, 0.2).await?.is_none());
+        assert!(!tx.resend_mouse_move()?);
+        let button = |pressed| PointerAction::Button {
+            button: MouseButton::Left,
+            pressed,
+        };
+        let wheel = PointerAction::Wheel { dx: -1, dy: 2 };
+        for (position, action) in [
+            (Some((0.75, 0.5)), button(true)),
+            (None, button(false)),
+            (Some((0.25, 0.5)), wheel),
+        ] {
+            tx.send_pointer(PointerCommand::Action { position, action })
+                .await?;
+        }
+        for target in [Some((0.75, 0.5)), None] {
+            tx.send_pointer_action(button(true), None, None).await?;
+            tx.send_pointer_action(button(false), target, Some((0.625, 0.5)))
+                .await?;
+        }
+        tx.send_pointer(PointerCommand::ReleaseAll).await?;
+        let end = ControlMsg::Ping { client_us: 42 };
+        tx.send_control(&end).await?;
+        for event in [
+            InputEvent::MouseMoveAbs { x: 0.1, y: 0.2 },
+            InputEvent::MouseMoveAbs { x: 0.75, y: 0.5 },
+            button(true).into(),
+            button(false).into(),
+            InputEvent::MouseMoveAbs { x: 0.25, y: 0.5 },
+            wheel.into(),
+            button(true).into(),
+            InputEvent::MouseMoveAbs { x: 0.625, y: 0.5 },
+            InputEvent::MouseMoveAbs { x: 0.75, y: 0.5 },
+            button(false).into(),
+            button(true).into(),
+            InputEvent::MouseMoveAbs { x: 0.625, y: 0.5 },
+            button(false).into(),
+            InputEvent::ReleaseAll,
+        ] {
+            assert_eq!(
+                host.control_rx.recv_control().await?,
+                ControlMsg::Input(event)
+            );
+        }
+        assert_eq!(host.control_rx.recv_control().await?, end);
+        Ok(())
     }
 }

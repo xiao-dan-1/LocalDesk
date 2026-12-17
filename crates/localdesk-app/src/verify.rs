@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -310,41 +310,27 @@ impl From<CheckRow> for VerifyCheckItem {
     }
 }
 
+type RecordedFrames = Arc<Mutex<HashMap<u64, Vec<u8>>>>;
+
 struct RecordingCapturer {
     inner: FineTextCapturer,
-    recorded: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
-    pending_cursors: Arc<Mutex<VecDeque<CursorUpdate>>>,
+    recorded: RecordedFrames,
 }
 
 impl RecordingCapturer {
-    fn new(width: u32, height: u32) -> (Self, Arc<Mutex<HashMap<u64, Vec<u8>>>>, Arc<AtomicBool>) {
-        let inner = FineTextCapturer::new(width, height);
-        let static_flag = inner.static_flag();
-        let recorded = Arc::new(Mutex::new(HashMap::new()));
-        let pending_cursors = Arc::new(Mutex::new(VecDeque::new()));
-        (
-            Self {
-                inner,
-                recorded: Arc::clone(&recorded),
-                pending_cursors,
-            },
-            recorded,
-            static_flag,
-        )
-    }
-
-    fn cursor_queue(&self) -> Arc<Mutex<VecDeque<CursorUpdate>>> {
-        Arc::clone(&self.pending_cursors)
+    fn new(width: u32, height: u32) -> (Self, RecordedFrames) {
+        let recorded = RecordedFrames::default();
+        let capturer = Self {
+            inner: FineTextCapturer::new(width, height),
+            recorded: Arc::clone(&recorded),
+        };
+        (capturer, recorded)
     }
 }
 
 impl ScreenCapturer for RecordingCapturer {
     fn resolution(&self) -> (u32, u32) {
         self.inner.resolution()
-    }
-
-    fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
-        self.pending_cursors.lock().ok().and_then(|mut q| q.pop_front())
     }
 
     fn next_frame(&mut self) -> Result<Option<RawFrame>> {
@@ -651,7 +637,7 @@ async fn measure_text_quality(
     width: u32,
     height: u32,
 ) -> Result<QualityMetrics> {
-    let (capturer, recorded, _static_flag) = RecordingCapturer::new(width, height);
+    let (capturer, recorded) = RecordingCapturer::new(width, height);
     let prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         Box::new(capturer),
@@ -782,7 +768,7 @@ async fn measure_pli_recovery(
     width: u32,
     height: u32,
 ) -> Result<(f64, f64)> {
-    let (capturer, recorded, _static_flag) = RecordingCapturer::new(width, height);
+    let (capturer, recorded) = RecordingCapturer::new(width, height);
     let prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         Box::new(capturer),
@@ -851,13 +837,111 @@ async fn measure_pli_recovery(
     recovery_result.ok_or_else(|| anyhow!("did not receive recovery keyframe after PLI"))
 }
 
+struct IdleCapturer {
+    inner: FineTextCapturer,
+    scene: Arc<Mutex<IdleScene>>,
+}
+
+struct IdleScene {
+    static_flag: Arc<AtomicBool>,
+    captured: HashSet<u64>,
+    cursors: VecDeque<CursorUpdate>,
+}
+
+struct IdleFrames {
+    in_flight: HashSet<u64>,
+    unexpected: usize,
+}
+
+impl IdleFrames {
+    fn observe(&mut self, seq: u64) {
+        if !self.in_flight.remove(&seq) {
+            self.unexpected += 1;
+        }
+    }
+}
+
+impl IdleCapturer {
+    fn new(width: u32, height: u32) -> Self {
+        let inner = FineTextCapturer::new(width, height);
+        let scene = IdleScene {
+            static_flag: inner.static_flag(),
+            captured: HashSet::new(),
+            cursors: VecDeque::new(),
+        };
+        Self {
+            inner,
+            scene: Arc::new(Mutex::new(scene)),
+        }
+    }
+}
+
+impl ScreenCapturer for IdleCapturer {
+    fn resolution(&self) -> (u32, u32) {
+        self.inner.resolution()
+    }
+
+    fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+        // Freeze and capture share a lock so every frame belongs to exactly one phase.
+        let mut scene = self
+            .scene
+            .lock()
+            .map_err(|_| anyhow!("idle scene poisoned"))?;
+        let frame = self.inner.next_frame()?;
+        if let Some(ref frame) = frame {
+            scene.captured.insert(frame.seq);
+        }
+        Ok(frame)
+    }
+
+    fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
+        self.scene.lock().ok()?.cursors.pop_front()
+    }
+}
+
+impl IdleScene {
+    fn freeze(&mut self, received: &[u64]) -> Result<IdleFrames> {
+        self.static_flag.store(true, Ordering::Release);
+        for seq in received {
+            if !self.captured.remove(seq) {
+                bail!("unexpected warmup frame {seq} in Suite 4");
+            }
+        }
+        Ok(IdleFrames {
+            in_flight: std::mem::take(&mut self.captured),
+            unexpected: 0,
+        })
+    }
+}
+
+#[test]
+fn idle_exempts_only_outstanding_warmup_frames_once() -> Result<()> {
+    let mut source = IdleCapturer::new(320, 192);
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        frames.push(source.next_frame()?.unwrap().seq);
+    }
+    let mut idle = source.scene.lock().unwrap().freeze(&frames[..3])?;
+    assert!(source.next_frame()?.is_none());
+    idle.observe(frames[3]);
+    assert_eq!(idle.unexpected, 0);
+    idle.observe(frames[3]);
+    idle.observe(frames[0]);
+    assert_eq!(idle.unexpected, 2);
+    source.inner.set_static_mode(false);
+    let late = source.next_frame()?.unwrap().seq;
+    idle.observe(late);
+    assert_eq!(idle.unexpected, 3);
+    Ok(())
+}
+
 async fn measure_static_idle_frames(
     encoder: EncoderPreference,
     width: u32,
     height: u32,
 ) -> Result<(usize, usize, usize, bool)> {
-    let (capturer, _recorded, static_flag) = RecordingCapturer::new(width, height);
-    let cursor_q = capturer.cursor_queue();
+    let capturer = IdleCapturer::new(width, height);
+    let scene = Arc::clone(&capturer.scene);
     let prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         Box::new(capturer),
@@ -871,35 +955,20 @@ async fn measure_static_idle_frames(
 
     let (mut client, _) = vhost.connect("verify-idle").await?;
 
+    let mut received = Vec::new();
     for _ in 0..3 {
-        let _ = tokio::time::timeout(Duration::from_secs(5), client.video.recv_video_frame())
+        let packet = tokio::time::timeout(Duration::from_secs(5), client.video.recv_video_frame())
             .await
             .context("timed out waiting for initial frames in Suite 4")??;
-    }
-    static_flag.store(true, Ordering::Release);
-
-    // Allow any 1 already-in-flight frame (which can take ~20-30ms at 1440p HW) to drain
-    // over the 200ms drain window, then push out-of-band cursor shape + 20 cursor moves
-    // across a 550ms strict video-idle window.
-    let drain_deadline = Instant::now() + Duration::from_millis(200);
-    while let Some(rem) = drain_deadline.checked_duration_since(Instant::now()) {
-        if rem.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(
-            rem.min(Duration::from_millis(80)),
-            client.video.recv_video_frame(),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {}
-            _ => break,
-        }
+        received.push(packet.header.seq);
     }
 
     let rgba = vec![0xffu8; 4 * 4 * 4];
     let expected_hash = cursor_shape_hash(4, 4, 1, 1, &rgba);
-    if let Ok(mut q) = cursor_q.lock() {
+    let mut idle = {
+        let mut scene = scene.lock().map_err(|_| anyhow!("idle scene poisoned"))?;
+        let idle = scene.freeze(&received)?;
+        let q = &mut scene.cursors;
         q.push_back(CursorUpdate {
             pos: Some((0.25, 0.25)),
             visible: true,
@@ -919,72 +988,165 @@ async fn measure_static_idle_frames(
                 shape: None,
             });
         }
-    }
+        idle
+    };
 
-    let dgram_rx = client.datagram_receiver();
-    let datagrams_enabled = client.datagrams_enabled();
-    let mut dgram_seq = DatagramSeqGuard::default();
-    let mut idle_count = 0usize;
-    let mut cursor_shapes = 0usize;
-    let mut cursor_pos = 0usize;
-    let mut dgram_cursor_pos = 0usize;
-    let mut cursor_hash_ok = false;
-    let idle_deadline = Instant::now() + Duration::from_millis(550);
-    loop {
-        let now = Instant::now();
-        if now >= idle_deadline {
-            break;
+    let dgram_rx = client
+        .datagram_receiver()
+        .context("Suite 4 requires datagrams")?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(550);
+    // Each channel keeps its own read alive across activity on the other channels.
+    let video = async {
+        while tokio::time::Instant::now() < deadline {
+            let Ok(stream) =
+                tokio::time::timeout_at(deadline, client.video.accept_video_stream()).await
+            else {
+                break;
+            };
+            let mut stream = stream?;
+            let packet = tokio::time::timeout(Duration::from_secs(5), stream.read_frame())
+                .await
+                .context("timed out reading an idle video stream")??;
+            idle.observe(packet.header.seq);
         }
-        let rem = idle_deadline - now;
-        tokio::select! {
-            _ = tokio::time::sleep(rem) => break,
-            v = client.video.recv_video_frame() => {
-                if v.is_ok() {
-                    idle_count += 1;
+        Ok::<_, anyhow::Error>(idle.unexpected)
+    };
+    let controls = async {
+        let mut shapes = 0;
+        let mut positions = 0;
+        let mut hash_ok = false;
+        while let Ok(message) =
+            tokio::time::timeout_at(deadline, client.control_rx.recv_control()).await
+        {
+            match message? {
+                ControlMsg::CursorShape { shape_hash, .. } => {
+                    shapes += 1;
+                    hash_ok |= shape_hash == expected_hash;
                 }
+                ControlMsg::CursorPos { .. } => positions += 1,
+                _ => {}
             }
-            c = client.control_rx.recv_control() => {
-                if let Ok(msg) = c {
-                    match msg {
-                        ControlMsg::CursorShape { shape_hash, .. } => {
-                            cursor_shapes += 1;
-                            if shape_hash == expected_hash {
-                                cursor_hash_ok = true;
-                            }
-                        }
-                        ControlMsg::CursorPos { .. } => {
-                            cursor_pos += 1;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            d = async {
-                match dgram_rx.as_ref() {
-                    Some(rx) => rx.recv_datagram().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Ok(DatagramMsg::CursorPos { seq, .. }) = d {
-                    if dgram_seq.accept(seq) {
-                        cursor_pos += 1;
-                        dgram_cursor_pos += 1;
-                    }
+        }
+        Ok((shapes, positions, hash_ok))
+    };
+    let datagrams = async {
+        let mut seq_guard = DatagramSeqGuard::default();
+        let mut positions = 0;
+        while let Ok(message) = tokio::time::timeout_at(deadline, dgram_rx.recv_datagram()).await {
+            if let DatagramMsg::CursorPos { seq, .. } = message? {
+                if seq_guard.accept(seq) {
+                    positions += 1;
                 }
             }
         }
-    }
-
+        Ok(positions)
+    };
+    let result = tokio::try_join!(video, controls, datagrams);
     client.close("verify done");
-    vhost.shutdown().await;
-
-    if !datagrams_enabled || dgram_cursor_pos == 0 {
-        bail!(
-            "Suite 4 expected QUIC datagrams for out-of-band cursor updates (enabled={datagrams_enabled}, dgram_pos={dgram_cursor_pos})"
-        );
+    vhost.shutdown_checked("Suite 4").await?;
+    let (idle_count, (shapes, positions, hash_ok), datagram_positions) = result?;
+    if datagram_positions == 0 {
+        bail!("Suite 4 expected out-of-band cursor datagrams");
     }
 
-    Ok((idle_count, cursor_shapes, cursor_pos, cursor_hash_ok))
+    Ok((idle_count, shapes, positions + datagram_positions, hash_ok))
+}
+
+fn verification_inputs() -> Vec<InputEvent> {
+    const MOVES_PER_ACTION: usize = 4;
+    let mut actions = Vec::with_capacity(50);
+    for i in 0..20u32 {
+        let sc = 0x04 + i;
+        actions.push(InputEvent::Key {
+            scancode: sc,
+            pressed: true,
+        });
+        actions.push(InputEvent::Key {
+            scancode: sc,
+            pressed: false,
+        });
+    }
+    for btn in [
+        MouseButton::Left,
+        MouseButton::Right,
+        MouseButton::Middle,
+        MouseButton::X1,
+    ] {
+        actions.push(InputEvent::MouseButton {
+            button: btn,
+            pressed: true,
+        });
+        actions.push(InputEvent::MouseButton {
+            button: btn,
+            pressed: false,
+        });
+    }
+    actions.push(InputEvent::MouseWheel { dx: 0, dy: 1 });
+    actions.push(InputEvent::MouseWheel { dx: -1, dy: -2 });
+
+    let moves = actions.len() * MOVES_PER_ACTION;
+    let mut events = Vec::with_capacity(moves + actions.len());
+    for i in 0..moves {
+        let t = i as f32 / (moves - 1) as f32;
+        events.push(InputEvent::MouseMoveAbs { x: t, y: 1.0 - t });
+        if i % MOVES_PER_ACTION == 0 {
+            events.push(actions[i / MOVES_PER_ACTION].clone());
+        }
+    }
+    events
+}
+
+fn input_order_check(expected: &[InputEvent], actual: &[InputEvent]) -> CheckRow {
+    let count_moves = |events: &[InputEvent]| {
+        events
+            .iter()
+            .filter(|e| matches!(e, InputEvent::MouseMoveAbs { .. }))
+            .count()
+    };
+    let moves = count_moves(actual);
+    let actions = actual.len() - moves;
+    let expected_actions = expected.len() - count_moves(expected);
+    let passed = actual == expected;
+    let measured = if passed {
+        format!("{actions}/{expected_actions} (+{moves} moves)")
+    } else {
+        let first = expected
+            .iter()
+            .zip(actual)
+            .take_while(|(a, b)| a == b)
+            .count()
+            + 1;
+        format!("{actions}/{expected_actions} actions, {moves} moves, first difference #{first}")
+    };
+    CheckRow {
+        suite: "5. Input & Safety",
+        metric: "Key/Click Order & Drop",
+        measured,
+        threshold: "exact sequence",
+        passed,
+    }
+}
+
+#[test]
+fn input_check_requires_the_entire_interleaved_sequence() {
+    let expected = verification_inputs();
+    let correct = input_order_check(&expected, &expected);
+    assert!(correct.passed);
+    assert_eq!(correct.measured, "50/50 (+200 moves)");
+
+    let mut extra = expected.clone();
+    extra.push(InputEvent::MouseWheel { dx: 0, dy: 1 });
+    let check = input_order_check(&expected, &extra);
+    assert!(!check.passed);
+    assert!(check.measured.contains("51/50 actions"));
+    assert!(check.measured.contains("#251"));
+    assert!(!input_order_check(&expected, &expected[..expected.len() - 1]).passed);
+
+    for (a, b) in [(0, 1), (2, 3), (1, 6)] {
+        let mut reordered = expected.clone();
+        reordered.swap(a, b);
+        assert!(!input_order_check(&expected, &reordered).passed);
+    }
 }
 
 async fn measure_input_and_safety(
@@ -992,7 +1154,6 @@ async fn measure_input_and_safety(
     width: u32,
     height: u32,
 ) -> Result<(Vec<CheckRow>, f64)> {
-    // Phase A: 200 mouse moves interleaved with 50 discrete key/click/wheel events + 20 Ping/Pong RTTs.
     let (recorder_a, state_a) = RecordingInjector::new();
     let prepared_a = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1008,53 +1169,12 @@ async fn measure_input_and_safety(
 
     let (mut client_a, _) = vhost_a.connect("verify-input-a").await?;
 
-    let mut expected_discrete = Vec::with_capacity(50);
-    for i in 0..20u32 {
-        let sc = 0x04 + (i % 26);
-        expected_discrete.push(InputEvent::Key {
-            scancode: sc,
-            pressed: true,
-        });
-        expected_discrete.push(InputEvent::Key {
-            scancode: sc,
-            pressed: false,
-        });
-    }
-    for btn in [
-        MouseButton::Left,
-        MouseButton::Right,
-        MouseButton::Middle,
-        MouseButton::X1,
-    ] {
-        expected_discrete.push(InputEvent::MouseButton {
-            button: btn,
-            pressed: true,
-        });
-        expected_discrete.push(InputEvent::MouseButton {
-            button: btn,
-            pressed: false,
-        });
-    }
-    expected_discrete.push(InputEvent::MouseWheel { dx: 0, dy: 1 });
-    expected_discrete.push(InputEvent::MouseWheel { dx: -1, dy: -2 });
-    assert_eq!(expected_discrete.len(), 50);
-
-    for i in 0..200usize {
-        let t = (i as f32) / 199.0;
+    let expected_inputs = verification_inputs();
+    for event in &expected_inputs {
         client_a
             .control_tx
-            .send_control(&ControlMsg::Input(InputEvent::MouseMoveAbs {
-                x: t,
-                y: 1.0 - t,
-            }))
+            .send_control(&ControlMsg::Input(event.clone()))
             .await?;
-        if i % 4 == 0 {
-            let idx = i / 4;
-            client_a
-                .control_tx
-                .send_control(&ControlMsg::Input(expected_discrete[idx].clone()))
-                .await?;
-        }
     }
 
     let mut rtts_ms = Vec::with_capacity(20);
@@ -1062,33 +1182,14 @@ async fn measure_input_and_safety(
         rtts_ms.push(ping_barrier(&mut client_a, "Suite 5 Phase A").await?);
     }
 
-    let (matched_discrete, received_moves) = {
+    client_a.close("verify input phase A done");
+    vhost_a.shutdown_checked("Suite 5 Phase A").await?;
+    let input_check = {
         let guard = state_a
             .lock()
             .map_err(|_| anyhow!("Suite 5 state_a mutex poisoned"))?;
-        let discrete: Vec<InputEvent> = guard
-            .events
-            .iter()
-            .filter(|ev| !matches!(ev, InputEvent::MouseMoveAbs { .. }))
-            .cloned()
-            .collect();
-        let moves = guard
-            .events
-            .iter()
-            .filter(|ev| matches!(ev, InputEvent::MouseMoveAbs { .. }))
-            .count();
-        let matched = expected_discrete
-            .iter()
-            .zip(discrete.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let exact_match = discrete == expected_discrete;
-        let count = if exact_match { 50 } else { matched };
-        (count, moves)
+        input_order_check(&expected_inputs, &guard.events)
     };
-
-    client_a.close("verify input phase A done");
-    vhost_a.shutdown().await;
 
     rtts_ms.sort_by(|a, b| a.total_cmp(b));
     let p95_idx = percentile_index(rtts_ms.len(), 0.95);
@@ -1152,29 +1253,26 @@ async fn measure_input_and_safety(
         (guard.tracker.active_count(), guard.release_all_calls)
     };
 
-    Ok((vec![
-        CheckRow {
-            suite: "5. Input & Safety",
-            metric: "Key/Click Order & Drop",
-            measured: format!("{matched_discrete}/50 (+{received_moves} moves)"),
-            threshold: "== 50/50",
-            passed: matched_discrete == 50 && received_moves == 200,
-        },
-        CheckRow {
-            suite: "5. Input & Safety",
-            metric: "Control Stream RTT P95",
-            measured: format!("{rtt_p95_ms:.2} ms"),
-            threshold: "< 5.00 ms",
-            passed: rtt_p95_ms < 5.0,
-        },
-        CheckRow {
-            suite: "5. Input & Safety",
-            metric: "Disconnect Residual Held",
-            measured: format!("{residual_held} (from {held_before} held)"),
-            threshold: "== 0",
-            passed: held_before == 3 && residual_held == 0 && release_calls >= 1,
-        },
-    ], rtt_p95_ms))
+    Ok((
+        vec![
+            input_check,
+            CheckRow {
+                suite: "5. Input & Safety",
+                metric: "Control Stream RTT P95",
+                measured: format!("{rtt_p95_ms:.2} ms"),
+                threshold: "< 5.00 ms",
+                passed: rtt_p95_ms < 5.0,
+            },
+            CheckRow {
+                suite: "5. Input & Safety",
+                metric: "Disconnect Residual Held",
+                measured: format!("{residual_held} (from {held_before} held)"),
+                threshold: "== 0",
+                passed: held_before == 3 && residual_held == 0 && release_calls >= 1,
+            },
+        ],
+        rtt_p95_ms,
+    ))
 }
 
 #[tokio::test]
@@ -1192,51 +1290,96 @@ async fn late_mouse_datagram_cannot_retarget_reliable_pointer_actions() -> Resul
     .with_injector(Some(Box::new(recorder)));
     let host = VerifyHost::spawn(prepared, false)?;
     let (mut client, _) = host.connect("pointer-order").await?;
-    let datagrams = client.datagram_sender().context("datagrams required")?;
-    let left = |pressed| InputEvent::MouseButton {
-        button: MouseButton::Left,
-        pressed,
-    };
-    let expected = [
-        ((0.75, 0.25), left(true)),
-        ((0.50, 0.75), left(false)),
-        ((0.25, 1.00), InputEvent::MouseWheel { dx: -1, dy: 2 }),
-    ];
-    for &((x, y), ref action) in &expected {
-        client
-            .control_tx
-            .send_control(&ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }))
-            .await?;
-        ping_barrier(&mut client, "pointer positioned").await?;
+    use localdesk_proto::{encode_datagram, PointerAction, PointerCommand, PointerMove};
 
-        // Force the first delivery of an older move between the reliable position and action.
-        datagrams.send_mouse_move(0.25, 0.50)?;
+    assert!(client.datagrams_enabled());
+    let conn = client.conn.clone();
+    let send = |epoch, seq, x| -> Result<()> {
+        let (buf, n) = encode_datagram(DatagramMsg::MouseMoveAbs(PointerMove {
+            epoch,
+            seq,
+            x,
+            y: 0.5,
+        }));
+        conn.send_datagram(buf[..n].to_vec().into())?;
+        Ok(())
+    };
+    let pos = |x| InputEvent::MouseMoveAbs { x, y: 0.5 };
+    let recorded = &state;
+    let wait_for = |x| async move {
         tokio::time::timeout(Duration::from_secs(2), async {
-            let late = InputEvent::MouseMoveAbs { x: 0.25, y: 0.50 };
-            while state.lock().unwrap().events.last() != Some(&late) {
+            while !recorded.lock().unwrap().events.contains(&pos(x)) {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .context("interleaved datagram did not reach the injector")?;
-        client
-            .control_tx
-            .send_control(&ControlMsg::Input(action.clone()))
-            .await?;
-    }
+        .context("motion did not reach the injector")
+    };
+    let button = |pressed| PointerAction::Button {
+        button: MouseButton::Left,
+        pressed,
+    };
+    let action = |position, action| PointerCommand::Action { position, action };
+    let wheel = PointerAction::Wheel { dx: -1, dy: 2 };
+
+    // Deliver a drag before its press, then the first copy of an older move after the press.
+    send(1, 0, 0.625)?;
+    send(0, 0, 0.125)?;
+    wait_for(0.125).await?;
+    client
+        .control_tx
+        .send_pointer(action(Some((0.75, 0.5)), button(true)))
+        .await?;
+    wait_for(0.625).await?;
+    send(0, 1, 0.375)?;
+    send(1, 0, 0.625)?;
+    send(1, 1, 0.875)?;
+    wait_for(0.875).await?;
+    client
+        .control_tx
+        .send_pointer(action(None, button(false)))
+        .await?;
+
+    client
+        .control_tx
+        .send_pointer(PointerCommand::Move { x: 0.5, y: 0.5 })
+        .await?;
+    let moved = client
+        .control_tx
+        .send_mouse_move(0.25, 0.5)
+        .await?
+        .context("expected a datagram")?;
+    assert_eq!((moved.epoch, moved.seq), (3, 0));
+    wait_for(0.25).await?;
+    client.control_tx.send_pointer(action(None, wheel)).await?;
+    client
+        .control_tx
+        .send_pointer(action(Some((0.75, 0.5)), wheel))
+        .await?;
     ping_barrier(&mut client, "pointer actions injected").await?;
+    send(3, 1, 0.25)?;
+    send(5, 0, 1.0)?;
+    wait_for(1.0).await?;
     client.close("done");
     host.shutdown_checked("pointer-order").await?;
 
-    let mut pos = None;
-    let mut actual = Vec::new();
-    for event in &state.lock().unwrap().events {
-        match *event {
-            InputEvent::MouseMoveAbs { x, y } => pos = Some((x, y)),
-            _ => actual.push((pos.expect("position before action"), event.clone())),
-        }
-    }
-    assert_eq!(actual, expected);
+    assert_eq!(
+        state.lock().unwrap().events,
+        [
+            pos(0.125),
+            pos(0.75),
+            button(true).into(),
+            pos(0.625),
+            pos(0.875),
+            button(false).into(),
+            pos(0.5),
+            pos(0.25),
+            wheel.into(),
+            pos(0.75),
+            wheel.into(),
+            pos(1.0),
+        ]
+    );
     Ok(())
 }
 

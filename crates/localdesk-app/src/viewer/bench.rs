@@ -6,11 +6,10 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{percentile_f64, LatencyStats, RawFrame, StageSummary};
 use localdesk_media::{DecodedFrame, FfmpegH264Decoder};
-use localdesk_proto::{unix_now_us, ControlMsg, FrameTimestamps, InputEvent, PixelFormat};
+use localdesk_proto::{unix_now_us, FrameTimestamps, PixelFormat};
 use sdl2::event::Event;
 use sdl2::pixels::PixelFormatEnum;
 
-use super::input::DatagramMouseCmd;
 use super::{
     connect_client_session, fit_window_size, parse_welcome_info, present_frame,
     push_recycled_frame_buf, spawn_session_workers, viewer_sdl_hints, RemoteCursorState,
@@ -36,6 +35,17 @@ pub(crate) enum PatchColor {
     Green,
     Magenta,
     Other,
+}
+
+impl PatchColor {
+    // After a timeout the patch may still show the previous color.
+    fn next_stimulus(self) -> Option<(f32, Self)> {
+        match self {
+            Self::Green => Some((0.65, Self::Magenta)),
+            Self::Magenta => Some((0.35, Self::Green)),
+            Self::Other => None,
+        }
+    }
 }
 
 pub(crate) fn classify_rgb_patch(r: u64, g: u64, b: u64) -> PatchColor {
@@ -361,6 +371,11 @@ fn bench_cursor_snapshot(remote_cursor: &Mutex<RemoteCursorState>) -> (u64, Opti
         .unwrap_or((0, None))
 }
 
+fn cursor_at_target(pos: Option<(f32, f32)>, target: (f32, f32)) -> bool {
+    const TOLERANCE: f32 = 0.05;
+    pos.is_some_and(|(x, y)| (x - target.0).abs() < TOLERANCE && (y - target.1).abs() < TOLERANCE)
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 fn classify_decoded_patch(display: Option<&ViewerDisplay>, frame: &DecodedFrame) -> PatchColor {
     match frame {
@@ -380,7 +395,11 @@ fn classify_decoded_patch(display: Option<&ViewerDisplay>, frame: &DecodedFrame)
 pub async fn run_bench_remote(opts: BenchRemoteOptions) -> Result<()> {
     let json = opts.json;
     let report = run_bench_remote_report(opts).await?;
-    print_bench_remote_report(&report, json);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_bench_remote_report(&report);
+    }
     Ok(())
 }
 
@@ -407,7 +426,6 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
     ));
     let workers = spawn_session_workers(session, &info, decoder, opts.addr, &shared, true);
     let ctrl_tx = workers.ctrl_out_tx.clone();
-    let dgram_tx = workers.dgram_out_tx.clone();
     let datagrams_enabled = workers.datagrams_enabled;
     let conn_handle = workers.conn_handle.clone();
     let counters = Arc::clone(&workers.telemetry_counters);
@@ -473,13 +491,12 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
             };
             let mut stream_w = info.stream_w;
             let mut stream_h = info.stream_h;
-            let last_patch_color = std::cell::Cell::new(None::<PatchColor>);
+            let last_patch_color = std::cell::Cell::new(PatchColor::Other);
 
-            let mut handle_frame = |frame: DecodedFrame, mut ts: FrameTimestamps| -> Result<FrameTimestamps> {
+            let mut handle_frame = |frame: DecodedFrame, mut ts: FrameTimestamps| -> Result<_> {
                 stream_w = frame.width();
                 stream_h = frame.height();
-                let color = classify_decoded_patch(display_opt.as_ref(), &frame);
-                last_patch_color.set(Some(color));
+                last_patch_color.set(classify_decoded_patch(display_opt.as_ref(), &frame));
                 match (display_opt.as_mut(), &frame) {
                     (Some(ViewerDisplay::Sdl(c)), DecodedFrame::Cpu(raw)) => {
                         if let (Some(tc), Some(tex)) =
@@ -554,36 +571,28 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 },
             )?;
 
-            let send_probe_move = |x: f32, y: f32| {
-                if let Some(ref tx) = dgram_tx {
-                    if tx.send(DatagramMouseCmd::Move(x, y)).is_ok() {
-                        return;
-                    }
-                }
-                let _ = ctrl_tx.send(ControlMsg::Input(InputEvent::MouseMoveAbs { x, y }));
-            };
-
             // Phase A: Cursor-RTT (single-machine monotonic clock).
-            send_probe_move(0.25, 0.70);
-            drain_bench_frames_until(
-                Instant::now() + Duration::from_millis(120),
-                Duration::from_millis(5),
-                &shared_run.latest,
-                &shared_run.ui_closed,
-                &mut event_pump_opt,
-                |frame, ts, _| {
-                    let _ = handle_frame(frame, ts)?;
-                    Ok(())
-                },
-            )?;
-
             let mut cursor_rtts = Vec::with_capacity(opts_run.cursor_probes);
             let mut cursor_timeouts = 0usize;
             for i in 0..opts_run.cursor_probes {
-                let target_x = if i % 2 == 0 { 0.35 } else { 0.45 };
+                if i == 0 {
+                    ctrl_tx.send_motion(0.25, 0.70)?;
+                    drain_bench_frames_until(
+                        Instant::now() + Duration::from_millis(120),
+                        Duration::from_millis(5),
+                        &shared_run.latest,
+                        &shared_run.ui_closed,
+                        &mut event_pump_opt,
+                        |frame, ts, _| {
+                            let _ = handle_frame(frame, ts)?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                let target = (if i % 2 == 0 { 0.35 } else { 0.45 }, 0.70);
                 let (before_ver, _) = bench_cursor_snapshot(&shared_run.remote_cursor);
                 let t_send = Instant::now();
-                send_probe_move(target_x, 0.70);
+                ctrl_tx.send_motion(target.0, target.1)?;
                 let probe_deadline = t_send + Duration::from_millis(500);
                 let mut matched = false;
                 while Instant::now() < probe_deadline {
@@ -602,9 +611,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                         let _ = handle_frame(frame, ts)?;
                     }
                     let (ver, pos) = bench_cursor_snapshot(&shared_run.remote_cursor);
-                    if ver > before_ver
-                        && pos.is_some_and(|(px, _)| (px - target_x).abs() < 0.05)
-                    {
+                    if ver > before_ver && cursor_at_target(pos, target) {
                         cursor_rtts.push(t_send.elapsed().as_secs_f64() * 1000.0);
                         matched = true;
                         break;
@@ -627,28 +634,6 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
             }
 
             // Phase B: Motion-to-Photon via center Green/Magenta patch detection.
-            let mut stimulus_detected = last_patch_color.get() == Some(PatchColor::Green);
-            if !stimulus_detected {
-                send_probe_move(0.35, 0.50);
-                let detect_deadline = Instant::now() + Duration::from_millis(1500);
-                while Instant::now() < detect_deadline && !stimulus_detected {
-                    drain_bench_frames_until(
-                        Instant::now() + Duration::from_millis(15),
-                        Duration::from_millis(10),
-                        &shared_run.latest,
-                        &shared_run.ui_closed,
-                        &mut event_pump_opt,
-                        |frame, ts, _| {
-                            let _ = handle_frame(frame, ts)?;
-                            if last_patch_color.get() == Some(PatchColor::Green) {
-                                stimulus_detected = true;
-                            }
-                            Ok(())
-                        },
-                    )?;
-                }
-            }
-
             let mut mtp_samples = Vec::with_capacity(opts_run.mtp_probes);
             let mut mtp_in_to_cap = Vec::with_capacity(opts_run.mtp_probes);
             let mut mtp_cap_to_enc = Vec::with_capacity(opts_run.mtp_probes);
@@ -657,97 +642,108 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
             let mut mtp_dec = Vec::with_capacity(opts_run.mtp_probes);
             let mut mtp_prs = Vec::with_capacity(opts_run.mtp_probes);
             let mut mtp_timeouts = 0usize;
-            let mtp_skipped_reason = if !stimulus_detected && opts_run.mtp_probes > 0 {
-                Some("Windows stimulus patch (Green) not detected at screen center".to_string())
-            } else {
-                None
-            };
-
-            if stimulus_detected && opts_run.mtp_probes > 0 {
-                for i in 0..opts_run.mtp_probes {
-                    let (target_x, expected) = if i % 2 == 0 {
-                        (0.65f32, PatchColor::Magenta)
-                    } else {
-                        (0.35f32, PatchColor::Green)
-                    };
-                    while let Some((frame, ts, _)) =
-                        pop_bench_frame(&shared_run.latest, &shared_run.ui_closed, Duration::ZERO)?
+            let mut mtp_skipped_reason = None;
+            for _ in 0..opts_run.mtp_probes {
+                while let Some((frame, ts, _)) =
+                    pop_bench_frame(&shared_run.latest, &shared_run.ui_closed, Duration::ZERO)?
+                {
+                    let _ = handle_frame(frame, ts)?;
+                }
+                if last_patch_color.get() == PatchColor::Other {
+                    ctrl_tx.send_motion(0.35, 0.50)?;
+                    let detect_deadline = Instant::now() + Duration::from_millis(1500);
+                    while Instant::now() < detect_deadline
+                        && last_patch_color.get() == PatchColor::Other
                     {
-                        let _ = handle_frame(frame, ts)?;
-                    }
-                    let t_send = Instant::now();
-                    let t_send_us = unix_now_us();
-                    send_probe_move(target_x, 0.50);
-                    let mtp_deadline = t_send + Duration::from_millis(600);
-                    let mut flipped = false;
-                    while Instant::now() < mtp_deadline {
-                        if let Some(ep) = event_pump_opt.as_mut() {
-                            for ev in ep.poll_iter() {
-                                if matches!(ev, Event::Quit { .. }) {
-                                    bail!("benchmark window closed by user");
-                                }
-                            }
-                        }
-                        if let Some((frame, ts, _)) = pop_bench_frame(
+                        drain_bench_frames_until(
+                            Instant::now() + Duration::from_millis(15),
+                            Duration::from_millis(10),
                             &shared_run.latest,
                             &shared_run.ui_closed,
-                            Duration::from_millis(1),
-                        )? {
-                            let ts_done = handle_frame(frame, ts)?;
-                            if last_patch_color.get() == Some(expected) {
-                                mtp_samples.push(t_send.elapsed().as_secs_f64() * 1000.0);
-                                let off_us = shared_run.clock_offset_us.load(Ordering::Acquire);
-                                let cap_in_client = (ts_done.capture_us as i128) - (off_us as i128);
-                                let send_in_client = (ts_done.send_us as i128) - (off_us as i128);
-                                mtp_in_to_cap.push(
-                                    ((cap_in_client - (t_send_us as i128)) as f64 / 1000.0)
-                                        .clamp(-50.0, 500.0),
-                                );
-                                mtp_cap_to_enc.push(
-                                    ts_done.encode_done_us.saturating_sub(ts_done.capture_us)
-                                        as f64
-                                        / 1000.0,
-                                );
-                                mtp_enc_to_send.push(
-                                    ts_done.send_us.saturating_sub(ts_done.encode_done_us) as f64
-                                        / 1000.0,
-                                );
-                                mtp_net.push(
-                                    (((ts_done.recv_us as i128) - send_in_client) as f64 / 1000.0)
-                                        .clamp(-50.0, 500.0),
-                                );
-                                mtp_dec.push(
-                                    ts_done.decode_done_us.saturating_sub(ts_done.recv_us) as f64
-                                        / 1000.0,
-                                );
-                                mtp_prs.push(
-                                    ts_done.present_us.saturating_sub(ts_done.decode_done_us) as f64
-                                        / 1000.0,
-                                );
-                                flipped = true;
-                                break;
+                            &mut event_pump_opt,
+                            |frame, ts, _| {
+                                let _ = handle_frame(frame, ts)?;
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
+                let Some((target_x, expected)) = last_patch_color.get().next_stimulus() else {
+                    mtp_skipped_reason =
+                        Some("Windows stimulus patch not detected at screen center".to_string());
+                    break;
+                };
+                let t_send = Instant::now();
+                let t_send_us = unix_now_us();
+                ctrl_tx.send_motion(target_x, 0.50)?;
+                let mtp_deadline = t_send + Duration::from_millis(600);
+                let mut flipped = false;
+                while Instant::now() < mtp_deadline {
+                    if let Some(ep) = event_pump_opt.as_mut() {
+                        for ev in ep.poll_iter() {
+                            if matches!(ev, Event::Quit { .. }) {
+                                bail!("benchmark window closed by user");
                             }
                         }
                     }
-                    if !flipped {
-                        mtp_timeouts += 1;
-                    }
-                    drain_bench_frames_until(
-                        t_send + Duration::from_millis(120),
-                        Duration::from_millis(2),
+                    if let Some((frame, ts, _)) = pop_bench_frame(
                         &shared_run.latest,
                         &shared_run.ui_closed,
-                        &mut event_pump_opt,
-                        |frame, ts, _| {
-                            let _ = handle_frame(frame, ts)?;
-                            Ok(())
-                        },
-                    )?;
+                        Duration::from_millis(1),
+                    )? {
+                        let ts_done = handle_frame(frame, ts)?;
+                        if last_patch_color.get() == expected {
+                            mtp_samples.push(t_send.elapsed().as_secs_f64() * 1000.0);
+                            let off_us = shared_run.clock_offset_us.load(Ordering::Acquire);
+                            let cap_in_client = (ts_done.capture_us as i128) - (off_us as i128);
+                            let send_in_client = (ts_done.send_us as i128) - (off_us as i128);
+                            mtp_in_to_cap.push(
+                                ((cap_in_client - (t_send_us as i128)) as f64 / 1000.0)
+                                    .clamp(-50.0, 500.0),
+                            );
+                            mtp_cap_to_enc.push(
+                                ts_done.encode_done_us.saturating_sub(ts_done.capture_us) as f64
+                                    / 1000.0,
+                            );
+                            mtp_enc_to_send.push(
+                                ts_done.send_us.saturating_sub(ts_done.encode_done_us) as f64
+                                    / 1000.0,
+                            );
+                            mtp_net.push(
+                                (((ts_done.recv_us as i128) - send_in_client) as f64 / 1000.0)
+                                    .clamp(-50.0, 500.0),
+                            );
+                            mtp_dec.push(
+                                ts_done.decode_done_us.saturating_sub(ts_done.recv_us) as f64
+                                    / 1000.0,
+                            );
+                            mtp_prs.push(
+                                ts_done.present_us.saturating_sub(ts_done.decode_done_us) as f64
+                                    / 1000.0,
+                            );
+                            flipped = true;
+                            break;
+                        }
+                    }
                 }
+                if !flipped {
+                    mtp_timeouts += 1;
+                }
+                drain_bench_frames_until(
+                    t_send + Duration::from_millis(120),
+                    Duration::from_millis(2),
+                    &shared_run.latest,
+                    &shared_run.ui_closed,
+                    &mut event_pump_opt,
+                    |frame, ts, _| {
+                        let _ = handle_frame(frame, ts)?;
+                        Ok(())
+                    },
+                )?;
             }
 
             // Phase C: Sustained 60 Hz animation smoothness.
-            send_probe_move(0.50, 0.20);
+            ctrl_tx.send_motion(0.50, 0.20)?;
             drain_bench_frames_until(
                 Instant::now() + Duration::from_millis(600),
                 Duration::from_millis(4),
@@ -881,14 +877,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
     report
 }
 
-fn print_bench_remote_report(r: &BenchRemoteReport, json_out: bool) {
-    if json_out {
-        if let Ok(s) = serde_json::to_string_pretty(r) {
-            println!("{s}");
-        }
-        return;
-    }
-
+fn print_bench_remote_report(r: &BenchRemoteReport) {
     println!("\n=== LocalDesk Remote Quantitative Benchmark ===");
     println!(
         "Target: {} ({}) | {} {} [{} -> {}] | mode={} (driver={}, renderer={}, datagrams={})",
@@ -1015,6 +1004,20 @@ fn print_bench_remote_report(r: &BenchRemoteReport, json_out: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_probe_needs_a_color_transition_or_both_target_coordinates() {
+        use PatchColor::*;
+        assert_eq!(Green.next_stimulus(), Some((0.65, Magenta)));
+        assert_eq!(Magenta.next_stimulus(), Some((0.35, Green)));
+        assert_eq!(Other.next_stimulus(), None);
+
+        let target = (0.35, 0.70);
+        assert!(cursor_at_target(Some((0.351, 0.699)), target));
+        assert!(!cursor_at_target(Some((0.35, 0.02)), target));
+        assert!(!cursor_at_target(Some((0.45, 0.70)), target));
+        assert!(!cursor_at_target(None, target));
+    }
 
     #[test]
     fn classify_center_patch_detects_bgra_and_i420_colors() {

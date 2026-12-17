@@ -10,7 +10,7 @@ use localdesk_media::{CudaSwPixFmt, DecodedCudaFrame};
 use localdesk_proto::PixelFormat;
 use tracing::{debug, info};
 
-use crate::viewer::compute_viewport_rect;
+use crate::viewer::{compute_viewport_rect, OverlayPosition};
 
 const RTLD_LAZY: c_int = 0x1;
 const RTLD_LOCAL: c_int = 0x0;
@@ -263,8 +263,7 @@ pub struct GlCursorOverlay<'a> {
     pub rgba: &'a [u8],
     pub hotspot_x: i32,
     pub hotspot_y: i32,
-    pub norm_x: f32,
-    pub norm_y: f32,
+    pub position: OverlayPosition,
 }
 
 pub struct GlHudOverlay<'a> {
@@ -1151,18 +1150,16 @@ impl CudaGlPresenter {
                     self.cursor_shape_ver = ov.shape_version;
                 }
                 (self.gl.viewport)(0, 0, dw as i32, dh as i32);
-                let scale_x = vw as f32 / self.tex_w.max(1) as f32;
-                let scale_y = vh as f32 / self.tex_h.max(1) as f32;
-                let dst_w = (ov.width as f32 * scale_x).max(1.0);
-                let dst_h = (ov.height as f32 * scale_y).max(1.0);
-                let hx = ov.hotspot_x as f32 * scale_x;
-                let hy = ov.hotspot_y as f32 * scale_y;
-                let cx = vx as f32 + ov.norm_x.clamp(0.0, 1.0) * (vw.saturating_sub(1) as f32);
-                let cy = vy as f32 + ov.norm_y.clamp(0.0, 1.0) * (vh.saturating_sub(1) as f32);
-                let x0 = 2.0 * (cx - hx) / (dw.max(1) as f32) - 1.0;
-                let x1 = 2.0 * (cx - hx + dst_w) / (dw.max(1) as f32) - 1.0;
-                let y0 = 1.0 - 2.0 * (cy - hy) / (dh.max(1) as f32);
-                let y1 = 1.0 - 2.0 * (cy - hy + dst_h) / (dh.max(1) as f32);
+                let dst = ov.position.cursor_rect(
+                    (self.tex_w, self.tex_h),
+                    (vx, vy, vw, vh),
+                    (ov.width, ov.height),
+                    (ov.hotspot_x, ov.hotspot_y),
+                );
+                let x0 = 2.0 * dst.left() as f32 / dw.max(1) as f32 - 1.0;
+                let x1 = 2.0 * dst.right() as f32 / dw.max(1) as f32 - 1.0;
+                let y0 = 1.0 - 2.0 * dst.top() as f32 / dh.max(1) as f32;
+                let y1 = 1.0 - 2.0 * dst.bottom() as f32 / dh.max(1) as f32;
 
                 (self.gl.enable)(GL_BLEND);
                 (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

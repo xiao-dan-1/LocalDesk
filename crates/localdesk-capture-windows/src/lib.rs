@@ -1,7 +1,7 @@
 //! Windows desktop capture (DXGI Desktop Duplication) and input injection (`SendInput`).
 
 use anyhow::{anyhow, bail, Result};
-use localdesk_core::InputBlockStatus;
+use localdesk_core::{input_pixel, InputBlockStatus};
 
 /// Windows Mandatory Integrity Control (MIC) integrity level RID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -556,9 +556,19 @@ pub fn select_monitor_index(
     Ok(best_pos)
 }
 
-/// Converts normalized `[0.0, 1.0]` coordinates inside `mon` into Windows
-/// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` `[0..=65535]` integers
-/// spanning `vscreen = (vx, vy, vw, vh)`.
+fn virtual_absolute(pixel: u32, monitor_origin: i32, origin: i32, size: i32) -> i32 {
+    const UNITS: u64 = 1 << 16;
+    let span = size.max(1);
+    let offset = i64::from(monitor_origin) - i64::from(origin) + i64::from(pixel);
+    let p = offset.clamp(0, i64::from(span - 1)) as u64;
+
+    // SendInput lands at floor(code * span / 65536). Pick the middle code
+    // in this pixel's interval, including when only one code maps to it.
+    let first = |index: u64| (index * UNITS).div_ceil(span as u64);
+    first(p).midpoint(first(p + 1)).min(UNITS - 1) as i32
+}
+
+/// Map a monitor-relative input position to `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
 pub fn monitor_norm_to_virtual_abs(
     nx: f32,
     ny: f32,
@@ -566,24 +576,9 @@ pub fn monitor_norm_to_virtual_abs(
     vscreen: (i32, i32, i32, i32),
 ) -> (i32, i32) {
     let (vx, vy, vw, vh) = vscreen;
-    let cx = if nx.is_finite() { nx.clamp(0.0, 1.0) } else { 0.0 };
-    let cy = if ny.is_finite() { ny.clamp(0.0, 1.0) } else { 0.0 };
-
-    let mon_w = f64::from(mon.width.max(1));
-    let mon_h = f64::from(mon.height.max(1));
-    // Center on pixel inside [left, left + width)
-    let abs_px = f64::from(mon.left) + f64::from(cx) * (mon_w - 1.0).max(0.0);
-    let abs_py = f64::from(mon.top) + f64::from(cy) * (mon_h - 1.0).max(0.0);
-
-    let span_w = f64::from(vw.saturating_sub(1).max(1));
-    let span_h = f64::from(vh.saturating_sub(1).max(1));
-
-    let norm_vx = ((abs_px - f64::from(vx)) / span_w).clamp(0.0, 1.0);
-    let norm_vy = ((abs_py - f64::from(vy)) / span_h).clamp(0.0, 1.0);
-
     (
-        (norm_vx * 65535.0).round() as i32,
-        (norm_vy * 65535.0).round() as i32,
+        virtual_absolute(input_pixel(nx, mon.width), mon.left, vx, vw),
+        virtual_absolute(input_pixel(ny, mon.height), mon.top, vy, vh),
     )
 }
 
@@ -1153,8 +1148,9 @@ mod win_impl {
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
         KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+        MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetAncestor, GetCursorPos, GetForegroundWindow,
@@ -2481,15 +2477,58 @@ mod win_impl {
     }
 
     const SEND_INPUT_ZERO_LATCH_MS: u64 = 1500;
-    const SEND_INPUT_WARN_THROTTLE_MS: u64 = 2000;
+
+    fn submit_input(input: INPUT) -> Result<(), u32> {
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            // UIPI may leave GetLastError at zero even though no input was inserted.
+            return Err(unsafe { GetLastError().0 });
+        }
+        Ok(())
+    }
+
+    fn absolute_move_flags(tracker: &InputStateTracker) -> MOUSE_EVENT_FLAGS {
+        let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        if tracker.has_pressed_buttons() {
+            // A release can reposition immediately after the last drag sample.
+            // Windows otherwise folds both moves into one WM_MOUSEMOVE.
+            flags | MOUSEEVENTF_MOVE_NOCOALESCE
+        } else {
+            flags
+        }
+    }
+
+    #[test]
+    fn only_held_mouse_buttons_disable_windows_move_coalescing() {
+        let mut tracker = InputStateTracker::new();
+        let hover = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        let drag = hover | MOUSEEVENTF_MOVE_NOCOALESCE;
+        let button = |button, pressed| InputEvent::MouseButton { button, pressed };
+        tracker.apply(&InputEvent::Key {
+            scancode: 4,
+            pressed: true,
+        });
+        assert_eq!(absolute_move_flags(&tracker), hover);
+        tracker.apply(&button(MouseButton::Left, true));
+        assert_eq!(absolute_move_flags(&tracker), drag);
+        tracker.apply(&button(MouseButton::X2, true));
+        tracker.apply(&button(MouseButton::Left, false));
+        assert_eq!(absolute_move_flags(&tracker), drag);
+        tracker.apply(&button(MouseButton::X2, false));
+        assert_eq!(absolute_move_flags(&tracker), hover);
+        tracker.apply(&button(MouseButton::Right, true));
+        tracker.release_all();
+        assert_eq!(absolute_move_flags(&tracker), hover);
+    }
 
     /// Windows `SendInput` keyboard/mouse/wheel injector bound to the captured monitor.
     pub struct WindowsInputInjector {
         monitor: Arc<Mutex<MonitorBounds>>,
         tracker: InputStateTracker,
+        submit: fn(INPUT) -> Result<(), u32>,
         self_il: Option<WindowsIntegrityLevel>,
         last_send_zero: Option<(Instant, u32)>,
-        last_send_zero_warn: Option<Instant>,
     }
 
     impl WindowsInputInjector {
@@ -2515,32 +2554,18 @@ mod win_impl {
             Self {
                 monitor,
                 tracker: InputStateTracker::new(),
+                submit: submit_input,
                 self_il,
                 last_send_zero: None,
-                last_send_zero_warn: None,
             }
         }
 
         fn send_single_input(&mut self, input: INPUT) -> Result<()> {
-            unsafe { SetLastError(WIN32_ERROR(0)) };
-            let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-            if sent == 0 {
-                let err = unsafe { GetLastError().0 };
-                let now = Instant::now();
-                self.last_send_zero = Some((now, err));
-                let should_warn = self
-                    .last_send_zero_warn
-                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(SEND_INPUT_WARN_THROTTLE_MS));
-                if should_warn {
-                    self.last_send_zero_warn = Some(now);
-                    warn!(
-                        win32_err = err,
-                        "SendInput returned 0 (UIPI/desktop lock or blocked)"
-                    );
-                }
-            } else {
-                self.last_send_zero = None;
+            if let Err(err) = (self.submit)(input) {
+                self.last_send_zero = Some((Instant::now(), err));
+                bail!("SendInput returned 0 (Win32 error {err}, possibly blocked by UIPI)");
             }
+            self.last_send_zero = None;
             Ok(())
         }
 
@@ -2548,7 +2573,7 @@ mod win_impl {
             match event {
                 InputEvent::Key { scancode, pressed } => {
                     let Some(scan) = hid_to_win_scancode(*scancode) else {
-                        return Ok(());
+                        bail!("unsupported Windows key");
                     };
                     let mut flags = KEYEVENTF_SCANCODE;
                     if scan.extended {
@@ -2573,7 +2598,7 @@ mod win_impl {
                 }
                 InputEvent::MouseMoveAbs { x, y } => {
                     if !x.is_finite() || !y.is_finite() {
-                        return Ok(());
+                        bail!("non-finite absolute mouse position");
                     }
                     let vscreen = unsafe {
                         (
@@ -2601,9 +2626,7 @@ mod win_impl {
                                 dx,
                                 dy,
                                 mouseData: 0,
-                                dwFlags: MOUSEEVENTF_MOVE
-                                    | MOUSEEVENTF_ABSOLUTE
-                                    | MOUSEEVENTF_VIRTUALDESK,
+                                dwFlags: absolute_move_flags(&self.tracker),
                                 time: 0,
                                 dwExtraInfo: 0,
                             },
@@ -2684,15 +2707,19 @@ mod win_impl {
             if matches!(event, InputEvent::ReleaseAll) {
                 return self.release_all();
             }
+            self.dispatch_event(event)?;
             self.tracker.apply(event);
-            self.dispatch_event(event)
+            Ok(())
         }
 
         fn release_all(&mut self) -> Result<()> {
-            for ev in self.tracker.release_all() {
-                self.dispatch_event(&ev)?;
+            let mut first_error = None;
+            for event in self.tracker.pending_releases() {
+                if let Err(err) = self.inject(&event) {
+                    first_error.get_or_insert(err);
+                }
             }
-            Ok(())
+            first_error.map_or(Ok(()), Err)
         }
 
         fn poll_input_block_status(&mut self) -> InputBlockStatus {
@@ -2745,6 +2772,47 @@ mod win_impl {
                 let _ = self.release_all();
             }
         }
+    }
+
+    #[test]
+    fn refused_input_keeps_only_the_releases_still_owed_to_windows() {
+        let mut device = WindowsInputInjector {
+            monitor: Arc::new(Mutex::new(MonitorBounds {
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1440,
+            })),
+            tracker: InputStateTracker::new(),
+            submit: |_| Err(0),
+            self_il: None,
+            last_send_zero: None,
+        };
+        let button = |button, pressed| InputEvent::MouseButton { button, pressed };
+        assert!(device.inject(&button(MouseButton::Left, true)).is_err());
+        assert_eq!(device.last_send_zero.map(|(_, code)| code), Some(0));
+        assert_eq!(device.tracker.active_count(), 0);
+
+        device.submit = |input| {
+            assert_eq!(input.r#type, INPUT_MOUSE);
+            if unsafe { input.Anonymous.mi.dwFlags } == MOUSEEVENTF_LEFTUP {
+                Err(ERROR_ACCESS_DENIED.0)
+            } else {
+                Ok(())
+            }
+        };
+        device.inject(&button(MouseButton::Left, true)).unwrap();
+        device.inject(&button(MouseButton::Right, true)).unwrap();
+        assert!(device.last_send_zero.is_none());
+        assert!(device.inject(&button(MouseButton::Left, false)).is_err());
+        assert!(device.inject(&InputEvent::ReleaseAll).is_err());
+        assert_eq!(
+            device.tracker.pending_releases(),
+            [button(MouseButton::Left, false)]
+        );
+        device.submit = |_| Ok(());
+        device.release_all().unwrap();
+        assert_eq!(device.tracker.active_count(), 0);
     }
 
     fn utf16_cstr(buf: &[u16]) -> String {
@@ -3333,23 +3401,38 @@ pub use win_impl::{
 mod tests {
     use super::*;
 
+    fn landed_pixel(
+        x: f32,
+        y: f32,
+        mon: MonitorBounds,
+        screen: (i32, i32, i32, i32),
+    ) -> (i32, i32) {
+        let (dx, dy) = monitor_norm_to_virtual_abs(x, y, mon, screen);
+        let decode = |code, origin, size| {
+            assert!((0..=65535).contains(&code));
+            origin + ((i64::from(code) * i64::from(size)) >> 16) as i32
+        };
+        (
+            decode(dx, screen.0, screen.2),
+            decode(dy, screen.1, screen.3),
+        )
+    }
+
     #[test]
-    fn single_monitor_normalized_maps_to_virtual_desk_corners() {
+    fn absolute_input_lands_on_the_requested_pixel() {
         let mon = MonitorBounds {
             left: 0,
             top: 0,
             width: 2560,
             height: 1440,
         };
-        let vscreen = (0, 0, 2560, 1440);
-        assert_eq!(monitor_norm_to_virtual_abs(0.0, 0.0, mon, vscreen), (0, 0));
-        assert_eq!(
-            monitor_norm_to_virtual_abs(1.0, 1.0, mon, vscreen),
-            (65535, 65535)
-        );
-        let mid = monitor_norm_to_virtual_abs(0.5, 0.5, mon, vscreen);
-        assert!((mid.0 - 32768).abs() <= 1);
-        assert!((mid.1 - 32768).abs() <= 1);
+        let at = |x, y| landed_pixel(x, y, mon, (0, 0, 2560, 1440));
+        assert_eq!(at(0.0, 0.0), (0, 0));
+        assert_eq!(at(1.0, 1.0), (2559, 1439));
+        assert_eq!(at(0.5, 0.5), (1280, 720));
+        assert_eq!(at(612.0 / 1280.0, 370.0 / 720.0), (1224, 740));
+        assert_eq!(at(0.675, 0.55), (1728, 792));
+        assert_eq!(at(0.001, 0.001), (3, 1));
     }
 
     #[test]
@@ -3363,13 +3446,39 @@ mod tests {
             height: 1080,
         };
         let vscreen = (0, 0, 4480, 1440);
-        let top_left = monitor_norm_to_virtual_abs(0.0, 0.0, mon, vscreen);
-        let expected_left = ((2560.0_f64 / 4479.0) * 65535.0).round() as i32;
-        assert_eq!(top_left, (expected_left, 0));
+        assert_eq!(landed_pixel(0.0, 0.0, mon, vscreen), (2560, 0));
+        assert_eq!(landed_pixel(1.0, 1.0, mon, vscreen), (4479, 1079));
+        assert_eq!(landed_pixel(-0.1, 1.1, mon, vscreen), (2560, 1079));
+    }
 
-        let bottom_right = monitor_norm_to_virtual_abs(1.0, 1.0, mon, vscreen);
-        let expected_bottom = ((1079.0_f64 / 1439.0) * 65535.0).round() as i32;
-        assert_eq!(bottom_right, (65535, expected_bottom));
+    #[test]
+    fn absolute_input_round_trips_each_pixel_including_negative_monitor_origins() {
+        for (extent, offset, span) in [
+            (1, 0, 1),
+            (1365, 1, 3840),
+            (1920, 2560, 4480),
+            (3840, 0, 7680),
+            (32769, 0, 32769),
+            (65535, 0, 65535),
+            (65536, 0, 65536),
+        ] {
+            let origin = -span / 2;
+            let mon = MonitorBounds {
+                left: origin + offset,
+                top: -offset,
+                width: extent,
+                height: extent,
+            };
+            let screen = (origin, -offset, span, span);
+            for pixel in 0..extent {
+                let n = pixel as f32 / extent as f32;
+                assert_eq!(
+                    landed_pixel(n, n, mon, screen),
+                    (mon.left + pixel as i32, mon.top + pixel as i32),
+                    "pixel {pixel} of {extent}, virtual size {span}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3388,6 +3497,20 @@ mod tests {
         );
         assert!((0..=65535).contains(&x_nan));
         assert!((0..=65535).contains(&y_nan));
+        assert_eq!(
+            landed_pixel(f32::NAN, f32::INFINITY, mon, (0, 0, 1920, 1080)),
+            (0, 0)
+        );
+        let stale = MonitorBounds {
+            left: i32::MIN,
+            top: i32::MAX,
+            width: 0,
+            height: u32::MAX,
+        };
+        assert_eq!(
+            landed_pixel(1.0, 1.0, stale, (-1920, -720, 3840, 1440)),
+            (-1920, 719)
+        );
     }
 
     #[test]
@@ -3813,8 +3936,8 @@ mod tests {
         }));
         let mon_before = *shared.lock().unwrap();
         assert_eq!(
-            monitor_norm_to_virtual_abs(1.0, 1.0, mon_before, (0, 0, 2560, 1440)),
-            (65535, 65535)
+            landed_pixel(1.0, 1.0, mon_before, (0, 0, 2560, 1440)),
+            (2559, 1439)
         );
         *shared.lock().unwrap() = MonitorBounds {
             left: 0,
@@ -3824,15 +3947,13 @@ mod tests {
         };
         let mon_after = *shared.lock().unwrap();
         assert_eq!(
-            monitor_norm_to_virtual_abs(1.0, 1.0, mon_after, (0, 0, 1920, 1080)),
-            (65535, 65535)
+            landed_pixel(1.0, 1.0, mon_after, (0, 0, 1920, 1080)),
+            (1919, 1079)
         );
-        // With an adjacent secondary monitor to the right (total width 3840), normalized 1.0
-        // maps strictly to the right edge of the resized 1920x1080 primary monitor, not x=2559.
-        let (dx, dy) = monitor_norm_to_virtual_abs(1.0, 0.5, mon_after, (0, 0, 3840, 1080));
-        let expected_x = ((1919.0_f64 / 3839.0_f64) * 65535.0_f64).round() as i32;
-        assert!((dx - expected_x).abs() <= 1);
-        assert!((dy - 32768).abs() <= 1);
+        assert_eq!(
+            landed_pixel(1.0, 0.5, mon_after, (0, 0, 3840, 1080)),
+            (1919, 540)
+        );
     }
 
     #[test]

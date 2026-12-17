@@ -12,7 +12,7 @@ use crate::sys_metrics::{
     collect_host_env, sample_remote_host_resources_ssh, HostEnvInfo, ResourceSampleSummary,
 };
 use crate::verify::{self, VerifySuiteReport};
-use crate::viewer::BenchRemoteReport;
+use crate::viewer::{BenchRemoteReport, LatencyPercentiles};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
@@ -156,7 +156,6 @@ pub(crate) struct BenchResourcesSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct UnifiedBenchReport {
     pub schema_version: u32,
-    pub suite: String,
     pub timestamp_utc_ms: u64,
     pub environment: BenchEnvironment,
     pub config: BenchRunConfig,
@@ -164,8 +163,156 @@ pub(crate) struct UnifiedBenchReport {
     pub gates: Vec<BenchGateRow>,
     pub all_gates_passed: bool,
     pub metrics: BTreeMap<String, MetricDistribution>,
-    pub rounds: Vec<serde_json::Value>,
+    #[serde(flatten)]
+    rounds: BenchRounds,
     pub resources: BenchResourcesSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "suite", content = "rounds", rename_all = "lowercase")]
+enum BenchRounds {
+    Remote(Vec<RemoteRound>),
+    Local(Vec<VerifySuiteReport>),
+}
+
+impl BenchRounds {
+    fn suite(&self) -> &'static str {
+        match self {
+            Self::Local(_) => "local",
+            Self::Remote(_) => "remote",
+        }
+    }
+
+    fn validate(&self, expected: usize) -> Result<()> {
+        let count = match self {
+            Self::Local(rows) => rows.len(),
+            Self::Remote(rows) => {
+                for (i, row) in rows.iter().enumerate() {
+                    if row.round != i + 1 {
+                        bail!("expected round {}, found round {}", i + 1, row.round);
+                    }
+                }
+                rows.len()
+            }
+        };
+        if expected == 0 || count != expected {
+            bail!("expected {expected} round(s), found {count}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RemoteRound {
+    round: usize,
+    report: BenchRemoteReport,
+    host_resources: Option<ResourceSampleSummary>,
+}
+
+impl BenchGateRow {
+    fn failure(&self) -> String {
+        format!("{} ({} vs {})", self.name, self.measured, self.threshold)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Probe {
+    CursorRtt,
+    MotionToPhoton,
+}
+
+impl Probe {
+    const ALL: [Self; 2] = [Self::CursorRtt, Self::MotionToPhoton];
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::CursorRtt => "cursor_rtt",
+            Self::MotionToPhoton => "mtp",
+        }
+    }
+
+    fn metrics(self) -> [String; 3] {
+        ["p50_ms", "p95_ms", "p99_ms"].map(|stat| format!("{}.{stat}", self.prefix()))
+    }
+
+    fn requested(self, config: &BenchRunConfig) -> bool {
+        match self {
+            Self::CursorRtt => config.cursor_probes,
+            Self::MotionToPhoton => config.mtp_probes,
+        }
+        .is_some_and(|count| count > 0)
+    }
+
+    fn samples(self, round: &BenchRemoteReport) -> Option<&LatencyPercentiles> {
+        match self {
+            Self::CursorRtt => round.cursor_rtt.as_ref(),
+            Self::MotionToPhoton => round.motion_to_photon.as_ref(),
+        }
+        .filter(|p| p.count > 0)
+    }
+
+    fn gate(
+        self,
+        expected: usize,
+        rounds: &[RemoteRound],
+        metrics: &BTreeMap<String, MetricDistribution>,
+    ) -> BenchGateRow {
+        let missing_rounds: Vec<_> = rounds
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.samples(&row.report).is_none())
+            .map(|(i, _)| i + 1)
+            .collect();
+        let missing_metrics: Vec<_> = self
+            .metrics()
+            .into_iter()
+            .filter(|key| metrics.get(key).is_none_or(|d| d.samples.len() != expected))
+            .collect();
+        let covered = rounds.len() - missing_rounds.len();
+        let mut measured = format!("{covered}/{expected} rounds with samples");
+        if !missing_rounds.is_empty() {
+            measured.push_str(&format!(", invalid rounds {missing_rounds:?}"));
+        }
+        if !missing_metrics.is_empty() {
+            measured.push_str(&format!(", incomplete {}", missing_metrics.join(", ")));
+        }
+        BenchGateRow {
+            name: format!("{}.coverage", self.prefix()),
+            measured,
+            threshold: ">= 1 sample and P50/P95/P99 per requested round".into(),
+            passed: expected > 0
+                && rounds.len() == expected
+                && missing_rounds.is_empty()
+                && missing_metrics.is_empty(),
+        }
+    }
+}
+
+impl BenchRunConfig {
+    fn probe_gates(
+        &self,
+        rounds: &[RemoteRound],
+        metrics: &BTreeMap<String, MetricDistribution>,
+    ) -> Vec<(Probe, BenchGateRow)> {
+        Probe::ALL
+            .into_iter()
+            .filter(|probe| probe.requested(self))
+            .map(|probe| (probe, probe.gate(self.rounds, rounds, metrics)))
+            .collect()
+    }
+}
+
+impl UnifiedBenchReport {
+    fn failed_probes(&self) -> Vec<(Probe, BenchGateRow)> {
+        let BenchRounds::Remote(rounds) = &self.rounds else {
+            return Vec::new();
+        };
+        self.config
+            .probe_gates(rounds, &self.metrics)
+            .into_iter()
+            .filter(|(_, gate)| !gate.passed)
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -195,12 +342,19 @@ pub(crate) struct CompareSummary {
     pub baseline_commit: String,
     pub candidate_commit: String,
     pub warnings: Vec<String>,
+    pub comparison_complete: bool,
     pub candidate_gates_passed: bool,
     pub failed_gates: Vec<String>,
     pub improved_count: usize,
     pub regressed_count: usize,
     pub unchanged_count: usize,
     pub rows: Vec<CompareDiffRow>,
+}
+
+impl CompareSummary {
+    fn fails_strict_check(&self) -> bool {
+        !self.comparison_complete || !self.candidate_gates_passed || self.regressed_count > 0
+    }
 }
 
 fn current_utc_ms() -> u64 {
@@ -411,23 +565,44 @@ fn collect_local_metrics(rounds: &[VerifySuiteReport]) -> BTreeMap<String, Metri
     m
 }
 
-fn collect_remote_metrics(
-    rounds: &[BenchRemoteReport],
-    host_resources: &[Option<ResourceSampleSummary>],
-) -> BTreeMap<String, MetricDistribution> {
+fn collect_remote_metrics(rounds: &[RemoteRound]) -> BTreeMap<String, MetricDistribution> {
     let mut m = BTreeMap::new();
-    let v = |f: fn(&BenchRemoteReport) -> f64| -> Vec<f64> { rounds.iter().map(f).collect() };
+    let reports = || rounds.iter().map(|r| &r.report);
+    let v = |f: fn(&BenchRemoteReport) -> f64| -> Vec<f64> { reports().map(f).collect() };
     let v_opt = |f: fn(&BenchRemoteReport) -> Option<f64>| -> Vec<f64> {
-        rounds.iter().filter_map(f).collect()
+        reports().filter_map(f).collect()
     };
 
-    insert_metric(&mut m, "cursor_rtt.p50_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.cursor_rtt.as_ref().map(|c| c.p50_ms)));
-    insert_metric(&mut m, "cursor_rtt.p95_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.cursor_rtt.as_ref().map(|c| c.p95_ms)));
-    insert_metric(&mut m, "cursor_rtt.p99_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.cursor_rtt.as_ref().map(|c| c.p99_ms)));
-
-    insert_metric(&mut m, "mtp.p50_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.motion_to_photon.as_ref().map(|p| p.p50_ms)));
-    insert_metric(&mut m, "mtp.p95_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.motion_to_photon.as_ref().map(|p| p.p95_ms)));
-    insert_metric(&mut m, "mtp.p99_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.motion_to_photon.as_ref().map(|p| p.p99_ms)));
+    for probe in Probe::ALL {
+        let [p50, p95, p99] = probe.metrics();
+        let values = |stat: fn(&LatencyPercentiles) -> f64| {
+            reports()
+                .filter_map(|r| probe.samples(r))
+                .map(stat)
+                .collect::<Vec<_>>()
+        };
+        insert_metric(
+            &mut m,
+            &p50,
+            "ms",
+            MetricDirection::LowerIsBetter,
+            &values(|p| p.p50_ms),
+        );
+        insert_metric(
+            &mut m,
+            &p95,
+            "ms",
+            MetricDirection::LowerIsBetter,
+            &values(|p| p.p95_ms),
+        );
+        insert_metric(
+            &mut m,
+            &p99,
+            "ms",
+            MetricDirection::LowerIsBetter,
+            &values(|p| p.p99_ms),
+        );
+    }
     insert_metric(&mut m, "mtp.input_to_cap_p50_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.mtp_breakdown.as_ref().and_then(|b| b.input_to_cap.as_ref()).map(|p| p.p50_ms)));
     insert_metric(&mut m, "mtp.cap_to_enc_p50_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.mtp_breakdown.as_ref().and_then(|b| b.cap_to_enc.as_ref()).map(|p| p.p50_ms)));
     insert_metric(&mut m, "mtp.enc_to_send_p50_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.mtp_breakdown.as_ref().and_then(|b| b.enc_to_send.as_ref()).map(|p| p.p50_ms)));
@@ -469,13 +644,6 @@ fn collect_remote_metrics(
     insert_metric(&mut m, "pipeline.total_p99_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.total_ms.as_ref().map(|s| s.p99_ms)));
     insert_metric(&mut m, "pipeline.active_jitter_p95_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.active_jitter_ms.as_ref().map(|s| s.p95_ms)));
 
-    let viewer_refs: Vec<&ResourceSampleSummary> = rounds.iter().map(|r| &r.viewer_resources).collect();
-    insert_resource_metrics(&mut m, "resource.viewer", &viewer_refs);
-
-    let host_refs: Vec<&ResourceSampleSummary> = host_resources.iter().filter_map(|o| o.as_ref()).collect();
-    if !host_refs.is_empty() {
-        insert_resource_metrics(&mut m, "resource.host", &host_refs);
-    }
     m
 }
 
@@ -495,7 +663,8 @@ fn print_unified_report(report: &UnifiedBenchReport) {
     let dirty_mark = if env.git_dirty { "-dirty" } else { "" };
     println!(
         "\n=== LocalDesk Unified Benchmark [{}] ({} rounds) ===",
-        report.suite, report.config.rounds
+        report.rounds.suite(),
+        report.config.rounds
     );
     println!(
         "Build  : v{} ({}{}) [{}] | Host: {} {} ({}, {} cores){}",
@@ -607,14 +776,8 @@ pub(crate) async fn run_bench_local(opts: BenchLocalOptions) -> Result<()> {
     let res_refs: Vec<&ResourceSampleSummary> =
         rounds.iter().map(|r| &r.steady_444_resources).collect();
     let metrics = collect_local_metrics(&rounds);
-    let round_values = rounds
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
     let report = UnifiedBenchReport {
         schema_version: SCHEMA_VERSION,
-        suite: "local".to_string(),
         timestamp_utc_ms: current_utc_ms(),
         environment: build_environment(None),
         config: BenchRunConfig {
@@ -643,12 +806,12 @@ pub(crate) async fn run_bench_local(opts: BenchLocalOptions) -> Result<()> {
         gates,
         all_gates_passed,
         metrics,
-        rounds: round_values,
         resources: BenchResourcesSummary {
             local_process: Some(aggregate_resource_summaries(&res_refs)),
             viewer_process: None,
             remote_host: None,
         },
+        rounds: BenchRounds::Local(rounds),
     };
 
     if let Some(ref out_path) = opts.out {
@@ -669,18 +832,8 @@ pub(crate) async fn run_bench_local(opts: BenchLocalOptions) -> Result<()> {
     Ok(())
 }
 
-fn parse_bench_remote_json_stdout(stdout: &str) -> Result<BenchRemoteReport> {
-    let start = stdout
-        .find('{')
-        .ok_or_else(|| anyhow::anyhow!("bench-remote output missing JSON object"))?;
-    let end = stdout
-        .rfind('}')
-        .ok_or_else(|| anyhow::anyhow!("bench-remote output missing closing brace"))?;
-    if end < start {
-        bail!("malformed JSON boundaries in bench-remote output");
-    }
-    serde_json::from_str::<BenchRemoteReport>(&stdout[start..=end])
-        .context("parse bench-remote JSON report")
+fn parse_bench_remote_json_stdout(stdout: &[u8]) -> Result<BenchRemoteReport> {
+    serde_json::from_slice(stdout).context("parse bench-remote JSON report")
 }
 
 async fn run_bench_remote_round_subprocess(opts: BenchRemoteSuiteOptions) -> Result<BenchRemoteReport> {
@@ -725,8 +878,7 @@ async fn run_bench_remote_round_subprocess(opts: BenchRemoteSuiteOptions) -> Res
                 }
             );
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        parse_bench_remote_json_stdout(&stdout)
+        parse_bench_remote_json_stdout(&out.stdout)
     })
     .await
     .context("join bench-remote subprocess task")?
@@ -735,7 +887,6 @@ async fn run_bench_remote_round_subprocess(opts: BenchRemoteSuiteOptions) -> Res
 pub(crate) async fn run_bench_remote_suite(opts: BenchRemoteSuiteOptions) -> Result<()> {
     let total_rounds = opts.rounds.max(1);
     let mut rounds = Vec::with_capacity(total_rounds);
-    let mut host_resources = Vec::with_capacity(total_rounds);
 
     for idx in 0..total_rounds {
         eprintln!(
@@ -765,25 +916,49 @@ pub(crate) async fn run_bench_remote_suite(opts: BenchRemoteSuiteOptions) -> Res
             tokio::join!(run_bench_remote_round_subprocess(round_opts), host_probe_fut);
         let rep = round_res
             .with_context(|| format!("remote benchmark round {}/{total_rounds}", idx + 1))?;
-        rounds.push(rep);
-        host_resources.push(host_res);
+        rounds.push(RemoteRound {
+            round: idx + 1,
+            report: rep,
+            host_resources: host_res,
+        });
     }
 
-    let first = &rounds[0];
-    let hw_all = rounds
-        .iter()
-        .all(|r| is_hardware_encoder(&r.encoder) && is_hardware_decoder(&r.decoder));
-    let total_dec_err: u64 = rounds.iter().map(|r| r.decode_errors).sum();
-    let total_ow: u64 = rounds.iter().map(|r| r.queue_overwrites).sum();
-    let max_loss = rounds
-        .iter()
-        .map(|r| r.quic_loss_pct)
-        .fold(0.0_f64, f64::max);
-    let min_frames = rounds
-        .iter()
-        .map(|r| r.smoothness.frames)
-        .min()
-        .unwrap_or(0);
+    let environment = build_environment(Some(format!(
+        "{} ({})",
+        rounds[0].report.host_name, opts.addr
+    )));
+    let report = remote_report(&opts, environment, rounds)?;
+    if let Some(ref out_path) = opts.out {
+        write_json_out(out_path, &report)?;
+    }
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print_unified_report(&report);
+        if let Some(ref out_path) = opts.out {
+            println!("Saved JSON report to {}", out_path.display());
+        }
+    }
+
+    if !report.all_gates_passed {
+        bail!("localdesk bench remote failed one or more gates");
+    }
+    Ok(())
+}
+
+fn remote_report(
+    opts: &BenchRemoteSuiteOptions,
+    environment: BenchEnvironment,
+    rounds: Vec<RemoteRound>,
+) -> Result<UnifiedBenchReport> {
+    let first = &rounds.first().context("empty remote benchmark")?.report;
+    let reports = || rounds.iter().map(|r| &r.report);
+    let hw_all =
+        reports().all(|r| is_hardware_encoder(&r.encoder) && is_hardware_decoder(&r.decoder));
+    let total_dec_err: u64 = reports().map(|r| r.decode_errors).sum();
+    let total_ow: u64 = reports().map(|r| r.queue_overwrites).sum();
+    let max_loss = reports().map(|r| r.quic_loss_pct).fold(0.0_f64, f64::max);
+    let min_frames = reports().map(|r| r.smoothness.frames).min().unwrap_or(0);
 
     let mut gates = Vec::new();
     if opts.require_hw {
@@ -818,42 +993,41 @@ pub(crate) async fn run_bench_remote_suite(opts: BenchRemoteSuiteOptions) -> Res
         threshold: "<= 1.00%".to_string(),
         passed: max_loss <= 1.0,
     });
-    let all_gates_passed = gates.iter().all(|g| g.passed);
-
-    let viewer_refs: Vec<&ResourceSampleSummary> =
-        rounds.iter().map(|r| &r.viewer_resources).collect();
-    let host_refs: Vec<&ResourceSampleSummary> =
-        host_resources.iter().filter_map(|o| o.as_ref()).collect();
-    let metrics = collect_remote_metrics(&rounds, &host_resources);
-    let round_values = rounds
+    let config = BenchRunConfig {
+        rounds: opts.rounds.max(1),
+        width: None,
+        height: None,
+        encoder_pref: None,
+        duration_secs: Some(opts.duration_secs),
+        cursor_probes: Some(opts.cursor_probes),
+        mtp_probes: Some(opts.mtp_probes),
+        headless: Some(opts.headless),
+        require_hw: opts.require_hw,
+        host_ssh: opts.host_ssh.clone(),
+    };
+    let viewer_refs: Vec<_> = rounds.iter().map(|r| &r.report.viewer_resources).collect();
+    let host_refs: Vec<_> = rounds
         .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            serde_json::json!({
-                "round": i + 1,
-                "report": r,
-                "host_resources": host_resources.get(i).and_then(|h| h.as_ref()),
-            })
-        })
+        .filter_map(|r| r.host_resources.as_ref())
         .collect();
+    let mut metrics = collect_remote_metrics(&rounds);
+    insert_resource_metrics(&mut metrics, "resource.viewer", &viewer_refs);
+    if !host_refs.is_empty() {
+        insert_resource_metrics(&mut metrics, "resource.host", &host_refs);
+    }
+    gates.extend(
+        config
+            .probe_gates(&rounds, &metrics)
+            .into_iter()
+            .map(|(_, gate)| gate),
+    );
+    let all_gates_passed = gates.iter().all(|gate| gate.passed);
 
-    let report = UnifiedBenchReport {
+    Ok(UnifiedBenchReport {
         schema_version: SCHEMA_VERSION,
-        suite: "remote".to_string(),
         timestamp_utc_ms: current_utc_ms(),
-        environment: build_environment(Some(format!("{} ({})", first.host_name, opts.addr))),
-        config: BenchRunConfig {
-            rounds: total_rounds,
-            width: None,
-            height: None,
-            encoder_pref: None,
-            duration_secs: Some(opts.duration_secs),
-            cursor_probes: Some(opts.cursor_probes),
-            mtp_probes: Some(opts.mtp_probes),
-            headless: Some(opts.headless),
-            require_hw: opts.require_hw,
-            host_ssh: opts.host_ssh.clone(),
-        },
+        environment,
+        config,
         path_check: PathCheckSummary {
             resolution: first.resolution.clone(),
             chroma: first.chroma.clone(),
@@ -868,31 +1042,14 @@ pub(crate) async fn run_bench_remote_suite(opts: BenchRemoteSuiteOptions) -> Res
         gates,
         all_gates_passed,
         metrics,
-        rounds: round_values,
         resources: BenchResourcesSummary {
             local_process: None,
             viewer_process: Some(aggregate_resource_summaries(&viewer_refs)),
             remote_host: (!host_refs.is_empty())
                 .then(|| aggregate_resource_summaries(&host_refs)),
         },
-    };
-
-    if let Some(ref out_path) = opts.out {
-        write_json_out(out_path, &report)?;
-    }
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_unified_report(&report);
-        if let Some(ref out_path) = opts.out {
-            println!("Saved JSON report to {}", out_path.display());
-        }
-    }
-
-    if !report.all_gates_passed {
-        bail!("localdesk bench remote failed one or more gates");
-    }
-    Ok(())
+        rounds: BenchRounds::Remote(rounds),
+    })
 }
 
 fn abs_noise_floor(unit: &str) -> f64 {
@@ -957,11 +1114,11 @@ pub(crate) fn compare_reports(
             candidate.schema_version
         );
     }
-    if baseline.suite != candidate.suite {
+    if baseline.rounds.suite() != candidate.rounds.suite() {
         bail!(
             "cannot compare different benchmark suites ({} vs {})",
-            baseline.suite,
-            candidate.suite
+            baseline.rounds.suite(),
+            candidate.rounds.suite()
         );
     }
 
@@ -1022,22 +1179,65 @@ pub(crate) fn compare_reports(
         }
     }
 
-    let failed_gates: Vec<String> = candidate
+    // Schema 1 reports written before coverage gates can claim success with no samples.
+    let baseline_missing = baseline.failed_probes();
+    let candidate_missing = candidate.failed_probes();
+    let mut incomplete = Vec::new();
+    for (side, missing) in [
+        ("baseline", &baseline_missing),
+        ("candidate", &candidate_missing),
+    ] {
+        for (probe, gate) in missing {
+            warnings.push(format!("{side}: {}", gate.failure()));
+            incomplete.push(format!("{}.", probe.prefix()));
+        }
+    }
+    let mut failed_gates: Vec<_> = candidate
         .gates
         .iter()
-        .filter(|g| !g.passed)
-        .map(|g| format!("{} ({} vs {})", g.name, g.measured, g.threshold))
+        .filter(|g| {
+            !g.passed
+                && !candidate_missing
+                    .iter()
+                    .any(|(_, missing)| g.name == missing.name)
+        })
+        .chain(candidate_missing.iter().map(|(_, gate)| gate))
+        .map(BenchGateRow::failure)
         .collect();
-
+    let mut valid_rounds = true;
+    if let Err(e) = baseline.rounds.validate(baseline.config.rounds) {
+        warnings.push(format!("baseline: {e}"));
+        valid_rounds = false;
+    }
+    if let Err(e) = candidate.rounds.validate(candidate.config.rounds) {
+        warnings.push(format!("candidate: {e}"));
+        failed_gates.push(format!("rounds.coverage ({e})"));
+        valid_rounds = false;
+    }
+    let mut comparison_complete = valid_rounds && incomplete.is_empty();
     let mut rows = Vec::new();
     let mut improved_count = 0usize;
     let mut regressed_count = 0usize;
     let mut unchanged_count = 0usize;
 
     for (name, base_d) in &baseline.metrics {
+        if !valid_rounds || incomplete.iter().any(|prefix| name.starts_with(prefix)) {
+            continue;
+        }
         let Some(cand_d) = candidate.metrics.get(name) else {
+            warnings.push(format!("candidate missing baseline metric {name}"));
+            comparison_complete &= base_d.direction == MetricDirection::Info;
             continue;
         };
+        if base_d.samples.is_empty()
+            || cand_d.samples.is_empty()
+            || base_d.unit != cand_d.unit
+            || base_d.direction != cand_d.direction
+        {
+            warnings.push(format!("incompatible or empty metric {name}"));
+            comparison_complete &= base_d.direction == MetricDirection::Info;
+            continue;
+        }
         let delta = cand_d.median - base_d.median;
         let delta_pct = (base_d.median.abs() > 1e-9).then(|| delta * 100.0 / base_d.median);
         let verdict = classify_diff(cand_d.direction, &cand_d.unit, base_d.median, cand_d.median);
@@ -1058,12 +1258,22 @@ pub(crate) fn compare_reports(
         });
     }
 
+    if valid_rounds
+        && !rows
+            .iter()
+            .any(|row| row.direction != MetricDirection::Info)
+    {
+        warnings.push("no comparable metrics for a regression check".to_string());
+        comparison_complete = false;
+    }
+
     Ok(CompareSummary {
-        suite: candidate.suite.clone(),
+        suite: candidate.rounds.suite().to_string(),
         baseline_commit: baseline.environment.git_commit.clone(),
         candidate_commit: candidate.environment.git_commit.clone(),
         warnings,
-        candidate_gates_passed: candidate.all_gates_passed,
+        comparison_complete,
+        candidate_gates_passed: candidate.all_gates_passed && failed_gates.is_empty(),
         failed_gates,
         improved_count,
         regressed_count,
@@ -1120,18 +1330,20 @@ pub(crate) fn run_bench_compare(opts: BenchCompareOptions) -> Result<()> {
         }
         println!("----------------------------------------------------------------------------------------------");
         println!(
-            "SUMMARY: improved={} regressed={} unchanged_or_info={} | candidate_gates_passed={}\n",
+            "SUMMARY: improved={} regressed={} unchanged_or_info={} | comparison_complete={} candidate_gates_passed={}\n",
             summary.improved_count,
             summary.regressed_count,
             summary.unchanged_count,
+            summary.comparison_complete,
             summary.candidate_gates_passed
         );
     }
 
-    if opts.fail_on_regression && (summary.regressed_count > 0 || !summary.candidate_gates_passed) {
+    if opts.fail_on_regression && summary.fails_strict_check() {
         bail!(
-            "benchmark comparison failed: {} regression(s), candidate_gates_passed={}",
+            "benchmark comparison failed: {} regression(s), comparison_complete={}, candidate_gates_passed={}",
             summary.regressed_count,
+            summary.comparison_complete,
             summary.candidate_gates_passed
         );
     }
@@ -1144,83 +1356,210 @@ mod tests {
     use crate::sys_metrics::GpuEnvInfo;
 
     fn sample_report(commit: &str, mtp_med: f64, cpu_med: f64, min_rtt: f64) -> UnifiedBenchReport {
-        let mut metrics = BTreeMap::new();
-        insert_metric(
-            &mut metrics,
-            "mtp.p50_ms",
-            "ms",
-            MetricDirection::LowerIsBetter,
-            &[mtp_med],
-        );
-        insert_metric(
-            &mut metrics,
-            "resource.viewer.cpu_avg_pct",
-            "%",
-            MetricDirection::LowerIsBetter,
-            &[cpu_med],
-        );
-        insert_metric(
-            &mut metrics,
-            "network.quic_min_rtt_ms",
-            "ms",
-            MetricDirection::Info,
-            &[min_rtt],
-        );
-        UnifiedBenchReport {
-            schema_version: SCHEMA_VERSION,
-            suite: "remote".to_string(),
-            timestamp_utc_ms: 1_700_000_000_000,
-            environment: BenchEnvironment {
-                version: "1.9.0".to_string(),
-                git_commit: commit.to_string(),
-                git_dirty: false,
-                build_profile: "release".to_string(),
-                local_host: HostEnvInfo {
-                    os: "linux".to_string(),
-                    arch: "x86_64".to_string(),
-                    cpu_model: "TestCPU".to_string(),
-                    cpu_cores: 8,
-                    gpu: Some(GpuEnvInfo {
-                        name: "RTX 2070".to_string(),
-                        driver_version: "595.112.07".to_string(),
-                    }),
-                },
-                remote_target: Some("g16".to_string()),
+        let (opts, environment, rounds) = sample_run(commit, mtp_med, cpu_med, min_rtt);
+        remote_report(&opts, environment, rounds).unwrap()
+    }
+
+    fn sample_run(
+        commit: &str,
+        mtp_med: f64,
+        cpu_med: f64,
+        min_rtt: f64,
+    ) -> (BenchRemoteSuiteOptions, BenchEnvironment, Vec<RemoteRound>) {
+        let mut raw = remote_fixture();
+        raw.motion_to_photon = Some(LatencyPercentiles {
+            count: 30,
+            p50_ms: mtp_med,
+            p95_ms: 40.0,
+            p99_ms: 45.0,
+            max_ms: 50.0,
+        });
+        raw.cursor_rtt = Some(LatencyPercentiles {
+            count: 60,
+            p50_ms: 4.0,
+            p95_ms: 8.0,
+            p99_ms: 10.0,
+            max_ms: 12.0,
+        });
+        raw.viewer_resources.cpu_avg_pct = Some(cpu_med);
+        raw.quic_min_rtt_ms = min_rtt;
+        let rounds = (1..=3)
+            .map(|round| RemoteRound {
+                round,
+                report: raw.clone(),
+                host_resources: None,
+            })
+            .collect();
+        let opts = BenchRemoteSuiteOptions {
+            addr: "127.0.0.1:9443".parse().unwrap(),
+            fingerprint: None,
+            token: None,
+            duration_secs: 10,
+            cursor_probes: 60,
+            mtp_probes: 30,
+            headless: false,
+            rounds: 3,
+            require_hw: true,
+            host_ssh: None,
+            out: None,
+            json: true,
+        };
+        let environment = BenchEnvironment {
+            version: "1.9.0".to_string(),
+            git_commit: commit.to_string(),
+            git_dirty: false,
+            build_profile: "release".to_string(),
+            local_host: HostEnvInfo {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                cpu_model: "TestCPU".to_string(),
+                cpu_cores: 8,
+                gpu: Some(GpuEnvInfo {
+                    name: "RTX 2070".to_string(),
+                    driver_version: "595.112.07".to_string(),
+                }),
             },
-            config: BenchRunConfig {
-                rounds: 3,
-                width: None,
-                height: None,
-                encoder_pref: None,
-                duration_secs: Some(10),
-                cursor_probes: Some(60),
-                mtp_probes: Some(30),
-                headless: Some(false),
-                require_hw: true,
-                host_ssh: Some("g16".to_string()),
-            },
-            path_check: PathCheckSummary {
-                resolution: "2560x1440".to_string(),
-                chroma: "4:4:4".to_string(),
-                encoder: "hevc_nvenc".to_string(),
-                decoder: "hevc-cuda".to_string(),
-                hw_accel: true,
-                mode: Some("sdl".to_string()),
-                video_driver: Some("wayland".to_string()),
-                renderer: Some("cuda-gl".to_string()),
-                datagrams_enabled: Some(true),
-            },
-            gates: vec![BenchGateRow {
-                name: "codec.hw_accel".to_string(),
-                measured: "hevc_nvenc -> hevc-cuda".to_string(),
-                threshold: "HW enc & dec".to_string(),
-                passed: true,
-            }],
-            all_gates_passed: true,
-            metrics,
-            rounds: vec![],
-            resources: BenchResourcesSummary::default(),
+            remote_target: Some("g16".to_string()),
+        };
+        (opts, environment, rounds)
+    }
+
+    #[test]
+    fn every_requested_probe_needs_a_sample_in_each_round() {
+        let (opts, env, mut rounds) = sample_run("test", 30.0, 20.0, 3.0);
+        rounds[0].report.motion_to_photon = None;
+        rounds[1].report.cursor_rtt.as_mut().unwrap().count = 0;
+        let report = remote_report(&opts, env, rounds).unwrap();
+        assert!(!report.all_gates_passed);
+        for probe in Probe::ALL {
+            let gate = report
+                .gates
+                .iter()
+                .find(|g| g.name == format!("{}.coverage", probe.prefix()))
+                .unwrap();
+            assert!(!gate.passed);
+            assert!(gate.measured.contains("2/3"));
+            for metric in probe.metrics() {
+                assert_eq!(report.metrics[&metric].samples.len(), 2);
+            }
         }
+        let summary = compare_reports(&report, &report).unwrap();
+        assert_eq!(summary.failed_gates.len(), 2);
+        assert!(!summary.comparison_complete);
+        assert_eq!(summary.regressed_count, 0);
+        assert!(summary.fails_strict_check());
+    }
+
+    #[test]
+    fn disabled_probes_and_partial_timeouts_do_not_fail_coverage() {
+        let (mut opts, env, mut rounds) = sample_run("test", 30.0, 20.0, 3.0);
+        opts.mtp_probes = 0;
+        for row in &mut rounds {
+            row.report.motion_to_photon = None;
+            row.report.cursor_rtt.as_mut().unwrap().count = 1;
+            row.report.cursor_timeouts = opts.cursor_probes - 1;
+        }
+        let report = remote_report(&opts, env, rounds).unwrap();
+        assert!(report.all_gates_passed);
+        assert!(!report.gates.iter().any(|g| g.name == "mtp.coverage"));
+        assert!(report.gates.iter().any(|g| g.name == "cursor_rtt.coverage"));
+        assert!(!compare_reports(&report, &report)
+            .unwrap()
+            .fails_strict_check());
+
+        let base = sample_report("base", 30.0, 20.0, 3.0);
+        let summary = compare_reports(&base, &report).unwrap();
+        assert!(summary.candidate_gates_passed);
+        assert!(!summary.comparison_complete);
+        assert!(summary.fails_strict_check());
+    }
+
+    #[test]
+    fn compare_rechecks_both_reports_even_if_legacy_gates_passed() {
+        let base = sample_report("base", 30.0, 20.0, 3.0);
+        let mut legacy = base.clone();
+        legacy.gates.retain(|g| !g.name.ends_with(".coverage"));
+        let BenchRounds::Remote(rounds) = &mut legacy.rounds else {
+            unreachable!()
+        };
+        rounds[1].report.motion_to_photon = None;
+        legacy
+            .metrics
+            .get_mut("cursor_rtt.p95_ms")
+            .unwrap()
+            .samples
+            .pop();
+        assert!(legacy.all_gates_passed);
+        for (a, b, gates_passed) in [(&base, &legacy, false), (&legacy, &base, true)] {
+            let result = compare_reports(a, b).unwrap();
+            assert!(!result.comparison_complete);
+            assert_eq!(result.candidate_gates_passed, gates_passed);
+            assert!(result.fails_strict_check());
+            assert_eq!(result.regressed_count, 0);
+            assert!(result
+                .rows
+                .iter()
+                .all(|r| !r.metric.starts_with("mtp.") && !r.metric.starts_with("cursor_rtt.")));
+            assert!(result
+                .warnings
+                .iter()
+                .any(|w| w.contains("cursor_rtt.p95_ms")));
+            assert!(result
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid rounds [2]")));
+        }
+    }
+
+    #[test]
+    fn strict_comparison_requires_decision_metrics_but_not_info_metrics() {
+        let base = sample_report("base", 30.0, 20.0, 3.0);
+        let mut candidate = base.clone();
+        candidate.metrics.remove("network.quic_min_rtt_ms");
+        let info_only = compare_reports(&base, &candidate).unwrap();
+        assert!(!info_only.warnings.is_empty());
+        assert!(!info_only.fails_strict_check());
+        candidate.metrics.remove("smoothness.fps_1pct_low");
+        let result = compare_reports(&base, &candidate).unwrap();
+        assert!(!result.comparison_complete);
+        assert_eq!(result.regressed_count, 0);
+        assert!(result.fails_strict_check());
+    }
+
+    #[test]
+    fn disabling_probes_still_requires_complete_rounds_and_comparable_metrics() {
+        let (mut opts, env, mut rounds) = sample_run("test", 30.0, 20.0, 3.0);
+        opts.cursor_probes = 0;
+        opts.mtp_probes = 0;
+        for row in &mut rounds {
+            row.report.cursor_rtt = None;
+            row.report.motion_to_photon = None;
+        }
+        let base = remote_report(&opts, env, rounds).unwrap();
+        assert!(!compare_reports(&base, &base).unwrap().fails_strict_check());
+        let mut broken = base.clone();
+        let BenchRounds::Remote(rows) = &mut broken.rounds else {
+            unreachable!()
+        };
+        rows[1].round = 1;
+        for (before, after) in [(&base, &broken), (&broken, &base)] {
+            let result = compare_reports(before, after).unwrap();
+            assert!(result.fails_strict_check());
+            assert!(!result.comparison_complete);
+            assert!(result.rows.is_empty());
+        }
+        let mut missing = base.clone();
+        missing.config.rounds += 1;
+        assert!(compare_reports(&missing, &missing)
+            .unwrap()
+            .fails_strict_check());
+        let mut info_only = base;
+        info_only
+            .metrics
+            .retain(|_, metric| metric.direction == MetricDirection::Info);
+        assert!(compare_reports(&info_only, &info_only)
+            .unwrap()
+            .fails_strict_check());
     }
 
     #[test]
@@ -1245,6 +1584,10 @@ mod tests {
         assert_eq!(back.schema_version, SCHEMA_VERSION);
         assert_eq!(back.environment.git_commit, "abcdef123456");
         assert_eq!(back.metrics.get("mtp.p50_ms").unwrap().median, 28.0);
+        let mut wrong_suite = serde_json::to_value(r).unwrap();
+        assert_eq!(wrong_suite["suite"], "remote");
+        wrong_suite["suite"] = "local".into();
+        assert!(serde_json::from_value::<UnifiedBenchReport>(wrong_suite).is_err());
     }
 
     #[test]
@@ -1262,14 +1605,14 @@ mod tests {
             "cursor_rtt.p50_ms",
             "ms",
             MetricDirection::LowerIsBetter,
-            &[4.0],
+            &[4.0; 3],
         );
         insert_metric(
             &mut cand.metrics,
             "cursor_rtt.p50_ms",
             "ms",
             MetricDirection::LowerIsBetter,
-            &[4.15],
+            &[4.15; 3],
         );
 
         let summary = compare_reports(&base, &cand).unwrap();
@@ -1288,9 +1631,8 @@ mod tests {
         assert_eq!(cursor_row.verdict, CompareVerdict::Unchanged);
     }
 
-    #[test]
-    fn parse_bench_remote_json_stdout_handles_log_prefix_and_pure_json() {
-        let rep = BenchRemoteReport {
+    fn remote_fixture() -> BenchRemoteReport {
+        BenchRemoteReport {
             host_name: "g16".to_string(),
             peer: "10.100.50.102:9443".to_string(),
             resolution: "2560x1440".to_string(),
@@ -1344,15 +1686,23 @@ mod tests {
             ping_min_rtt_ms: Some(3.5),
             clock_offset_us: 1000,
             viewer_resources: ResourceSampleSummary::default(),
-        };
-        let raw_json = serde_json::to_string_pretty(&rep).unwrap();
-        let with_logs = format!(
-            "2026-12-16T00:00:00Z INFO localdesk::viewer: connected\n{raw_json}\nextra trailer line\n"
-        );
-        let parsed_pure = parse_bench_remote_json_stdout(&raw_json).unwrap();
-        let parsed_prefixed = parse_bench_remote_json_stdout(&with_logs).unwrap();
-        assert_eq!(parsed_pure.host_name, "g16");
-        assert_eq!(parsed_prefixed.smoothness.frames, 580);
-        assert!(parse_bench_remote_json_stdout("no json here").is_err());
+        }
+    }
+
+    #[test]
+    fn bench_remote_stdout_must_be_one_json_report() {
+        let json = serde_json::to_string_pretty(&remote_fixture()).unwrap();
+        let output = format!("{json}\n");
+        let report = parse_bench_remote_json_stdout(output.as_bytes()).unwrap();
+        assert_eq!(report.host_name, "g16");
+        assert_eq!(report.smoothness.frames, 580);
+        for polluted in [
+            format!("INFO connected\n{json}"),
+            format!("{json}\ntrailing log"),
+            format!("{json}\n{json}"),
+            String::new(),
+        ] {
+            assert!(parse_bench_remote_json_stdout(polluted.as_bytes()).is_err());
+        }
     }
 }
