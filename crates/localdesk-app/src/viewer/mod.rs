@@ -199,7 +199,7 @@ pub(super) struct ViewerTelemetryCounters {
     decode_errors: AtomicU64,
     present_overwritten: AtomicU64,
     pli_requests: AtomicU64,
-    pub(super) ping_min_rtt_us: AtomicU64,
+    probe_clock: Mutex<ClockOffsetEstimator>,
 }
 
 impl Default for ViewerTelemetryCounters {
@@ -212,7 +212,7 @@ impl Default for ViewerTelemetryCounters {
             decode_errors: AtomicU64::new(0),
             present_overwritten: AtomicU64::new(0),
             pli_requests: AtomicU64::new(0),
-            ping_min_rtt_us: AtomicU64::new(u64::MAX),
+            probe_clock: Mutex::default(),
         }
     }
 }
@@ -229,6 +229,14 @@ pub(super) struct ViewerCounterSnapshot {
 }
 
 impl ViewerTelemetryCounters {
+    fn probe_clock(&self) -> Option<(i64, u64)> {
+        self.probe_clock.lock().ok()?.best()
+    }
+
+    fn ping_min_rtt_ms(&self) -> Option<f64> {
+        self.probe_clock().map(|(_, rtt)| rtt as f64 / 1000.0)
+    }
+
     pub(super) fn snapshot(&self) -> ViewerCounterSnapshot {
         ViewerCounterSnapshot {
             video_bytes: self.video_bytes.load(Ordering::Relaxed),
@@ -318,10 +326,7 @@ impl ViewerTelemetryRecorder {
 
     fn osd_source_snapshot(&self) -> OsdSourceSnapshot {
         let cur = self.counters.snapshot();
-        let ping_min_rtt_ms = match self.counters.ping_min_rtt_us.load(Ordering::Acquire) {
-            u64::MAX => None,
-            us => Some(us as f64 / 1000.0),
-        };
+        let ping_min_rtt_ms = self.counters.ping_min_rtt_ms();
         let decoder = self
             .meta
             .decoder
@@ -467,10 +472,7 @@ impl ViewerTelemetryRecorder {
         let inter_frame_jitter_ms = rep.map(|r| r.jitter).unwrap_or_default();
         let active_jitter_ms = rep.and_then(|r| r.active_jitter);
         let active_jitter_samples = rep.map(|r| r.active_jitter_samples as u64).unwrap_or(0);
-        let ping_min_rtt_ms = match self.counters.ping_min_rtt_us.load(Ordering::Acquire) {
-            u64::MAX => None,
-            us => Some(us as f64 / 1000.0),
-        };
+        let ping_min_rtt_ms = self.counters.ping_min_rtt_ms();
 
         let decoder_name = self
             .meta
@@ -1218,7 +1220,6 @@ pub(super) fn spawn_session_workers(
     let monitor_dirty_ctrl_rx = Arc::clone(&shared.monitor_meta_dirty);
     let ui_closed_ctrl_rx = Arc::clone(&shared.ui_closed);
     let ctrl_recv_task = tokio::spawn(async move {
-        let mut estimator = ClockOffsetEstimator::new(16);
         loop {
             let msg = match control_rx.recv_control().await {
                 Ok(msg) => msg,
@@ -1236,11 +1237,11 @@ pub(super) fn spawn_session_workers(
             match msg {
                 ControlMsg::Pong { client_us, host_us } => {
                     let t3 = unix_now_us();
-                    let (best_offset, best_rtt) = estimator.record_pong(client_us, host_us, t3);
+                    let Ok(mut clock) = counters_ctrl_rx.probe_clock.lock() else {
+                        continue;
+                    };
+                    let (best_offset, best_rtt) = clock.record_pong(client_us, host_us, t3);
                     offset_ctrl_rx.store(best_offset, Ordering::Release);
-                    counters_ctrl_rx
-                        .ping_min_rtt_us
-                        .store(best_rtt, Ordering::Release);
                     debug!(
                         best_offset_us = best_offset,
                         best_rtt_us = best_rtt,
@@ -4547,6 +4548,18 @@ pub(super) fn fit_window_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn probe_clock_does_not_publish_a_missing_or_mismatched_sample() {
+        let counters = super::ViewerTelemetryCounters::default();
+        assert_eq!(counters.probe_clock(), None);
+        counters.probe_clock.lock().unwrap().record_pong(200, 410, 199);
+        assert_eq!(counters.ping_min_rtt_ms(), None);
+        counters.probe_clock.lock().unwrap().record_pong(200, 410, 220);
+        counters.probe_clock.lock().unwrap().record_pong(250, 520, 300);
+        assert_eq!(counters.probe_clock(), Some((200, 20)));
+        assert_eq!(counters.ping_min_rtt_ms(), Some(0.020));
+    }
+
     use super::*;
 
 

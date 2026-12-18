@@ -48,6 +48,89 @@ impl PatchColor {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureTiming {
+    BeforeRequest,
+    Uncertain,
+    AfterRequest,
+}
+
+struct CaptureBoundary {
+    host_request_us: i128,
+    uncertainty_us: i128,
+}
+
+impl CaptureBoundary {
+    fn new(sent_us: u64, offset_us: i64, rtt_us: u64) -> Self {
+        Self {
+            host_request_us: i128::from(sent_us) + i128::from(offset_us),
+            // A midpoint clock estimate can be off by half the round trip.
+            uncertainty_us: i128::from(rtt_us.div_ceil(2)),
+        }
+    }
+
+    fn classify(&self, capture_us: u64) -> CaptureTiming {
+        let delta = i128::from(capture_us) - self.host_request_us;
+        if capture_us == 0 || delta.abs() <= self.uncertainty_us {
+            CaptureTiming::Uncertain
+        } else if delta < 0 {
+            CaptureTiming::BeforeRequest
+        } else {
+            CaptureTiming::AfterRequest
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MtpObservations {
+    pub no_followup: usize,
+    pub unchanged: usize,
+    pub changed: usize,
+    pub uncertain_timeouts: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PatchResponse {
+    #[default]
+    Waiting,
+    Uncertain,
+    Hit { capture_us: u64 },
+    Unchanged { capture_us: u64 },
+    Changed,
+}
+
+impl PatchResponse {
+    fn observe(&mut self, boundary: &CaptureBoundary, capture_us: u64, matches: bool) -> bool {
+        match self {
+            Self::Waiting | Self::Uncertain if matches => match boundary.classify(capture_us) {
+                CaptureTiming::BeforeRequest => {}
+                CaptureTiming::Uncertain => *self = Self::Uncertain,
+                CaptureTiming::AfterRequest => {
+                    *self = Self::Hit { capture_us };
+                    return true;
+                }
+            },
+            Self::Hit { capture_us: last } | Self::Unchanged { capture_us: last }
+                if capture_us > *last =>
+            {
+                *self = if matches { Self::Unchanged { capture_us } } else { Self::Changed };
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn record(self, totals: &mut MtpObservations) {
+        match self {
+            Self::Waiting => {}
+            Self::Uncertain => totals.uncertain_timeouts += 1,
+            Self::Hit { .. } => totals.no_followup += 1,
+            Self::Unchanged { .. } => totals.unchanged += 1,
+            Self::Changed => totals.changed += 1,
+        }
+    }
+}
+
 pub(crate) fn classify_rgb_patch(r: u64, g: u64, b: u64) -> PatchColor {
     if g > 180 && r < 80 && b < 80 {
         PatchColor::Green
@@ -68,89 +151,54 @@ pub(crate) fn classify_yuv_patch(y: u64, u: u64, v: u64) -> PatchColor {
     }
 }
 
-/// Samples a centered 64x64 patch to detect Green/Magenta stimulus flips.
-pub(crate) fn classify_center_patch(frame: &RawFrame) -> PatchColor {
-    let w = frame.width as usize;
-    let h = frame.height as usize;
-    if w < 16 || h < 16 {
-        return PatchColor::Other;
-    }
-    let rx = (w / 2).saturating_sub(32)..((w / 2) + 32).min(w);
-    let ry = (h / 2).saturating_sub(32)..((h / 2) + 32).min(h);
-    let step = 4usize;
-
+pub(crate) fn classify_center_patch(frame: &RawFrame) -> Result<PatchColor> {
+    let (w, h, stride) = (frame.width as usize, frame.height as usize, frame.stride as usize);
+    anyhow::ensure!(w >= 16 && h >= 16, "patch frame too small: {w}x{h}");
+    let data = &frame.data;
+    let average = |pixel: &dyn Fn(usize, usize) -> [u8; 3]| {
+        let mut sums = [0u64; 3];
+        let mut count = 0;
+        for y in ((h / 2).saturating_sub(32)..(h / 2 + 32).min(h)).step_by(4) {
+            for x in ((w / 2).saturating_sub(32)..(w / 2 + 32).min(w)).step_by(4) {
+                for (sum, value) in sums.iter_mut().zip(pixel(x, y)) {
+                    *sum += u64::from(value);
+                }
+                count += 1;
+            }
+        }
+        sums.map(|s| s / count)
+    };
     match frame.format {
         PixelFormat::Bgra => {
-            let stride = frame.stride as usize;
-            let (mut sum_r, mut sum_g, mut sum_b, mut n) = (0u64, 0u64, 0u64, 0u64);
-            for y in ry.step_by(step) {
-                let row = y.saturating_mul(stride);
-                for x in rx.clone().step_by(step) {
-                    let off = row + x * 4;
-                    if off + 2 >= frame.data.len() {
-                        continue;
-                    }
-                    sum_b += u64::from(frame.data[off]);
-                    sum_g += u64::from(frame.data[off + 1]);
-                    sum_r += u64::from(frame.data[off + 2]);
-                    n += 1;
-                }
-            }
-            if n == 0 {
-                return PatchColor::Other;
-            }
-            classify_rgb_patch(sum_r / n, sum_g / n, sum_b / n)
+            anyhow::ensure!(
+                stride / 4 >= w && data.len() / stride >= h,
+                "invalid BGRA patch layout"
+            );
+            let [r, g, b] = average(&|x, y| {
+                let i = y * stride + x * 4;
+                [data[i + 2], data[i + 1], data[i]]
+            });
+            Ok(classify_rgb_patch(r, g, b))
         }
-        PixelFormat::I420 => {
-            let y_plane_len = w.saturating_mul(h);
-            let uv_w = w / 2;
-            let uv_h = h / 2;
-            let uv_plane_len = uv_w.saturating_mul(uv_h);
-            if frame.data.len() < y_plane_len + uv_plane_len * 2 || uv_w == 0 || uv_h == 0 {
-                return PatchColor::Other;
-            }
-            let (mut sum_y, mut sum_u, mut sum_v, mut n) = (0u64, 0u64, 0u64, 0u64);
-            for y in ry.step_by(step) {
-                for x in rx.clone().step_by(step) {
-                    let yi = y * w + x;
-                    let uvi = (y / 2) * uv_w + (x / 2);
-                    sum_y += u64::from(frame.data[yi]);
-                    sum_u += u64::from(frame.data[y_plane_len + uvi]);
-                    sum_v += u64::from(frame.data[y_plane_len + uv_plane_len + uvi]);
-                    n += 1;
-                }
-            }
-            if n == 0 {
-                return PatchColor::Other;
-            }
-            classify_yuv_patch(sum_y / n, sum_u / n, sum_v / n)
+        PixelFormat::I420 | PixelFormat::Nv12 => {
+            anyhow::ensure!(
+                stride == w && w.is_multiple_of(2) && h.is_multiple_of(2)
+                    && data.len() / w >= h + h / 2,
+                "expected a complete, tightly packed 4:2:0 patch frame"
+            );
+            let (luma, chroma) = data.split_at(w * h);
+            let [y, u, v] = average(&|x, y| {
+                let i = (y / 2) * (w / 2) + x / 2;
+                let (u, v) = if frame.format == PixelFormat::I420 {
+                    (i, i + luma.len() / 4)
+                } else {
+                    (2 * i, 2 * i + 1)
+                };
+                [luma[y * w + x], chroma[u], chroma[v]]
+            });
+            Ok(classify_yuv_patch(y, u, v))
         }
-        PixelFormat::Nv12 => {
-            let y_plane_len = w.saturating_mul(h);
-            let uv_h = h / 2;
-            if frame.data.len() < y_plane_len + w.saturating_mul(uv_h) || w < 2 || uv_h == 0 {
-                return PatchColor::Other;
-            }
-            let (mut sum_y, mut sum_u, mut sum_v, mut n) = (0u64, 0u64, 0u64, 0u64);
-            for y in ry.step_by(step) {
-                for x in rx.clone().step_by(step) {
-                    let yi = y * w + x;
-                    let uvi = y_plane_len + (y / 2) * w + (x & !1);
-                    if uvi + 1 >= frame.data.len() {
-                        continue;
-                    }
-                    sum_y += u64::from(frame.data[yi]);
-                    sum_u += u64::from(frame.data[uvi]);
-                    sum_v += u64::from(frame.data[uvi + 1]);
-                    n += 1;
-                }
-            }
-            if n == 0 {
-                return PatchColor::Other;
-            }
-            classify_yuv_patch(sum_y / n, sum_u / n, sum_v / n)
-        }
-        _ => PatchColor::Other,
+        PixelFormat::I444 => bail!("unsupported I444 patch layout"),
     }
 }
 
@@ -304,6 +352,7 @@ pub(crate) struct BenchRemoteReport {
     pub motion_to_photon: Option<LatencyPercentiles>,
     pub mtp_breakdown: Option<MtpStageBreakdown>,
     pub mtp_timeouts: usize,
+    pub mtp_observations: Option<MtpObservations>,
     pub mtp_skipped_reason: Option<String>,
     pub smoothness: SmoothnessSummary,
     pub encode_ms: Option<StagePercentilesReport>,
@@ -377,17 +426,17 @@ fn cursor_at_target(pos: Option<(f32, f32)>, target: (f32, f32)) -> bool {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn classify_decoded_patch(display: Option<&ViewerDisplay>, frame: &DecodedFrame) -> PatchColor {
+fn classify_decoded_patch(display: Option<&ViewerDisplay>, frame: &DecodedFrame) -> Result<PatchColor> {
     match frame {
         DecodedFrame::Cpu(raw) => classify_center_patch(raw),
         #[cfg(target_os = "linux")]
         DecodedFrame::Cuda(cuda) => {
             let Some(ViewerDisplay::CudaGl(gl)) = display else {
-                return PatchColor::Other;
+                bail!("CUDA patch requires a CUDA-GL display");
             };
             gl.sample_cuda_center_rgb(cuda)
                 .map(|(r, g, b)| classify_rgb_patch(u64::from(r), u64::from(g), u64::from(b)))
-                .unwrap_or(PatchColor::Other)
+                .context("sample CUDA center pixel")
         }
     }
 }
@@ -491,12 +540,16 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
             };
             let mut stream_w = info.stream_w;
             let mut stream_h = info.stream_h;
-            let last_patch_color = std::cell::Cell::new(PatchColor::Other);
+            let mut patch = (opts_run.mtp_probes > 0).then_some(PatchColor::Other);
 
-            let mut handle_frame = |frame: DecodedFrame, mut ts: FrameTimestamps| -> Result<_> {
+            let mut handle_frame = |frame: DecodedFrame,
+                                    mut ts: FrameTimestamps,
+                                    sample: Option<&mut PatchColor>| -> Result<_> {
                 stream_w = frame.width();
                 stream_h = frame.height();
-                last_patch_color.set(classify_decoded_patch(display_opt.as_ref(), &frame));
+                if let Some(color) = sample {
+                    *color = classify_decoded_patch(display_opt.as_ref(), &frame)?;
+                }
                 match (display_opt.as_mut(), &frame) {
                     (Some(ViewerDisplay::Sdl(c)), DecodedFrame::Cpu(raw)) => {
                         if let (Some(tc), Some(tex)) =
@@ -550,7 +603,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                     &shared_run.ui_closed,
                     &mut event_pump_opt,
                     |frame, ts, _| {
-                        let _ = handle_frame(frame, ts)?;
+                        let _ = handle_frame(frame, ts, patch.as_mut())?;
                         got_first = true;
                         Ok(())
                     },
@@ -566,7 +619,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 &shared_run.ui_closed,
                 &mut event_pump_opt,
                 |frame, ts, _| {
-                    let _ = handle_frame(frame, ts)?;
+                    let _ = handle_frame(frame, ts, patch.as_mut())?;
                     Ok(())
                 },
             )?;
@@ -584,7 +637,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                         &shared_run.ui_closed,
                         &mut event_pump_opt,
                         |frame, ts, _| {
-                            let _ = handle_frame(frame, ts)?;
+                            let _ = handle_frame(frame, ts, patch.as_mut())?;
                             Ok(())
                         },
                     )?;
@@ -608,7 +661,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                         &shared_run.ui_closed,
                         Duration::from_millis(1),
                     )? {
-                        let _ = handle_frame(frame, ts)?;
+                        let _ = handle_frame(frame, ts, patch.as_mut())?;
                     }
                     let (ver, pos) = bench_cursor_snapshot(&shared_run.remote_cursor);
                     if ver > before_ver && cursor_at_target(pos, target) {
@@ -627,7 +680,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                     &shared_run.ui_closed,
                     &mut event_pump_opt,
                     |frame, ts, _| {
-                        let _ = handle_frame(frame, ts)?;
+                        let _ = handle_frame(frame, ts, patch.as_mut())?;
                         Ok(())
                     },
                 )?;
@@ -642,18 +695,19 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
             let mut mtp_dec = Vec::with_capacity(opts_run.mtp_probes);
             let mut mtp_prs = Vec::with_capacity(opts_run.mtp_probes);
             let mut mtp_timeouts = 0usize;
+            let mut observations = MtpObservations::default();
             let mut mtp_skipped_reason = None;
             for _ in 0..opts_run.mtp_probes {
                 while let Some((frame, ts, _)) =
                     pop_bench_frame(&shared_run.latest, &shared_run.ui_closed, Duration::ZERO)?
                 {
-                    let _ = handle_frame(frame, ts)?;
+                    let _ = handle_frame(frame, ts, patch.as_mut())?;
                 }
-                if last_patch_color.get() == PatchColor::Other {
+                if patch == Some(PatchColor::Other) {
                     ctrl_tx.send_motion(0.35, 0.50)?;
                     let detect_deadline = Instant::now() + Duration::from_millis(1500);
                     while Instant::now() < detect_deadline
-                        && last_patch_color.get() == PatchColor::Other
+                        && patch == Some(PatchColor::Other)
                     {
                         drain_bench_frames_until(
                             Instant::now() + Duration::from_millis(15),
@@ -662,22 +716,27 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                             &shared_run.ui_closed,
                             &mut event_pump_opt,
                             |frame, ts, _| {
-                                let _ = handle_frame(frame, ts)?;
+                                let _ = handle_frame(frame, ts, patch.as_mut())?;
                                 Ok(())
                             },
                         )?;
                     }
                 }
-                let Some((target_x, expected)) = last_patch_color.get().next_stimulus() else {
+                let Some((target_x, expected)) = patch.and_then(PatchColor::next_stimulus) else {
                     mtp_skipped_reason =
                         Some("Windows stimulus patch not detected at screen center".to_string());
                     break;
                 };
+                let Some((off_us, rtt_us)) = counters.probe_clock() else {
+                    mtp_skipped_reason = Some("No clock sample for the capture boundary".into());
+                    break;
+                };
                 let t_send = Instant::now();
                 let t_send_us = unix_now_us();
+                let boundary = CaptureBoundary::new(t_send_us, off_us, rtt_us);
                 ctrl_tx.send_motion(target_x, 0.50)?;
                 let mtp_deadline = t_send + Duration::from_millis(600);
-                let mut flipped = false;
+                let mut response = PatchResponse::default();
                 while Instant::now() < mtp_deadline {
                     if let Some(ep) = event_pump_opt.as_mut() {
                         for ev in ep.poll_iter() {
@@ -691,10 +750,9 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                         &shared_run.ui_closed,
                         Duration::from_millis(1),
                     )? {
-                        let ts_done = handle_frame(frame, ts)?;
-                        if last_patch_color.get() == expected {
+                        let ts_done = handle_frame(frame, ts, patch.as_mut())?;
+                        if response.observe(&boundary, ts_done.capture_us, patch == Some(expected)) {
                             mtp_samples.push(t_send.elapsed().as_secs_f64() * 1000.0);
-                            let off_us = shared_run.clock_offset_us.load(Ordering::Acquire);
                             let cap_in_client = (ts_done.capture_us as i128) - (off_us as i128);
                             let send_in_client = (ts_done.send_us as i128) - (off_us as i128);
                             mtp_in_to_cap.push(
@@ -721,12 +779,11 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                                 ts_done.present_us.saturating_sub(ts_done.decode_done_us) as f64
                                     / 1000.0,
                             );
-                            flipped = true;
                             break;
                         }
                     }
                 }
-                if !flipped {
+                if matches!(response, PatchResponse::Waiting | PatchResponse::Uncertain) {
                     mtp_timeouts += 1;
                 }
                 drain_bench_frames_until(
@@ -736,10 +793,12 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                     &shared_run.ui_closed,
                     &mut event_pump_opt,
                     |frame, ts, _| {
-                        let _ = handle_frame(frame, ts)?;
+                        let presented = handle_frame(frame, ts, patch.as_mut())?;
+                        response.observe(&boundary, presented.capture_us, patch == Some(expected));
                         Ok(())
                     },
                 )?;
+                response.record(&mut observations);
             }
 
             // Phase C: Sustained 60 Hz animation smoothness.
@@ -751,7 +810,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 &shared_run.ui_closed,
                 &mut event_pump_opt,
                 |frame, ts, _| {
-                    let _ = handle_frame(frame, ts)?;
+                    let _ = handle_frame(frame, ts, None)?;
                     Ok(())
                 },
             )?;
@@ -772,7 +831,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 &shared_run.ui_closed,
                 &mut event_pump_opt,
                 |frame, ts, decode_start_us| {
-                    let ts_done = handle_frame(frame, ts)?;
+                    let ts_done = handle_frame(frame, ts, None)?;
                     let now_inst = Instant::now();
                     if let Some(prev) = last_present_at.replace(now_inst) {
                         dt_ms.push(now_inst.duration_since(prev).as_secs_f64() * 1000.0);
@@ -804,7 +863,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
             } else {
                 0.0
             };
-            let ping_raw = counters.ping_min_rtt_us.load(Ordering::Acquire);
+            let clock = counters.probe_clock();
 
             let mtp_breakdown = if !mtp_samples.is_empty() {
                 Some(MtpStageBreakdown {
@@ -839,6 +898,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 motion_to_photon: LatencyPercentiles::from_samples(&mtp_samples),
                 mtp_breakdown,
                 mtp_timeouts,
+                mtp_observations: (opts_run.mtp_probes > 0).then_some(observations),
                 mtp_skipped_reason,
                 smoothness: summarize_smoothness(&dt_ms, phase_c_elapsed),
                 encode_ms: stage_report.as_ref().map(|r| r.encode.into()),
@@ -861,8 +921,8 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 quic_min_rtt_ms: q1.min_rtt_us as f64 / 1000.0,
                 quic_loss_pct,
                 quic_congestion_events: q1.congestion_events.saturating_sub(q0.congestion_events),
-                ping_min_rtt_ms: (ping_raw != u64::MAX).then(|| ping_raw as f64 / 1000.0),
-                clock_offset_us: shared_run.clock_offset_us.load(Ordering::Acquire),
+                ping_min_rtt_ms: clock.map(|(_, rtt)| rtt as f64 / 1000.0),
+                clock_offset_us: clock.map_or(0, |(offset, _)| offset),
                 viewer_resources,
             })
         })();
@@ -926,6 +986,12 @@ fn print_bench_remote_report(r: &BenchRemoteReport) {
         println!("Phase B | Motion-to-Photon                    : SKIPPED ({reason})");
     } else {
         println!("Phase B | Motion-to-Photon (timeouts={})      : NO_SAMPLES", r.mtp_timeouts);
+    }
+    if let Some(obs) = &r.mtp_observations {
+        println!(
+            "        | MTP follow-up frames: unchanged={} changed={} unobserved={} uncertain timeouts={}",
+            obs.unchanged, obs.changed, obs.no_followup, obs.uncertain_timeouts
+        );
     }
     let s = &r.smoothness;
     println!(
@@ -1020,6 +1086,63 @@ mod tests {
     }
 
     #[test]
+    fn patch_match_requires_a_new_capture_outside_clock_uncertainty() {
+        use CaptureTiming::*;
+        for offset in [-279_320, 0, 279_320] {
+            let boundary = CaptureBoundary::new(1_000_000, offset, 3_001);
+            let host_send = (1_000_000 + offset) as u64;
+            assert_eq!(boundary.classify(host_send - 9_935), BeforeRequest);
+            assert_eq!(boundary.classify(0), Uncertain);
+            assert_eq!(boundary.classify(host_send - 1_501), Uncertain);
+            assert_eq!(boundary.classify(host_send + 1_501), Uncertain);
+            assert_eq!(boundary.classify(host_send + 23_960), AfterRequest);
+        }
+    }
+
+    #[test]
+    fn patch_response_distinguishes_missing_followup_and_late_color_change() {
+        let boundary = CaptureBoundary::new(10_000, 0, 2_000);
+        let mut totals = MtpObservations::default();
+        let mut response = PatchResponse::default();
+        assert!(!response.observe(&boundary, 9_999, true));
+        response.record(&mut totals);
+        for later in [false, true] {
+            let mut response = PatchResponse::default();
+            assert!(!response.observe(&boundary, 65, true));
+            assert!(response.observe(&boundary, 33_960, true));
+            assert!(!response.observe(&boundary, 33_960, false));
+            if later {
+                assert!(!response.observe(&boundary, 50_000, true));
+                response.observe(&boundary, 50_000, false);
+                response.observe(&boundary, 40_000, false);
+                assert_eq!(response, PatchResponse::Unchanged { capture_us: 50_000 });
+                response.observe(&boundary, 1_870_075, false);
+                response.observe(&boundary, 1_890_000, true);
+            }
+            response.record(&mut totals);
+        }
+        assert_eq!(totals.uncertain_timeouts, 1);
+        assert_eq!(totals.no_followup, 1);
+        assert_eq!(totals.changed, 1);
+        assert_eq!(totals.unchanged, 0);
+    }
+
+    #[test]
+    fn unreadable_pixels_are_not_a_real_color() {
+        let mut frame = RawFrame {
+            seq: 1, width: 32, height: 32, stride: 128,
+            format: PixelFormat::Bgra, data: vec![64; 32 * 128],
+            dirty_rects: Vec::new(), capture_us: 0,
+        };
+        assert_eq!(classify_center_patch(&frame).unwrap(), PatchColor::Other);
+        frame.data.clear();
+        assert!(classify_center_patch(&frame).is_err());
+        frame.data.resize(32 * 128, 0);
+        frame.stride = 0;
+        assert!(classify_center_patch(&frame).is_err());
+    }
+
+    #[test]
     fn classify_center_patch_detects_bgra_and_i420_colors() {
         let mk_bgra = |b: u8, g: u8, r: u8| -> RawFrame {
             let mut data = vec![0u8; 128 * 128 * 4];
@@ -1040,13 +1163,13 @@ mod tests {
                 capture_us: 0,
             }
         };
-        assert_eq!(classify_center_patch(&mk_bgra(0, 255, 0)), PatchColor::Green);
+        assert_eq!(classify_center_patch(&mk_bgra(0, 255, 0)).unwrap(), PatchColor::Green);
         assert_eq!(
-            classify_center_patch(&mk_bgra(255, 0, 255)),
+            classify_center_patch(&mk_bgra(255, 0, 255)).unwrap(),
             PatchColor::Magenta
         );
         assert_eq!(
-            classify_center_patch(&mk_bgra(64, 64, 64)),
+            classify_center_patch(&mk_bgra(64, 64, 64)).unwrap(),
             PatchColor::Other
         );
 
@@ -1069,15 +1192,15 @@ mod tests {
             }
         };
         assert_eq!(
-            classify_center_patch(&mk_i420(180, 40, 40)),
+            classify_center_patch(&mk_i420(180, 40, 40)).unwrap(),
             PatchColor::Green
         );
         assert_eq!(
-            classify_center_patch(&mk_i420(110, 200, 200)),
+            classify_center_patch(&mk_i420(110, 200, 200)).unwrap(),
             PatchColor::Magenta
         );
         assert_eq!(
-            classify_center_patch(&mk_i420(128, 128, 128)),
+            classify_center_patch(&mk_i420(128, 128, 128)).unwrap(),
             PatchColor::Other
         );
     }
@@ -1140,7 +1263,7 @@ mod tests {
                     dirty_rects: Vec::new(),
                     capture_us: 0,
                 };
-                assert_eq!(classify_center_patch(&f_i420), expected);
+                assert_eq!(classify_center_patch(&f_i420).unwrap(), expected);
 
                 let mut nv12 = Vec::with_capacity(y_len + uv_len * 2);
                 nv12.resize(y_len, y_val);
@@ -1158,7 +1281,7 @@ mod tests {
                     dirty_rects: Vec::new(),
                     capture_us: 0,
                 };
-                assert_eq!(classify_center_patch(&f_nv12), expected);
+                assert_eq!(classify_center_patch(&f_nv12).unwrap(), expected);
 
                 #[cfg(target_os = "linux")]
                 {
@@ -1167,7 +1290,6 @@ mod tests {
                 }
             }
 
-            // Truncated or under-sized buffers must never panic.
             let bad_nv12 = RawFrame {
                 seq: 3,
                 width: w as u32,
@@ -1178,7 +1300,7 @@ mod tests {
                 dirty_rects: Vec::new(),
                 capture_us: 0,
             };
-            let _ = classify_center_patch(&bad_nv12);
+            assert!(classify_center_patch(&bad_nv12).is_err());
 
             let n = (next_u64() % 200) as usize;
             let mut dts = Vec::with_capacity(n);

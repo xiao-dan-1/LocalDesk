@@ -294,11 +294,27 @@ impl BenchRunConfig {
         rounds: &[RemoteRound],
         metrics: &BTreeMap<String, MetricDistribution>,
     ) -> Vec<(Probe, BenchGateRow)> {
-        Probe::ALL
+        let mut gates: Vec<_> = Probe::ALL
             .into_iter()
             .filter(|probe| probe.requested(self))
             .map(|probe| (probe, probe.gate(self.rounds, rounds, metrics)))
-            .collect()
+            .collect();
+        if Probe::MotionToPhoton.requested(self) {
+            let (mut checked, mut changed) = (0, 0);
+            for obs in rounds.iter().filter_map(|row| row.report.mtp_observations.as_ref()) {
+                checked += obs.unchanged + obs.changed;
+                changed += obs.changed;
+            }
+            if checked > 0 {
+                gates.push((Probe::MotionToPhoton, BenchGateRow {
+                    name: "mtp.followup".into(),
+                    measured: format!("{changed}/{checked} observed probes changed color"),
+                    threshold: "0 unexpected changes after first hit".into(),
+                    passed: changed == 0,
+                }));
+            }
+        }
+        gates
     }
 }
 
@@ -1451,6 +1467,19 @@ mod tests {
     }
 
     #[test]
+    fn a_late_change_invalidates_the_probe_even_if_first_hit_was_fast() {
+        let (opts, env, mut rounds) = sample_run("test", 30.0, 20.0, 3.0);
+        let evidence = rounds[0].report.mtp_observations.get_or_insert_default();
+        evidence.no_followup = 1;
+        assert!(remote_report(&opts, env.clone(), rounds.clone()).unwrap().all_gates_passed);
+        rounds[1].report.mtp_observations.get_or_insert_default().changed = 1;
+        let report = remote_report(&opts, env, rounds).unwrap();
+        assert!(!report.all_gates_passed);
+        assert_eq!(report.failed_probes().len(), 1);
+        assert!(compare_reports(&report, &report).unwrap().fails_strict_check());
+    }
+
+    #[test]
     fn disabled_probes_and_partial_timeouts_do_not_fail_coverage() {
         let (mut opts, env, mut rounds) = sample_run("test", 30.0, 20.0, 3.0);
         opts.mtp_probes = 0;
@@ -1648,6 +1677,7 @@ mod tests {
             motion_to_photon: None,
             mtp_breakdown: None,
             mtp_timeouts: 0,
+            mtp_observations: None,
             mtp_skipped_reason: None,
             smoothness: crate::viewer::SmoothnessSummary {
                 frames: 580,
