@@ -4,10 +4,27 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
-Linux and Windows development builds report **1.10.0**. The latest release tag is `v1.9.0`. The two-hour stability check and intermittent 1440p stalls remain open.
+## [1.10.1] - 2026-12-19
+
+### Fixed
+- **Color probes (`5f12546`)** reject stale or ambiguously timed frames and report pixel sampling failures separately. When a newer capture is available, remote checks and strict comparisons flag unexpected color changes. A `no_followup` result leaves color stability unverified.
+- **Frame handling (`c05c787`)** keeps compatible BGRA capture buffers alive until NVENC releases them. CPU decoding and Windows staging readback reuse initialized buffers. The synthetic source renders the same pixels directly into the output buffer. Cached keyframes retain the original capture timestamp and get a new outgoing sequence number.
+- **Linux resolution changes (`cdfc8cc`)** can reuse the CUDA device held by the current NVENC encoder. Separate encoders retain separate devices. If the device cannot be used, FFmpeg can retry device selection. A failed rebuild leaves the previous encoder usable.
+- **Encoder startup (`cdfc8cc`)** now releases only the options returned by FFmpeg. This prevents a double free after an open failure and lets `--encoder auto` continue to the next available backend.
+
+### Validation and known issues
+The two-hour color stability check and intermittent 1440p stalls remain open. The measurements below used development builds that still reported 1.10.0.
+
+- **Build checks (`cdfc8cc`)**. Linux release-mode workspace tests passed 276 with 9 ignored by default. The NVENC device reuse test also passed when run explicitly. Hiding the GPU from the test process confirmed software fallback across resolution changes. The Windows x64 application and media tests cross-compiled and linked. This check did not run either executable on Windows.
+- **Frame pacing (2026-12-19)**. In three Linux Host to Windows Viewer trials, 36 of 417 consecutive video stream intervals exceeded 50 ms during Linux Wi-Fi scans. Outside the scans, 4 of 1,799 intervals in the same trials exceeded 50 ms. A separate numbered UDP stream also stalled. Only one simultaneous comparison completed, and some stalls occurred without a scan. See the [measurements and limits](FRAME_PACING_1_10.md).
+- **Linux NVENC (2026-12-18)**. In three paired 1440p loopback trials, reusing the device reduced the median of the worst monitor switch times from 531.3 to 250.1 ms. A separate run including the encoder startup fix passed 34/35 checks. Resize recovery took 329.13 ms and monitor switching took 342.6 ms. The 4:4:4 jitter P95 of 10.061 ms missed the limit of less than 10 ms.
+
+## [1.10.0] - 2026-12-18
+
+Linux and Windows first ran this version on December 18. The local tag `v1.10.0` was added on December 19 at `abe2f14` to identify the deployed source and package versions. The original builds used `eef81d1` with local version changes.
 
 ### Added
-- **Unified benchmarks (`2f1e79b`)**: `localdesk bench local` and `bench remote` aggregate multiple rounds into JSON reports with build details, process CPU and memory usage, and available GPU metrics. `bench compare` checks two reports from the same suite and can fail on regressions. The single-session `bench-remote` command remains available. See the [benchmark examples](README.md#unified-benchmarks-development-builds).
+- **Unified benchmarks (`2f1e79b`)**: `localdesk bench local` and `bench remote` aggregate multiple rounds into JSON reports with build details, process CPU and memory usage, and available GPU metrics. `bench compare` checks two reports from the same suite and can fail on regressions. The single-session `bench-remote` command remains available. See the [benchmark examples](README.md#unified-benchmarks).
 
 ### Changed
 - **Developer checks and maintenance (`4671bda`)**: Split Viewer input, video reordering and benchmark code into separate modules, consolidated shared native bindings, and added workspace lints and [scripts/check.sh](scripts/check.sh) for tests, builds and hardware verification.
@@ -16,10 +33,6 @@ Linux and Windows development builds report **1.10.0**. The latest release tag i
 - **Timers (`eef81d1`)**. The Host and Viewer schedule timers for pointer retransmission and video stall detection only when a deadline is set.
 
 ### Fixed
-- **Color probes (`5f12546`)** reject stale or ambiguously timed frames and report pixel sampling failures separately. When a newer capture is available, remote checks and strict comparisons flag unexpected color changes. A `no_followup` result leaves color stability unverified.
-- **Frame handling (`c05c787`)** keeps compatible BGRA capture buffers alive until NVENC releases them. CPU decoding and Windows staging readback reuse initialized buffers. The synthetic source renders the same pixels directly into the output buffer. Cached keyframes retain the original capture timestamp and get a new outgoing sequence number.
-- **Linux resolution changes (`cdfc8cc`)** can reuse the CUDA device held by the current NVENC encoder. Separate encoders retain separate devices. If the device cannot be used, FFmpeg can retry device selection. A failed rebuild leaves the previous encoder usable.
-- **Encoder startup (`cdfc8cc`)** now releases only the options returned by FFmpeg. This prevents a double free after an open failure and lets `--encoder auto` continue to the next available backend.
 - **Viewer recovery (`3de76ca`)**: Incomplete video streams no longer block a newer keyframe indefinitely. The Viewer bounds pending reads and reordering, preserves frame dependencies and avoids duplicate recovery requests.
 - **Bitrate recovery (`3de76ca`)**: The Host rechecks deferred bitrate increases after cooldown when network conditions permit, without replaying stale decreases.
 - **Idle desktop updates (`3de76ca`)**: If a full send queue causes the Host to skip the last desktop change before capture goes idle, it retries the latest cached frame once when the same session has room.
@@ -30,9 +43,6 @@ Linux and Windows development builds report **1.10.0**. The latest release tag i
 - **Cross-platform tests (`ad2a36d`, `ec3e463`)**. The Linux CPU model parser only builds on Linux. Protocol tests pin input event and mouse button wire IDs.
 
 ### Validation and known issues
-- **Build checks (`cdfc8cc`)**. Linux release-mode workspace tests passed 276 with 9 ignored by default. The NVENC device reuse test also passed when run explicitly. Hiding the GPU from the test process confirmed software fallback across resolution changes. The Windows x64 application and media tests cross-compiled and linked. This check did not run either executable on Windows.
-- **Frame pacing (2026-12-19)**. In three Linux Host to Windows Viewer trials, 36 of 417 consecutive video stream intervals exceeded 50 ms during Linux Wi-Fi scans. Outside the scans, 4 of 1,799 intervals in the same trials exceeded 50 ms. A separate numbered UDP stream also stalled. Only one simultaneous comparison completed, and some stalls occurred without a scan. See the [measurements and limits](FRAME_PACING_1_10.md).
-- **Linux NVENC (2026-12-18)**. In three paired 1440p loopback trials, reusing the device reduced the median of the worst monitor switch times from 531.3 to 250.1 ms. A separate run including the encoder startup fix passed 34/35 checks. Resize recovery took 329.13 ms and monitor switching took 342.6 ms. The 4:4:4 jitter P95 of 10.061 ms missed the limit of less than 10 ms.
 - **Input and display checks (2026-12-17)**. An isolated Windows test window received all 52 replayed actions at their target pixels and all 17 final drag moves before an immediate release at a different position. Separate Windows tests simulated injection failures across 65,536 key and button combinations. Linux offscreen tests checked 1,296 cursor placements across SDL and OpenGL. The Windows desktop tests preceded the injection-failure changes.
 - **Compatibility and limits (2026-12-17)**. Of 38 QUIC loopback sessions, 20 negotiated v3 and 18 used v1. Two additional v2-only handshakes failed as expected. All 800 pending drag endpoints arrived, and all 204 simulated datagram send failures fell back to the reliable stream. In the final burst run, newer moves replaced 25 earlier samples. Applications that need every intermediate drawing sample can still miss points. The final fixes have yet to be retested end to end on two physical desktops.
 - **Build checks (`eef81d1`)**. The committed source passed 264 Linux workspace tests with 8 ignored by default. All 8 also passed in a separate release-mode run of the development build. The Windows capture library passed 21 native tests.

@@ -20,11 +20,11 @@ One question guides our architecture, performance optimizations, and feature cho
 > **Will this make it easier to forget you’re controlling another computer remotely?**<br>
 > **它能否让用户更难察觉自己正在远程操作另一台电脑？**
 
-## Development Status
+## Release status
 
-The workspace reports `1.10.0` on both Linux and Windows. This is a [development build](CHANGELOG.md#unreleased). The latest release tag is `v1.9.0`.
-Development builds include `localdesk bench`, streaming fixes and [ordered pointer input](#pointer-input-and-compatibility).
-For A/B tests, record the Git revision and SHA-256 of both Host and Viewer binaries. Different builds can report the same `--version`.
+The current version for Linux and Windows is [v1.10.1](CHANGELOG.md#1101---2026-12-19). It fixes encoder startup failures, reuses CUDA devices across resolution changes on Linux and improves frame handling and color response measurements.
+
+[v1.10.0](CHANGELOG.md#1100---2026-12-18) introduced `localdesk bench`, streaming recovery fixes and [ordered pointer input](#pointer-input-and-compatibility). Some later test builds also report `1.10.0`. For A/B tests, record the Git revision and SHA-256 of both Host and Viewer binaries.
 
 The [1440p frame pacing investigation](FRAME_PACING_1_10.md) covers local GPU load, Windows desktop timing and Wi-Fi scans. Intermittent stalls and the two-hour color stability check remain open.
 
@@ -159,7 +159,7 @@ By default, `check-telemetry` reads the newest nonempty `telemetry-*.jsonl` file
 
 For short bursts of stutter, compare `active_jitter_ms` in the five-second records with the session summary. A low session P95 can hide a burst. To locate a delay, compare consecutive frame intervals at capture, send, receive and presentation. Jitter alone cannot identify the cause.
 
-#### Unified benchmarks (development builds)
+#### Unified benchmarks
 
 Use the build above for `bench local`, `bench remote` and `bench compare`. Only unified reports can be passed to `bench compare`. The older `bench-remote` command produces a single round with `--json`.
 
