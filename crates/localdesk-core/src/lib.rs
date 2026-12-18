@@ -286,19 +286,27 @@ pub trait ScreenCapturer: Send {
     }
 }
 
-/// Pops a recycled buffer from `pool` with at least `min_cap` bytes of capacity,
-/// resetting its length to 0 without deallocating its backing pages.
-pub fn pop_recycled_frame_buffer(pool: &mut Vec<Vec<u8>>, min_cap: usize) -> Option<Vec<u8>> {
+fn take_recycled(pool: &mut Vec<Vec<u8>>, min_cap: usize) -> Option<Vec<u8>> {
     let pos = pool.iter().rposition(|b| b.capacity() >= min_cap)?;
-    let mut buf = pool.swap_remove(pos);
+    Some(pool.swap_remove(pos))
+}
+
+/// Returns an empty buffer for callers that append pixels.
+pub fn pop_recycled_frame_buffer(pool: &mut Vec<Vec<u8>>, min_cap: usize) -> Option<Vec<u8>> {
+    let mut buf = take_recycled(pool, min_cap)?;
     buf.clear();
     Some(buf)
 }
 
-/// Pushes a frame buffer into `pool` (bounded to `max_entries`) for future reuse.
-pub fn push_recycled_frame_buffer(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>, max_entries: usize) {
+/// Returns initialized bytes for in-place writers. Reused pixels must be overwritten.
+pub fn take_frame_buffer(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
+    let mut buf = take_recycled(pool, len).unwrap_or_default();
+    buf.resize(len, 0);
+    buf
+}
+
+pub fn push_recycled_frame_buffer(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>, max_entries: usize) {
     if buf.capacity() > 0 && pool.len() < max_entries {
-        buf.clear();
         pool.push(buf);
     }
 }
@@ -1010,7 +1018,7 @@ pub struct SyntheticCapturer {
     height: u32,
     seq: u64,
     bar_width: u32,
-    base_bgra: Vec<u8>,
+    frame_bytes: usize,
     recycled_bufs: Vec<Vec<u8>>,
 }
 
@@ -1020,24 +1028,12 @@ impl SyntheticCapturer {
         let len = (stride as usize)
             .checked_mul(height as usize)
             .expect("SyntheticCapturer buffer size overflow");
-        let mut base_bgra = vec![0u8; len];
-        for y in 0..height {
-            let row_offset = (y as usize) * (stride as usize);
-            let bg_blue = ((u64::from(y) * 255) / u64::from(height.max(1))) as u8;
-            for x in 0..width {
-                let px = row_offset + (x as usize) * 4;
-                base_bgra[px] = bg_blue;
-                base_bgra[px + 1] = 24;
-                base_bgra[px + 2] = 32;
-                base_bgra[px + 3] = 255;
-            }
-        }
         Self {
             width,
             height,
             seq: 0,
             bar_width: (width / 16).max(8),
-            base_bgra,
+            frame_bytes: len,
             recycled_bufs: Vec::with_capacity(2),
         }
     }
@@ -1054,27 +1050,16 @@ impl ScreenCapturer for SyntheticCapturer {
 
     fn next_frame(&mut self) -> Result<Option<RawFrame>> {
         let stride = self.width * 4;
-        let mut data = if let Some(mut buf) =
-            pop_recycled_frame_buffer(&mut self.recycled_bufs, self.base_bgra.len())
-        {
-            buf.extend_from_slice(&self.base_bgra);
-            buf
-        } else {
-            self.base_bgra.clone()
-        };
+        let mut data = take_frame_buffer(&mut self.recycled_bufs, self.frame_bytes);
         let bar_x = ((self.seq * 8) as u32) % self.width.max(1);
         let bar_end = (bar_x + self.bar_width).min(self.width);
-
-        for y in 0..self.height {
-            let row_offset = (y * stride) as usize;
-            for x in bar_x..bar_end {
-                let px = row_offset + (x * 4) as usize;
-                // Bright green moving bar in BGRA layout
-                data[px] = 40;
-                data[px + 1] = 240;
-                data[px + 2] = 40;
-                data[px + 3] = 255;
-            }
+        let (pixels, _) = data.as_chunks_mut::<4>();
+        for (y, row) in pixels.chunks_exact_mut(self.width.max(1) as usize).enumerate() {
+            let blue = (y as u64 * 255 / u64::from(self.height)) as u8;
+            let background = [blue, 24, 32, 255];
+            row[..bar_x as usize].fill(background);
+            row[bar_x as usize..bar_end as usize].fill([40, 240, 40, 255]);
+            row[bar_end as usize..].fill(background);
         }
 
         let seq = self.seq;
@@ -1134,6 +1119,21 @@ mod tests {
     }
 
     #[test]
+    fn recycled_frame_buffers_preserve_only_initialized_bytes() {
+        let mut pool = Vec::new();
+        assert_eq!(take_frame_buffer(&mut pool, 8), vec![0; 8]);
+        let mut buf = Vec::with_capacity(8);
+        buf.extend_from_slice(&[1, 2, 3]);
+        let ptr = buf.as_ptr();
+        push_recycled_frame_buffer(&mut pool, buf, 2);
+        let reused = take_frame_buffer(&mut pool, 6);
+        assert_eq!(reused.as_ptr(), ptr);
+        assert_eq!(reused, [1, 2, 3, 0, 0, 0]);
+        push_recycled_frame_buffer(&mut pool, reused, 2);
+        assert!(pop_recycled_frame_buffer(&mut pool, 8).unwrap().is_empty());
+    }
+
+    #[test]
     fn synthetic_capturer_produces_deterministic_moving_bar() {
         let mut cap = SyntheticCapturer::new(128, 64);
         assert_eq!(cap.resolution(), (128, 64));
@@ -1148,6 +1148,32 @@ mod tests {
         assert_ne!(f0.data, f1.data);
         assert_eq!(f0.dirty_rects[0].x, 0);
         assert_eq!(f1.dirty_rects[0].x, 8);
+    }
+
+    #[test]
+    fn recycled_synthetic_frames_match_the_gradient_and_clipped_bar() {
+        for (w, h) in [(3, 7), (19, 27), (257, 16), (2560, 1440)] {
+            let mut cap = SyntheticCapturer::new(w, h);
+            for seq in [0, 1, 2, 32, 319, 320] {
+                cap.seq = seq;
+                let frame = cap.next_frame().unwrap().unwrap();
+                let start = (seq as u32 * 8) % w;
+                let end = (start + (w / 16).max(8)).min(w);
+                assert_eq!(frame.dirty_rects, [Rect { x: start, y: 0, w: end - start, h }]);
+                for (y, row) in frame.data.chunks_exact(w as usize * 4).enumerate() {
+                    let bg = [(y * 255 / h as usize) as u8, 24, 32, 255];
+                    for (x, pixel) in row.chunks_exact(4).enumerate() {
+                        let expected = if (start..end).contains(&(x as u32)) {
+                            [40, 240, 40, 255]
+                        } else {
+                            bg
+                        };
+                        assert_eq!(pixel, expected);
+                    }
+                }
+                cap.recycle_frame_buffer(frame.data);
+            }
+        }
     }
 
     #[test]

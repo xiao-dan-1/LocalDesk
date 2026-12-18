@@ -7,10 +7,10 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::{Bytes, BytesMut};
 #[cfg(any(target_os = "windows", test))]
-use localdesk_core::{CapturedFrame, GpuRawFrame};
+use localdesk_core::GpuRawFrame;
 use localdesk_core::{
-    pop_recycled_frame_buffer, push_recycled_frame_buffer, EncodedPacket, RawFrame, VideoDecoder,
-    VideoEncoder,
+    push_recycled_frame_buffer, take_frame_buffer, CapturedFrame, EncodedPacket, RawFrame,
+    VideoDecoder, VideoEncoder,
 };
 use localdesk_proto::{
     is_valid_png_header, unix_now_us, ChromaFormat, FrameTimestamps, PixelFormat, VideoCodec,
@@ -485,6 +485,36 @@ impl FfmpegH264Encoder {
         )
     }
 
+    /// Shares matching CPU frames with NVENC. Other inputs keep their normal
+    /// conversion or GPU path, including switches out of a D3D11 session.
+    pub fn encode_shared(
+        &mut self,
+        frame: &Arc<CapturedFrame>,
+        force_keyframe: bool,
+    ) -> Result<EncodedPacket> {
+        if self.input_pix_fmt != ffi::AV_PIX_FMT_BGRA
+            || frame.width() != self.width
+            || frame.height() != self.height
+            || !matches!(frame.as_ref(), CapturedFrame::Cpu(raw) if raw.format == PixelFormat::Bgra)
+        {
+            return self.encode_captured(frame, force_keyframe);
+        }
+        let mut input = shared_bgra_frame(frame)?;
+        Self::encode_avframe_inner(
+            &mut self.codec_ctx,
+            self.backend_name,
+            self.width,
+            self.height,
+            self.codec,
+            self.chroma,
+            &mut self.next_pts,
+            &mut input,
+            frame.seq(),
+            frame.capture_us(),
+            force_keyframe,
+        )
+    }
+
     fn prepare_input_frame(&mut self, frame: &RawFrame) -> Result<()> {
         self.input_frame
             .make_writable()
@@ -882,7 +912,7 @@ fn try_open_encoder_with_hw_opts(spec: EncoderOpenSpec<'_>) -> Result<AVCodecCon
     Ok(ctx)
 }
 
-fn copy_bgra_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
+fn checked_bgra_row_bytes(frame: &RawFrame) -> Result<usize> {
     let row_bytes = (frame.width as usize)
         .checked_mul(4)
         .ok_or_else(|| anyhow!("BGRA width overflow"))?;
@@ -902,6 +932,54 @@ fn copy_bgra_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
         );
     }
 
+    Ok(row_bytes)
+}
+
+fn shared_bgra_frame(frame: &Arc<CapturedFrame>) -> Result<AVFrame> {
+    let CapturedFrame::Cpu(raw) = frame.as_ref() else {
+        bail!("expected a CPU frame");
+    };
+    anyhow::ensure!(raw.format == PixelFormat::Bgra, "expected BGRA pixels");
+    checked_bgra_row_bytes(raw)?;
+    let mut input = AVFrame::new();
+    input.set_format(ffi::AV_PIX_FMT_BGRA);
+    input.set_width(i32::try_from(raw.width)?);
+    input.set_height(i32::try_from(raw.height)?);
+    let stride = i32::try_from(raw.stride)?;
+    let pixels = raw.data.as_ptr().cast_mut();
+    let owner = Arc::into_raw(Arc::clone(frame));
+
+    unsafe extern "C" fn release(owner: *mut c_void, _: *mut u8) {
+        // SAFETY: FFmpeg calls this once when the final AVBufferRef is released.
+        unsafe { drop(Arc::from_raw(owner.cast::<CapturedFrame>())) };
+    }
+
+    // SAFETY: the extra strong reference pins the Vec allocation even when the
+    // codec retains the frame after send_frame. FFmpeg must copy before writing.
+    unsafe {
+        let buffer = ffi::av_buffer_create(
+            pixels,
+            raw.data.len(),
+            Some(release),
+            owner.cast_mut().cast(),
+            ffi::AV_BUFFER_FLAG_READONLY as i32,
+        );
+        if buffer.is_null() {
+            drop(Arc::from_raw(owner));
+            bail!("allocate shared BGRA buffer reference");
+        }
+        let inner = input.deref_mut();
+        inner.buf[0] = buffer;
+        inner.data[0] = pixels;
+        inner.linesize[0] = stride;
+    }
+    Ok(input)
+}
+
+fn copy_bgra_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
+    let row_bytes = checked_bgra_row_bytes(frame)?;
+    let src_stride = frame.stride as usize;
+    let rows = frame.height as usize;
     let dst_ptr = dst.data[0];
     let dst_stride = usize::try_from(dst.linesize[0])
         .map_err(|_| anyhow!("negative AVFrame linesize {}", dst.linesize[0]))?;
@@ -1283,6 +1361,10 @@ pub struct FfmpegH264Decoder {
     _hw_state: Option<Box<HwFormatState>>,
     sw_frame: AVFrame,
     sw_frame_hw_fmt: ffi::AVPixelFormat,
+    output: CpuFrameConverter,
+}
+
+struct CpuFrameConverter {
     recycled_bufs: Vec<Vec<u8>>,
     sws_cache: DecoderSwsCache,
     i420_frame: AVFrame,
@@ -1406,7 +1488,7 @@ impl FfmpegH264Decoder {
     /// Returns a previously decoded output `Vec<u8>` back to the decoder pool
     /// so subsequent frames reuse its pages without kernel `mmap`/page-fault churn.
     pub fn recycle_buffer(&mut self, buf: Vec<u8>) {
-        push_recycled_frame_buffer(&mut self.recycled_bufs, buf, 2);
+        push_recycled_frame_buffer(&mut self.output.recycled_bufs, buf, 2);
     }
 
     fn from_ctx(
@@ -1430,9 +1512,11 @@ impl FfmpegH264Decoder {
             _hw_state: hw_state,
             sw_frame: AVFrame::new(),
             sw_frame_hw_fmt: ffi::AV_PIX_FMT_NONE,
-            recycled_bufs: Vec::with_capacity(2),
-            sws_cache: DecoderSwsCache::new(),
-            i420_frame: AVFrame::new(),
+            output: CpuFrameConverter {
+                recycled_bufs: Vec::with_capacity(2),
+                sws_cache: DecoderSwsCache::new(),
+                i420_frame: AVFrame::new(),
+            },
         }
     }
 
@@ -1546,9 +1630,9 @@ impl FfmpegH264Decoder {
             let old_w = self.last_pkt_w;
             let old_h = self.last_pkt_h;
             let started = std::time::Instant::now();
-            let saved_bufs = std::mem::take(&mut self.recycled_bufs);
+            let saved_bufs = std::mem::take(&mut self.output.recycled_bufs);
             *self = Self::new_for_codec(self.codec)?;
-            self.recycled_bufs = saved_bufs;
+            self.output.recycled_bufs = saved_bufs;
             info!(
                 old_w,
                 old_h,
@@ -1650,15 +1734,8 @@ impl FfmpegH264Decoder {
             self.active_backend_name = self.sw_backend_name;
         }
 
-        let decoded_ptr: *const AVFrame = if transferred_to_sw {
-            &self.sw_frame
-        } else {
-            &av_frame
-        };
-        // SAFETY: `decoded_ptr` points to either `self.sw_frame` or local `av_frame`,
-        // neither of which is mutated inside `decoded_avframe_to_raw`.
-        let decoded_ref = unsafe { &*decoded_ptr };
-        let raw = self.decoded_avframe_to_raw(decoded_ref, packet.header.seq, packet.header.timestamps.capture_us)?;
+        let decoded = if transferred_to_sw { &self.sw_frame } else { &av_frame };
+        let raw = self.output.convert(decoded, packet.header.seq, packet.header.timestamps.capture_us)?;
         self.had_decoded_frame = true;
         self.last_pkt_w = raw.width;
         self.last_pkt_h = raw.height;
@@ -1707,14 +1784,12 @@ impl FfmpegH264Decoder {
     pub fn download_cuda_to_cpu(&mut self, cuda: &DecodedCudaFrame) -> Result<RawFrame> {
         self.transfer_hw_frame_to_sw(&cuda.frame)
             .context("download CUDA frame to system memory")?;
-        let sw_ptr: *const AVFrame = &self.sw_frame;
-        // SAFETY: `sw_ptr` aliases `self.sw_frame` only for reading pixel planes while
-        // `decoded_avframe_to_raw` mutates `sws_cache`, `i420_frame`, and `recycled_bufs`.
-        let sw_ref = unsafe { &*sw_ptr };
-        self.decoded_avframe_to_raw(sw_ref, cuda.seq, cuda.capture_us)
+        self.output.convert(&self.sw_frame, cuda.seq, cuda.capture_us)
     }
+}
 
-    fn decoded_avframe_to_raw(
+impl CpuFrameConverter {
+    fn convert(
         &mut self,
         decoded_ref: &AVFrame,
         seq: u64,
@@ -1853,16 +1928,7 @@ fn try_wrap_cuda_frame(av_frame: &AVFrame, header: &VideoFrameHeader) -> Option<
     })
 }
 
-fn take_frame_buffer(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
-    let mut buf = pop_recycled_frame_buffer(pool, len).unwrap_or_else(|| Vec::with_capacity(len));
-    // SAFETY: callers overwrite every byte in `0..len` before returning the frame.
-    unsafe {
-        buf.set_len(len);
-    }
-    buf
-}
-
-impl FfmpegH264Decoder {
+impl CpuFrameConverter {
     fn extract_tight_bgra(
         sws_cache: &mut DecoderSwsCache,
         recycled_bufs: &mut Vec<Vec<u8>>,
@@ -3530,6 +3596,78 @@ mod tests {
     }
 
     #[test]
+    fn shared_bgra_keeps_pixels_alive_until_the_last_codec_reference() {
+        let raw = SyntheticCapturer::new(192, 160).next_frame().unwrap().unwrap();
+        let ptr = raw.data.as_ptr();
+        let mut frame = Arc::new(CapturedFrame::Cpu(raw));
+        let input = shared_bgra_frame(&frame).unwrap();
+        assert_eq!(input.data[0].cast_const(), ptr);
+        let mut retained = input.clone();
+        drop(input);
+        assert!(Arc::get_mut(&mut frame).is_none());
+        retained.make_writable().unwrap();
+        assert_ne!(retained.data[0].cast_const(), ptr);
+        let CapturedFrame::Cpu(raw) = Arc::get_mut(&mut frame).unwrap() else {
+            unreachable!()
+        };
+        raw.data.pop();
+        assert!(shared_bgra_frame(&frame).is_err());
+        assert_eq!(Arc::strong_count(&frame), 1);
+    }
+
+    #[test]
+    fn shared_and_copied_input_encode_the_same_pixels() {
+        for (preference, chroma) in [
+            (EncoderPreference::X264, ChromaFormat::Yuv420),
+            (EncoderPreference::Nvenc, ChromaFormat::Yuv420),
+            (EncoderPreference::HevcNvenc, ChromaFormat::Yuv444),
+        ] {
+            let config = EncoderConfig {
+                width: 640,
+                height: 360,
+                fps: 60,
+                bitrate_kbps: 4000,
+                preference,
+                chroma,
+            };
+            let mut copied = match FfmpegH264Encoder::new(config) {
+                Ok(enc) => enc,
+                Err(err) if preference != EncoderPreference::X264 => {
+                    eprintln!("skip {preference:?}: {err}");
+                    continue;
+                }
+                Err(err) => panic!("{err}"),
+            };
+            let mut cap = SyntheticCapturer::new(config.width, config.height);
+            let mut reference = Vec::new();
+            for i in 0..12 {
+                let mut frame = cap.next_frame().unwrap().unwrap();
+                if i == 3 {
+                    let mut padded = Vec::new();
+                    for row in frame.data.chunks_exact(frame.stride as usize) {
+                        padded.extend_from_slice(row);
+                        padded.extend_from_slice(&[0xa5; 32]);
+                    }
+                    frame.stride += 32;
+                    frame.data = padded;
+                }
+                let expected = copied.encode(&frame, i == 7).unwrap();
+                reference.push((Arc::new(CapturedFrame::Cpu(frame)), expected));
+            }
+            drop(copied);
+            let mut shared = FfmpegH264Encoder::new(config).unwrap();
+            for (i, (frame, expected)) in reference.into_iter().enumerate() {
+                let actual = shared.encode_shared(&frame, i == 7).unwrap();
+                assert_eq!(expected.header.seq, actual.header.seq);
+                assert_eq!(expected.header.is_keyframe, actual.header.is_keyframe);
+                assert_eq!(actual.header.timestamps.capture_us, frame.capture_us());
+                assert!(actual.payload == expected.payload, "{preference:?} frame {i}");
+            }
+            println!("{preference:?} {chroma:?}: 12 identical packets");
+        }
+    }
+
+    #[test]
     fn encode_captured_supports_cpu_and_gpu_fallback_on_x264() {
         let w = 64u32;
         let h = 64u32;
@@ -3888,65 +4026,20 @@ mod tests {
         let t_hw = t_hw_start.elapsed().as_micros() as u64;
 
         let t_xfer_start = std::time::Instant::now();
-        let mut transferred_to_sw = false;
-        if av_frame.format == dec.target_hw_fmt && dec.target_hw_fmt != ffi::AV_PIX_FMT_NONE {
-            let can_reuse = dec.sw_frame_hw_fmt == av_frame.format
-                && dec.sw_frame.width == av_frame.width
-                && dec.sw_frame.height == av_frame.height
-                && !dec.sw_frame.buf[0].is_null();
-            if !can_reuse {
-                unsafe {
-                    ffi::av_frame_unref(dec.sw_frame.as_mut_ptr());
-                }
-                dec.sw_frame_hw_fmt = ffi::AV_PIX_FMT_NONE;
-            }
-            dec.sw_frame
-                .hwframe_transfer_data(&av_frame)
-                .context("hwframe_transfer_data")?;
-            dec.sw_frame_hw_fmt = av_frame.format;
-            if av_frame.color_range != ffi::AVCOL_RANGE_UNSPECIFIED
-                || dec.sw_frame.color_range == ffi::AVCOL_RANGE_UNSPECIFIED
-            {
-                unsafe {
-                    dec.sw_frame.deref_mut().color_range = av_frame.color_range;
-                }
-            }
-            transferred_to_sw = true;
-        }
-        let t_xfer = t_xfer_start.elapsed().as_micros() as u64;
-
-        let decoded_ref: &AVFrame = if transferred_to_sw {
+        let decoded = if av_frame.format == dec.target_hw_fmt && dec.target_hw_fmt != ffi::AV_PIX_FMT_NONE {
+            dec.transfer_hw_frame_to_sw(&av_frame)?;
             &dec.sw_frame
         } else {
             &av_frame
         };
-        dec.had_decoded_frame = true;
-        let width = u32::try_from(decoded_ref.width)?;
-        let height = u32::try_from(decoded_ref.height)?;
-        dec.last_pkt_w = width;
-        dec.last_pkt_h = height;
-
+        let t_xfer = t_xfer_start.elapsed().as_micros() as u64;
         let t_csc_start = std::time::Instant::now();
-        let bgra = FfmpegH264Decoder::extract_tight_bgra(
-            &mut dec.sws_cache,
-            &mut dec.recycled_bufs,
-            decoded_ref,
-            width,
-            height,
-        )?;
+        let raw = dec.output.convert(decoded, packet.header.seq, packet.header.timestamps.capture_us)?;
         let t_csc = t_csc_start.elapsed().as_micros() as u64;
         let t_total = t0.elapsed().as_micros() as u64;
-
-        let raw = RawFrame {
-            seq: packet.header.seq,
-            width,
-            height,
-            stride: width * 4,
-            format: PixelFormat::Bgra,
-            data: bgra,
-            dirty_rects: Vec::new(),
-            capture_us: packet.header.timestamps.capture_us,
-        };
+        dec.had_decoded_frame = true;
+        dec.last_pkt_w = raw.width;
+        dec.last_pkt_h = raw.height;
         Ok((raw, t_hw, t_xfer, t_csc, t_total))
     }
 

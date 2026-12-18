@@ -1062,6 +1062,22 @@ impl WinKeyGrabState {
     }
 }
 
+/// # Safety
+/// The mapping must expose one readable row per destination row, disjoint from dst.
+/// Padding between rows need not be initialized.
+#[cfg(any(target_os = "windows", test))]
+unsafe fn copy_staging_rows(src: *const u8, pitch: usize, row_bytes: usize, dst: &mut [u8]) -> Result<()> {
+    if src.is_null() || row_bytes == 0 || pitch < row_bytes || !dst.len().is_multiple_of(row_bytes) {
+        bail!("invalid staging texture layout");
+    }
+    for (y, row) in dst.chunks_exact_mut(row_bytes).enumerate() {
+        // SAFETY: only the mapped pixel bytes are read, never the row padding.
+        let pixels = unsafe { std::slice::from_raw_parts(src.add(y * pitch), row_bytes) };
+        row.copy_from_slice(pixels);
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
     use std::cell::RefCell;
@@ -1075,7 +1091,7 @@ mod win_impl {
 
     use anyhow::{anyhow, bail, Context, Result};
     use localdesk_core::{
-        pop_recycled_frame_buffer, push_recycled_frame_buffer, CaptureMonitor, CapturedFrame,
+        push_recycled_frame_buffer, take_frame_buffer, CaptureMonitor, CapturedFrame,
         ClipboardBackend, CursorBitmap, CursorUpdate, GpuCaptureSurface, GpuRawFrame,
         InputBlockStatus, InputInjector, RawFrame, ScreenCapturer,
     };
@@ -1179,8 +1195,11 @@ mod win_impl {
         src: &ID3D11Texture2D,
         width: u32,
         height: u32,
-        dst_buf: Option<Vec<u8>>,
+        pool: &mut Vec<Vec<u8>>,
     ) -> Result<Vec<u8>> {
+        let row_bytes = (width as usize).checked_mul(4).context("BGRA stride overflow")?;
+        let len = row_bytes.checked_mul(height as usize).context("BGRA frame size overflow")?;
+        let mut buf = take_frame_buffer(pool, len);
         unsafe {
             context.CopyResource(staging, src);
         }
@@ -1188,29 +1207,16 @@ mod win_impl {
         unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
             .context("ID3D11DeviceContext::Map(staging) failed")?;
 
-        let w = width as usize;
-        let h = height as usize;
-        let dst_stride = w * 4;
-        let src_pitch = mapped.RowPitch as usize;
-        let expected = dst_stride * h;
-        let mut buf = dst_buf.unwrap_or_else(|| Vec::with_capacity(expected));
-        if buf.capacity() < expected {
-            buf.reserve(expected - buf.capacity());
-        }
-        unsafe {
-            // SAFETY: the copy loop below initializes all `h * dst_stride == expected`
-            // bytes in `0..expected` before `buf` is read.
-            buf.set_len(expected);
-            let src_base = mapped.pData as *const u8;
-            for y in 0..h {
-                ptr::copy_nonoverlapping(
-                    src_base.add(y * src_pitch),
-                    buf.as_mut_ptr().add(y * dst_stride),
-                    dst_stride,
-                );
-            }
+        // SAFETY: Map succeeded for this staging texture and the dimensions
+        // match its BGRA description. Unmap even when pitch validation fails.
+        let copied = unsafe {
+            let result = super::copy_staging_rows(
+                mapped.pData.cast(), mapped.RowPitch as usize, row_bytes, &mut buf,
+            );
             context.Unmap(staging, 0);
-        }
+            result
+        };
+        copied?;
         Ok(buf)
     }
 
@@ -1315,7 +1321,7 @@ mod win_impl {
                 &self.texture,
                 self.width,
                 self.height,
-                None,
+                &mut Vec::new(),
             )
         }
     }
@@ -2052,10 +2058,6 @@ mod win_impl {
                             }
                         }
                     } else {
-                        let expected =
-                            (self.bounds.width as usize) * (self.bounds.height as usize) * 4;
-                        let dst_buf =
-                            pop_recycled_frame_buffer(&mut self.recycled_bufs, expected);
                         let read_res = match self.staging.lock() {
                             Ok(staging_guard) => read_texture_via_staging(
                                 &self.context,
@@ -2063,7 +2065,7 @@ mod win_impl {
                                 &src_tex,
                                 self.bounds.width,
                                 self.bounds.height,
-                                dst_buf,
+                                &mut self.recycled_bufs,
                             ),
                             Err(_) => Err(anyhow!("DXGI staging texture mutex poisoned")),
                         };
@@ -3400,6 +3402,18 @@ pub use win_impl::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_copy_skips_padding_and_rejects_short_rows() {
+        let src = [1u8, 2, 3, 4, 99, 99, 99, 99, 5, 6, 7, 8];
+        let mut dst = [0u8; 8];
+        // SAFETY: both four-byte rows are present and separate from dst.
+        unsafe {
+            copy_staging_rows(src.as_ptr(), 8, 4, &mut dst).unwrap();
+            assert_eq!(dst, [1, 2, 3, 4, 5, 6, 7, 8]);
+            assert!(copy_staging_rows(src.as_ptr(), 3, 4, &mut dst).is_err());
+        }
+    }
 
     fn landed_pixel(
         x: f32,

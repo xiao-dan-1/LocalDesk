@@ -1224,11 +1224,13 @@ fn dispatch_encoded_frame(
     tx: &mpsc::Sender<EncodedPacket>,
     counters: &HostSessionCounters,
     fk_cap: &AtomicBool,
+    last_emitted_seq: &mut Option<u64>,
     res: Result<EncodedPacket>,
     key: bool,
 ) {
     match res {
-        Ok(pkt) => {
+        Ok(mut pkt) => {
+            ensure_monotonic_frame_seq(last_emitted_seq, &mut pkt.header);
             let wait_t0 = (tx.capacity() == 0).then(Instant::now);
             if tx.blocking_send(pkt).is_err() {
                 counters.send_dropped.fetch_add(1, Ordering::Relaxed);
@@ -1249,19 +1251,19 @@ fn dispatch_encoded_frame(
     }
 }
 
-/// Ensures outbound video frame sequence numbers remain strictly monotonic
-/// across monitor switches (where capture streams may reset per-node counters)
-/// and static cached-frame IDR re-encodes so Viewer diagnostics and frame
-/// tracking never observe duplicated or rewound sequence numbers.
-fn ensure_monotonic_frame_seq(last_emitted_seq: &mut Option<u64>, frame: &mut CapturedFrame) {
-    let mut seq = frame.seq();
+// Monitor switches can restart capture numbering. A cached keyframe needs a
+// new wire sequence but must retain the original capture time and pixels.
+fn ensure_monotonic_frame_seq(last_emitted_seq: &mut Option<u64>, header: &mut VideoFrameHeader) {
     if let Some(prev) = *last_emitted_seq {
-        if seq <= prev {
-            seq = prev.saturating_add(1);
-            frame.set_seq(seq);
-        }
+        header.seq = header.seq.max(prev.saturating_add(1));
     }
-    *last_emitted_seq = Some(seq);
+    *last_emitted_seq = Some(header.seq);
+}
+
+fn recycle_capture(capturer: &mut dyn ScreenCapturer, frame: Arc<CapturedFrame>) {
+    if let Some(buf) = Arc::into_inner(frame).and_then(CapturedFrame::into_recyclable_buffer) {
+        capturer.recycle_frame_buffer(buf);
+    }
 }
 
 /// Runs a persistent multi-session Host lifecycle: capture, encoder, and input
@@ -1337,7 +1339,7 @@ async fn serve_sessions_inner(
     let capture_thread = thread::Builder::new()
         .name("localdesk-host-encode".to_string())
         .spawn(move || {
-            let mut last_frame: Option<CapturedFrame> = None;
+            let mut last_frame: Option<Arc<CapturedFrame>> = None;
             let mut deferred_for = None;
             let mut last_emitted_seq: Option<u64> = None;
             let mut was_available = init_available;
@@ -1370,9 +1372,7 @@ async fn serve_sessions_inner(
                     if was_available {
                         was_available = false;
                         if let Some(prev) = last_frame.take() {
-                            if let Some(buf) = prev.into_recyclable_buffer() {
-                                capturer.recycle_frame_buffer(buf);
-                            }
+                            recycle_capture(capturer.as_mut(), prev);
                         }
                         redraw_pacer.reset();
                         fk_cap.store(true, Ordering::Release);
@@ -1429,9 +1429,7 @@ async fn serve_sessions_inner(
                     match capturer.switch_monitor(target_idx) {
                         Ok(true) => {
                             if let Some(prev) = last_frame.take() {
-                                if let Some(buf) = prev.into_recyclable_buffer() {
-                                    capturer.recycle_frame_buffer(buf);
-                                }
+                                recycle_capture(capturer.as_mut(), prev);
                             }
                             redraw_pacer.reset();
                             fk_cap.store(true, Ordering::Release);
@@ -1544,10 +1542,8 @@ async fn serve_sessions_inner(
                                 }
                             }
                         }
-                        if let Some(prev) = last_frame.replace(raw) {
-                            if let Some(buf) = prev.into_recyclable_buffer() {
-                                capturer.recycle_frame_buffer(buf);
-                            }
+                        if let Some(prev) = last_frame.replace(Arc::new(raw)) {
+                            recycle_capture(capturer.as_mut(), prev);
                         }
                         deferred_for = None;
                         if let Some((sid, tx, counters)) = slot_opt {
@@ -1562,8 +1558,7 @@ async fn serve_sessions_inner(
                                 // A damage-driven desktop may never produce another update.
                                 deferred_for = Some(sid);
                                 counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
-                            } else if let Some(frame_ref) = last_frame.as_mut() {
-                                ensure_monotonic_frame_seq(&mut last_emitted_seq, frame_ref);
+                            } else if let Some(frame_ref) = last_frame.as_ref() {
                                 let desired_kbps = target_bitrate_cap.load(Ordering::Acquire);
                                 if desired_kbps != active_bitrate_kbps {
                                     encoder.set_bitrate_kbps(desired_kbps);
@@ -1577,11 +1572,13 @@ async fn serve_sessions_inner(
                                     unix_now_us(),
                                     frame_interval,
                                 );
-                                let res = encoder.encode_captured(frame_ref, key);
+                                let res = encoder.encode_shared(frame_ref, key);
                                 if res.is_ok() {
                                     redraw_pacer.mark_encoded(pace_anchor);
                                 }
-                                dispatch_encoded_frame(&tx, &counters, &fk_cap, res, key);
+                                dispatch_encoded_frame(
+                                    &tx, &counters, &fk_cap, &mut last_emitted_seq, res, key,
+                                );
                             }
                         }
                     }
@@ -1592,15 +1589,12 @@ async fn serve_sessions_inner(
                             if key || (pending && tx.capacity() > 0 && capturer.is_available()
                                 && !stream_paused_cap.load(Ordering::Acquire))
                             {
-                                if let Some(cached) = last_frame.as_mut() {
+                                if let Some(cached) = last_frame.as_ref() {
                                     deferred_for = None;
-                                    ensure_monotonic_frame_seq(&mut last_emitted_seq, cached);
-                                    // A deferred update is a first delivery, not a replay.
-                                    if !pending {
-                                        cached.set_capture_us(unix_now_us());
-                                    }
-                                    let res = encoder.encode_captured(cached, key);
-                                    dispatch_encoded_frame(&tx, &counters, &fk_cap, res, key);
+                                    let res = encoder.encode_shared(cached, key);
+                                    dispatch_encoded_frame(
+                                        &tx, &counters, &fk_cap, &mut last_emitted_seq, res, key,
+                                    );
                                 } else if key {
                                     fk_cap.store(true, Ordering::Release);
                                 }
@@ -3823,6 +3817,11 @@ mod tests {
                 .unwrap();
         assert!(resume_pkt.header.is_keyframe);
         assert!(resume_pkt.header.seq > pkt1.header.seq);
+        assert_eq!(
+            resume_pkt.header.timestamps.capture_us,
+            pkt1.header.timestamps.capture_us,
+            "a cached keyframe must identify the original capture"
+        );
         assert!(resume_started.elapsed() < Duration::from_millis(300));
         assert_eq!(
             active_transitions.lock().unwrap().as_slice(),
@@ -3845,10 +3844,8 @@ mod tests {
     #[test]
     fn prop_cec4b85_monotonic_seq_and_reorder_buffer_500_seeds() {
         use crate::viewer::VideoReorderBuffer;
-        use localdesk_core::{CapturedFrame, EncodedPacket, RawFrame};
-        use localdesk_proto::{
-            ChromaFormat, FrameTimestamps, PixelFormat, VideoCodec, VideoFrameHeader,
-        };
+        use localdesk_core::EncodedPacket;
+        use localdesk_proto::{ChromaFormat, FrameTimestamps, VideoCodec, VideoFrameHeader};
 
         let mut rng: u64 = 0xCEC4_B850_1234_5678;
         let mut next_u64 = || {
@@ -3873,37 +3870,32 @@ mod tests {
                     2 => prev_observed.saturating_sub(next_u64() % 10),
                     _ => prev_observed.saturating_add((next_u64() % 7) + 1),
                 };
-                let mut frame = CapturedFrame::Cpu(RawFrame {
-                    seq: raw_seq,
-                    width: 64,
-                    height: 64,
-                    stride: 64 * 4,
-                    format: PixelFormat::Bgra,
-                    data: vec![0; 64 * 64 * 4],
-                    dirty_rects: Vec::new(),
-                    capture_us: step as u64 * 16_666,
-                });
-                ensure_monotonic_frame_seq(&mut last_emitted, &mut frame);
-                let emitted = frame.seq();
+                let mut pkt = EncodedPacket {
+                    header: VideoFrameHeader {
+                        seq: raw_seq,
+                        width: 64,
+                        height: 64,
+                        codec: VideoCodec::Hevc,
+                        chroma: ChromaFormat::Yuv444,
+                        is_keyframe: step == 0,
+                        timestamps: FrameTimestamps {
+                            capture_us: step as u64 * 16_666,
+                            ..Default::default()
+                        },
+                        payload_len: 4,
+                    },
+                    payload: vec![b'a'; 4].into(),
+                };
+                let timestamps = pkt.header.timestamps;
+                ensure_monotonic_frame_seq(&mut last_emitted, &mut pkt.header);
+                assert_eq!(pkt.header.timestamps, timestamps);
+                let emitted = pkt.header.seq;
                 if step > 0 {
                     assert!(
                         emitted > prev_observed,
                         "emitted={emitted} must be strictly > prev={prev_observed} (raw={raw_seq})"
                     );
                 }
-                let pkt = EncodedPacket {
-                    header: VideoFrameHeader {
-                        seq: emitted,
-                        width: 64,
-                        height: 64,
-                        codec: VideoCodec::Hevc,
-                        chroma: ChromaFormat::Yuv444,
-                        is_keyframe: step == 0,
-                        timestamps: FrameTimestamps::default(),
-                        payload_len: 4,
-                    },
-                    payload: vec![b'a'; 4].into(),
-                };
                 let sidx = step as u64;
                 let out = reorder.push(pkt, sidx, sidx * 4, base_t + Duration::from_millis(sidx));
                 assert_eq!(out.dropped, 0);
