@@ -1506,9 +1506,8 @@ async fn serve_sessions_inner(
                             next_cfg.width = target_w;
                             next_cfg.height = target_h;
                             next_cfg.bitrate_kbps = max_bitrate_kbps;
-                            match FfmpegH264Encoder::new(next_cfg.clone()) {
-                                Ok(new_enc) => {
-                                    encoder = new_enc;
+                            match encoder.rebuild(next_cfg) {
+                                Ok(()) => {
                                     encoder_cfg = next_cfg;
                                     active_bitrate_kbps = max_bitrate_kbps;
                                     let (enc_w, enc_h) = encoder.output_resolution();

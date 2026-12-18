@@ -110,6 +110,7 @@ pub struct FfmpegH264Encoder {
     max_bitrate_kbps: u32,
     input_pix_fmt: ffi::AVPixelFormat,
     codec_ctx: AVCodecContext,
+    device: EncoderDevice,
     #[cfg(target_os = "windows")]
     d3d11: Option<D3D11EncoderState>,
     #[cfg(target_os = "windows")]
@@ -128,6 +129,16 @@ unsafe impl Send for FfmpegH264Encoder {}
 
 impl FfmpegH264Encoder {
     pub fn new(config: EncoderConfig) -> Result<Self> {
+        Self::open(config, &EncoderDevice::default())
+    }
+
+    /// Keep the previous encoder usable if opening its replacement fails.
+    pub fn rebuild(&mut self, config: EncoderConfig) -> Result<()> {
+        *self = Self::open(config, &self.device)?;
+        Ok(())
+    }
+
+    fn open(config: EncoderConfig, device: &EncoderDevice) -> Result<Self> {
         let width = (config.width & !1).max(16);
         let height = (config.height & !1).max(16);
         let fps = config.fps.max(1);
@@ -167,9 +178,18 @@ impl FfmpegH264Encoder {
                 ));
                 continue;
             }
-            match try_open_encoder(name, width, height, fps, bitrate_kbps, chroma) {
-                Ok(ctx) => {
-                    opened = Some((name, c, ctx));
+            let spec = EncoderOpenSpec {
+                name,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                chroma,
+                hw_frames_ctx: None,
+            };
+            match device.open(spec) {
+                Ok((ctx, device)) => {
+                    opened = Some((name, c, ctx, device));
                     break;
                 }
                 Err(err) => {
@@ -180,7 +200,7 @@ impl FfmpegH264Encoder {
                 }
             }
         }
-        let (backend_name, codec, codec_ctx) = match opened {
+        let (backend_name, codec, codec_ctx, device) = match opened {
             Some(ok) => ok,
             None => {
                 let (name, err) = last_err.expect("non-empty candidate list");
@@ -227,6 +247,7 @@ impl FfmpegH264Encoder {
             max_bitrate_kbps: bitrate_kbps,
             input_pix_fmt,
             codec_ctx,
+            device,
             #[cfg(target_os = "windows")]
             d3d11: None,
             #[cfg(target_os = "windows")]
@@ -771,17 +792,39 @@ fn build_nvenc_opts(name: &str, chroma: ChromaFormat, enable_intra_refresh: bool
     }
 }
 
-fn try_open_encoder(
-    name: &str,
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate_kbps: u32,
-    chroma: ChromaFormat,
-) -> Result<AVCodecContext> {
-    try_open_encoder_with_hw(name, width, height, fps, bitrate_kbps, chroma, None)
+/// Owned by one encoder stream. FFmpeg holds a separate reference while
+/// each codec is live, including the brief overlap during a resize.
+#[derive(Default)]
+struct EncoderDevice {
+    #[cfg(target_os = "linux")]
+    cuda: Option<AVHWDeviceContext>,
 }
 
+impl EncoderDevice {
+    fn open(&self, spec: EncoderOpenSpec<'_>) -> Result<(AVCodecContext, Self)> {
+        #[cfg(target_os = "linux")]
+        if spec.is_nvenc() {
+            let device = match &self.cuda {
+                Some(device) => Ok(device.clone()),
+                None => AVHWDeviceContext::create(ffi::AV_HWDEVICE_TYPE_CUDA, None, None, 0),
+            };
+            if let Ok(device) = device {
+                match spec.open(Some(&device)) {
+                    Ok(ctx) => return Ok((ctx, Self { cuda: Some(device) })),
+                    Err(err) => debug!(
+                        encoder = spec.name,
+                        error = %err,
+                        "retrying NVENC with FFmpeg device selection"
+                    ),
+                }
+            }
+        }
+        // FFmpeg may find another GPU when the default device lacks this profile.
+        Ok((spec.open(None)?, Self::default()))
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn try_open_encoder_with_hw(
     name: &str,
     width: u32,
@@ -791,7 +834,7 @@ fn try_open_encoder_with_hw(
     chroma: ChromaFormat,
     hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
 ) -> Result<AVCodecContext> {
-    let mut spec = EncoderOpenSpec {
+    EncoderOpenSpec {
         name,
         width,
         height,
@@ -799,25 +842,8 @@ fn try_open_encoder_with_hw(
         bitrate_kbps,
         chroma,
         hw_frames_ctx,
-        enable_nvenc_intra_refresh: false,
-    };
-    if name == "hevc_nvenc" || name == "h264_nvenc" {
-        spec.enable_nvenc_intra_refresh = true;
-        match try_open_encoder_with_hw_opts(spec) {
-            Ok(ctx) => Ok(ctx),
-            Err(first_err) => {
-                warn!(
-                    encoder = name,
-                    error = %first_err,
-                    "NVENC open with intra-refresh failed; retrying on a fresh context without intra-refresh"
-                );
-                spec.enable_nvenc_intra_refresh = false;
-                try_open_encoder_with_hw_opts(spec)
-            }
-        }
-    } else {
-        try_open_encoder_with_hw_opts(spec)
     }
+    .open(None)
 }
 
 #[derive(Clone, Copy)]
@@ -829,10 +855,35 @@ struct EncoderOpenSpec<'a> {
     bitrate_kbps: u32,
     chroma: ChromaFormat,
     hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
-    enable_nvenc_intra_refresh: bool,
 }
 
-fn try_open_encoder_with_hw_opts(spec: EncoderOpenSpec<'_>) -> Result<AVCodecContext> {
+impl EncoderOpenSpec<'_> {
+    fn is_nvenc(&self) -> bool {
+        matches!(self.name, "hevc_nvenc" | "h264_nvenc")
+    }
+
+    fn open(self, device: Option<&AVHWDeviceContext>) -> Result<AVCodecContext> {
+        if self.is_nvenc() {
+            match try_open_encoder_with_hw_opts(self, device, true) {
+                Ok(ctx) => return Ok(ctx),
+                Err(err) => {
+                    warn!(
+                        encoder = self.name,
+                        error = %err,
+                        "NVENC open with intra-refresh failed; retrying on a fresh context without intra-refresh"
+                    );
+                }
+            }
+        }
+        try_open_encoder_with_hw_opts(self, device, false)
+    }
+}
+
+fn try_open_encoder_with_hw_opts(
+    spec: EncoderOpenSpec<'_>,
+    device: Option<&AVHWDeviceContext>,
+    enable_nvenc_intra_refresh: bool,
+) -> Result<AVCodecContext> {
     let EncoderOpenSpec {
         name,
         width,
@@ -841,7 +892,6 @@ fn try_open_encoder_with_hw_opts(spec: EncoderOpenSpec<'_>) -> Result<AVCodecCon
         bitrate_kbps,
         chroma,
         hw_frames_ctx,
-        enable_nvenc_intra_refresh,
     } = spec;
     let cname = CString::new(name)?;
     let codec = AVCodec::find_encoder_by_name(&cname)
@@ -873,6 +923,9 @@ fn try_open_encoder_with_hw_opts(spec: EncoderOpenSpec<'_>) -> Result<AVCodecCon
                 ChromaFormat::Yuv444 => ffi::AV_PIX_FMT_YUV444P,
             }
         });
+    }
+    if let Some(device) = device {
+        ctx.set_hw_device_ctx(device.clone());
     }
     ctx.set_time_base(AVRational {
         num: 1,
@@ -907,9 +960,28 @@ fn try_open_encoder_with_hw_opts(spec: EncoderOpenSpec<'_>) -> Result<AVCodecCon
         }
     };
 
-    ctx.open(Some(opts))
+    open_encoder_with_options(&mut ctx, opts)
         .with_context(|| format!("avcodec_open2 failed for '{name}'"))?;
     Ok(ctx)
+}
+
+fn open_encoder_with_options(
+    ctx: &mut AVCodecContext,
+    options: AVDictionary,
+) -> Result<(), RsmpegError> {
+    // SAFETY: FFmpeg can replace or consume the dictionary even on failure.
+    // rsmpeg 0.18 drops the original pointer on error. Transfer ownership before
+    // the call and free only the options FFmpeg returns, on either path.
+    let mut remaining = options.into_raw().as_ptr();
+    let status = unsafe {
+        let status = ffi::avcodec_open2(ctx.as_mut_ptr(), std::ptr::null(), &mut remaining);
+        ffi::av_dict_free(&mut remaining);
+        status
+    };
+    if status < 0 {
+        return Err(RsmpegError::AVError(status));
+    }
+    Ok(())
 }
 
 fn checked_bgra_row_bytes(frame: &RawFrame) -> Result<usize> {
@@ -3174,6 +3246,116 @@ mod tests {
                     decoder.recycle_buffer(decoded.data);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn encoder_open_returns_ffmpeg_error_when_options_were_consumed() {
+        // Odd width in 4:2:0 reaches libx264's validation after FFmpeg parses options.
+        let spec = EncoderOpenSpec {
+            name: "libx264",
+            width: 641,
+            height: 360,
+            fps: 60,
+            bitrate_kbps: 4000,
+            chroma: ChromaFormat::Yuv420,
+            hw_frames_ctx: None,
+        };
+        let Err(err) = spec.open(None) else {
+            panic!("libx264 must reject odd width");
+        };
+        assert!(matches!(
+            err.downcast_ref::<RsmpegError>(),
+            Some(RsmpegError::AVError(_))
+        ));
+        let valid = EncoderOpenSpec { width: 640, ..spec };
+        valid
+            .open(None)
+            .expect("opening a fresh context must still work");
+    }
+
+    #[test]
+    fn failed_rebuild_preserves_the_running_encoder() {
+        let config = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate_kbps: 4000,
+            preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
+        };
+        let mut encoder = FfmpegH264Encoder::new(config).unwrap();
+        let mut source = SyntheticCapturer::new(config.width, config.height);
+        let first = source.next_frame().unwrap().unwrap();
+        encoder.encode(&first, true).unwrap();
+        let too_small = EncoderConfig {
+            width: 64,
+            height: 64,
+            preference: EncoderPreference::Nvenc,
+            ..config
+        };
+        assert!(encoder.rebuild(too_small).is_err());
+        assert_eq!(encoder.output_resolution(), (640, 360));
+        let next = source.next_frame().unwrap().unwrap();
+        let packet = encoder.encode(&next, true).unwrap();
+        assert!(packet.header.is_keyframe);
+        assert_eq!((packet.header.width, packet.header.height), (640, 360));
+
+        encoder
+            .rebuild(EncoderConfig {
+                preference: EncoderPreference::Auto,
+                ..too_small
+            })
+            .unwrap();
+        assert_eq!(encoder.name(), "libx264");
+        assert_eq!(encoder.output_resolution(), (64, 64));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux CUDA and H.264/HEVC NVENC"]
+    fn nvenc_rebuild_reuses_only_its_own_cuda_device() {
+        for (preference, chroma) in [
+            (EncoderPreference::Nvenc, ChromaFormat::Yuv420),
+            (EncoderPreference::HevcNvenc, ChromaFormat::Yuv444),
+        ] {
+            let config = EncoderConfig {
+                width: 640,
+                height: 360,
+                fps: 60,
+                bitrate_kbps: 4000,
+                preference,
+                chroma,
+            };
+            let mut encoder = FfmpegH264Encoder::new(config).unwrap();
+            let device = encoder.device.cuda.as_ref().unwrap().clone();
+            for (width, height) in [(960, 540), (640, 360)] {
+                encoder
+                    .rebuild(EncoderConfig {
+                        width,
+                        height,
+                        ..config
+                    })
+                    .unwrap();
+                assert!(!encoder.codec_ctx.hw_device_ctx.is_null());
+                assert_eq!(encoder.device.cuda.as_ref().unwrap().data, device.data);
+                let mut source = SyntheticCapturer::new(width, height);
+                let frame = source.next_frame().unwrap().unwrap();
+                let packet = encoder.encode(&frame, true).unwrap();
+                assert!(packet.header.is_keyframe);
+                assert_eq!((packet.header.width, packet.header.height), (width, height));
+            }
+            drop(encoder);
+            assert_eq!(device.get_ref_count(), 1);
+            let mut other = FfmpegH264Encoder::new(config).unwrap();
+            assert_ne!(other.device.cuda.as_ref().unwrap().data, device.data);
+            other
+                .rebuild(EncoderConfig {
+                    preference: EncoderPreference::X264,
+                    ..config
+                })
+                .unwrap();
+            assert!(other.device.cuda.is_none());
         }
     }
 
