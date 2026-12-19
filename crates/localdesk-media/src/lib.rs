@@ -1417,6 +1417,40 @@ impl DecoderSwsCache {
     }
 }
 
+/// Local host-call durations, not GPU engine timestamps. A transfer can also
+/// wait for submitted work. Only populated for explicitly profiled decodes.
+#[derive(Default, Debug)]
+pub struct DecodeProfile {
+    pub decoder_name: &'static str,
+    pub hw_pix_fmt: Option<&'static str>,
+    pub sw_pix_fmt: &'static str,
+    pub convert_branch: &'static str,
+    pub packet_prepare_us: u64,
+    pub decode_submit_receive_us: u64,
+    pub hw_download_us: u64,
+    pub hw_download_retries: u32,
+    pub cpu_convert_us: u64,
+    pub decode_total_us: u64,
+}
+
+fn pixel_format_name(fmt: ffi::AVPixelFormat) -> &'static str {
+    // SAFETY: FFmpeg returns a static descriptor name or NULL for unknown formats.
+    let ptr = unsafe { ffi::av_get_pix_fmt_name(fmt) };
+    if ptr.is_null() {
+        return "unknown";
+    }
+    unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("unknown")
+}
+
+#[inline]
+fn timed<T>(counter: Option<&mut u64>, op: impl FnOnce() -> T) -> T {
+    let Some(us) = counter else { return op() };
+    let start = Instant::now();
+    let result = op();
+    *us += start.elapsed().as_micros() as u64;
+    result
+}
+
 /// Low-latency FFmpeg video decoder with hardware acceleration (`CUDA`/`D3D11VA`/`VA-API`)
 /// and transparent automatic fallback to single-threaded low-delay software decoding.
 pub struct FfmpegH264Decoder {
@@ -1665,7 +1699,15 @@ impl FfmpegH264Decoder {
         &mut self,
         packet: &EncodedPacket,
     ) -> Result<(RawFrame, FrameTimestamps)> {
-        let (frame, ts) = self.decode_frame_with_timestamps(packet, false)?;
+        self.decode_cpu_with_profile(packet, None)
+    }
+
+    pub fn decode_cpu_with_profile(
+        &mut self,
+        packet: &EncodedPacket,
+        profile: Option<&mut DecodeProfile>,
+    ) -> Result<(RawFrame, FrameTimestamps)> {
+        let (frame, ts) = self.decode_frame_with_profile(packet, false, profile)?;
         match frame {
             DecodedFrame::Cpu(raw) => Ok((raw, ts)),
             #[cfg(target_os = "linux")]
@@ -1680,6 +1722,20 @@ impl FfmpegH264Decoder {
         packet: &EncodedPacket,
         prefer_cuda_zero_copy: bool,
     ) -> Result<(DecodedFrame, FrameTimestamps)> {
+        self.decode_frame_with_profile(packet, prefer_cuda_zero_copy, None)
+    }
+
+    /// Same production path, including resolution changes and software fallback.
+    pub fn decode_frame_with_profile(
+        &mut self,
+        packet: &EncodedPacket,
+        prefer_cuda_zero_copy: bool,
+        mut profile: Option<&mut DecodeProfile>,
+    ) -> Result<(DecodedFrame, FrameTimestamps)> {
+        let started = profile.as_deref_mut().map(|p| {
+            *p = DecodeProfile::default();
+            Instant::now()
+        });
         if packet.payload.is_empty() {
             bail!("cannot decode empty video packet");
         }
@@ -1716,6 +1772,7 @@ impl FfmpegH264Decoder {
             );
         }
 
+        let prepare = profile.as_ref().map(|_| Instant::now());
         let mut av_pkt = AVPacket::new();
         let len_i32 = i32::try_from(packet.payload.len()).context("packet too large")?;
         // SAFETY: `av_new_packet` allocates a refcounted buffer of `len_i32` bytes
@@ -1735,9 +1792,15 @@ impl FfmpegH264Decoder {
         self.next_decode_pts = (self.next_decode_pts + 1) & 0x7FFF_FFFF_FFFF_FFFF;
         av_pkt.set_pts(dec_pts);
         av_pkt.set_dts(dec_pts);
+        if let (Some(p), Some(t)) = (profile.as_deref_mut(), prepare) {
+            p.packet_prepare_us = t.elapsed().as_micros() as u64;
+        }
 
         let hw_active = self.target_hw_fmt != ffi::AV_PIX_FMT_NONE && !self.hw_fallback_logged;
-        let av_frame = match self.try_decode_packet(&av_pkt) {
+        let av_frame = match timed(
+            profile.as_deref_mut().map(|p| &mut p.decode_submit_receive_us),
+            || self.try_decode_packet(&av_pkt),
+        ) {
             Ok(frame) => frame,
             Err(err) if hw_active && !self.had_decoded_frame => {
                 warn!(
@@ -1749,7 +1812,10 @@ impl FfmpegH264Decoder {
                 );
                 *self = Self::new_software(self.codec)?;
                 self.hw_fallback_logged = true;
-                self.try_decode_packet(&av_pkt)?
+                timed(
+                    profile.as_deref_mut().map(|p| &mut p.decode_submit_receive_us),
+                    || self.try_decode_packet(&av_pkt),
+                )?
             }
             Err(err) => return Err(err),
         };
@@ -1762,6 +1828,16 @@ impl FfmpegH264Decoder {
                 self.last_pkt_h = cuda_frame.height;
                 let mut timestamps = packet.header.timestamps;
                 timestamps.decode_done_us = unix_now_us();
+                if let (Some(p), Some(t)) = (profile, started) {
+                    p.decode_total_us = t.elapsed().as_micros() as u64;
+                    p.decoder_name = self.active_backend_name;
+                    p.hw_pix_fmt = Some("cuda");
+                    p.sw_pix_fmt = match cuda_frame.sw_pix_fmt {
+                        CudaSwPixFmt::Nv12 => "nv12",
+                        CudaSwPixFmt::Yuv444p => "yuv444p",
+                    };
+                    p.convert_branch = "cuda_zero_copy";
+                }
                 return Ok((DecodedFrame::Cuda(cuda_frame), timestamps));
             }
         }
@@ -1769,7 +1845,16 @@ impl FfmpegH264Decoder {
 
         let mut transferred_to_sw = false;
         if av_frame.format == self.target_hw_fmt && self.target_hw_fmt != ffi::AV_PIX_FMT_NONE {
-            match self.transfer_hw_frame_to_sw(&av_frame) {
+            let download = profile.as_ref().map(|_| Instant::now());
+            let transfer = self.transfer_hw_frame_to_sw(
+                &av_frame,
+                profile.as_deref_mut().map(|p| &mut p.hw_download_retries),
+            );
+            if let (Some(p), Some(t)) = (profile.as_deref_mut(), download) {
+                p.hw_download_us = t.elapsed().as_micros() as u64;
+                p.hw_pix_fmt = Some(pixel_format_name(av_frame.format));
+            }
+            match transfer {
                 Ok(()) => transferred_to_sw = true,
                 Err(err) if !self.had_decoded_frame => {
                     warn!(
@@ -1781,7 +1866,10 @@ impl FfmpegH264Decoder {
                     );
                     *self = Self::new_software(self.codec)?;
                     self.hw_fallback_logged = true;
-                    let sw_retry = self.try_decode_packet(&av_pkt)?;
+                    let sw_retry = timed(
+                        profile.as_deref_mut().map(|p| &mut p.decode_submit_receive_us),
+                        || self.try_decode_packet(&av_pkt),
+                    )?;
                     self.sw_frame = sw_retry;
                     transferred_to_sw = true;
                 }
@@ -1807,17 +1895,25 @@ impl FfmpegH264Decoder {
         }
 
         let decoded = if transferred_to_sw { &self.sw_frame } else { &av_frame };
-        let raw = self.output.convert(decoded, packet.header.seq, packet.header.timestamps.capture_us)?;
+        let (raw, branch) = timed(profile.as_deref_mut().map(|p| &mut p.cpu_convert_us), || {
+            self.output.convert(decoded, packet.header.seq, packet.header.timestamps.capture_us)
+        })?;
         self.had_decoded_frame = true;
         self.last_pkt_w = raw.width;
         self.last_pkt_h = raw.height;
 
         let mut timestamps = packet.header.timestamps;
         timestamps.decode_done_us = unix_now_us();
+        if let (Some(p), Some(t)) = (profile, started) {
+            p.decode_total_us = t.elapsed().as_micros() as u64;
+            p.decoder_name = self.active_backend_name;
+            p.sw_pix_fmt = pixel_format_name(decoded.format);
+            p.convert_branch = branch;
+        }
         Ok((DecodedFrame::Cpu(raw), timestamps))
     }
 
-    fn transfer_hw_frame_to_sw(&mut self, hw_frame: &AVFrame) -> Result<()> {
+    fn transfer_hw_frame_to_sw(&mut self, hw_frame: &AVFrame, retries: Option<&mut u32>) -> Result<()> {
         let can_reuse = self.sw_frame_hw_fmt == hw_frame.format
             && self.sw_frame.width == hw_frame.width
             && self.sw_frame.height == hw_frame.height
@@ -1836,6 +1932,9 @@ impl FfmpegH264Decoder {
                 ffi::av_frame_unref(self.sw_frame.as_mut_ptr());
             }
             self.sw_frame_hw_fmt = ffi::AV_PIX_FMT_NONE;
+            if let Some(count) = retries {
+                *count += 1;
+            }
             transfer_res = self.sw_frame.hwframe_transfer_data(hw_frame);
         }
         transfer_res?;
@@ -1854,9 +1953,9 @@ impl FfmpegH264Decoder {
     #[cfg(target_os = "linux")]
     /// Transfers a CUDA-resident decoded frame to system memory and extracts a CPU `RawFrame`.
     pub fn download_cuda_to_cpu(&mut self, cuda: &DecodedCudaFrame) -> Result<RawFrame> {
-        self.transfer_hw_frame_to_sw(&cuda.frame)
+        self.transfer_hw_frame_to_sw(&cuda.frame, None)
             .context("download CUDA frame to system memory")?;
-        self.output.convert(&self.sw_frame, cuda.seq, cuda.capture_us)
+        self.output.convert(&self.sw_frame, cuda.seq, cuda.capture_us).map(|(raw, _)| raw)
     }
 }
 
@@ -1866,23 +1965,23 @@ impl CpuFrameConverter {
         decoded_ref: &AVFrame,
         seq: u64,
         capture_us: u64,
-    ) -> Result<RawFrame> {
+    ) -> Result<(RawFrame, &'static str)> {
         let width = u32::try_from(decoded_ref.width).context("invalid decoded width")?;
         let height = u32::try_from(decoded_ref.height).context("invalid decoded height")?;
         if width == 0 || height == 0 {
             bail!("decoded frame has zero dimensions {width}x{height}");
         }
-        let (format, stride, data) = if decoded_ref.format == ffi::AV_PIX_FMT_NV12
+        let (format, stride, data, branch) = if decoded_ref.format == ffi::AV_PIX_FMT_NV12
             && nv12_direct_enabled()
         {
             let nv12 =
                 Self::extract_tight_nv12(&mut self.recycled_bufs, decoded_ref, width, height)?;
-            (PixelFormat::Nv12, width, nv12)
+            (PixelFormat::Nv12, width, nv12, "nv12_copy")
         } else if decoded_ref.format == ffi::AV_PIX_FMT_YUV420P
             || decoded_ref.format == ffi::AV_PIX_FMT_NV12
             || decoded_ref.format == ffi::AV_PIX_FMT_YUVJ420P
         {
-            let i420 = Self::extract_tight_i420(
+            let (i420, branch) = Self::extract_tight_i420(
                 &mut self.sws_cache,
                 &mut self.i420_frame,
                 &mut self.recycled_bufs,
@@ -1890,19 +1989,19 @@ impl CpuFrameConverter {
                 width,
                 height,
             )?;
-            (PixelFormat::I420, width, i420)
+            (PixelFormat::I420, width, i420, branch)
         } else {
-            let bgra = Self::extract_tight_bgra(
+            let (bgra, branch) = Self::extract_tight_bgra(
                 &mut self.sws_cache,
                 &mut self.recycled_bufs,
                 decoded_ref,
                 width,
                 height,
             )?;
-            (PixelFormat::Bgra, width * 4, bgra)
+            (PixelFormat::Bgra, width * 4, bgra, branch)
         };
 
-        Ok(RawFrame {
+        let raw = RawFrame {
             seq,
             width,
             height,
@@ -1911,7 +2010,8 @@ impl CpuFrameConverter {
             data,
             dirty_rects: Vec::new(),
             capture_us,
-        })
+        };
+        Ok((raw, branch))
     }
 }
 
@@ -2007,7 +2107,7 @@ impl CpuFrameConverter {
         src: &AVFrame,
         width: u32,
         height: u32,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, &'static str)> {
         let w = width as usize;
         let h = height as usize;
         let is_full_range = src.format == ffi::AV_PIX_FMT_YUVJ444P
@@ -2042,7 +2142,7 @@ impl CpuFrameConverter {
                     slice::from_raw_parts(src.data[2], plane_len(v_stride)),
                 )
             };
-            yuv444p_to_bgra_bt601(
+            let branch = yuv444p_to_bgra_bt601(
                 YuvPlane { data: y_plane, stride: y_stride },
                 YuvPlane { data: u_plane, stride: u_stride },
                 YuvPlane { data: v_plane, stride: v_stride },
@@ -2050,7 +2150,7 @@ impl CpuFrameConverter {
                 is_full_range,
                 &mut out,
             );
-            return Ok(out);
+            return Ok((out, branch));
         }
 
         let sws = sws_cache.get_or_init(
@@ -2102,7 +2202,7 @@ impl CpuFrameConverter {
                 );
             }
         }
-        Ok(out)
+        Ok((out, "swscale_bgra"))
     }
 
     fn extract_tight_nv12(
@@ -2143,7 +2243,7 @@ impl CpuFrameConverter {
         src: &AVFrame,
         width: u32,
         height: u32,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, &'static str)> {
         if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("I420 decoded dimensions {width}x{height} must be even");
         }
@@ -2156,7 +2256,7 @@ impl CpuFrameConverter {
 
         if src.format == ffi::AV_PIX_FMT_YUV420P || src.format == ffi::AV_PIX_FMT_YUVJ420P {
             copy_i420_from_avframe(src, w, h, &mut out);
-            return Ok(out);
+            return Ok((out, "i420_copy"));
         }
 
         let need_alloc = i420_frame.width != src.width
@@ -2185,7 +2285,7 @@ impl CpuFrameConverter {
         sws.scale_frame(src, 0, src.height, i420_frame)?;
 
         copy_i420_from_avframe(i420_frame, w, h, &mut out);
-        Ok(out)
+        Ok((out, "swscale_i420"))
     }
 }
 
@@ -2381,9 +2481,9 @@ fn yuv444p_to_bgra_bt601(
     (width, height): (usize, usize),
     is_full_range: bool,
     out_bgra: &mut [u8],
-) {
+) -> &'static str {
     if width == 0 || height == 0 {
-        return;
+        return "empty";
     }
     let dst_stride = width * 4;
     assert!(y.data.len() >= (height - 1) * y.stride + width);
@@ -2396,6 +2496,7 @@ fn yuv444p_to_bgra_bt601(
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
 
+    let branch = if use_avx2 && width >= 8 { "yuv444_avx2" } else { "yuv444_scalar" };
     let job = CscJob {
         y_ptr: y.data.as_ptr() as usize,
         y_stride: y.stride,
@@ -2417,7 +2518,7 @@ fn yuv444p_to_bgra_bt601(
         unsafe {
             run_csc_stripe(job, 0, 1);
         }
-        return;
+        return branch;
     }
 
     let _call_guard = match pool.call_lock.lock() {
@@ -2452,6 +2553,7 @@ fn yuv444p_to_bgra_bt601(
         };
     }
     guard.job = None;
+    branch
 }
 
 fn yuv444p_row_to_bgra_scalar(
@@ -2987,6 +3089,54 @@ pub fn decode_image_to_png(mime: &str, bytes: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use localdesk_core::{ScreenCapturer, SyntheticCapturer};
+
+    #[test]
+    fn decode_profile_software_reports_real_conversion_and_preserves_pixels() -> Result<()> {
+        for chroma in [ChromaFormat::Yuv420, ChromaFormat::Yuv444] {
+            let mut capture = SyntheticCapturer::new(320, 192);
+            let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+                width: 320,
+                height: 192,
+                fps: 60,
+                bitrate_kbps: 1200,
+                preference: EncoderPreference::X264,
+                chroma,
+            })?;
+            let packet = enc.encode(&capture.next_frame()?.unwrap(), true)?;
+            let mut plain = FfmpegH264Decoder::new_software(VideoCodec::H264)?;
+            let mut measured = FfmpegH264Decoder::new_software(VideoCodec::H264)?;
+            let (expected, _) = plain.decode_with_timestamps(&packet)?;
+            let mut sample = DecodeProfile {
+                hw_download_retries: 7,
+                hw_download_us: 42,
+                ..Default::default()
+            };
+            let (raw, ts) = measured.decode_cpu_with_profile(&packet, Some(&mut sample))?;
+            assert_eq!(raw.data, expected.data);
+            assert_eq!(raw.format, expected.format);
+            assert_eq!(ts.recv_us, packet.header.timestamps.recv_us);
+            assert_eq!(sample.decoder_name, "h264-sw");
+            assert_eq!(sample.hw_pix_fmt, None);
+            assert_eq!((sample.hw_download_us, sample.hw_download_retries), (0, 0));
+            assert!(sample.decode_total_us >= sample.packet_prepare_us
+                + sample.decode_submit_receive_us + sample.cpu_convert_us);
+            match chroma {
+                ChromaFormat::Yuv420 => {
+                    assert_eq!(sample.sw_pix_fmt, "yuv420p");
+                    assert_eq!(sample.convert_branch, "i420_copy");
+                }
+                ChromaFormat::Yuv444 => {
+                    assert_eq!(sample.sw_pix_fmt, "yuv444p");
+                    #[cfg(target_arch = "x86_64")]
+                    let avx2 = std::arch::is_x86_feature_detected!("avx2");
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let avx2 = false;
+                    assert_eq!(sample.convert_branch, if avx2 { "yuv444_avx2" } else { "yuv444_scalar" });
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn x264_encode_decode_30_frames() {
@@ -4209,14 +4359,14 @@ mod tests {
 
         let t_xfer_start = std::time::Instant::now();
         let decoded = if av_frame.format == dec.target_hw_fmt && dec.target_hw_fmt != ffi::AV_PIX_FMT_NONE {
-            dec.transfer_hw_frame_to_sw(&av_frame)?;
+            dec.transfer_hw_frame_to_sw(&av_frame, None)?;
             &dec.sw_frame
         } else {
             &av_frame
         };
         let t_xfer = t_xfer_start.elapsed().as_micros() as u64;
         let t_csc_start = std::time::Instant::now();
-        let raw = dec.output.convert(decoded, packet.header.seq, packet.header.timestamps.capture_us)?;
+        let (raw, _) = dec.output.convert(decoded, packet.header.seq, packet.header.timestamps.capture_us)?;
         let t_csc = t_csc_start.elapsed().as_micros() as u64;
         let t_total = t0.elapsed().as_micros() as u64;
         dec.had_decoded_frame = true;

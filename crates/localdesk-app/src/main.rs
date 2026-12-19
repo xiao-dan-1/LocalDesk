@@ -3,6 +3,7 @@ mod bulk;
 #[cfg(target_os = "linux")]
 mod cuda_gl;
 mod deadline;
+mod decode_profile;
 mod host;
 #[cfg(target_os = "linux")]
 mod linux_clipboard;

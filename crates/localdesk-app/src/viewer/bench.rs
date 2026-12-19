@@ -382,7 +382,8 @@ fn pop_bench_frame(
     closed: &AtomicBool,
     wait: Duration,
 ) -> Result<Option<(DecodedFrame, FrameTimestamps, u64)>> {
-    latest.wait_and_take_frame(closed, wait)
+    Ok(latest.wait_and_take_frame(closed, wait)?
+        .map(|(frame, ts, start, _)| (frame, ts, start)))
 }
 
 fn drain_bench_frames_until<F>(

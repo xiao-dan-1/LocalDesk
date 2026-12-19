@@ -690,6 +690,7 @@ async fn measure_latency_60fps(
     width: u32,
     height: u32,
 ) -> Result<(localdesk_core::LatencyReport, String, &'static str, f64)> {
+    let profile = crate::decode_profile::Profile::from_env()?;
     let capturer = Box::new(SyntheticCapturer::new(width, height));
     let prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -733,8 +734,16 @@ async fn measure_latency_60fps(
             .recv()
             .await
             .ok_or_else(|| anyhow!("video channel closed at frame {idx}/{TOTAL_FRAMES} in Suite 2"))?;
-        let (raw, mut ts) = decoder.decode_with_timestamps(&pkt)?;
+        let mut sample = profile.start(&pkt);
+        let start_us = sample.as_ref().map(|_| unix_now_us());
+        let (raw, mut ts) = decoder.decode_cpu_with_profile(
+            &pkt, sample.as_mut().map(|p| p.decode()),
+        )?;
         ts.present_us = unix_now_us();
+        if let (Some(p), Some(start)) = (&mut sample, start_us) {
+            p.decoded(start, raw.width, raw.height);
+            p.verify(idx < WARMUP_FRAMES);
+        }
         decoder.recycle_buffer(raw.data);
         if idx >= WARMUP_FRAMES {
             if sample_t0.is_none() {

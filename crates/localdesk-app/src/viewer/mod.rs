@@ -10,6 +10,7 @@ use localdesk_core::ClipboardBackend as _;
 use crate::cuda_gl::{CudaGlPresenter, GlCursorOverlay, GlHudOverlay};
 #[cfg(target_os = "linux")]
 use crate::linux_clipboard::{LinuxClipboard, LinuxClipboardEvent};
+use crate::decode_profile::{FrameProfile, Profile, RenderTimes};
 use crate::osd::{
     choose_osd_scale, compute_osd_rect, format_input_block_banner_rows, format_osd_lines,
     OsdCounterSample, OsdRasterCache, OsdSampler, OsdSnapshot, OsdSourceSnapshot,
@@ -856,8 +857,10 @@ pub(crate) enum SupervisorEvent {
 #[derive(Clone, Copy, Debug)]
 struct ViewerWakeEvent;
 
+type ViewerFrame = (DecodedFrame, FrameTimestamps, u64, Option<Box<FrameProfile>>);
+
 pub(super) struct ViewerLatest {
-    slot: Mutex<Option<(DecodedFrame, FrameTimestamps, u64)>>,
+    slot: Mutex<Option<ViewerFrame>>,
     cvar: Condvar,
     dirty: AtomicBool,
     sdl_wake_pending: AtomicBool,
@@ -915,11 +918,8 @@ impl ViewerLatest {
         self.notify_sdl_only();
     }
 
-    fn push(
-        &self,
-        item: (DecodedFrame, FrameTimestamps, u64),
-    ) -> Option<(DecodedFrame, FrameTimestamps, u64)> {
-        let prev = if let Ok(mut guard) = self.slot.lock() {
+    fn push(&self, item: ViewerFrame) -> Option<ViewerFrame> {
+        let mut prev = if let Ok(mut guard) = self.slot.lock() {
             let prev = guard.replace(item);
             self.cvar.notify_one();
             prev
@@ -927,6 +927,9 @@ impl ViewerLatest {
             None
         };
         self.notify_sdl_only();
+        if let Some((_, _, _, Some(p))) = &mut prev {
+            p.overwritten();
+        }
         prev
     }
 
@@ -938,7 +941,7 @@ impl ViewerLatest {
         self.slot.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
-    fn take_frame(&self) -> Result<Option<(DecodedFrame, FrameTimestamps, u64)>> {
+    fn take_frame(&self) -> Result<Option<ViewerFrame>> {
         let mut guard = self
             .slot
             .lock()
@@ -950,7 +953,7 @@ impl ViewerLatest {
         &self,
         closed: &AtomicBool,
         wait: Duration,
-    ) -> Result<Option<(DecodedFrame, FrameTimestamps, u64)>> {
+    ) -> Result<Option<ViewerFrame>> {
         let mut guard = self
             .slot
             .lock()
@@ -990,6 +993,7 @@ impl ViewerLatest {
 pub(super) type LatestFrameSlot = Arc<ViewerLatest>;
 
 pub(super) struct ViewerUiShared {
+    profile: Profile,
     pub(super) latest: LatestFrameSlot,
     pub(super) recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     pub(super) prefer_cuda_zero_copy: Arc<AtomicBool>,
@@ -1013,6 +1017,7 @@ pub(super) struct ViewerUiShared {
 impl ViewerUiShared {
     pub(super) fn new(host_name: String, encoder_label: String) -> Self {
         Self {
+            profile: Profile::default(),
             latest: Arc::new(ViewerLatest::new()),
             recycle_pool: Arc::new(Mutex::new(Vec::with_capacity(2))),
             prefer_cuda_zero_copy: Arc::new(AtomicBool::new(false)),
@@ -1539,6 +1544,7 @@ pub(super) fn spawn_session_workers(
     let ctrl_pli = ctrl_out_tx.clone();
     let counters_rx = Arc::clone(&telemetry_counters);
     let recycle_rx = Arc::clone(&shared.recycle_pool);
+    let profile = shared.profile.clone();
     let prefer_cuda_rx = Arc::clone(&shared.prefer_cuda_zero_copy);
     // Run synchronous FFmpeg/CUDA decode off Tokio worker threads so async QUIC
     // stream accepts keep draining without holding MAX_STREAMS credits or inflating recv_us.
@@ -1583,9 +1589,17 @@ pub(super) fn spawn_session_workers(
                 }
             }
 
+            let mut sample = profile.start(&pkt);
             let decode_start_us = unix_now_us();
-            match decoder.decode_frame_with_timestamps(&pkt, prefer_cuda_rx.load(Ordering::Acquire)) {
+            match decoder.decode_frame_with_profile(
+                &pkt,
+                prefer_cuda_rx.load(Ordering::Acquire),
+                sample.as_mut().map(|p| p.decode()),
+            ) {
                 Ok((frame, ts)) => {
+                    if let Some(p) = &mut sample {
+                        p.decoded(decode_start_us, frame.width(), frame.height());
+                    }
                     let cur_name = decoder.name();
                     if cur_name != decoder_name {
                         decoder_name = cur_name.to_string();
@@ -1593,8 +1607,8 @@ pub(super) fn spawn_session_workers(
                             *slot = decoder_name.clone();
                         }
                     }
-                    let overwritten = latest_rx.push((frame, ts, decode_start_us));
-                    if let Some((old_frame, _, _)) = overwritten {
+                    let overwritten = latest_rx.push((frame, ts, decode_start_us, sample));
+                    if let Some((old_frame, _, _, _)) = overwritten {
                         counters_rx.present_overwritten.fetch_add(1, Ordering::Relaxed);
                         if let Some(buf) = old_frame.into_recyclable_buffer() {
                             push_recycled_frame_buf(&recycle_rx, buf);
@@ -1884,6 +1898,7 @@ async fn supervise_session_lifecycle(
 }
 
 pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
+    let profile = Profile::from_env()?;
     // Pre-initialize shared HW decode device (e.g. CUDA/D3D11VA) before handshake
     // so cold device startup never stalls early frames in the QUIC receive buffer.
     let _ = tokio::task::spawn_blocking(localdesk_media::prewarm_hw_decoder).await;
@@ -1912,10 +1927,9 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         "connected to host"
     );
 
-    let shared = Arc::new(ViewerUiShared::new(
-        info.host_name.clone(),
-        info.encoder_label.clone(),
-    ));
+    let mut shared = ViewerUiShared::new(info.host_name.clone(), info.encoder_label.clone());
+    shared.profile = profile;
+    let shared = Arc::new(shared);
 
     if let Some(target_frames) = opts.headless_frames {
         let workers =
@@ -2050,7 +2064,10 @@ async fn run_headless_loop(cfg: HeadlessLoopConfig) -> Result<()> {
                     );
                 }
                 let popped = latest.wait_and_take_frame(&closed, Duration::from_millis(50))?;
-                if let Some((frame, mut ts, decode_start_us)) = popped {
+                if let Some((frame, mut ts, decode_start_us, mut sample)) = popped {
+                    if let Some(p) = &mut sample {
+                        p.take_for_ui();
+                    }
                     let fw = frame.width();
                     let fh = frame.height();
                     if fw != stream_w || fh != stream_h {
@@ -2066,6 +2083,9 @@ async fn run_headless_loop(cfg: HeadlessLoopConfig) -> Result<()> {
                         recorder.update_resolution(stream_w, stream_h);
                     }
                     ts.present_us = unix_now_us();
+                    if let Some(p) = &mut sample {
+                        p.consumed("headless", ts);
+                    }
                     if let Some(buf) = frame.into_recyclable_buffer() {
                         push_recycled_frame_buf(&recycle_pool, buf);
                     }
@@ -3523,7 +3543,10 @@ fn run_sdl_inner(
             redraw_state.request_redraw();
         }
 
-        let maybe_frame = latest.take_frame()?;
+        let mut maybe_frame = latest.take_frame()?;
+        if let Some((_, _, _, Some(p))) = &mut maybe_frame {
+            p.take_for_ui();
+        }
 
         let overlay_pos = if show_overlay_cursor {
             OverlayPosition::resolve(control_remote_cursor, local_mouse_pos, cursor_snap.pos)
@@ -3585,7 +3608,7 @@ fn run_sdl_inner(
         };
 
         let mut resolution_changed = false;
-        if let Some((frame, mut ts, decode_start_us)) = maybe_frame {
+        if let Some((frame, mut ts, decode_start_us, mut sample)) = maybe_frame {
             let fw = frame.width();
             let fh = frame.height();
             let old_w = stream_w;
@@ -3617,7 +3640,7 @@ fn run_sdl_inner(
                     let ok = if let (Some(tc), Some(tex)) =
                         (texture_creator.as_ref(), texture.as_mut())
                     {
-                        present_frame(
+                        present_frame_timed(
                             canvas,
                             &mut SdlTexTarget {
                                 creator: tc,
@@ -3629,6 +3652,7 @@ fn run_sdl_inner(
                             &raw,
                             osd_overlay_ref.as_ref(),
                             overlay_ref.as_ref(),
+                            sample.as_mut().map(|p| p.render()),
                         )?
                     } else {
                         false
@@ -3641,7 +3665,11 @@ fn run_sdl_inner(
                 #[cfg(target_os = "linux")]
                 (ViewerDisplay::CudaGl(gl), DecodedFrame::Cuda(cuda)) => {
                     last_frame_zero_copy = true;
+                    let start = sample.as_ref().map(|_| Instant::now());
                     gl.present_cuda(&cuda, gl_hud_overlay.as_ref(), gl_overlay.as_ref())?;
+                    if let (Some(p), Some(t)) = (&mut sample, start) {
+                        p.render().draw_present_us = t.elapsed().as_micros() as u64;
+                    }
                     if let Some(old) = last_frame.take() {
                         push_recycled_frame_buf(recycle_pool, old.data);
                     }
@@ -3650,7 +3678,11 @@ fn run_sdl_inner(
                 #[cfg(target_os = "linux")]
                 (ViewerDisplay::CudaGl(gl), DecodedFrame::Cpu(raw)) => {
                     last_frame_zero_copy = false;
+                    let start = sample.as_ref().map(|_| Instant::now());
                     gl.present_cpu(&raw, gl_hud_overlay.as_ref(), gl_overlay.as_ref())?;
+                    if let (Some(p), Some(t)) = (&mut sample, start) {
+                        p.render().draw_present_us = t.elapsed().as_micros() as u64;
+                    }
                     if let Some(old) = last_frame.replace(raw) {
                         push_recycled_frame_buf(recycle_pool, old.data);
                     }
@@ -3673,6 +3705,9 @@ fn run_sdl_inner(
             redraw_state.on_frame_presented();
             if uploaded {
                 ts.present_us = unix_now_us();
+                if let Some(p) = &mut sample {
+                    p.consumed(&rname, ts);
+                }
                 let offset = clock_offset_us.load(Ordering::Acquire);
                 stats.push_timestamps_with_decode_start(ts, offset, decode_start_us);
                 if osd_enabled {
@@ -4080,6 +4115,17 @@ pub(super) fn present_frame<'a, 'ov>(
     osd_overlay: Option<&ViewOsdOverlay<'a, 'ov>>,
     cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
 ) -> Result<bool> {
+    present_frame_timed(canvas, target, frame, osd_overlay, cursor_overlay, None)
+}
+
+fn present_frame_timed<'a, 'ov>(
+    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+    target: &mut SdlTexTarget<'a, '_>,
+    frame: &RawFrame,
+    osd_overlay: Option<&ViewOsdOverlay<'a, 'ov>>,
+    cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
+    mut times: Option<&mut RenderTimes>,
+) -> Result<bool> {
     let SdlTexTarget {
         creator: texture_creator,
         texture,
@@ -4088,6 +4134,7 @@ pub(super) fn present_frame<'a, 'ov>(
         tex_format,
     } = target;
     if frame.width != **tex_w || frame.height != **tex_h || frame.format != **tex_format {
+        let start = times.as_ref().map(|_| Instant::now());
         **tex_w = frame.width.max(1);
         **tex_h = frame.height.max(1);
         **tex_format = frame.format;
@@ -4100,8 +4147,12 @@ pub(super) fn present_frame<'a, 'ov>(
         **texture = texture_creator
             .create_texture_streaming(sdl_fmt, **tex_w, **tex_h)
             .context("recreate SDL2 streaming texture")?;
+        if let (Some(p), Some(t)) = (times.as_deref_mut(), start) {
+            p.texture_recreate_us = t.elapsed().as_micros() as u64;
+        }
     }
 
+    let update = times.as_ref().map(|_| Instant::now());
     let uploaded = match frame.format {
         PixelFormat::Bgra => {
             let min_stride = (frame.width as usize).checked_mul(4);
@@ -4175,7 +4226,11 @@ pub(super) fn present_frame<'a, 'ov>(
         _ => false,
     };
 
+    if let (Some(p), Some(t)) = (times.as_deref_mut(), update) {
+        p.texture_update_us = t.elapsed().as_micros() as u64;
+    }
     if uploaded {
+        let draw = times.as_ref().map(|_| Instant::now());
         render_viewport_with_cursor(
             canvas,
             texture,
@@ -4184,6 +4239,9 @@ pub(super) fn present_frame<'a, 'ov>(
             osd_overlay,
             cursor_overlay,
         )?;
+        if let (Some(p), Some(t)) = (times, draw) {
+            p.draw_present_us = t.elapsed().as_micros() as u64;
+        }
     }
     Ok(uploaded)
 }
@@ -4563,6 +4621,118 @@ mod tests {
     use super::*;
 
 
+    // Use child-only environment overrides: other tests run concurrently and
+    // must never see a changed SDL driver or a shared diagnostic destination.
+    #[test]
+    fn decode_profile_switch_overwrite_sdl_and_drop() -> Result<()> {
+        use localdesk_core::{ScreenCapturer, SyntheticCapturer, VideoEncoder};
+        use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
+        const CHILD: &str = "LOCALDESK_TEST_PROFILE_CHILD";
+        const KEY: &str = "LOCALDESK_DECODE_PROFILE";
+        let Some(mode) = std::env::var_os(CHILD) else {
+            let dir = std::env::temp_dir().join(format!("ld-profile-{}-{}", std::process::id(), unix_now_us()));
+            std::fs::create_dir(&dir)?;
+            for mode in ["unset", "empty", "enabled"] {
+                let mut cmd = std::process::Command::new(std::env::current_exe()?);
+                cmd.current_dir(&dir)
+                    .args(["--exact", "viewer::tests::decode_profile_switch_overwrite_sdl_and_drop"])
+                    .env(CHILD, mode)
+                    .env("SDL_VIDEODRIVER", "dummy")
+                    .env("CUDA_VISIBLE_DEVICES", "-1")
+                    .env_remove(KEY);
+                if mode != "unset" {
+                    cmd.env(KEY, if mode == "empty" { "" } else { "frames.jsonl" });
+                }
+                let child = cmd.output()?;
+                assert!(child.status.success(), "{}\n{}", String::from_utf8_lossy(&child.stdout),
+                    String::from_utf8_lossy(&child.stderr));
+                if mode != "enabled" {
+                    assert_eq!(std::fs::read_dir(&dir)?.count(), 0);
+                }
+            }
+            std::fs::remove_file(dir.join("frames.jsonl"))?;
+            std::fs::remove_dir(dir)?;
+            return Ok(());
+        };
+
+        let profile = Profile::from_env()?;
+        let mut cap = SyntheticCapturer::new(320, 192);
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 320, height: 192, fps: 60, bitrate_kbps: 1200,
+            preference: EncoderPreference::X264, chroma: ChromaFormat::Yuv444,
+        })?;
+        let mut decoder = FfmpegH264Decoder::new()?;
+        let latest = ViewerLatest::new();
+        for seq in 0..2 {
+            let mut packet = enc.encode(&cap.next_frame()?.unwrap(), true)?;
+            packet.header.seq = seq;
+            packet.header.timestamps.recv_us = 100;
+            let mut sample = profile.start(&packet);
+            assert_eq!(sample.is_some(), mode == "enabled");
+            let (frame, ts) = decoder.decode_frame_with_profile(
+                &packet, false, sample.as_mut().map(|p| p.decode()),
+            )?;
+            if let Some(p) = &mut sample {
+                p.decoded(112, frame.width(), frame.height());
+            }
+            drop(latest.push((frame, ts, 112, sample)));
+        }
+        let (frame, mut ts, _, mut sample) = latest.take_frame()?.unwrap();
+        assert_eq!(frame.seq(), 1);
+        if mode != "enabled" {
+            return Ok(());
+        }
+        let raw = match frame {
+            DecodedFrame::Cpu(raw) => raw,
+            #[cfg(target_os = "linux")]
+            DecodedFrame::Cuda(_) => bail!("CPU frame required"),
+        };
+        let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
+        let video = sdl.video().map_err(anyhow::Error::msg)?;
+        let mut canvas = video.window("probe", 320, 192).hidden().build()?
+            .into_canvas().software().build()?;
+        let creator = canvas.texture_creator();
+        let mut texture = creator.create_texture_streaming(PixelFormatEnum::BGRA32, 16, 16)?;
+        let (mut w, mut h, mut fmt) = (16, 16, PixelFormat::Bgra);
+        let p = sample.as_mut().unwrap();
+        p.take_for_ui();
+        let mut target = SdlTexTarget {
+            creator: &creator,
+            texture: &mut texture,
+            tex_w: &mut w,
+            tex_h: &mut h,
+            tex_format: &mut fmt,
+        };
+        assert!(present_frame_timed(&mut canvas, &mut target, &raw, None, None, Some(p.render()))?);
+        ts.present_us = 230;
+        p.consumed(canvas.info().name, ts);
+        drop(profile);
+        drop(sample); // last owner must drain both rows, even below buffer capacity
+        let data = std::fs::read_to_string("frames.jsonl")?;
+        assert!(data.ends_with('\n'));
+        let rows: Vec<serde_json::Value> = data.lines().map(serde_json::from_str)
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["frame_seq"], 0);
+        assert_eq!(rows[0]["overwritten_before_present"], true);
+        assert!(rows[0]["recv_to_present_us"].is_null());
+        let row = &rows[1];
+        assert_eq!(row["source"], "decode");
+        assert_eq!(row["outcome"], "presented");
+        assert_eq!(row["frame_seq"], 1);
+        assert_eq!(row["overwritten_before_present"], false);
+        assert_eq!(row["render_driver"], "software");
+        assert_eq!(row["decode_queue_us"], 12);
+        assert_eq!(row["recv_to_present_us"], 130);
+        assert!(matches!(row["convert_branch"].as_str(), Some("yuv444_avx2" | "yuv444_scalar")));
+        for k in ["packet_prepare_us", "decode_submit_receive_us", "hw_download_us",
+                  "hw_download_retries", "cpu_convert_us", "decode_total_us", "ui_wait_us",
+                  "texture_recreate_us", "texture_update_us", "draw_present_us", "payload_bytes"] {
+            assert!(row[k].is_u64(), "{k}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn scancode_discriminants_match_usb_hid() {
         use localdesk_proto::keymap::{HID_KEY_LEFT_GUI, HID_KEY_RIGHT_GUI};
@@ -4837,7 +5007,7 @@ mod tests {
             spawn_session_workers(client, &info, FfmpegH264Decoder::new()?, addr, &shared, true);
         let next_seq = || async {
             loop {
-                if let Some((frame, _, _)) = shared.latest.take_frame()? {
+                if let Some((frame, _, _, _)) = shared.latest.take_frame()? {
                     return Ok::<_, anyhow::Error>(frame.seq());
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -5054,7 +5224,7 @@ mod tests {
         // Confirm IDR frame from reconnected Host #2 arrived.
         let got_reconnected_frame = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Ok(Some((f, _, _))) = shared_a.latest.take_frame() {
+                if let Ok(Some((f, _, _, _))) = shared_a.latest.take_frame() {
                     if f.width() == 320 && f.height() == 240 {
                         return true;
                     }
