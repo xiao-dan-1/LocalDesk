@@ -4,6 +4,16 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.10.2] - 2026-12-19
+
+### Fixed
+- **Telemetry checks** inspect the encoder, decoder and required latency samples in each selected active window. A later hardware window can no longer hide software fallback. Missing percentiles stay distinct from measured zeroes. Older records use their own jitter measurements when mixed with newer records.
+- **Wayland input** tracks pressed keys and buttons only after the input queue accepts the event. Failed releases remain pending for cleanup in the same Portal session. A rebuilt session ignores releases for inputs it never pressed.
+- **Log rotation** closes the current file without creating a placeholder. If the active log cannot reopen, the next write retries its original path. Records that failed to write are not replayed.
+- **Control messages** preserve the protocol error type for oversized and invalid messages. The Host can distinguish these failures from transport errors even when the error text changes.
+
+The wire protocol and performance thresholds are unchanged. Intermittent stalls and the two-hour color stability check remain open.
+
 ## [1.10.1] - 2026-12-19
 
 ### Fixed

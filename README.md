@@ -22,7 +22,9 @@ One question guides our architecture, performance optimizations, and feature cho
 
 ## Release status
 
-The current version for Linux and Windows is [v1.10.1](CHANGELOG.md#1101---2026-12-19). It fixes encoder startup failures, reuses CUDA devices across resolution changes on Linux and improves frame handling and color response measurements.
+The current version for Linux and Windows is [v1.10.2](CHANGELOG.md#1102---2026-12-19). It fixes telemetry checks, Wayland input cleanup, log rotation and control message error reporting.
+
+[v1.10.1](CHANGELOG.md#1101---2026-12-19) fixed encoder startup failures, enabled CUDA device reuse across resolution changes on Linux and improved frame handling and color response measurements.
 
 [v1.10.0](CHANGELOG.md#1100---2026-12-18) introduced `localdesk bench`, streaming recovery fixes and [ordered pointer input](#pointer-input-and-compatibility). Some later test builds also report `1.10.0`. For A/B tests, record the Git revision and SHA-256 of both Host and Viewer binaries.
 
@@ -156,6 +158,8 @@ localdesk check-telemetry --role viewer
 ```
 
 By default, `check-telemetry` reads the newest nonempty `telemetry-*.jsonl` file. Use `--file` to choose a log and `--role` or `--session-id` to filter sessions. Use `--last-intervals N` to check the last N five-second windows in place of the `session_end` summary. Add `--allow-sw` to permit software codecs.
+
+Even when using the session summary, the checker inspects each active interval for hardware fallback and missing required samples. With `--last-intervals N`, only the selected windows count. An idle window does not establish a hardware or jitter failure. A selection with no frames still lacks enough data to pass.
 
 For short bursts of stutter, compare `active_jitter_ms` in the five-second records with the session summary. A low session P95 can hide a burst. To locate a delay, compare consecutive frame intervals at capture, send, receive and presentation. Jitter alone cannot identify the cause.
 
