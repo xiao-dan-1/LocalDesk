@@ -22,7 +22,9 @@ One question guides our architecture, performance optimizations, and feature cho
 
 ## Release status
 
-The current version for Linux and Windows is [v1.11.0](CHANGELOG.md#1110---2026-12-19). Windows now tries CUDA-GL by default. Both platforms support opt-in per-frame diagnostics.
+The current version for Linux and Windows is [v1.11.1](CHANGELOG.md#1111---2026-12-19). The Host now checks bitrate utilization before raising the encoder limit and spaces consecutive HEVC NVENC bitrate reductions to reduce keyframe bursts.
+
+[v1.11.0](CHANGELOG.md#1110---2026-12-19) enabled CUDA-GL by default on compatible Windows systems and added opt-in per-frame diagnostics on both platforms.
 
 [v1.10.2](CHANGELOG.md#1102---2026-12-19) fixed telemetry checks, Wayland input cleanup, log rotation and control message error reporting.
 

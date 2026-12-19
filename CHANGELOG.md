@@ -4,6 +4,16 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-19
+
+### Fixed
+- **Bitrate recovery on quiet desktops**. The Host uses QUIC transmit bytes and the elapsed sampling interval to compute `AbrSample.measured_kbps`. New increases require at least 55% utilization of both the controller target and the applied encoder limit (`applied_kbps`). A pending increase can be applied once the current encoder limit reaches 55% utilization and the other recovery checks pass. An ineligible active interval resets `clean_ticks`. Completely idle intervals pause the count.
+- **HEVC NVENC keyframe bursts**. After the first eligible drop, the Host spaces consecutive bitrate reductions for `hevc_nvenc` at least two seconds apart. During continued congestion it rechecks the encoder limit even when the controller has reached its floor. This reduces extra IDRs at the cost of potentially delaying a second reduction.
+
+### Validation and known issues
+- Linux workspace tests passed 303 checks with 10 ignored. Release testing uses one test thread to avoid an intermittent concurrent test crash in `libnvcuvid.so.1`. Six HEVC NVENC trials on an RTX 2070 showed an IDR after each rate change and no extra IDRs in the constant-rate control. The 1080p hardware check (`verify --require-hw`) passed 35/35.
+- Reverse-path delays of 60–96 ms on campus Wi-Fi still need a wired comparison. Two-hour color stability, fallback on non-NVIDIA and multi-GPU systems, and the concurrent test crash remain open.
+
 ## [1.11.0] - 2026-12-19
 
 ### Added
