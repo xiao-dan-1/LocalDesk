@@ -423,6 +423,9 @@ impl HostTelemetryMeta {
 const PLI_MIN_INTERVAL: Duration = Duration::from_millis(250);
 const STALE_SEND_STALL_US: u64 = 25_000;
 const ABR_TICK_INTERVAL: Duration = Duration::from_millis(500);
+// HEVC NVENC emits an IDR on each rate change. Keep the first drop immediate,
+// then collapse successive cuts into the latest still-congested target.
+const NVENC_DROP_INTERVAL: Duration = Duration::from_secs(2);
 
 struct PliThrottle {
     last_accepted: Option<Instant>,
@@ -479,6 +482,9 @@ struct HostAbrLoop {
     max_bitrate_kbps: u32,
     applied_bitrate_kbps: u32,
     last_apply_at: Option<Instant>,
+    hevc_nvenc: bool,
+    last_drop_at: Option<Instant>,
+    last_sample_at: Option<Instant>,
     target_bitrate: Arc<AtomicU32>,
     prev_quic: QuicStatsSnapshot,
     prev_frames: u64,
@@ -491,6 +497,7 @@ impl HostAbrLoop {
         max_bitrate_kbps: u32,
         target_bitrate: Arc<AtomicU32>,
         initial_quic: QuicStatsSnapshot,
+        hevc_nvenc: bool,
     ) -> Self {
         let initial_kbps = max_bitrate_kbps.max(500);
         target_bitrate.store(initial_kbps, Ordering::Release);
@@ -499,6 +506,9 @@ impl HostAbrLoop {
             max_bitrate_kbps: initial_kbps,
             applied_bitrate_kbps: initial_kbps,
             last_apply_at: None,
+            hevc_nvenc,
+            last_drop_at: None,
+            last_sample_at: None,
             target_bitrate,
             prev_quic: initial_quic,
             prev_frames: 0,
@@ -525,7 +535,15 @@ impl HostAbrLoop {
         self.prev_qbp = cur_qbp;
         self.prev_drop = cur_drop;
 
+        let interval = self
+            .last_sample_at
+            .replace(now)
+            .map_or(ABR_TICK_INTERVAL, |prev| now.duration_since(prev));
+        let measured_kbps = (u128::from(qd.udp_tx_bytes) * 8_000 / interval.as_micros().max(1))
+            .min(u128::from(u32::MAX)) as u32;
         let sample = AbrSample {
+            measured_kbps,
+            applied_kbps: Some(self.applied_bitrate_kbps),
             rtt_us: qd.rtt_us,
             min_rtt_us: qd.min_rtt_us,
             sent_packets: qd.sent_packets,
@@ -542,13 +560,21 @@ impl HostAbrLoop {
             self.abr.recovery_ready().then_some(
                 decision.map_or("deferred_recovery", |dec| dec.reason),
             )
+        } else if self.hevc_nvenc && self.abr.congested_at_floor() {
+            Some("congestion_at_floor")
         } else {
-            decision.map(|dec| dec.reason)
+            decision
+                .filter(|dec| dec.new_bitrate_kbps < dec.old_bitrate_kbps)
+                .map(|dec| dec.reason)
         };
         if let Some(reason) = reason {
-            let measured_kbps = ((qd.udp_tx_bytes.saturating_mul(8))
-                / (ABR_TICK_INTERVAL.as_millis() as u64))
-                .min(u64::from(u32::MAX)) as u32;
+            let dropping = desired_kbps < self.applied_bitrate_kbps;
+            if self.hevc_nvenc
+                && dropping
+                && self.last_drop_at.is_some_and(|t| now.duration_since(t) < NVENC_DROP_INTERVAL)
+            {
+                return;
+            }
             let elapsed = self.last_apply_at.map(|t| now.duration_since(t));
             if !should_apply_abr_reconfig(
                 self.applied_bitrate_kbps,
@@ -563,6 +589,7 @@ impl HostAbrLoop {
             let prev_applied = self.applied_bitrate_kbps;
             self.applied_bitrate_kbps = desired_kbps;
             self.last_apply_at = Some(now);
+            self.last_drop_at = dropping.then_some(now);
             self.target_bitrate.store(desired_kbps, Ordering::Release);
             let loss_pct = if qd.sent_packets > 0 {
                 (qd.lost_packets as f64 * 100.0) / qd.sent_packets as f64
@@ -1838,6 +1865,7 @@ fn spawn_session_task(
         max_bitrate_kbps,
         Arc::clone(target_bitrate),
         conn.stats(),
+        meta.encoder == "hevc_nvenc",
     );
     let target_bitrate_reset = Arc::clone(target_bitrate);
 
@@ -4117,9 +4145,13 @@ mod tests {
 
     // Feed cumulative session counters, not decisions, through the real publication gate.
     fn abr_trace(ticks: &[AbrSample]) -> Vec<(u32, u32)> {
+        abr_trace_for_encoder(ticks, true)
+    }
+
+    fn abr_trace_for_encoder(ticks: &[AbrSample], hevc_nvenc: bool) -> Vec<(u32, u32)> {
         let published = Arc::new(AtomicU32::new(0));
         let mut stats = QuicStatsSnapshot::default();
-        let mut host = HostAbrLoop::new(12_000, published.clone(), stats);
+        let mut host = HostAbrLoop::new(12_000, published.clone(), stats, hevc_nvenc);
         let counters = HostSessionCounters::default();
         let start = Instant::now();
         let mut targets = Vec::new();
@@ -4156,6 +4188,96 @@ mod tests {
             min_rtt_us: 3_000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn abr_deferred_recovery_can_escape_a_low_encoder_cap() {
+        let published = Arc::new(AtomicU32::new(0));
+        let mut stats = QuicStatsSnapshot::default();
+        let mut host = HostAbrLoop::new(12_000, published.clone(), stats, true);
+        let counters = HostSessionCounters::default();
+        let start = Instant::now();
+        for i in 0..=15 {
+            // A 1 ms early tick misses the 3 s publication gate. A 1,500 kbps
+            // encoder cannot produce 55% of the pending 5,000 kbps target.
+            let early = if i == 14 { 1 } else { 0 };
+            let now = start + Duration::from_millis(i * 500 - early);
+            stats.udp_tx_bytes += if i <= 8 { 625_000 } else { 87_500 };
+            if i <= 8 {
+                stats.congestion_events += 2;
+            }
+            counters.frames_sent.fetch_add(24, Ordering::Relaxed);
+            host.step_at(stats, &counters, now);
+            if i == 14 {
+                assert_eq!(host.abr.current_bitrate_kbps(), 5_000);
+                assert_eq!(published.load(Ordering::Acquire), 1_500);
+            }
+        }
+        assert_eq!(published.load(Ordering::Acquire), 5_000);
+    }
+
+    #[test]
+    fn abr_app_limited_tick_blocks_deferred_recovery_at_cap() {
+        let mut ticks = [clean_abr_tick(); 24];
+        ticks[0].lost_packets = 10;
+        // 625 bytes per packet over 500 ms gives 530 or 370 kbps.
+        for (i, tick) in ticks[6..23].iter_mut().enumerate() {
+            tick.sent_packets = if i % 2 == 0 { 53 } else { 37 };
+        }
+        let trace = abr_trace(&ticks);
+        assert!(trace[5..23].iter().all(|&pair| pair == (12_000, 10_200)));
+        assert_eq!(trace[23], (12_000, 12_000));
+    }
+
+    fn nvenc_drop_trace() -> Vec<(u32, u32)> {
+        let mut ticks = [clean_abr_tick(); 7];
+        for i in [0, 1, 6] {
+            ticks[i].congestion_events = 2;
+        }
+        abr_trace(&ticks)
+    }
+
+    #[test]
+    fn abr_nvenc_spaces_drops_and_rechecks_sustained_congestion_at_floor() {
+        let trace = nvenc_drop_trace();
+        assert_eq!(trace[0], (8_400, 8_400));
+        assert!(trace[1..6].iter().all(|&pair| pair == (5_880, 8_400)));
+        assert_eq!(trace[6], (4_116, 4_116));
+
+        let severe = AbrSample { congestion_events: 2, ..clean_abr_tick() };
+        let sustained = abr_trace(&[severe; 9]);
+        assert_eq!(sustained[4], (2_017, 2_017));
+        assert_eq!(sustained[5], (1_500, 2_017));
+        assert_eq!(sustained[8], (1_500, 1_500));
+        assert_eq!(abr_trace_for_encoder(&[severe; 2], false)[1], (5_880, 5_880));
+    }
+
+    #[test]
+    #[ignore = "requires HEVC NVENC 4:4:4"]
+    fn abr_nvenc_drop_trace_limits_reconfiguration_keyframes() -> Result<()> {
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_kbps: 12_000,
+            preference: EncoderPreference::HevcNvenc,
+            chroma: ChromaFormat::Yuv444,
+        })?;
+        let mut source = localdesk_core::FineTextCapturer::new(1280, 720);
+        let rates = std::iter::once(12_000).chain(nvenc_drop_trace().into_iter().map(|(_, rate)| rate));
+        let mut extra_keys = 0;
+        for rate in rates {
+            enc.set_bitrate_kbps(rate);
+            let frame = source.next_frame()?.expect("active fine-text source");
+            let packet = enc.encode(&frame, false)?;
+            let key = packet.header.is_keyframe;
+            eprintln!("seq={} kbps={rate} key={key} bytes={}", frame.seq, packet.payload.len());
+            if frame.seq != 0 && key {
+                extra_keys += 1;
+            }
+        }
+        assert!(extra_keys <= 2, "unexpected keyframe burst: {extra_keys}");
+        Ok(())
     }
 
     #[test]

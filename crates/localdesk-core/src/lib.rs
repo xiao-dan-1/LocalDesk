@@ -334,6 +334,10 @@ pub trait VideoEncoder: Send {
 /// One 500ms interval snapshot fed into [`AbrController`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AbrSample {
+    /// Measured QUIC transmit rate for this interval, including protocol overhead.
+    pub measured_kbps: u32,
+    /// Published encoder cap, when the host can defer controller decisions.
+    pub applied_kbps: Option<u32>,
     pub rtt_us: u64,
     pub min_rtt_us: u64,
     pub sent_packets: u64,
@@ -361,6 +365,7 @@ pub struct AbrController {
     clean_ticks: u32,
     cooldown_ticks: u32,
     recovery_ready: bool,
+    congested_at_floor: bool,
     rtt_streak: u32,
     bp_streak: u8,
     win_cur_min_rtt_us: Option<u64>,
@@ -383,6 +388,7 @@ impl AbrController {
             clean_ticks: 0,
             cooldown_ticks: 0,
             recovery_ready: false,
+            congested_at_floor: false,
             rtt_streak: 0,
             bp_streak: 0,
             win_cur_min_rtt_us: None,
@@ -408,8 +414,15 @@ impl AbrController {
         self.recovery_ready
     }
 
+    /// A rate-limited encoder may still be above the floor when no further
+    /// controller decrease is possible. Only retry on fresh congestion.
+    pub fn congested_at_floor(&self) -> bool {
+        self.congested_at_floor
+    }
+
     pub fn update(&mut self, sample: AbrSample) -> Option<AbrDecision> {
         self.recovery_ready = false;
+        self.congested_at_floor = false;
         let loss_rate = if sample.sent_packets >= 10 {
             sample.lost_packets as f64 / sample.sent_packets as f64
         } else {
@@ -453,6 +466,8 @@ impl AbrController {
         };
 
         let current = self.current_bitrate_kbps;
+        let applied = sample.applied_kbps.unwrap_or(current);
+        let utilized = |kbps: u32| u64::from(sample.measured_kbps) * 100 >= u64::from(kbps) * 55;
         let (target, reason) = if loss_rate >= 0.02
             || sample.congestion_events >= 2
             || sample.send_dropped > 0
@@ -489,10 +504,10 @@ impl AbrController {
                 return None;
             }
         } else if sample.active_frames >= 3 && rtt_inflation_us >= 20_000 {
+            self.clean_ticks = 0;
             self.bp_streak = 0;
             self.rtt_streak = self.rtt_streak.saturating_add(1);
             if self.rtt_streak >= 2 {
-                self.clean_ticks = 0;
                 self.cooldown_ticks = 1;
                 let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
                 (next, "mild_congestion")
@@ -505,6 +520,8 @@ impl AbrController {
             && sample.queue_backpressure == 0
             && sample.send_dropped == 0
             && rtt_inflation_us < 15_000
+            // A quiet desktop doesn't establish that a higher rate is sustainable.
+            && utilized(applied)
         {
             self.rtt_streak = 0;
             self.bp_streak = 0;
@@ -512,9 +529,17 @@ impl AbrController {
                 self.cooldown_ticks -= 1;
                 return None;
             }
+            // A deferred step can exceed the rate the encoder can currently
+            // produce. Retry it against the applied cap, but don't earn another
+            // step until the stream also utilizes the controller's target.
+            self.recovery_ready = current > applied;
+            if !utilized(current) {
+                self.clean_ticks = 0;
+                return None;
+            }
             self.clean_ticks = self.clean_ticks.saturating_add(1);
-            self.recovery_ready = self.clean_ticks >= 4;
-            if self.recovery_ready
+            self.recovery_ready |= self.clean_ticks >= 4;
+            if self.clean_ticks >= 4
                 && (self.clean_ticks - 4) % 2 == 0
                 && current < self.max_bitrate_kbps
             {
@@ -527,11 +552,13 @@ impl AbrController {
                 return None;
             }
         } else {
+            self.clean_ticks = 0;
             self.rtt_streak = 0;
             self.bp_streak = 0;
             return None;
         };
 
+        self.congested_at_floor = current == self.min_bitrate_kbps && target == current;
         let min_delta = 250u32.min((current / 10).max(50));
         if target != current
             && (target == self.min_bitrate_kbps
@@ -1424,6 +1451,7 @@ mod tests {
 
         // Clean recovery requires cooldown (2 ticks) + 4 clean ticks (total 6 ticks) before first ramp.
         let clean = AbrSample {
+            measured_kbps: 10_000,
             rtt_us: 4_000,
             min_rtt_us: 3_000,
             sent_packets: 50,
@@ -1456,6 +1484,73 @@ mod tests {
             .expect("backpressure severe drop");
         assert_eq!(d_qbp.reason, "severe_congestion");
         assert_eq!(d_qbp.new_bitrate_kbps, 8_400);
+    }
+
+    #[test]
+    fn abr_app_limited_recovery_requires_real_utilization() {
+        let mut abr = AbrController::new(12_000);
+        let active = AbrSample {
+            active_frames: 24,
+            sent_packets: 100,
+            rtt_us: 4_000,
+            min_rtt_us: 3_000,
+            ..Default::default()
+        };
+        for expected in [8_400, 5_880, 4_116] {
+            let drop = abr.update(AbrSample { congestion_events: 2, ..active }).unwrap();
+            assert_eq!(drop.new_bitrate_kbps, expected);
+        }
+        for measured_kbps in [533, 374, 0, 2_263].into_iter().cycle().take(40) {
+            assert_eq!(abr.update(AbrSample { measured_kbps, ..active }), None);
+            assert!(!abr.recovery_ready());
+            assert_eq!(abr.clean_ticks, 0);
+            assert_eq!(abr.current_bitrate_kbps(), 4_116);
+        }
+        // ceil(4116 * 55%) = 2264. Two cooldown ticks, then four clean ticks.
+        let threshold = AbrSample { measured_kbps: 2_264, ..active };
+        for _ in 0..5 {
+            assert_eq!(abr.update(threshold), None);
+        }
+        assert_eq!(abr.update(threshold).unwrap().new_bitrate_kbps, 6_744);
+        for expected in [8_496, 10_195, 12_000] {
+            let busy = AbrSample { measured_kbps: abr.current_bitrate_kbps(), ..active };
+            assert_eq!(abr.update(busy), None);
+            assert_eq!(abr.update(busy).unwrap().new_bitrate_kbps, expected);
+        }
+    }
+
+    #[test]
+    fn abr_dirty_active_tick_breaks_clean_streak_but_idle_pauses_it() {
+        let clean = AbrSample {
+            active_frames: 20,
+            measured_kbps: 8_000,
+            rtt_us: 4_000,
+            ..Default::default()
+        };
+        for dirty in [
+            AbrSample { measured_kbps: 533, ..clean },
+            AbrSample { active_frames: 2, ..clean },
+            AbrSample { queue_backpressure: 1, ..clean },
+            AbrSample { rtt_us: 19_000, ..clean },
+            AbrSample { rtt_us: 24_000, ..clean },
+        ] {
+            let mut abr = AbrController::new(12_000);
+            abr.update(AbrSample { congestion_events: 2, ..clean });
+            for _ in 0..5 {
+                assert_eq!(abr.update(clean), None);
+            }
+            assert_eq!(abr.clean_ticks, 3);
+            assert_eq!(abr.update(AbrSample::default()), None);
+            assert_eq!(abr.clean_ticks, 3);
+            assert!(!abr.recovery_ready());
+            assert_eq!(abr.update(dirty), None);
+            assert_eq!(abr.clean_ticks, 0);
+            assert!(!abr.recovery_ready());
+            for _ in 0..3 {
+                assert_eq!(abr.update(clean), None);
+            }
+            assert_eq!(abr.update(clean).unwrap().reason, "recovery");
+        }
     }
 
     #[test]
@@ -1638,6 +1733,8 @@ mod tests {
             let mut abr = AbrController::new(max_k);
             for _ in 0..40 {
                 let sample = AbrSample {
+                    measured_kbps: max_k,
+                    applied_kbps: None,
                     rtt_us: 1_000 + (rng.next() % 100_000),
                     min_rtt_us: 2_000,
                     sent_packets: 50,
