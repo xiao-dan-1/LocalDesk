@@ -152,7 +152,7 @@ struct RotatingFileCore {
     active_path: PathBuf,
     current_bytes: u64,
     next_rotate_at: u64,
-    writer: BufWriter<File>,
+    writer: Option<BufWriter<File>>,
 }
 
 impl RotatingFileCore {
@@ -173,7 +173,7 @@ impl RotatingFileCore {
             active_path,
             current_bytes,
             next_rotate_at: max_bytes,
-            writer,
+            writer: Some(writer),
         };
         core.prune_old_files()?;
         Ok(core)
@@ -182,27 +182,43 @@ impl RotatingFileCore {
     fn write_record(&mut self, bytes: &[u8], date: &str) -> Result<()> {
         if date != self.active_date {
             self.switch_date(date)?;
-        } else if self.current_bytes > 0
+        } else if self.writer.is_some()
+            && self.current_bytes > 0
             && self.current_bytes.saturating_add(bytes.len() as u64) > self.next_rotate_at
         {
             self.rotate_size()?;
         }
 
-        self.writer.write_all(bytes)?;
+        self.active_writer()?.write_all(bytes)?;
         self.current_bytes = self.current_bytes.saturating_add(bytes.len() as u64);
         Ok(())
     }
 
+    fn active_writer(&mut self) -> Result<&mut BufWriter<File>> {
+        match &mut self.writer {
+            Some(writer) => Ok(writer),
+            slot => {
+                let (writer, len) = open_append_private(&self.active_path)?;
+                self.current_bytes = len;
+                // A failed rename can leave the full file in place. Defer the next attempt.
+                self.next_rotate_at = len.saturating_add(self.cfg.max_bytes);
+                Ok(slot.insert(writer))
+            }
+        }
+    }
+
     fn flush(&mut self) -> Result<()> {
-        self.writer.flush()?;
+        if let Some(writer) = &mut self.writer {
+            writer.flush()?;
+        }
         Ok(())
     }
 
     fn switch_date(&mut self, new_date: &str) -> Result<()> {
-        self.writer.flush()?;
+        self.flush()?;
         let new_path = self.dir.join(format!("{}-{new_date}.{}", self.prefix, self.ext));
         let (new_writer, len) = open_append_private(&new_path)?;
-        self.writer = new_writer;
+        self.writer = Some(new_writer);
         self.active_date = new_date.to_string();
         self.active_path = new_path;
         self.current_bytes = len;
@@ -212,7 +228,7 @@ impl RotatingFileCore {
 
     fn rotate_size(&mut self) -> Result<()> {
         const MAX_ROTATE_SEQ: u32 = 10_000;
-        self.writer.flush()?;
+        self.flush()?;
         let mut seq = 1u32;
         let rotated = loop {
             if seq > MAX_ROTATE_SEQ {
@@ -233,33 +249,12 @@ impl RotatingFileCore {
         };
 
         // Close old handle before rename (required on Windows).
-        let tmp = self.dir.join(format!(
-            ".{}-{}.tmp.{}.{}",
-            self.prefix,
-            self.active_date,
-            std::process::id(),
-            self.ext
-        ));
-        let (placeholder, _) = open_append_private(&tmp)?;
-        let old = std::mem::replace(&mut self.writer, placeholder);
-        drop(old);
+        drop(self.writer.take());
         let rename_res = fs::rename(&self.active_path, &rotated);
-        let (fresh, len) = open_append_private(&self.active_path)?;
-        self.writer = fresh;
-        self.current_bytes = len;
-        let _ = fs::remove_file(&tmp);
-        if let Err(err) = rename_res {
-            // Defer next rotation attempt rather than thrashing rename on every subsequent line.
-            self.next_rotate_at = self.current_bytes.saturating_add(self.cfg.max_bytes);
-            return Err(err).with_context(|| {
-                format!(
-                    "rotate log {} -> {}",
-                    self.active_path.display(),
-                    rotated.display()
-                )
-            });
-        }
-        self.next_rotate_at = self.cfg.max_bytes;
+        self.active_writer()?;
+        rename_res.with_context(|| {
+            format!("rotate log {} -> {}", self.active_path.display(), rotated.display())
+        })?;
         self.prune_old_files()
     }
 
@@ -638,20 +633,20 @@ pub struct TelemetrySummary {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct StageSummaryJson {
-    #[serde(serialize_with = "ser_finite_f64")]
-    pub p50: f64,
-    #[serde(serialize_with = "ser_finite_f64")]
-    pub p95: f64,
-    #[serde(serialize_with = "ser_finite_f64")]
-    pub p99: f64,
+    #[serde(serialize_with = "ser_opt_finite_f64")]
+    pub p50: Option<f64>,
+    #[serde(serialize_with = "ser_opt_finite_f64")]
+    pub p95: Option<f64>,
+    #[serde(serialize_with = "ser_opt_finite_f64")]
+    pub p99: Option<f64>,
 }
 
 impl From<StageSummary> for StageSummaryJson {
     fn from(s: StageSummary) -> Self {
         Self {
-            p50: s.p50_ms,
-            p95: s.p95_ms,
-            p99: s.p99_ms,
+            p50: Some(s.p50_ms),
+            p95: Some(s.p95_ms),
+            p99: Some(s.p99_ms),
         }
     }
 }
@@ -659,7 +654,7 @@ impl From<StageSummary> for StageSummaryJson {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct LatencyBreakdownJson {
-    pub encode: StageSummaryJson,
+    pub encode: Option<StageSummaryJson>,
     pub net: Option<StageSummaryJson>,
     pub decode: Option<StageSummaryJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -694,15 +689,16 @@ pub(crate) struct TelemetryJsonRecord {
     pub height: u32,
     #[serde(default = "default_unknown_str")]
     pub chroma: String,
-    #[serde(default = "default_unknown_str")]
-    pub encoder: String,
+    #[serde(default)]
+    pub encoder: Option<String>,
     #[serde(default)]
     pub decoder: Option<String>,
     #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]
     pub window_ms: u64,
-    pub latency_ms: LatencyBreakdownJson,
+    #[serde(default)]
+    pub latency_ms: Option<LatencyBreakdownJson>,
     #[serde(default)]
     pub clock_offset_us: i64,
     #[serde(default, serialize_with = "ser_opt_finite_f64")]
@@ -716,7 +712,7 @@ pub(crate) struct TelemetryJsonRecord {
     #[serde(default, serialize_with = "ser_finite_f64")]
     pub fps: f64,
     #[serde(default)]
-    pub inter_frame_jitter_ms: StageSummaryJson,
+    pub inter_frame_jitter_ms: Option<StageSummaryJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_jitter_ms: Option<StageSummaryJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,26 +769,26 @@ impl TelemetrySummary {
             width: self.width,
             height: self.height,
             chroma: self.chroma.to_string(),
-            encoder: self.encoder.clone(),
+            encoder: Some(self.encoder.clone()),
             decoder: self.decoder.clone(),
             elapsed_ms: self.elapsed_ms,
             window_ms: self.window_ms,
-            latency_ms: LatencyBreakdownJson {
-                encode: self.encode_ms.into(),
+            latency_ms: Some(LatencyBreakdownJson {
+                encode: Some(self.encode_ms.into()),
                 net: self.net_ms.map(Into::into),
                 decode: self.decode_ms.map(Into::into),
                 decode_queue: self.decode_queue_ms.map(Into::into),
                 decode_exec: self.decode_exec_ms.map(Into::into),
                 present: self.present_ms.map(Into::into),
                 total: self.total_ms.map(Into::into),
-            },
+            }),
             clock_offset_us: self.clock_offset_us,
             ping_min_rtt_ms: self.ping_min_rtt_ms,
             frames: self.frames,
             stats_samples: Some(self.stats_samples),
             stats_truncated: Some(self.stats_truncated),
             fps: self.fps,
-            inter_frame_jitter_ms: self.inter_frame_jitter_ms.into(),
+            inter_frame_jitter_ms: Some(self.inter_frame_jitter_ms.into()),
             active_jitter_ms: self.active_jitter_ms.map(Into::into),
             active_jitter_samples: Some(self.active_jitter_samples),
             backpressure: self.backpressure.clone(),
@@ -1065,7 +1061,7 @@ mod tests {
         assert_eq!(parsed.ping_min_rtt_ms, Some(0.0));
         assert_eq!(parsed.stats_samples, Some(300));
         assert_eq!(parsed.stats_truncated, Some(false));
-        assert!((parsed.latency_ms.encode.p95 - 6.2).abs() < 1e-6);
+        assert_eq!(parsed.latency_ms.unwrap().encode.unwrap().p95, Some(6.2));
     }
 
     #[test]
@@ -1086,6 +1082,30 @@ mod tests {
         assert!(!is_hardware_decoder("hevc-sw"));
         assert!(!is_hardware_decoder("unknown"));
         assert!(!is_hardware_decoder(""));
+    }
+
+    #[test]
+    fn failed_reopen_never_redirects_later_records_to_a_placeholder() {
+        let dir = unique_temp_dir("reopen");
+        let cfg = RotatingConfig { max_bytes: 16, max_files: 3 };
+        let date = "2026-12-13";
+        let mut core = RotatingFileCore::open(dir.clone(), "localdesk", "log", cfg, date.into())
+            .unwrap();
+        core.write_record(b"init\n", date).unwrap();
+        let original = core.active_path.clone();
+
+        // A missing parent forces both rename and reopen to fail, even as root.
+        let offline = dir.join("offline");
+        core.active_path = offline.join(original.file_name().unwrap());
+        assert!(core.write_record(b"trigger rotation\n", date).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"init\n");
+        fs::create_dir(&offline).unwrap();
+        core.write_record(b"next\n", date).unwrap();
+        core.flush().unwrap();
+        assert_eq!(fs::read(&core.active_path).unwrap(), b"next\n");
+        assert_eq!(core.current_bytes, 5);
+        drop(core);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

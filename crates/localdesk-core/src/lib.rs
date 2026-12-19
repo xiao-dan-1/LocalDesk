@@ -1697,7 +1697,6 @@ mod tests {
             assert!(i50 <= i95 && i95 <= i99 && i99 < len);
         }
 
-        // Verify exact eviction retains exact capacity and monotonic exact percentiles
         let mut stats = LatencyStats::new(600);
         let mut rng = XorShift64(0xabcd_1234_5678_90ef);
         for i in 0..1000u64 {

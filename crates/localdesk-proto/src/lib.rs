@@ -483,6 +483,14 @@ impl InputStateTracker {
         }
     }
 
+    pub fn is_unmatched_release(&self, event: &InputEvent) -> bool {
+        match *event {
+            InputEvent::Key { scancode, pressed: false } => !self.pressed_keys.contains(&scancode),
+            InputEvent::MouseButton { button, pressed: false } => !self.pressed_buttons.contains(&button),
+            _ => false,
+        }
+    }
+
     /// Plan deterministic releases without forgetting inputs a device may refuse to release.
     pub fn pending_releases(&self) -> Vec<InputEvent> {
         let mut keys: Vec<u32> = self.pressed_keys.iter().copied().collect();
@@ -1487,7 +1495,6 @@ mod tests {
         assert_eq!(&buf2[..7], b"LD\x02\xff\xff\xff\xff");
         assert_eq!(decode_datagram(&buf2[..len2]), Some(cp));
 
-        // Reject invalid magic, truncated/oversized lengths, bad bool, and NaN/Inf.
         let mut bad_magic = buf;
         bad_magic[0] = b'X';
         assert_eq!(decode_datagram(&bad_magic[..len]), None);

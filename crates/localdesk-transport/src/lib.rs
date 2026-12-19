@@ -771,7 +771,11 @@ impl ControlReceiver {
             .context("read control message length")?;
         let msg_len = u32::from_le_bytes(len_buf) as usize;
         if msg_len > MAX_CONTROL_MSG_LEN {
-            bail!("control message length {msg_len} exceeds maximum {MAX_CONTROL_MSG_LEN}");
+            return Err(localdesk_proto::ProtoError::FrameTooLarge {
+                len: msg_len,
+                max_len: MAX_CONTROL_MSG_LEN,
+            })
+            .context("read control message length");
         }
 
         let mut buf = vec![0u8; 4 + msg_len];
@@ -1822,13 +1826,11 @@ mod tests {
         let fp1 = "ab".repeat(32);
         let fp2 = "cd".repeat(32);
 
-        // Legacy 3-field format must still parse cleanly.
         fs::create_dir_all(&dir).unwrap();
         fs::write(&path, format!("{addr1} {fp1} 123456\n")).unwrap();
         let mut kh = KnownHosts::load(&path).expect("load legacy 3-field known_hosts");
         assert_eq!(kh.get(&addr1).unwrap().alias, None);
 
-        // Set alias and add second host, then reassign same alias case-insensitively.
         kh.set_alias(addr1, Some("msi".to_string())).unwrap();
         assert_eq!(kh.find_by_alias("MSI").unwrap().0, addr1);
         kh.upsert(
@@ -1961,7 +1963,7 @@ mod tests {
         assert!(classify_close_reason(None).is_retryable());
     }
 
-    async fn bulk_sessions() -> (ClientSession, HostSession) {
+    async fn loopback_sessions() -> (ClientSession, HostSession) {
         let identity = HostIdentity::generate()
             .unwrap()
             .with_token("654321".to_string());
@@ -1986,13 +1988,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn control_reader_preserves_protocol_errors_and_transport_eof() {
+        use localdesk_proto::ProtoError;
+
+        let (mut client, mut host) = loopback_sessions().await;
+        let too_long = MAX_CONTROL_MSG_LEN + 1;
+        host.control_tx.send.write_all(&(too_long as u32).to_le_bytes()).await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), client.control_rx.recv_control())
+            .await.unwrap().unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<ProtoError>(),
+            Some(ProtoError::FrameTooLarge { len, max_len: MAX_CONTROL_MSG_LEN }) if *len == too_long
+        ), "{err:#}");
+
+        let (mut client, mut host) = loopback_sessions().await;
+        host.control_tx.send.write_all(&[1, 0, 0, 0, 0]).await.unwrap();
+        let err = client.control_rx.recv_control().await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<ProtoError>(), Some(ProtoError::Bincode(_))));
+
+        host.control_tx.send.finish().unwrap();
+        let err = client.control_rx.recv_control().await.unwrap_err();
+        assert!(err.is::<quinn::ReadExactError>());
+    }
+
+    #[tokio::test]
     async fn bulk_accept_distinguishes_session_end_from_connection_failure() {
         for code in [
             CLOSE_CODE_NORMAL,
             CLOSE_CODE_EVICTED_TAKEOVER,
             CLOSE_CODE_PROTOCOL_ERROR,
         ] {
-            let (client, host) = bulk_sessions().await;
+            let (client, host) = loopback_sessions().await;
             let local = host.bulk_receiver();
             let peer = client.bulk_receiver();
             host.handle().close(code, b"same reason for all three");
@@ -2018,7 +2044,7 @@ mod tests {
             b"LDBK\x01\x08\0\0\0part",
             b"LDBK\x01\0\0\x08\0part",
         ] {
-            let (client, host) = bulk_sessions().await;
+            let (client, host) = loopback_sessions().await;
             let (mut send, _) = client.conn.open_bi().await.unwrap();
             send.write_all(prefix).await.unwrap();
             let (_, mut recv) = host.conn.accept_bi().await.unwrap();
@@ -2035,7 +2061,7 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_stream_errors_allow_the_next_transfer() {
-        let (client, host) = bulk_sessions().await;
+        let (client, host) = loopback_sessions().await;
         let rx = host.bulk_receiver();
         for bad in [
             &b"LDB"[..],
@@ -2061,7 +2087,7 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_stream_transfers_png_bidirectionally_and_isolates_control() {
-        let (mut client_session, mut host_session) = bulk_sessions().await;
+        let (mut client_session, mut host_session) = loopback_sessions().await;
 
         let mut png_h2c = localdesk_proto::PNG_SIGNATURE.to_vec();
         png_h2c.extend_from_slice(&vec![0x5Au8; 64 * 1024]);
@@ -2107,7 +2133,6 @@ mod tests {
             Err(BulkReceiveError::Stream(_))
         ));
 
-        // Reject oversized PNG before sending.
         let mut oversized = localdesk_proto::PNG_SIGNATURE.to_vec();
         oversized.resize(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0);
         assert!(client_bulk_tx

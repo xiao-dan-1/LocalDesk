@@ -2296,7 +2296,6 @@ async fn measure_multi_monitor_switch(
         }
     });
 
-    // Wait for initial MonitorList(len=3, active=0) and warm up frame on Mon-1.
     let mut saw_init_list = false;
     let list_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < list_deadline && !saw_init_list {
@@ -2685,7 +2684,6 @@ async fn measure_idle_suspend_and_image_clipboard(
         }
     }
 
-    // Reject oversized (> MAX_CLIPBOARD_IMAGE_BYTES) & invalid non-PNG payloads.
     let mut oversized = PNG_SIGNATURE.to_vec();
     oversized.resize(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0);
     let invalid_rejected = bulk_tx

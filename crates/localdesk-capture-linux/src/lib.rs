@@ -501,7 +501,18 @@ pub struct WaylandPipeWireCapturer {
 /// session shared with [`WaylandPipeWireCapturer`].
 pub struct WaylandInputInjector {
     runtime: Arc<WaylandRuntime>,
+    generation: u64,
     tracker: InputStateTracker,
+}
+
+impl WaylandInputInjector {
+    fn new(runtime: Arc<WaylandRuntime>) -> Self {
+        Self {
+            generation: runtime.generation.load(Ordering::Acquire),
+            runtime,
+            tracker: InputStateTracker::new(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -947,31 +958,34 @@ impl InputInjector for WaylandInputInjector {
         if matches!(event, InputEvent::ReleaseAll) {
             return self.release_all();
         }
-        self.tracker.apply(event);
-        let tx_opt = self
+        let slot = self
             .runtime
             .active_input_tx
             .lock()
-            .ok()
-            .and_then(|g| g.clone());
-        if let Some(tx) = tx_opt {
-            let _ = tx.send(event.clone());
+            .map_err(|_| anyhow!("Wayland input queue lock poisoned"))?;
+        let generation = self.runtime.generation.load(Ordering::Acquire);
+        if self.generation != generation {
+            self.generation = generation;
+            self.tracker = InputStateTracker::new();
         }
+        // Host retries can outlive the Portal session that accepted the press.
+        if self.tracker.is_unmatched_release(event) {
+            return Ok(());
+        }
+        if self.runtime.shutdown.load(Ordering::Acquire)
+            || !self.runtime.available.load(Ordering::Acquire)
+        {
+            bail!("Wayland input session unavailable");
+        }
+        let tx = slot.as_ref().context("Wayland input queue unavailable")?;
+        tx.send(event.clone()).context("Wayland input queue closed")?;
+        self.tracker.apply(event);
         Ok(())
     }
 
     fn release_all(&mut self) -> Result<()> {
-        let released = self.tracker.release_all();
-        let tx_opt = self
-            .runtime
-            .active_input_tx
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-        if let Some(tx) = tx_opt {
-            for ev in released {
-                let _ = tx.send(ev);
-            }
+        for release in self.tracker.pending_releases() {
+            self.inject(&release)?;
         }
         Ok(())
     }
@@ -998,8 +1012,7 @@ enum PortalStartFailureKind {
 
 fn is_transient_inhibit_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
-        let msg = cause.to_string().to_ascii_lowercase();
-        msg.contains("inhibited") || msg.contains("session creation inhibited")
+        cause.to_string().to_ascii_lowercase().contains("inhibited")
     })
 }
 
@@ -1020,9 +1033,6 @@ fn classify_portal_start_error(err: &anyhow::Error, screen_locked: bool) -> Port
             || msg.contains("disconnected")
             || msg.contains("temporarily unavailable")
             || msg.contains("not ready")
-            || msg.contains("org.freedesktop.dbus.error.noreply")
-            || msg.contains("org.freedesktop.dbus.error.serviceunknown")
-            || msg.contains("org.freedesktop.dbus.error.namehasnoowner")
     });
     if is_transient {
         return PortalStartFailureKind::Transient;
@@ -3128,10 +3138,7 @@ impl WaylandPipeWireCapturer {
             recovery_task: Some(recovery_task),
             sleep_watcher_task: Some(sleep_watcher_task),
         };
-        let injector = WaylandInputInjector {
-            runtime: Arc::clone(&runtime),
-            tracker: InputStateTracker::new(),
-        };
+        let injector = WaylandInputInjector::new(Arc::clone(&runtime));
         let clipboard = if has_clip {
             Some(WaylandClipboard {
                 runtime,
@@ -5086,6 +5093,84 @@ mod tests {
         assert!(rt.invalidate(2, "Session::Closed"));
         assert!(!rt.available.load(Ordering::Acquire));
         assert!(!rt.invalidate(2, "duplicate input failure"));
+    }
+
+    fn test_injector() -> WaylandInputInjector {
+        WaylandInputInjector::new(WaylandRuntime::new_for_test(1, true))
+    }
+
+    fn input_channel(injector: &WaylandInputInjector) -> mpsc::UnboundedReceiver<InputEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *injector.runtime.active_input_tx.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    fn key(pressed: bool) -> InputEvent {
+        InputEvent::Key { scancode: 4, pressed }
+    }
+
+    #[test]
+    fn wayland_input_rejects_missing_or_closed_queue() {
+        let mut injector = test_injector();
+        assert!(injector.inject(&key(true)).is_err());
+        assert_eq!(injector.tracker.active_count(), 0);
+        drop(input_channel(&injector));
+        assert!(injector.inject(&key(true)).is_err());
+        assert_eq!(injector.tracker.active_count(), 0);
+        injector.release_all().unwrap();
+    }
+
+    #[test]
+    fn wayland_input_keeps_failed_releases_for_retry() {
+        let mut injector = test_injector();
+        let mut rx = input_channel(&injector);
+        injector.inject(&key(true)).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), key(true));
+        drop(rx);
+        assert!(injector.inject(&key(false)).is_err());
+        assert!(injector.inject(&InputEvent::ReleaseAll).is_err());
+        assert_eq!(injector.tracker.pending_releases(), [key(false)]);
+
+        let mut rx = input_channel(&injector);
+        injector.release_all().unwrap();
+        injector.release_all().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), key(false));
+        assert!(rx.is_empty());
+        assert_eq!(injector.tracker.active_count(), 0);
+    }
+
+    #[test]
+    fn wayland_input_never_replays_old_releases_into_a_new_portal_session() {
+        let button = |pressed| InputEvent::MouseButton {
+            button: localdesk_proto::MouseButton::Left,
+            pressed,
+        };
+        let mut injector = test_injector();
+        let mut old = input_channel(&injector);
+        injector.inject(&key(true)).unwrap();
+        injector.inject(&button(true)).unwrap();
+        assert_eq!(old.try_recv().unwrap(), key(true));
+        assert_eq!(old.try_recv().unwrap(), button(true));
+
+        assert!(injector.runtime.invalidate_current("test session closed"));
+        assert!(injector.release_all().is_err());
+        assert!(old.is_empty());
+        injector.runtime.generation.fetch_add(1, Ordering::AcqRel);
+        let mut new = input_channel(&injector);
+        assert!(injector.inject(&key(true)).is_err());
+        injector.runtime.available.store(true, Ordering::Release);
+
+        // Host retries individual releases before calling the injector's bulk cleanup.
+        injector.inject(&key(false)).unwrap();
+        injector.release_all().unwrap();
+        injector.inject(&button(false)).unwrap();
+        assert!(new.is_empty());
+
+        injector.inject(&button(true)).unwrap();
+        injector.release_all().unwrap();
+        assert_eq!(new.try_recv().unwrap(), button(true));
+        assert_eq!(new.try_recv().unwrap(), button(false));
+        assert!(new.is_empty());
     }
 
     #[test]

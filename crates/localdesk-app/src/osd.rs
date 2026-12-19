@@ -1086,7 +1086,6 @@ mod tests {
             }
         }
 
-        // Verify descender rows (12..16) are populated for p/q/g/y/j
         for desc_ch in ['p', 'q', 'g', 'y', 'j'] {
             let desc_pixels: usize = (12..GLYPH_H)
                 .flat_map(|y| (0..GLYPH_W).map(move |x| glyph_alpha_at(desc_ch, x, y)))

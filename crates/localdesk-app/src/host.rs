@@ -1177,8 +1177,6 @@ async fn compute_can_unlock() -> bool {
 pub(crate) fn is_host_control_proto_error(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|cause| cause.is::<localdesk_proto::ProtoError>())
-        || err.to_string().contains("decode control message")
-        || err.to_string().contains("exceeds maximum")
 }
 
 fn log_host_control_close(err: &anyhow::Error) {
@@ -3320,16 +3318,11 @@ mod tests {
             max_len: 1024,
         }
         .into();
-        assert!(is_host_control_proto_error(&proto_err));
-        assert!(is_host_control_proto_error(&anyhow::anyhow!(
-            "failed to decode control message: unknown variant"
-        )));
-        assert!(is_host_control_proto_error(&anyhow::anyhow!(
-            "frame length exceeds maximum"
-        )));
-        assert!(!is_host_control_proto_error(&anyhow::anyhow!(
-            "connection closed by peer (code 0)"
-        )));
+        assert!(is_host_control_proto_error(&proto_err.context("reading input")));
+        for context in ["decode control message", "wait exceeds maximum", "peer closed"] {
+            let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            assert!(!is_host_control_proto_error(&anyhow::Error::new(timeout).context(context)));
+        }
     }
 
     #[test]
@@ -3575,7 +3568,6 @@ mod tests {
         let mut ctrl_rx = client.control_rx;
         let video_rx = client.video;
 
-        // Wait for initial MonitorList with active_index=0.
         let mut saw_init = false;
         for _ in 0..8 {
             if let Ok(Ok(ControlMsg::MonitorList { monitors, active_index })) =
@@ -3589,7 +3581,6 @@ mod tests {
         }
         assert!(saw_init, "expected initial MonitorList");
 
-        // Consume at least one frame before switching to record pre-switch seq.
         let init_pkt = tokio::time::timeout(Duration::from_secs(2), video_rx.recv_video_frame())
             .await
             .expect("init video timeout")
@@ -3624,7 +3615,6 @@ mod tests {
         }
         assert!(saw_sw1, "expected MonitorList active_index=1");
 
-        // Wait for IDR packet at same resolution 160x120.
         let mut saw_same_res_idr = false;
         let mut post_switch_seq = 0;
         for _ in 0..40 {

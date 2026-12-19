@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ struct TelemetryRecord {
     width: u64,
     height: u64,
     chroma: String,
-    encoder: String,
+    encoder: Option<String>,
     decoder: Option<String>,
     elapsed_ms: u64,
     window_ms: u64,
@@ -67,9 +67,37 @@ struct TelemetryRecord {
 }
 
 impl TelemetryRecord {
+    fn reports_active_jitter(&self) -> bool {
+        self.active_jitter_samples.is_some() || self.active_jitter.is_some()
+    }
+
+    fn validate_active_samples(&self) -> Result<()> {
+        // A Viewer with no presentations may report received frames and zero samples.
+        // Older logs do not include the sample count.
+        if self.stats_samples == Some(0) {
+            bail!("{} frames but no latency samples", self.frames);
+        }
+        self.encode.p95.context("missing encode P95")?;
+        if self.role == "viewer" {
+            let total = self.total.context("missing total latency")?;
+            total.p95.context("missing total P95")?;
+            total.p99.context("missing total P99")?;
+            if self.mode == "sdl" {
+                self.present.and_then(|s| s.p95).context("missing SDL present P95")?;
+            }
+        }
+        if self.active_jitter_samples.is_some_and(|n| n > 0) || self.active_jitter.is_some() {
+            self.active_jitter.and_then(|s| s.p95).context("missing active jitter P95")?;
+        } else if !self.reports_active_jitter() && self.frames > 1 {
+            self.jitter.p95.context("missing inter-frame jitter P95")?;
+        }
+        Ok(())
+    }
+
     fn from_json_line(line: &str) -> Result<Self> {
         let raw: TelemetryJsonRecord =
             serde_json::from_str(line).context("parse telemetry JSON line")?;
+        let latency = raw.latency_ms.unwrap_or_default();
         Ok(Self {
             ts_utc: raw.ts_utc,
             event: raw.event,
@@ -85,15 +113,15 @@ impl TelemetryRecord {
             decoder: raw.decoder,
             elapsed_ms: raw.elapsed_ms,
             window_ms: raw.window_ms,
-            encode: raw.latency_ms.encode,
-            decode_queue: raw.latency_ms.decode_queue,
-            decode_exec: raw.latency_ms.decode_exec,
-            present: raw.latency_ms.present,
-            total: raw.latency_ms.total,
+            encode: latency.encode.unwrap_or_default(),
+            decode_queue: latency.decode_queue,
+            decode_exec: latency.decode_exec,
+            present: latency.present,
+            total: latency.total,
             frames: raw.frames,
             stats_samples: raw.stats_samples,
             stats_truncated: raw.stats_truncated,
-            jitter: raw.inter_frame_jitter_ms,
+            jitter: raw.inter_frame_jitter_ms.unwrap_or_default(),
             active_jitter: raw.active_jitter_ms,
             active_jitter_samples: raw.active_jitter_samples,
             frames_dropped: raw.backpressure.frames_dropped,
@@ -183,6 +211,69 @@ fn aggregate_stage(values: &[f64]) -> Option<StageAggregate> {
 }
 
 #[derive(Debug, Clone)]
+struct WindowCoverage {
+    encoders: Vec<String>,
+    decoders: Vec<String>,
+}
+
+impl WindowCoverage {
+    fn from_active_windows<'a>(records: impl Iterator<Item = &'a TelemetryRecord>) -> Result<Self> {
+        let mut encoders = BTreeSet::new();
+        let mut decoders = BTreeSet::new();
+        for rec in records.filter(|r| r.frames > 0) {
+            rec.validate_active_samples().with_context(|| {
+                format!("incomplete {} at {} (elapsed {} ms)", rec.event, rec.ts_utc, rec.elapsed_ms)
+            })?;
+            encoders.insert(rec.encoder.as_deref().unwrap_or("unknown"));
+            if rec.role == "viewer" {
+                decoders.insert(rec.decoder.as_deref().unwrap_or("unknown"));
+            }
+        }
+        Ok(Self {
+            encoders: encoders.into_iter().map(str::to_owned).collect(),
+            decoders: decoders.into_iter().map(str::to_owned).collect(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MotionJitter {
+    active_p95: Option<StageAggregate>,
+    raw_p95: Option<StageAggregate>,
+}
+
+#[derive(Debug, Clone)]
+struct JitterStats {
+    legacy_p95: Option<StageAggregate>,
+    motion: Option<MotionJitter>,
+}
+
+impl JitterStats {
+    fn from_windows(records: &[&TelemetryRecord]) -> Self {
+        let (modern, legacy): (Vec<_>, Vec<_>) = records
+            .iter()
+            .copied()
+            .filter(|r| r.frames > 0)
+            .partition(|r| r.reports_active_jitter());
+        let raw_p95 = |windows: &[&TelemetryRecord]| {
+            aggregate_stage(&windows.iter()
+                .filter(|r| r.frames > 1)
+                .filter_map(|r| r.jitter.p95)
+                .collect::<Vec<_>>())
+        };
+        Self {
+            legacy_p95: raw_p95(&legacy),
+            motion: (!modern.is_empty()).then(|| MotionJitter {
+                active_p95: aggregate_stage(&modern.iter()
+                    .filter_map(|r| r.active_jitter.and_then(|j| j.p95))
+                    .collect::<Vec<_>>()),
+                raw_p95: raw_p95(&modern),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct EvaluatedSession {
     source_label: String,
     role: String,
@@ -193,8 +284,7 @@ struct EvaluatedSession {
     width: u64,
     height: u64,
     chroma: String,
-    encoder: String,
-    decoder: Option<String>,
+    coverage: WindowCoverage,
     frames: u64,
     duration_ms: u64,
     encode_p95: Option<StageAggregate>,
@@ -203,9 +293,7 @@ struct EvaluatedSession {
     total_p95: Option<StageAggregate>,
     total_p99: Option<StageAggregate>,
     present_p95: Option<StageAggregate>,
-    jitter_p95: Option<StageAggregate>,
-    active_jitter_p95: Option<StageAggregate>,
-    has_active_jitter_telemetry: bool,
+    jitter: JitterStats,
     frames_dropped: u64,
     codec_errors: u64,
     quic_lost_packets: u64,
@@ -231,19 +319,20 @@ fn evaluate_session_group(
         if last_intervals.is_some() && intervals.is_empty() {
             notes.push("NOTE: session has no 5s interval windows; fell back to session_end".to_string());
         }
+        let coverage = WindowCoverage::from_active_windows(intervals.iter().copied().chain([end]))?;
         let active_intervals: Vec<&TelemetryRecord> =
             intervals.iter().copied().filter(|r| r.frames > 0).collect();
         let interval_worst_total = aggregate_stage(
             &active_intervals
                 .iter()
-                .filter_map(|r| r.total.map(|t| t.p95))
+                .filter_map(|r| r.total.and_then(|t| t.p95))
                 .collect::<Vec<_>>(),
         )
         .map(|a| a.worst);
         let interval_worst_encode = aggregate_stage(
             &active_intervals
                 .iter()
-                .map(|r| r.encode.p95)
+                .filter_map(|r| r.encode.p95)
                 .collect::<Vec<_>>(),
         )
         .map(|a| a.worst);
@@ -266,9 +355,9 @@ fn evaluate_session_group(
             ));
         }
 
-        let active_data = end.frames > 0;
-        let has_active_jitter_telemetry =
-            end.active_jitter_samples.is_some() || end.active_jitter.is_some();
+        let stage = |value: Option<f64>| {
+            value.filter(|_| end.frames > 0).map(|ms| StageAggregate { worst: ms, median: ms })
+        };
         if end.role == "viewer" {
             notes.push("NOTE: viewer QUIC loss reflects viewer->host control packets; check host telemetry for host->viewer video packet loss".to_string());
         }
@@ -282,55 +371,16 @@ fn evaluate_session_group(
             width: end.width,
             height: end.height,
             chroma: end.chroma.clone(),
-            encoder: end.encoder.clone(),
-            decoder: end.decoder.clone(),
+            coverage,
             frames: end.frames,
             duration_ms: end.elapsed_ms,
-            encode_p95: active_data.then_some(StageAggregate {
-                worst: end.encode.p95,
-                median: end.encode.p95,
-            }),
-            decode_queue_p95: active_data
-                .then_some(end.decode_queue.map(|d| StageAggregate {
-                    worst: d.p95,
-                    median: d.p95,
-                }))
-                .flatten(),
-            decode_exec_p95: active_data
-                .then_some(end.decode_exec.map(|d| StageAggregate {
-                    worst: d.p95,
-                    median: d.p95,
-                }))
-                .flatten(),
-            total_p95: active_data
-                .then_some(end.total.map(|t| StageAggregate {
-                    worst: t.p95,
-                    median: t.p95,
-                }))
-                .flatten(),
-            total_p99: active_data
-                .then_some(end.total.map(|t| StageAggregate {
-                    worst: t.p99,
-                    median: t.p99,
-                }))
-                .flatten(),
-            present_p95: active_data
-                .then_some(end.present.map(|p| StageAggregate {
-                    worst: p.p95,
-                    median: p.p95,
-                }))
-                .flatten(),
-            jitter_p95: (end.frames > 1).then_some(StageAggregate {
-                worst: end.jitter.p95,
-                median: end.jitter.p95,
-            }),
-            active_jitter_p95: active_data
-                .then_some(end.active_jitter.map(|j| StageAggregate {
-                    worst: j.p95,
-                    median: j.p95,
-                }))
-                .flatten(),
-            has_active_jitter_telemetry,
+            encode_p95: stage(end.encode.p95),
+            decode_queue_p95: stage(end.decode_queue.and_then(|d| d.p95)),
+            decode_exec_p95: stage(end.decode_exec.and_then(|d| d.p95)),
+            total_p95: stage(end.total.and_then(|t| t.p95)),
+            total_p99: stage(end.total.and_then(|t| t.p99)),
+            present_p95: stage(end.present.and_then(|p| p.p95)),
+            jitter: JitterStats::from_windows(&[end]),
             frames_dropped: end.frames_dropped,
             codec_errors: end.codec_errors,
             quic_lost_packets: end.quic_lost_packets,
@@ -351,6 +401,7 @@ fn evaluate_session_group(
         _ => &intervals[..],
     };
 
+    let coverage = WindowCoverage::from_active_windows(selected.iter().copied())?;
     let last = *selected.last().expect("non-empty selected intervals");
     let active: Vec<&TelemetryRecord> = selected.iter().copied().filter(|r| r.frames > 0).collect();
 
@@ -366,51 +417,37 @@ fn evaluate_session_group(
         0.0
     };
 
-    let encode_p95 = aggregate_stage(&active.iter().map(|r| r.encode.p95).collect::<Vec<_>>());
+    let encode_p95 = aggregate_stage(
+        &active.iter().filter_map(|r| r.encode.p95).collect::<Vec<_>>(),
+    );
     let decode_queue_p95 = aggregate_stage(
         &active
             .iter()
-            .filter_map(|r| r.decode_queue.map(|d| d.p95))
+            .filter_map(|r| r.decode_queue.and_then(|d| d.p95))
             .collect::<Vec<_>>(),
     );
     let decode_exec_p95 = aggregate_stage(
         &active
             .iter()
-            .filter_map(|r| r.decode_exec.map(|d| d.p95))
+            .filter_map(|r| r.decode_exec.and_then(|d| d.p95))
             .collect::<Vec<_>>(),
     );
     let total_p95 = aggregate_stage(
         &active
             .iter()
-            .filter_map(|r| r.total.map(|t| t.p95))
+            .filter_map(|r| r.total.and_then(|t| t.p95))
             .collect::<Vec<_>>(),
     );
     let total_p99 = aggregate_stage(
         &active
             .iter()
-            .filter_map(|r| r.total.map(|t| t.p99))
+            .filter_map(|r| r.total.and_then(|t| t.p99))
             .collect::<Vec<_>>(),
     );
     let present_p95 = aggregate_stage(
         &active
             .iter()
-            .filter_map(|r| r.present.map(|p| p.p95))
-            .collect::<Vec<_>>(),
-    );
-    let jitter_p95 = aggregate_stage(
-        &active
-            .iter()
-            .filter(|r| r.frames > 1)
-            .map(|r| r.jitter.p95)
-            .collect::<Vec<_>>(),
-    );
-    let has_active_jitter_telemetry = selected
-        .iter()
-        .any(|r| r.active_jitter_samples.is_some() || r.active_jitter.is_some());
-    let active_jitter_p95 = aggregate_stage(
-        &active
-            .iter()
-            .filter_map(|r| r.active_jitter.map(|j| j.p95))
+            .filter_map(|r| r.present.and_then(|p| p.p95))
             .collect::<Vec<_>>(),
     );
 
@@ -439,8 +476,7 @@ fn evaluate_session_group(
         width: last.width,
         height: last.height,
         chroma: last.chroma.clone(),
-        encoder: last.encoder.clone(),
-        decoder: last.decoder.clone(),
+        coverage,
         frames: total_frames,
         duration_ms,
         encode_p95,
@@ -449,9 +485,7 @@ fn evaluate_session_group(
         total_p95,
         total_p99,
         present_p95,
-        jitter_p95,
-        active_jitter_p95,
-        has_active_jitter_telemetry,
+        jitter: JitterStats::from_windows(&active),
         frames_dropped,
         codec_errors,
         quic_lost_packets,
@@ -501,22 +535,23 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
         passed: eval.duration_ms >= min_dur_ms,
     });
 
-    if !opts.allow_sw {
-        let enc_hw = is_hardware_encoder(&eval.encoder);
+    if eval.frames > 0 && !opts.allow_sw {
+        let encoders = &eval.coverage.encoders;
+        let enc_hw = !encoders.is_empty() && encoders.iter().all(|s| is_hardware_encoder(s));
         rows.push(GateRow {
             metric: "Encoder HW Accel",
-            measured: eval.encoder.clone(),
+            measured: encoders.join(", "),
             threshold: "HW encoder".to_string(),
             status: if enc_hw { "PASS" } else { "FAIL" },
             passed: enc_hw,
         });
 
         if is_viewer {
-            let dec_str = eval.decoder.as_deref().unwrap_or("null");
-            let dec_hw = eval.decoder.as_deref().is_some_and(is_hardware_decoder);
+            let decoders = &eval.coverage.decoders;
+            let dec_hw = !decoders.is_empty() && decoders.iter().all(|s| is_hardware_decoder(s));
             rows.push(GateRow {
                 metric: "Decoder HW Accel",
-                measured: dec_str.to_string(),
+                measured: decoders.join(", "),
                 threshold: "HW decoder".to_string(),
                 status: if dec_hw { "PASS" } else { "FAIL" },
                 passed: dec_hw,
@@ -607,8 +642,8 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
         }
     }
 
-    if eval.has_active_jitter_telemetry {
-        if let Some(ref aj) = eval.active_jitter_p95 {
+    if let Some(motion) = &eval.jitter.motion {
+        if let Some(aj) = &motion.active_p95 {
             let jitter_ok = aj.worst <= opts.max_jitter_p95_ms;
             rows.push(GateRow {
                 metric: "Active Jitter P95",
@@ -626,23 +661,22 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
                 passed: true,
             });
         }
-        if eval.jitter_p95.is_some() {
+        if let Some(raw) = &motion.raw_p95 {
             rows.push(GateRow {
                 metric: "Raw Frame Jitter P95",
-                measured: format_stage_measured(eval.jitter_p95.as_ref(), is_interval),
+                measured: format_stage_measured(Some(raw), is_interval),
                 threshold: "raw (incl idle)".to_string(),
                 status: "INFO",
                 passed: true,
             });
         }
-    } else {
-        let jitter_ok = eval
-            .jitter_p95
-            .as_ref()
-            .is_some_and(|a| a.worst <= opts.max_jitter_p95_ms);
+    }
+    if eval.frames > 0 && (eval.jitter.motion.is_none() || eval.jitter.legacy_p95.is_some()) {
+        let legacy = eval.jitter.legacy_p95.as_ref();
+        let jitter_ok = legacy.is_some_and(|a| a.worst <= opts.max_jitter_p95_ms);
         rows.push(GateRow {
             metric: "Inter-Frame Jitter P95",
-            measured: format_stage_measured(eval.jitter_p95.as_ref(), is_interval),
+            measured: format_stage_measured(legacy, is_interval),
             threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
             status: if jitter_ok { "PASS" } else { "FAIL" },
             passed: jitter_ok,
@@ -802,6 +836,9 @@ pub fn run_check_telemetry(opts: CheckTelemetryOptions) -> Result<()> {
     let selected = select_session(&sessions, &opts)?;
     let eval = evaluate_session_group(selected, opts.last_intervals)?;
     let rows = evaluate_gates(&eval, &opts);
+    let backend_names = |names: &[String]| {
+        if names.is_empty() { "n/a".into() } else { names.join(", ") }
+    };
 
     println!();
     println!("=== LocalDesk Telemetry Check ({}) ===", path.display());
@@ -815,8 +852,8 @@ pub fn run_check_telemetry(opts: CheckTelemetryOptions) -> Result<()> {
         eval.width,
         eval.height,
         eval.chroma,
-        eval.encoder,
-        eval.decoder.as_deref().unwrap_or("n/a"),
+        backend_names(&eval.coverage.encoders),
+        backend_names(&eval.coverage.decoders),
         eval.source_label
     );
     if malformed > 0 {
@@ -982,7 +1019,7 @@ mod tests {
         assert_eq!(rec.session_id, 9);
         assert_eq!(rec.stats_samples, Some(300));
         assert_eq!(rec.stats_truncated, Some(false));
-        assert!((rec.encode.p95 - 8.25).abs() < 1e-6);
+        assert_eq!(rec.encode.p95, Some(8.25));
     }
 
     #[test]
@@ -1022,6 +1059,109 @@ mod tests {
         let eval = evaluate_session_group(selected, None).expect("evaluate");
         let rows = evaluate_gates(&eval, &opts);
         assert!(rows.iter().all(|r| r.passed), "expected all pass: {rows:?}");
+    }
+
+    fn viewer_window(elapsed_ms: u64) -> TelemetryRecord {
+        TelemetryRecord::from_json_line(&sample_line(SampleLineOpts {
+            event: "interval", role: "viewer", mode: "sdl", sid: 1, elapsed_ms, window_ms: 5000,
+            encoder: "hevc_nvenc", decoder: Some("hevc-cuda"), frames: 300, encode_p95: 7.5,
+            total_p95: Some(18.0), total_p99: Some(22.0), present_p95: Some(1.5),
+            jitter_p95: 2.5, dropped: 0, lost: 0, sent: 500,
+        })).unwrap()
+    }
+
+    #[test]
+    fn hardware_gate_checks_every_selected_active_window_even_with_session_end() {
+        let mut first = viewer_window(5000);
+        first.encoder = Some("libx264".into());
+        first.decoder = Some("h264-sw".into());
+        let mut end = viewer_window(10000);
+        end.event = "session_end".into();
+        let groups = group_sessions(vec![first, viewer_window(10000), end]);
+        let mut opts = default_opts();
+        for span in [None, Some(2), Some(1)] {
+            let eval = evaluate_session_group(&groups[0], span).unwrap();
+            let rows = evaluate_gates(&eval, &opts);
+            let failed: Vec<_> = rows.iter().filter(|r| !r.passed).map(|r| r.metric).collect();
+            if span == Some(1) {
+                assert!(failed.is_empty());
+            } else {
+                assert_eq!(failed, ["Encoder HW Accel", "Decoder HW Accel"]);
+            }
+        }
+        opts.allow_sw = true;
+        let eval = evaluate_session_group(&groups[0], None).unwrap();
+        assert!(evaluate_gates(&eval, &opts).iter().all(|r| r.passed));
+    }
+
+    #[test]
+    fn null_encoder_is_an_unknown_backend_not_a_malformed_record() {
+        let line = serde_json::json!({
+            "event": "interval", "role": "host", "frames": 40, "encoder": null,
+            "latency_ms": {"encode": {"p95": 3.0}}, "active_jitter_samples": 0,
+            "backpressure": {}, "transport": {}
+        });
+        let rec = TelemetryRecord::from_json_line(&line.to_string()).unwrap();
+        let eval = evaluate_session_group(&group_sessions(vec![rec])[0], None).unwrap();
+        let rows = evaluate_gates(&eval, &default_opts());
+        assert!(rows.iter().any(|r| r.metric == "Encoder HW Accel" && !r.passed));
+    }
+
+    #[test]
+    fn required_samples_cannot_disappear_inside_an_aggregate() {
+        let mut missing = viewer_window(5000);
+        missing.total = None;
+        let mut end = viewer_window(10000);
+        end.event = "session_end".into();
+        let groups = group_sessions(vec![missing, viewer_window(10000), end]);
+        for span in [None, Some(2)] {
+            let err = evaluate_session_group(&groups[0], span).unwrap_err();
+            assert!(format!("{err:#}").contains("total"));
+        }
+        assert!(evaluate_session_group(&groups[0], Some(1)).is_ok());
+
+        let check = |record| evaluate_session_group(&group_sessions(vec![record])[0], None);
+        let mut no_present = viewer_window(5000);
+        no_present.present = None;
+        assert!(check(no_present.clone()).is_err());
+        no_present.mode = "headless".into();
+        assert!(check(no_present).is_ok());
+
+        let mut no_stats = viewer_window(5000);
+        no_stats.stats_samples = Some(0);
+        assert!(check(no_stats).is_err());
+
+        let mut stationary = viewer_window(5000);
+        stationary.active_jitter_samples = Some(0);
+        assert!(check(stationary.clone()).is_ok());
+        stationary.active_jitter_samples = Some(38);
+        assert!(check(stationary).is_err());
+    }
+
+    #[test]
+    fn absent_percentiles_are_not_zero_measurements() {
+        let line = serde_json::json!({
+            "event":"interval", "role":"viewer", "mode":"sdl", "frames":40,
+            "latency_ms":{"encode":{}, "present":{}, "total":{}},
+            "backpressure":{}, "transport":{}, "active_jitter_samples":0
+        });
+        let check = |value: &serde_json::Value| {
+            let record = TelemetryRecord::from_json_line(&value.to_string()).unwrap();
+            evaluate_session_group(&group_sessions(vec![record])[0], None)
+        };
+        assert!(check(&line).is_err());
+        let mut complete = line;
+        complete["latency_ms"] = serde_json::json!({
+            "encode":{"p95":0.0}, "total":{"p95":0.0, "p99":0.0}, "present":{"p95":0.0}
+        });
+        assert!(check(&complete).is_ok());
+        for pointer in ["/latency_ms", "/latency_ms/encode", "/latency_ms/total/p99"] {
+            let mut missing = complete.clone();
+            *missing.pointer_mut(pointer).unwrap() = serde_json::Value::Null;
+            assert!(check(&missing).is_err(), "{pointer}");
+        }
+        complete["latency_ms"]["total"].as_object_mut().unwrap().remove("p99");
+        assert!(check(&complete).is_err());
     }
 
     #[test]
@@ -1100,7 +1240,7 @@ mod tests {
         assert_eq!(eval.frames, 380);
         assert_eq!(eval.duration_ms, 15000);
         assert!((eval.encode_p95.as_ref().unwrap().worst - 9.4).abs() < 1e-6);
-        assert!((eval.jitter_p95.as_ref().unwrap().worst - 11.2).abs() < 1e-6);
+        assert!((eval.jitter.legacy_p95.as_ref().unwrap().worst - 11.2).abs() < 1e-6);
         assert!((eval.quic_loss_rate_pct - 0.1980198).abs() < 1e-3);
         let rows = evaluate_gates(&eval, &opts);
         assert!(rows.iter().all(|r| r.passed), "expected pass: {rows:?}");
@@ -1134,6 +1274,45 @@ mod tests {
         let opts = default_opts();
         let selected = select_session(&sessions, &opts).expect("select latest active");
         assert_eq!(selected.records[0].session_id, 1);
+    }
+
+    #[test]
+    fn idle_only_selection_lacks_samples_without_proving_a_backend_or_jitter_failure() {
+        let mut idle = viewer_window(10000);
+        idle.frames = 0;
+        idle.stats_samples = Some(0);
+        idle.active_jitter_samples = Some(0);
+        let groups = group_sessions(vec![viewer_window(5000), idle]);
+        let eval = evaluate_session_group(&groups[0], Some(1)).unwrap();
+        let rows = evaluate_gates(&eval, &default_opts());
+        assert!(rows.iter().any(|r| r.metric == "Active Frames" && !r.passed));
+        assert!(!rows.iter().any(|r| {
+            !r.passed && (r.metric.contains("HW Accel") || r.metric.contains("Jitter"))
+        }));
+    }
+
+    #[test]
+    fn modern_windows_do_not_hide_legacy_jitter_or_gate_idle_gaps() {
+        let mut legacy = viewer_window(5000);
+        legacy.jitter.p95 = Some(25.0);
+        let mut modern = viewer_window(10000);
+        modern.jitter.p95 = Some(850.0);
+        modern.active_jitter_samples = Some(0);
+
+        for frames in [0, 300] {
+            modern.frames = frames;
+            let groups = group_sessions(vec![legacy.clone(), modern.clone()]);
+            let eval = evaluate_session_group(&groups[0], None).unwrap();
+            let rows = evaluate_gates(&eval, &default_opts());
+            let failed: Vec<_> = rows.iter().filter(|r| !r.passed).collect();
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].metric, "Inter-Frame Jitter P95");
+            assert_eq!(eval.jitter.legacy_p95.unwrap().worst, 25.0);
+        }
+        legacy.jitter.p95 = Some(2.0);
+        let groups = group_sessions(vec![legacy, modern]);
+        let eval = evaluate_session_group(&groups[0], None).unwrap();
+        assert!(evaluate_gates(&eval, &default_opts()).iter().all(|r| r.passed));
     }
 
     #[test]
