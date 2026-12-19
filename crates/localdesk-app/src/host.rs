@@ -816,6 +816,8 @@ impl HostTelemetryRecorder {
             inter_frame_jitter_ms: jitter_ms,
             active_jitter_ms,
             active_jitter_samples,
+            // Host present_us is send completion, not a Viewer presentation.
+            transit_jitter_ms: None,
             backpressure: BackpressureSummary {
                 frames_dropped: counters.send_dropped,
                 queue_overwrites: 0,

@@ -238,6 +238,10 @@ fn gl_matches_decoder(device: i32, count: u32, devices: &[i32]) -> bool {
 }
 
 struct GlFns {
+    fence_sync: unsafe extern "system" fn(u32, u32) -> *mut c_void,
+    client_wait_sync: unsafe extern "system" fn(*mut c_void, u32, u64) -> u32,
+    delete_sync: unsafe extern "system" fn(*mut c_void),
+    finish: unsafe extern "system" fn(),
     viewport: unsafe extern "system" fn(i32, i32, i32, i32),
     clear_color: unsafe extern "system" fn(f32, f32, f32, f32),
     clear: unsafe extern "system" fn(u32),
@@ -296,6 +300,10 @@ impl GlFns {
                 disable: load_gl_sym(video, "glDisable")?,
                 blend_func: load_gl_sym(video, "glBlendFunc")?,
                 get_string: load_gl_sym(video, "glGetString")?,
+                fence_sync: load_gl_sym(video, "glFenceSync")?,
+                client_wait_sync: load_gl_sym(video, "glClientWaitSync")?,
+                delete_sync: load_gl_sym(video, "glDeleteSync")?,
+                finish: load_gl_sym(video, "glFinish")?,
                 get_error: load_gl_sym(video, "glGetError")?,
                 pixel_storei: load_gl_sym(video, "glPixelStorei")?,
                 gen_textures: load_gl_sym(video, "glGenTextures")?,
@@ -355,7 +363,111 @@ pub struct GlHudOverlay<'a> {
     pub rgba: &'a [u8],
 }
 
+const SLOT_COUNT: usize = 3;
+const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+const GL_ALREADY_SIGNALED: u32 = 0x911A;
+const GL_TIMEOUT_EXPIRED: u32 = 0x911B;
+const GL_CONDITION_SATISFIED: u32 = 0x911C;
+
+// The CUDA stream orders map -> copies -> unmap. The unmap orders those
+// copies before the subsequent GL draw. A fence *after* that draw therefore
+// protects both the FFmpeg input and the GL output. Redraws extend the fence.
+enum Flight<T, F> {
+    Idle,
+    Uploading { source: T, mapped: bool },
+    Drawing { source: T, fence: F },
+}
+
+struct Slot<T, F> {
+    planes: [u32; 3],
+    resources: [*mut c_void; 3],
+    registered: usize,
+    flight: Flight<T, F>,
+}
+
+struct Ring<T, F> {
+    slots: [Slot<T, F>; SLOT_COUNT],
+    current: usize,
+    next: usize,
+}
+
+impl<T, F> Ring<T, F> {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| Slot {
+                planes: [0; 3],
+                resources: [ptr::null_mut(); 3],
+                registered: 0,
+                flight: Flight::Idle,
+            }),
+            current: 0,
+            next: 0,
+        }
+    }
+
+    // Poll at most once per slot. Busy leaves the entire ring untouched.
+    fn try_begin(
+        &mut self,
+        retain: impl FnOnce() -> T,
+        mut ready: impl FnMut(&F) -> Result<bool>,
+    ) -> Result<bool> {
+        if matches!(self.slots[self.current].flight, Flight::Uploading { .. }) {
+            bail!("incomplete CUDA upload");
+        }
+        for offset in 0..SLOT_COUNT {
+            let i = (self.next + offset) % SLOT_COUNT;
+            let slot = &mut self.slots[i];
+            match &slot.flight {
+                Flight::Idle => {}
+                Flight::Drawing { fence, .. } if ready(fence)? => {}
+                Flight::Drawing { .. } => continue,
+                Flight::Uploading { .. } => bail!("incomplete CUDA upload"),
+            }
+            // No public index-based overwrite: only this transition can
+            // replace a submitted frame, and only after its fence signaled.
+            slot.flight = Flight::Uploading { source: retain(), mapped: false };
+            self.next = (i + 1) % SLOT_COUNT;
+            self.current = i;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn submitted(&mut self, fence: F) {
+        let flight = &mut self.slots[self.current].flight;
+        let source = match std::mem::replace(flight, Flight::Idle) {
+            Flight::Uploading { source, mapped: false } | Flight::Drawing { source, .. } => source,
+            _ => unreachable!("draw requires an unmapped upload or a redraw"),
+        };
+        *flight = Flight::Drawing { source, fence };
+    }
+
+    fn release_completed(&mut self) {
+        for slot in &mut self.slots {
+            slot.flight = Flight::Idle;
+        }
+        self.current = 0;
+        self.next = 0;
+    }
+}
+
+struct Fence {
+    handle: ptr::NonNull<c_void>,
+    delete: Option<unsafe extern "system" fn(*mut c_void)>,
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        // The presenter drains the ring before destroying its current context.
+        if let Some(delete) = self.delete {
+            unsafe { delete(self.handle.as_ptr()) };
+        }
+    }
+}
+
 pub struct CudaGlPresenter {
+    // Drop any remaining fence/source guards before SDL destroys the GL context.
+    ring: Ring<DecodedCudaFrame, Fence>,
     _gl_ctx: sdl2::video::GLContext,
     window: sdl2::video::Window,
     gl: GlFns,
@@ -366,9 +478,7 @@ pub struct CudaGlPresenter {
     u_full_range: i32,
     cursor_prog: u32,
     u_cursor_rect: i32,
-    planes: [u32; 3],
-    cuda_res: [*mut c_void; 3],
-    cuda_res_count: usize,
+    busy_since: Option<Instant>,
     cuda_ctx: *mut c_void,
     tex_w: u32,
     tex_h: u32,
@@ -586,6 +696,17 @@ impl CudaGlPresenter {
         win_h: u32,
         fullscreen: bool,
     ) -> Result<Self> {
+        Self::open(video, title, win_w, win_h, fullscreen, false)
+    }
+
+    fn open(
+        video: &sdl2::VideoSubsystem,
+        title: &str,
+        win_w: u32,
+        win_h: u32,
+        fullscreen: bool,
+        hidden: bool,
+    ) -> Result<Self> {
         let cuda = CudaDriverApi::load()?;
 
         // The high-level SDL2 attribute setters panic on failure.
@@ -604,6 +725,9 @@ impl CudaGlPresenter {
 
         let mut builder = video.window(title, win_w, win_h);
         builder.position_centered().resizable().allow_highdpi().opengl();
+        if hidden {
+            builder.hidden();
+        }
         let mut window = builder.build().context("create SDL2 OpenGL window")?;
         if fullscreen {
             let _ = window.set_fullscreen(sdl2::video::FullscreenType::Desktop);
@@ -640,13 +764,12 @@ impl CudaGlPresenter {
             err
         })?;
         let mut vao = 0u32;
-        let mut planes = [0u32; 3];
+        let ring = Ring::new();
         let mut cursor_tex = 0u32;
         let mut hud_tex = 0u32;
         unsafe {
             (gl.gen_vertex_arrays)(1, &mut vao);
             (gl.bind_vertex_array)(vao);
-            (gl.gen_textures)(3, planes.as_mut_ptr());
             (gl.gen_textures)(1, &mut cursor_tex);
             (gl.gen_textures)(1, &mut hud_tex);
         }
@@ -678,9 +801,8 @@ impl CudaGlPresenter {
             u_full_range,
             cursor_prog,
             u_cursor_rect,
-            planes,
-            cuda_res: [ptr::null_mut(); 3],
-            cuda_res_count: 0,
+            ring,
+            busy_since: None,
             cuda_ctx: ptr::null_mut(),
             tex_w: 0,
             tex_h: 0,
@@ -693,7 +815,7 @@ impl CudaGlPresenter {
             hud_tex_w: 0,
             hud_tex_h: 0,
         };
-        if vao == 0 || planes.contains(&0) || cursor_tex == 0 || hud_tex == 0 {
+        if vao == 0 || cursor_tex == 0 || hud_tex == 0 {
             bail!("OpenGL resource allocation failed");
         }
         Ok(presenter)
@@ -707,35 +829,61 @@ impl CudaGlPresenter {
         &mut self.window
     }
 
-    fn unregister_cuda_resources(&mut self) -> Result<()> {
-        if self.cuda_res_count == 0 {
+    // Cold path only. Keep all frame references (and their CUDA context)
+    // through unregistration, including partial setup and failed copies.
+    fn drain(&mut self, current: bool) -> Result<()> {
+        if self.cuda_ctx.is_null() {
             return Ok(());
         }
-        check_cu(
-            unsafe { (self.cuda.ctx_push_current)(self.cuda_ctx) },
-            "cuCtxPushCurrent(unregister)",
-        )?;
+        if current {
+            unsafe { (self.gl.finish)() };
+        }
+        check_cu(unsafe { (self.cuda.ctx_push_current)(self.cuda_ctx) }, "cuCtxPushCurrent(drain)")?;
         let mut result = Ok(());
-        for slot in &mut self.cuda_res[..self.cuda_res_count] {
-            if !slot.is_null() {
-                let rc = unsafe { (self.cuda.graphics_unregister_resource)(*slot) };
-                if rc == 0 {
-                    *slot = ptr::null_mut();
-                } else {
-                    // Keep the failed handle for the final cleanup attempt in Drop.
-                    result = check_cu(rc, "cuGraphicsUnregisterResource");
+        for slot in &mut self.ring.slots {
+            let pending = match &mut slot.flight {
+                Flight::Uploading { source, mapped } => {
+                    if *mapped {
+                        let rc = unsafe {
+                            (self.cuda.graphics_unmap_resources)(
+                                slot.registered as u32, slot.resources.as_mut_ptr(), source.cuda_stream,
+                            )
+                        };
+                        *mapped = rc != 0;
+                        result = result.and(check_cu(rc, "cuGraphicsUnmapResources(drain)"));
+                    }
+                    Some(source.cuda_stream)
+                }
+                Flight::Drawing { source, .. } if !current => Some(source.cuda_stream),
+                _ => None,
+            };
+            if let Some(stream) = pending {
+                // An interrupted upload may have queued a prefix of the planes
+                // without ever reaching GL. No GL fence covers that prefix.
+                let rc = unsafe { (self.cuda.stream_synchronize)(stream) };
+                result = result.and(check_cu(rc, "cuStreamSynchronize(drain)"));
+            }
+            for handle in &mut slot.resources[..slot.registered] {
+                if !handle.is_null() {
+                    let rc = unsafe { (self.cuda.graphics_unregister_resource)(*handle) };
+                    if rc == 0 {
+                        *handle = ptr::null_mut();
+                    } else {
+                        result = result.and(check_cu(rc, "cuGraphicsUnregisterResource"));
+                    }
                 }
             }
-        }
-        if result.is_ok() {
-            self.cuda_res_count = 0;
+            if slot.resources.iter().all(|h| h.is_null()) {
+                slot.registered = 0;
+            }
         }
         let mut popped = ptr::null_mut();
-        let pop = check_cu(
-            unsafe { (self.cuda.ctx_pop_current)(&mut popped) },
-            "cuCtxPopCurrent(unregister)",
-        );
-        result.and(pop)
+        let pop = check_cu(unsafe { (self.cuda.ctx_pop_current)(&mut popped) }, "cuCtxPopCurrent(drain)");
+        result.and(pop)?;
+        self.cuda_ctx = ptr::null_mut();
+        self.tex_mode = None;
+        self.ring.release_completed();
+        Ok(())
     }
 
     fn setup_texture_2d(
@@ -778,7 +926,7 @@ impl CudaGlPresenter {
             || self.tex_h != h
             || self.tex_mode != Some(mode)
             || self.tex_full_range != is_full_range
-            || (self.cuda_res_count > 0) != cuda_ctx.is_some()
+            || (!self.cuda_ctx.is_null()) != cuda_ctx.is_some()
             || cuda_ctx.is_some_and(|ctx| self.cuda_ctx != ctx)
     }
 
@@ -790,69 +938,18 @@ impl CudaGlPresenter {
         is_full_range: bool,
         register_cuda_ctx: Option<*mut c_void>,
     ) -> Result<()> {
-        self.unregister_cuda_resources()?;
+        self.drain(true)?;
         self.tex_mode = None;
-
-        let iw = w as i32;
-        let ih = h as i32;
-        let plane_count = match mode {
-            GlSurfaceMode::Yuv444p => {
-                Self::setup_texture_2d(&self.gl, self.planes[0], GL_R8 as i32, iw, ih, GL_RED);
-                Self::setup_texture_2d(&self.gl, self.planes[1], GL_R8 as i32, iw, ih, GL_RED);
-                Self::setup_texture_2d(&self.gl, self.planes[2], GL_R8 as i32, iw, ih, GL_RED);
-                3usize
+        // Free unused planes as well (e.g. 4:4:4 -> NV12 or CUDA -> CPU).
+        self.delete_planes();
+        let mut plane_count = 0;
+        let count = if register_cuda_ctx.is_some() { SLOT_COUNT } else { 1 };
+        for slot in &mut self.ring.slots[..count] {
+            unsafe { (self.gl.gen_textures)(3, slot.planes.as_mut_ptr()) };
+            if slot.planes.contains(&0) {
+                bail!("OpenGL video texture allocation failed");
             }
-            GlSurfaceMode::Nv12 => {
-                Self::setup_texture_2d(&self.gl, self.planes[0], GL_R8 as i32, iw, ih, GL_RED);
-                Self::setup_texture_2d(
-                    &self.gl,
-                    self.planes[1],
-                    GL_RG8 as i32,
-                    iw / 2,
-                    ih / 2,
-                    GL_RG,
-                );
-                2usize
-            }
-            GlSurfaceMode::I420 => {
-                Self::setup_texture_2d(&self.gl, self.planes[0], GL_R8 as i32, iw, ih, GL_RED);
-                Self::setup_texture_2d(
-                    &self.gl,
-                    self.planes[1],
-                    GL_R8 as i32,
-                    iw / 2,
-                    ih / 2,
-                    GL_RED,
-                );
-                Self::setup_texture_2d(
-                    &self.gl,
-                    self.planes[2],
-                    GL_R8 as i32,
-                    iw / 2,
-                    ih / 2,
-                    GL_RED,
-                );
-                3usize
-            }
-            GlSurfaceMode::Bgra => {
-                Self::setup_texture_2d(
-                    &self.gl,
-                    self.planes[0],
-                    GL_RGBA8 as i32,
-                    iw,
-                    ih,
-                    GL_BGRA,
-                );
-                1usize
-            }
-        };
-        unsafe {
-            (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
-        }
-
-        let gl_error = unsafe { (self.gl.get_error)() };
-        if gl_error != 0 {
-            bail!("OpenGL texture setup failed: {gl_error:#x}");
+            plane_count = Self::allocate_planes(&self.gl, &slot.planes, w, h, mode)?;
         }
 
         if let Some(cuda_ctx) = register_cuda_ctx {
@@ -865,21 +962,23 @@ impl CudaGlPresenter {
             let reg_res = (|| -> Result<()> {
                 #[cfg(target_os = "windows")]
                 self.cuda.check_gl_device()?;
-                for i in 0..plane_count {
-                    let mut res = ptr::null_mut();
-                    check_cu(
-                        unsafe {
-                            (self.cuda.graphics_gl_register_image)(
-                                &mut res,
-                                self.planes[i],
-                                GL_TEXTURE_2D,
-                                CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD,
-                            )
-                        },
-                        "cuGraphicsGLRegisterImage",
-                    )?;
-                    self.cuda_res[i] = res;
-                    self.cuda_res_count = i + 1;
+                for slot in &mut self.ring.slots {
+                    for i in 0..plane_count {
+                        let mut res = ptr::null_mut();
+                        check_cu(
+                            unsafe {
+                                (self.cuda.graphics_gl_register_image)(
+                                    &mut res,
+                                    slot.planes[i],
+                                    GL_TEXTURE_2D,
+                                    CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD,
+                                )
+                            },
+                            "cuGraphicsGLRegisterImage",
+                        )?;
+                        slot.resources[i] = res;
+                        slot.registered = i + 1;
+                    }
                 }
                 Ok(())
             })();
@@ -889,7 +988,7 @@ impl CudaGlPresenter {
                 "cuCtxPopCurrent",
             );
             if let Err(err) = reg_res.and(pop) {
-                if let Err(cleanup) = self.unregister_cuda_resources() {
+                if let Err(cleanup) = self.drain(true) {
                     warn!(error = %cleanup, "partial CUDA registration cleanup failed");
                 }
                 return Err(err);
@@ -911,45 +1010,191 @@ impl CudaGlPresenter {
         Ok(())
     }
 
+    fn delete_planes(&mut self) {
+        for slot in &mut self.ring.slots {
+            if slot.registered == 0 {
+                unsafe { (self.gl.delete_textures)(3, slot.planes.as_ptr()) };
+                slot.planes = [0; 3];
+            }
+        }
+    }
+
+    fn allocate_planes(
+        gl: &GlFns, planes: &[u32; 3], w: u32, h: u32, mode: GlSurfaceMode,
+    ) -> Result<usize> {
+        let iw = w as i32;
+        let ih = h as i32;
+        let plane_count = match mode {
+            GlSurfaceMode::Yuv444p => {
+                Self::setup_texture_2d(gl, planes[0], GL_R8 as i32, iw, ih, GL_RED);
+                Self::setup_texture_2d(gl, planes[1], GL_R8 as i32, iw, ih, GL_RED);
+                Self::setup_texture_2d(gl, planes[2], GL_R8 as i32, iw, ih, GL_RED);
+                3usize
+            }
+            GlSurfaceMode::Nv12 => {
+                Self::setup_texture_2d(gl, planes[0], GL_R8 as i32, iw, ih, GL_RED);
+                Self::setup_texture_2d(
+                    gl,
+                    planes[1],
+                    GL_RG8 as i32,
+                    iw / 2,
+                    ih / 2,
+                    GL_RG,
+                );
+                2usize
+            }
+            GlSurfaceMode::I420 => {
+                Self::setup_texture_2d(gl, planes[0], GL_R8 as i32, iw, ih, GL_RED);
+                Self::setup_texture_2d(
+                    gl,
+                    planes[1],
+                    GL_R8 as i32,
+                    iw / 2,
+                    ih / 2,
+                    GL_RED,
+                );
+                Self::setup_texture_2d(
+                    gl,
+                    planes[2],
+                    GL_R8 as i32,
+                    iw / 2,
+                    ih / 2,
+                    GL_RED,
+                );
+                3usize
+            }
+            GlSurfaceMode::Bgra => {
+                Self::setup_texture_2d(
+                    gl,
+                    planes[0],
+                    GL_RGBA8 as i32,
+                    iw,
+                    ih,
+                    GL_BGRA,
+                );
+                1usize
+            }
+        };
+        unsafe {
+            (gl.bind_texture)(GL_TEXTURE_2D, 0);
+        }
+
+        let gl_error = unsafe { (gl.get_error)() };
+        if gl_error != 0 {
+            bail!("OpenGL texture setup failed: {gl_error:#x}");
+        }
+
+        Ok(plane_count)
+    }
+
+    /// Offline benchmarks consume every frame. Only the interactive viewer
+    /// can defer an upload and replace it with newer input while pumping SDL.
     pub fn present_cuda(
         &mut self,
         frame: &DecodedCudaFrame,
         hud_overlay: Option<&GlHudOverlay<'_>>,
         cursor_overlay: Option<&GlCursorOverlay<'_>>,
-        times: Option<&mut RenderTimes>,
+        mut times: Option<&mut RenderTimes>,
     ) -> Result<()> {
+        while !self.try_present_cuda(frame, hud_overlay, cursor_overlay, times.as_deref_mut())? {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        Ok(())
+    }
+
+    /// Returns false without changing the displayed texture if all slots are busy.
+    pub fn try_present_cuda(
+        &mut self,
+        frame: &DecodedCudaFrame,
+        hud_overlay: Option<&GlHudOverlay<'_>>,
+        cursor_overlay: Option<&GlCursorOverlay<'_>>,
+        mut times: Option<&mut RenderTimes>,
+    ) -> Result<bool> {
         let mode = match frame.sw_pix_fmt {
             CudaSwPixFmt::Nv12 => GlSurfaceMode::Nv12,
             CudaSwPixFmt::Yuv444p => GlSurfaceMode::Yuv444p,
         };
         let (w, h, full, ctx) = (frame.width, frame.height, frame.is_full_range, Some(frame.cuda_ctx));
-        let recreate = self.needs_surface(w, h, mode, full, ctx);
-        present_stages(
-            self, times, recreate,
-            |gl| gl.recreate_surface(w, h, mode, full, ctx),
-            |gl| gl.copy_cuda_planes(frame),
-            |gl| gl.draw_current_surface(hud_overlay, cursor_overlay),
-        )
+        if self.needs_surface(w, h, mode, full, ctx) {
+            measure(times.as_deref_mut().map(|t| &mut t.texture_recreate_us),
+                || self.recreate_surface(w, h, mode, full, ctx))?;
+        }
+        let start = times.is_some().then(Instant::now);
+        let acquired = self.ring.try_begin(|| frame.clone(), |fence| {
+            let poll = times.is_some().then(Instant::now);
+            let status = unsafe { (self.gl.client_wait_sync)(fence.handle.as_ptr(), 0, 0) };
+            if let (Some(t), Some(poll)) = (times.as_deref_mut(), poll) {
+                t.fence_wait_us += poll.elapsed().as_micros() as u64;
+            }
+            match status {
+                GL_ALREADY_SIGNALED | GL_CONDITION_SATISFIED => Ok(true),
+                GL_TIMEOUT_EXPIRED => Ok(false),
+                code => bail!("glClientWaitSync failed: {code:#x}"),
+            }
+        })?;
+        if !acquired {
+            if self.busy_since.get_or_insert_with(Instant::now).elapsed().as_secs() >= 1 {
+                bail!("CUDA-GL upload ring stalled");
+            }
+            if let (Some(t), Some(start)) = (times, start) {
+                t.busy_retries += 1;
+                t.texture_update_us += start.elapsed().as_micros() as u64;
+            }
+            return Ok(false);
+        };
+
+        // Pin before the first driver call. On ANY error the slot stays
+        // Uploading until drain, including failures after a partial copy.
+        self.busy_since = None;
+        self.copy_cuda_planes(times.as_deref_mut())?;
+        if let (Some(t), Some(start)) = (times.as_deref_mut(), start) {
+            t.texture_update_us += start.elapsed().as_micros() as u64;
+        }
+        let draw = times.is_some().then(Instant::now);
+        self.draw_current_surface(hud_overlay, cursor_overlay);
+        self.fence_current()?;
+        if let (Some(t), Some(draw)) = (times.as_deref_mut(), draw) {
+            t.draw_us = draw.elapsed().as_micros() as u64;
+        }
+        measure(times.as_deref_mut().map(|t| &mut t.swap_us), || self.window.gl_swap_window());
+        if let (Some(t), Some(draw)) = (times, draw) {
+            t.draw_present_us = draw.elapsed().as_micros() as u64;
+        }
+        Ok(true)
     }
 
-    fn copy_cuda_planes(&mut self, frame: &DecodedCudaFrame) -> Result<()> {
-        let count = self.cuda_res_count as u32;
+    fn fence_current(&mut self) -> Result<()> {
+        let handle = unsafe { (self.gl.fence_sync)(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) };
+        self.ring.submitted(Fence {
+            handle: ptr::NonNull::new(handle).context("glFenceSync failed")?,
+            delete: Some(self.gl.delete_sync),
+        });
+        Ok(())
+    }
+
+    fn copy_cuda_planes(&mut self, mut times: Option<&mut RenderTimes>) -> Result<()> {
+        let slot = &mut self.ring.slots[self.ring.current];
+        let count = slot.registered as u32;
+        let Flight::Uploading { source: frame, mapped } = &mut slot.flight else {
+            bail!("CUDA copy without a retained source");
+        };
         check_cu(
             unsafe { (self.cuda.ctx_push_current)(frame.cuda_ctx) },
             "cuCtxPushCurrent",
         )?;
         let copy_res = (|| -> Result<()> {
-            check_cu(
+            measure(times.as_deref_mut().map(|t| &mut t.map_us), || check_cu(
                 unsafe {
                     (self.cuda.graphics_map_resources)(
                         count,
-                        self.cuda_res.as_mut_ptr(),
+                        slot.resources.as_mut_ptr(),
                         frame.cuda_stream,
                     )
                 },
                 "cuGraphicsMapResources",
-            )?;
-            let inner = (|| -> Result<()> {
+            ))?;
+            *mapped = true;
+            let inner = measure(times.as_deref_mut().map(|t| &mut t.copy_us), || -> Result<()> {
                 let plane_dims: [(usize, usize); 3] = match frame.sw_pix_fmt {
                     CudaSwPixFmt::Yuv444p => [
                         (frame.width as usize, frame.height as usize),
@@ -962,13 +1207,13 @@ impl CudaGlPresenter {
                         (0, 0),
                     ],
                 };
-                for i in 0..self.cuda_res_count {
+                for i in 0..slot.registered {
                     let mut dst_arr = ptr::null_mut();
                     check_cu(
                         unsafe {
                             (self.cuda.graphics_subresource_get_mapped_array)(
                                 &mut dst_arr,
-                                self.cuda_res[i],
+                                slot.resources[i],
                                 0,
                                 0,
                             )
@@ -992,19 +1237,19 @@ impl CudaGlPresenter {
                     )?;
                 }
                 Ok(())
-            })();
-            let unmap_rc = unsafe {
+            });
+            let unmap_rc = measure(times.map(|t| &mut t.unmap_us), || unsafe {
                 (self.cuda.graphics_unmap_resources)(
                     count,
-                    self.cuda_res.as_mut_ptr(),
+                    slot.resources.as_mut_ptr(),
                     frame.cuda_stream,
                 )
-            };
-            // Even a partial copy may have enqueued work against the AVFrame.
-            let sync_rc = unsafe { (self.cuda.stream_synchronize)(frame.cuda_stream) };
+            });
+            if unmap_rc == 0 {
+                *mapped = false;
+            }
             inner?;
-            check_cu(unmap_rc, "cuGraphicsUnmapResources")?;
-            check_cu(sync_rc, "cuStreamSynchronize")
+            check_cu(unmap_rc, "cuGraphicsUnmapResources")
         })();
         let mut popped = ptr::null_mut();
         let pop = check_cu(
@@ -1033,7 +1278,10 @@ impl CudaGlPresenter {
             self, times, recreate,
             |gl| gl.recreate_surface(w, h, mode, false, None),
             |gl| gl.upload_cpu(frame, mode),
-            |gl| gl.draw_current_surface(hud_overlay, cursor_overlay),
+            |gl| {
+                gl.draw_current_surface(hud_overlay, cursor_overlay);
+                gl.window.gl_swap_window();
+            },
         )
     }
 
@@ -1046,7 +1294,7 @@ impl CudaGlPresenter {
                 GlSurfaceMode::Bgra => {
                     let row_px = (frame.stride / 4) as i32;
                     (self.gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, row_px);
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[0]);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.ring.slots[self.ring.current].planes[0]);
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -1066,7 +1314,7 @@ impl CudaGlPresenter {
                     if frame.data.len() < y_len + uv_len {
                         bail!("truncated NV12 frame");
                     }
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[0]);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.ring.slots[self.ring.current].planes[0]);
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -1078,7 +1326,7 @@ impl CudaGlPresenter {
                         GL_UNSIGNED_BYTE,
                         frame.data.as_ptr().cast(),
                     );
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[1]);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.ring.slots[self.ring.current].planes[1]);
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -1098,7 +1346,7 @@ impl CudaGlPresenter {
                         bail!("truncated I420 frame");
                     }
                     let base = frame.data.as_ptr();
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[0]);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.ring.slots[self.ring.current].planes[0]);
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -1110,7 +1358,7 @@ impl CudaGlPresenter {
                         GL_UNSIGNED_BYTE,
                         base.cast(),
                     );
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[1]);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.ring.slots[self.ring.current].planes[1]);
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -1122,7 +1370,7 @@ impl CudaGlPresenter {
                         GL_UNSIGNED_BYTE,
                         base.add(y_len).cast(),
                     );
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[2]);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.ring.slots[self.ring.current].planes[2]);
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
                         0,
@@ -1153,6 +1401,14 @@ impl CudaGlPresenter {
             return;
         }
         self.draw_current_surface(hud_overlay, cursor_overlay);
+        if !self.cuda_ctx.is_null() {
+            if let Err(err) = self.fence_current() {
+                // The previous fence cannot protect this extra draw.
+                unsafe { (self.gl.finish)() };
+                warn!(error = %err, "synchronously drained redraw after fence failure");
+            }
+        }
+        self.window.gl_swap_window();
     }
 
     fn draw_current_surface(
@@ -1196,7 +1452,7 @@ impl CudaGlPresenter {
                 (self.gl.uniform1i)(self.u_full_range, i32::from(self.tex_full_range));
                 for i in 0..plane_count {
                     (self.gl.active_texture)(GL_TEXTURE0 + i as u32);
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.planes[i]);
+                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.ring.slots[self.ring.current].planes[i]);
                 }
                 (self.gl.draw_arrays)(GL_TRIANGLES, 0, 3);
             }
@@ -1319,7 +1575,6 @@ impl CudaGlPresenter {
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
-        self.window.gl_swap_window();
     }
 
     /// Reads only the center texel from a CUDA-resident frame (~5 us) for `bench-remote`
@@ -1379,8 +1634,20 @@ impl CudaGlPresenter {
 impl Drop for CudaGlPresenter {
     fn drop(&mut self) {
         let current = self.window.gl_make_current(&self._gl_ctx).is_ok();
-        if let Err(err) = self.unregister_cuda_resources() {
-            warn!(error = %err, "failed to unregister CUDA textures during shutdown");
+        if !current {
+            // The lost GL context owns its remaining syncs. Never delete a
+            // foreign context's handles, even if CUDA cleanup also fails.
+            for slot in &mut self.ring.slots {
+                if let Flight::Drawing { fence, .. } = &mut slot.flight {
+                    fence.delete = None;
+                }
+            }
+        }
+        if let Err(err) = self.drain(current) {
+            warn!(error = %err, "retrying CUDA cleanup after driver error");
+            if let Err(err) = self.drain(current) {
+                warn!(error = %err, "failed to unregister CUDA textures during shutdown");
+            }
         }
         if !current {
             // Do not issue GL deletes against a different context.
@@ -1389,7 +1656,7 @@ impl Drop for CudaGlPresenter {
         unsafe {
             (self.gl.delete_program)(self.video_prog);
             (self.gl.delete_program)(self.cursor_prog);
-            (self.gl.delete_textures)(3, self.planes.as_ptr());
+            self.delete_planes();
             (self.gl.delete_textures)(1, &self.cursor_tex);
             (self.gl.delete_textures)(1, &self.hud_tex);
             (self.gl.delete_vertex_arrays)(1, &self.vao);
@@ -1430,6 +1697,209 @@ fn gl_vendor_supports_cuda_interop(vendor: &str, renderer: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_rotation_busy_redraw_and_completion() -> Result<()> {
+        use std::rc::Rc;
+        let frames = Rc::new(());
+        let fences = Rc::new(());
+        let mut ring = Ring::new();
+        for i in 0..SLOT_COUNT {
+            assert!(ring.try_begin(|| frames.clone(), |_| Ok(false))?);
+            assert_eq!(ring.current, i);
+            ring.submitted((i, fences.clone()));
+        }
+        ring.submitted((9, fences.clone())); // overlay redraw replaces just the fence
+        let mut polls = 0;
+        assert!(!ring.try_begin(|| unreachable!(), |_| { polls += 1; Ok(false) })?);
+        assert_eq!(polls, SLOT_COUNT);
+        assert_eq!(ring.current, 2);
+        assert!(ring.try_begin(|| unreachable!(), |_| bail!("wait failed")).is_err());
+        assert_eq!(Rc::strong_count(&frames), 4);
+        assert_eq!(Rc::strong_count(&fences), 4);
+        // Slot 0 is busy, 1 is ready, 2 has a newer redraw fence.
+        assert!(ring.try_begin(|| Rc::new(()), |(id, _)| Ok(*id == 1))?);
+        assert_eq!(ring.current, 1);
+        assert_eq!(Rc::strong_count(&frames), 3);
+        assert_eq!(Rc::strong_count(&fences), 3);
+        ring.submitted((10, fences.clone()));
+        assert!(!ring.try_begin(|| unreachable!(), |(id, _)| Ok(*id == 2))?);
+        ring.release_completed();
+        assert_eq!(Rc::strong_count(&frames), 1);
+        assert_eq!(Rc::strong_count(&fences), 1);
+        assert!(ring.try_begin(|| frames.clone(), |_| unreachable!())?);
+        assert_eq!(ring.current, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_upload_pins_source_until_cleanup() {
+        use std::rc::Rc;
+        let token = Rc::new(());
+        let mut ring = Ring::new();
+        assert!(ring.try_begin(|| token.clone(), |_| unreachable!()).unwrap());
+        assert!(ring.try_begin(|| unreachable!(), |_| Ok(true)).is_err());
+        assert_eq!(Rc::strong_count(&token), 2);
+        ring.release_completed();
+        assert_eq!(Rc::strong_count(&token), 1);
+        assert!(ring.try_begin(|| token.clone(), |_| unreachable!()).unwrap());
+        ring.submitted(token.clone());
+        drop(ring);
+        assert_eq!(Rc::strong_count(&token), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires NVIDIA GL, NVDEC and NVENC"]
+    fn cuda_gl_async_hardware() -> Result<()> {
+        use localdesk_core::{percentile_index, ScreenCapturer, SyntheticCapturer, VideoEncoder};
+        use localdesk_media::{DecodedFrame, EncoderConfig, EncoderPreference, FfmpegH264Decoder, FfmpegH264Encoder};
+        use localdesk_proto::ChromaFormat;
+
+        let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
+        let video = sdl.video().map_err(anyhow::Error::msg)?;
+        let mut gl = CudaGlPresenter::open(&video, "CUDA-GL test", 1920, 1080, false, true)?;
+        eprintln!("GL renderer: {}", unsafe { gl_str(&gl.gl, GL_RENDERER) });
+        let read: unsafe extern "system" fn(i32, i32, i32, i32, u32, u32, *mut c_void) =
+            unsafe { load_gl_sym(&video, "glReadPixels")? };
+        let rgba = [255u8; 16 * 16 * 4];
+        let hud = GlHudOverlay { version: 1, width: 16, height: 16, rgba: &rgba };
+        let cursor = GlCursorOverlay {
+            shape_version: 1, width: 16, height: 16, rgba: &rgba, hotspot_x: 0, hotspot_y: 0,
+            position: OverlayPosition::Reported(0.25, 0.25),
+        };
+        for (width, height, chroma) in [
+            (1920, 1080, ChromaFormat::Yuv444),
+            (1920, 1080, ChromaFormat::Yuv420),
+            (1280, 720, ChromaFormat::Yuv444),
+        ] {
+            let mut cap = SyntheticCapturer::new(width, height);
+            let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+                width, height, fps: 60, bitrate_kbps: 20_000, chroma,
+                preference: EncoderPreference::HevcNvenc,
+            })?;
+            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec())?;
+            let mut timings = Vec::new();
+            let mut used = [false; SLOT_COUNT];
+            for i in 0..144 {
+                let mut raw = cap.next_frame()?.unwrap();
+                // Cycle four distinct patches so a stale slot has a different color.
+                let color = [[20, 20, 220, 255], [20, 220, 20, 255], [220, 20, 20, 255], [170; 4]][i % 4];
+                for row in raw.data.chunks_exact_mut(width as usize * 4).skip(height as usize / 2 - 32).take(64) {
+                    for pixel in row[width as usize * 2 - 128..][..256].chunks_exact_mut(4) {
+                        pixel.copy_from_slice(&color);
+                    }
+                }
+                let pkt = enc.encode(&raw, i == 0)?;
+                let (frame, _) = dec.decode_frame_with_timestamps(&pkt, true)?;
+                let DecodedFrame::Cuda(cu) = frame else { bail!("NVDEC unavailable") };
+                let mut t = RenderTimes::default();
+                gl.present_cuda(&cu, Some(&hud), Some(&cursor), Some(&mut t))?;
+                used[gl.ring.current] = true;
+                if i >= 24 {
+                    assert_eq!(t.texture_recreate_us, 0);
+                    timings.push(t);
+                } else {
+                    // Readback belongs to the validation phase only.
+                    let expected = gl.sample_cuda_center_rgb(&cu)?;
+                    gl.redraw_current_surface(Some(&hud), Some(&cursor));
+                    gl.draw_current_surface(Some(&hud), Some(&cursor));
+                    let (w, h) = gl.window.drawable_size();
+                    let pixel_at = |x, y| {
+                        let mut pixel = [0u8; 4];
+                        unsafe { read(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.as_mut_ptr().cast()) };
+                        assert_eq!(unsafe { (gl.gl.get_error)() }, 0);
+                        pixel
+                    };
+                    let (hx, hy, _, _) = crate::osd::compute_osd_rect(w, h, hud.width, hud.height);
+                    assert_eq!(pixel_at(hx + 4, h as i32 - hy - 4), [255; 4]);
+                    assert_eq!(pixel_at((w / 4) as i32 + 4, (h * 3 / 4) as i32 - 4), [255; 4]);
+                    let pixel = pixel_at((w / 2) as i32, (h / 2) as i32);
+                    for (a, b) in pixel.into_iter().zip([expected.0, expected.1, expected.2]) {
+                        assert!(a.abs_diff(b) <= 4, "frame {i}: {pixel:?} vs {expected:?}");
+                    }
+                }
+            }
+            assert!(used.iter().all(|&x| x));
+            eprintln!("{width}x{height} {chroma:?} n={} retries={}", timings.len(),
+                timings.iter().map(|t| t.busy_retries).sum::<u64>());
+            let report = |name: &str, f: fn(&RenderTimes) -> u64| {
+                let mut v: Vec<_> = timings.iter().map(f).collect();
+                v.sort_unstable();
+                eprintln!("{name} us P50/P95/P99/max {:?}", [0.50, 0.95, 0.99, 1.0].map(|q| v[percentile_index(v.len(), q)]));
+            };
+            report("map", |t| t.map_us);
+            report("copy", |t| t.copy_us);
+            report("unmap", |t| t.unmap_us);
+            report("fence_wait", |t| t.fence_wait_us);
+            report("draw", |t| t.draw_us);
+            report("swap", |t| t.swap_us);
+            report("UI", |t| t.texture_update_us + t.draw_present_us);
+        }
+        let Flight::Drawing { source, .. } = &gl.ring.slots[gl.ring.current].flight else {
+            bail!("missing in-flight source");
+        };
+        let source = source.clone();
+        gl.drain(true)?;
+        assert!(gl.ring.slots.iter().all(|s| s.registered == 0 && matches!(s.flight, Flight::Idle)));
+        // Intercept only the teardown under test. Forward to the actual
+        // driver, counting successful releases after the presenter is gone.
+        use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering}};
+        type Unregister = unsafe extern "system" fn(*mut c_void) -> i32;
+        type Delete = unsafe extern "system" fn(*mut c_void);
+        type SyncStream = unsafe extern "system" fn(*mut c_void) -> i32;
+        static UNREGISTER: OnceLock<Unregister> = OnceLock::new();
+        static DELETE: OnceLock<Delete> = OnceLock::new();
+        static SYNC: OnceLock<SyncStream> = OnceLock::new();
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        static DELETED: AtomicUsize = AtomicUsize::new(0);
+        static DRAINED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn unregister(resource: *mut c_void) -> i32 {
+            let rc = unsafe { UNREGISTER.get().unwrap()(resource) };
+            if rc == 0 { RELEASED.fetch_add(1, Ordering::Relaxed); }
+            rc
+        }
+        unsafe extern "system" fn delete(sync: *mut c_void) {
+            unsafe { DELETE.get().unwrap()(sync) };
+            DELETED.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "system" fn synchronize(stream: *mut c_void) -> i32 {
+            let rc = unsafe { SYNC.get().unwrap()(stream) };
+            if rc == 0 { DRAINED.fetch_add(1, Ordering::Relaxed); }
+            rc
+        }
+        UNREGISTER.set(gl.cuda.graphics_unregister_resource).unwrap();
+        DELETE.set(gl.gl.delete_sync).unwrap();
+        SYNC.set(gl.cuda.stream_synchronize).unwrap();
+        gl.cuda.graphics_unregister_resource = unregister;
+        gl.gl.delete_sync = delete;
+        gl.cuda.stream_synchronize = synchronize;
+        // Force a real post-copy failure. The SDL replacement drops the GL
+        // presenter with two submitted slots and one unfenced upload.
+        for _ in 0..2 {
+            gl.present_cuda(&source, None, None, None)?;
+        }
+        assert_eq!(DRAINED.load(Ordering::Relaxed), 0);
+        unsafe extern "system" fn no_fence(_: u32, _: u32) -> *mut c_void { ptr::null_mut() }
+        gl.gl.fence_sync = no_fence;
+        let mut display = crate::viewer::ViewerDisplay::CudaGl(gl);
+        let seq = source.seq;
+        let mut frame = DecodedFrame::Cuda(source);
+        let prefer = std::sync::atomic::AtomicBool::new(true);
+        let switched = display.present_gl_or_fallback(&mut frame, &prefer, |gl, frame| {
+            let DecodedFrame::Cuda(cu) = frame else { unreachable!() };
+            gl.present_cuda(cu, None, None, None)
+        })?;
+        assert!(switched.is_some());
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 3 * SLOT_COUNT);
+        assert_eq!(DELETED.load(Ordering::Relaxed), 2);
+        assert_eq!(DRAINED.load(Ordering::Relaxed), 1);
+        eprintln!("SDL fallback: 9/9 registrations released, 2/2 fences deleted, 1 partial upload drained");
+        assert!(!prefer.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(frame, DecodedFrame::Cpu(_)));
+        assert_eq!(frame.seq(), seq);
+        Ok(())
+    }
 
     #[test]
     fn gl_timings_separate_creation_upload_and_swap() -> Result<()> {

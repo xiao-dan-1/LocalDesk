@@ -616,8 +616,9 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
     let tot_col = rep
         .map(|r| classify_stage_p95(r.total.p95_ms, 25.0, 45.0))
         .unwrap_or(OsdColor::Muted);
-    let jit_col = rep
-        .map(|r| classify_stage_p95(r.active_jitter.unwrap_or(r.jitter).p95_ms, 15.0, 30.0))
+    let jit_p95 = rep.map(|r| r.transit_jitter.or(r.active_jitter).unwrap_or(r.jitter).p95_ms);
+    let jit_col = jit_p95
+        .map(|ms| classify_stage_p95(ms, 15.0, 30.0))
         .unwrap_or(OsdColor::Muted);
     let enc_col = rep
         .map(|r| classify_stage_p95(r.encode.p95_ms, 12.0, 20.0))
@@ -633,7 +634,7 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
         .unwrap_or(OsdColor::Muted);
 
     let tot_cell = format_p50_p95_fixed9(rep.map(|r| (r.total.p50_ms, r.total.p95_ms)));
-    let jit_cell = format_jit_cell5(rep.map(|r| r.active_jitter.unwrap_or(r.jitter).p95_ms));
+    let jit_cell = format_jit_cell5(jit_p95);
     rows.push(OsdRow::Text(vec![
         OsdSpan::new("Delay  ", OsdColor::Muted),
         OsdSpan::new("P50/P95 (ms)     ", OsdColor::Muted),
@@ -1214,6 +1215,28 @@ mod tests {
         assert!(cache.update(max_rows, 1));
         let dim_max = cache.dimensions();
         assert_eq!(dim_min, dim_max, "OSD texture dimensions must never jitter");
+    }
+
+    #[test]
+    fn jit_cell_uses_transit_p95_and_preserves_thresholds_and_fallback() {
+        let mut snap = sample_snapshot();
+        for (value, expected, color) in [
+            (Some(0.0), 0.0, OsdColor::Normal),
+            (Some(15.0), 15.0, OsdColor::Warn),
+            (Some(30.0), 30.0, OsdColor::Alert),
+            (None, 55.0, OsdColor::Alert),
+        ] {
+            let report = snap.report.as_mut().unwrap();
+            report.active_jitter = Some(localdesk_core::StageSummary { p95_ms: 55.0, ..Default::default() });
+            report.transit_jitter = value.map(|p95_ms| localdesk_core::StageSummary { p95_ms, ..Default::default() });
+            let rows = format_osd_lines(&snap);
+            let cell = rows.iter().find_map(|row| match row {
+                OsdRow::Text(spans) => spans.windows(2).find(|p| p[0].text == "Jit ").map(|p| &p[1]),
+                _ => None,
+            }).unwrap();
+            assert_eq!(cell.text.trim(), format!("{expected:.1}"));
+            assert_eq!(cell.color, color);
+        }
     }
 
     #[test]

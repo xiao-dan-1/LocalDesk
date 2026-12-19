@@ -625,6 +625,7 @@ pub struct TelemetrySummary {
     pub inter_frame_jitter_ms: StageSummary,
     pub active_jitter_ms: Option<StageSummary>,
     pub active_jitter_samples: u64,
+    pub transit_jitter_ms: Option<StageSummary>,
     pub backpressure: BackpressureSummary,
     pub transport: TransportSummary,
     pub log_dropped_events: u64,
@@ -717,6 +718,8 @@ pub(crate) struct TelemetryJsonRecord {
     pub active_jitter_ms: Option<StageSummaryJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_jitter_samples: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transit_jitter_ms: Option<StageSummaryJson>,
     pub backpressure: BackpressureSummary,
     pub transport: TransportSummary,
     #[serde(default)]
@@ -791,6 +794,7 @@ impl TelemetrySummary {
             inter_frame_jitter_ms: Some(self.inter_frame_jitter_ms.into()),
             active_jitter_ms: self.active_jitter_ms.map(Into::into),
             active_jitter_samples: Some(self.active_jitter_samples),
+            transit_jitter_ms: self.transit_jitter_ms.map(Into::into),
             backpressure: self.backpressure.clone(),
             transport: self.transport.clone(),
             log_dropped_events: self.log_dropped_events,
@@ -1027,6 +1031,7 @@ mod tests {
                 p99_ms: 1.3,
             }),
             active_jitter_samples: 298,
+            transit_jitter_ms: Some(StageSummary { p50_ms: 0.0, p95_ms: 1.25, p99_ms: 9.8 }),
             backpressure: BackpressureSummary::default(),
             transport: TransportSummary {
                 video_bytes: 7_500_000,
@@ -1056,6 +1061,10 @@ mod tests {
 
         let parsed: TelemetryJsonRecord =
             serde_json::from_str(&line).expect("serde_json round-trip parses TelemetrySummary");
+        assert_eq!(parsed.transit_jitter_ms.unwrap().p95, Some(1.25));
+        let legacy = TelemetrySummary { transit_jitter_ms: None, ..summary }.to_json_line();
+        assert!(!legacy.contains("transit_jitter_ms"));
+        assert!(serde_json::from_str::<TelemetryJsonRecord>(&legacy).unwrap().transit_jitter_ms.is_none());
         assert_eq!(parsed.session_id, 7);
         assert_eq!(parsed.peer, "host\"win\\1\nctrl\x07");
         assert_eq!(parsed.ping_min_rtt_ms, Some(0.0));

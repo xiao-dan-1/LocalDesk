@@ -771,6 +771,9 @@ pub struct LatencyReport {
     pub jitter: StageSummary,
     pub active_jitter: Option<StageSummary>,
     pub active_jitter_samples: usize,
+    /// Percentiles of absolute RFC 3550 §6.4.1 transit differences, in ms.
+    /// Uses presentation as arrival, including decode/render delays (no RTP EWMA).
+    pub transit_jitter: Option<StageSummary>,
 }
 
 /// Sliding-window latency statistics recorder (default capacity: 120 frames).
@@ -892,7 +895,33 @@ impl LatencyStats {
             jitter: exact.jitter,
             active_jitter: exact.active_jitter,
             active_jitter_samples: exact.active_jitter_samples,
+            transit_jitter: self.transit_jitter(),
         })
+    }
+
+    fn transit_jitter(&self) -> Option<StageSummary> {
+        let mut previous: Option<(u64, u64)> = None;
+        let mut deltas = Vec::with_capacity(self.samples.len().saturating_sub(1));
+        for s in &self.samples {
+            let (capture, present) = (s.capture_us, s.present_us);
+            if capture == 0 || present == 0 {
+                previous = None;
+                continue;
+            }
+            if let Some((c, p)) = previous {
+                // A replayed cached keyframe cannot advance either anchor.
+                if capture == c && present >= p {
+                    continue;
+                }
+                if capture > c && present > p {
+                    deltas.push((present - p).abs_diff(capture - c));
+                }
+            }
+            // Rebase after either clock steps backwards. Never subtract epochs
+            // from different machines or filter long, legitimate VFR gaps.
+            previous = Some((capture, present));
+        }
+        (!deltas.is_empty()).then(|| summarize_stage(deltas.into_iter()))
     }
 
     fn exact_summaries(&self) -> ExactLatencySummaries {
@@ -1287,6 +1316,41 @@ mod tests {
         stats.clear();
         assert!(stats.is_empty());
         assert!(stats.report().is_none());
+    }
+
+    #[test]
+    fn transit_jitter_tracks_delay_not_variable_frame_rate() {
+        let mut stats = LatencyStats::new(32);
+        let mut c = 81_000_000;
+        let mut p = 900_000;
+        for dt in [0, 20, 72, 16, 85, 20, 72, 16, 85, 2000] {
+            c += dt * 1000;
+            p += dt * 1000;
+            stats.push_timestamps(FrameTimestamps {
+                capture_us: c, present_us: p, ..Default::default()
+            });
+        }
+        let report = stats.report().unwrap();
+        assert!(report.active_jitter.unwrap().p95_ms > 50.0);
+        assert_eq!(report.transit_jitter, Some(StageSummary::default()));
+        stats.push_timestamps(FrameTimestamps {
+            capture_us: c + 16_000, present_us: p + 116_000, ..Default::default()
+        });
+        assert_eq!(stats.report().unwrap().transit_jitter.unwrap().p95_ms, 100.0);
+    }
+
+    #[test]
+    fn transit_jitter_ignores_cached_frames_and_rebases_clock_steps() {
+        let mut stats = LatencyStats::new(12);
+        for (capture_us, present_us, expected) in [
+            (100, 1000, None), (100, 1500, None), (1100, 2000, Some(0.0)),
+            (50, 3000, Some(0.0)), (60, 3010, Some(0.0)), (70, 100, Some(0.0)),
+            (80, 110, Some(0.0)), (0, 500, Some(0.0)), (500, 6000, Some(0.0)),
+            (101_500, 7000, Some(100.0)),
+        ] {
+            stats.push_timestamps(FrameTimestamps { capture_us, present_us, ..Default::default() });
+            assert_eq!(stats.report().unwrap().transit_jitter.map(|t| t.p95_ms), expected);
+        }
     }
 
     #[test]

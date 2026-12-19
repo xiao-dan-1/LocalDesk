@@ -1266,6 +1266,9 @@ struct AvCudaDeviceContext {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Zero-copy NVDEC-decoded CUDA GPU frame keeping its ref-counted `AVFrame` alive until drop.
+/// Clones retain the same immutable device buffers via av_frame_clone. The renderer
+/// owns a separate reference so the caller can still download the frame on fallback.
+#[derive(Clone)]
 pub struct DecodedCudaFrame {
     frame: AVFrame,
     pub seq: u64,
@@ -3117,6 +3120,14 @@ mod tests {
     use super::*;
     use localdesk_core::{ScreenCapturer, SyntheticCapturer};
 
+    // These tests share the process-wide hardware decoder device. Concurrent
+    // teardown/reconfiguration crashed inside libnvcuvid on the RTX 2070.
+    // Hold the guard until the last decoder and its frames have been dropped.
+    fn hardware_decoder_test() -> std::sync::MutexGuard<'static, ()> {
+        static DEVICE: Mutex<()> = Mutex::new(());
+        DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn cuda_interop_accepts_only_8_bit_nv12_and_yuv444p() {
@@ -3178,6 +3189,7 @@ mod tests {
 
     #[test]
     fn x264_encode_decode_30_frames() {
+        let _device = hardware_decoder_test();
         let mut cap = SyntheticCapturer::new(640, 360);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
             width: 640,
@@ -3228,6 +3240,7 @@ mod tests {
 
     #[test]
     fn auto_encoder_smoke_test() {
+        let _device = hardware_decoder_test();
         let mut cap = SyntheticCapturer::new(640, 360);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
             width: 640,
@@ -3252,6 +3265,7 @@ mod tests {
 
     #[test]
     fn nvenc_and_x264_yuv444_roundtrip() {
+        let _device = hardware_decoder_test();
         for pref in [EncoderPreference::Auto, EncoderPreference::X264] {
             let mut cap = SyntheticCapturer::new(640, 360);
             let mut enc = FfmpegH264Encoder::new(EncoderConfig {
@@ -3372,6 +3386,7 @@ mod tests {
 
     #[test]
     fn hevc_nvenc_444_roundtrip_and_decode_latency() {
+        let _device = hardware_decoder_test();
         if !available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
             return;
         }
@@ -3406,6 +3421,7 @@ mod tests {
 
     #[test]
     fn hevc_and_h264_decoder_handles_midstream_resolution_change() {
+        let _device = hardware_decoder_test();
         for (pref, chroma) in [
             (EncoderPreference::Auto, ChromaFormat::Yuv444),
             (EncoderPreference::X264, ChromaFormat::Yuv420),
@@ -3549,11 +3565,13 @@ mod tests {
 
     #[test]
     fn prewarm_hw_decoder_is_idempotent() {
+        let _device = hardware_decoder_test();
         assert_eq!(prewarm_hw_decoder(), prewarm_hw_decoder());
     }
 
     #[test]
     fn encoder_dynamic_bitrate_reconfig_reduces_output_size() {
+        let _device = hardware_decoder_test();
         let mut prefs = vec![EncoderPreference::X264];
         if available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
             prefs.insert(0, EncoderPreference::Auto);
@@ -3776,6 +3794,7 @@ mod tests {
 
     #[test]
     fn bug3_fine_text_yuv444_beats_yuv420_chroma_and_retains_1px_strokes() {
+        let _device = hardware_decoder_test();
         use localdesk_core::{evaluate_bgra_quality, FineTextCapturer};
         let eval_chroma = |chroma: ChromaFormat| {
             let mut cap = FineTextCapturer::new(1280, 720);
@@ -3814,6 +3833,7 @@ mod tests {
 
     #[test]
     fn bug6_reencoding_same_static_frame_seq_uses_monotonic_pts() {
+        let _device = hardware_decoder_test();
         let mut cap = SyntheticCapturer::new(320, 180);
         let raw = cap.next_frame().unwrap().unwrap();
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
@@ -4247,6 +4267,7 @@ mod tests {
 
     #[test]
     fn nvenc_color_accuracy_and_cuda_zerocopy_probe() {
+        let _device = hardware_decoder_test();
         // Test primary colors on Solid 256x256 tiles (Turing HEVC NVENC min supported dim is >=144)
         let (w, h) = (256u32, 256u32);
         let primaries: [(&str, [u8; 4]); 4] = [
@@ -4430,6 +4451,7 @@ mod tests {
 
     #[test]
     fn nvenc_intra_refresh_suppresses_periodic_idr_and_honors_forced_idr() {
+        let _device = hardware_decoder_test();
         if !available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
             return;
         }
@@ -4475,6 +4497,7 @@ mod tests {
     #[test]
     #[ignore]
     fn profile_1440p_copy_and_codec_breakdown() {
+        let _device = hardware_decoder_test();
         let mut cap = SyntheticCapturer::new(2560, 1440);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
             width: 2560,

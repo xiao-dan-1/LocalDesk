@@ -122,6 +122,13 @@ impl Record {
             "texture_recreate_us": self.render.texture_recreate_us,
             "texture_update_us": self.render.texture_update_us,
             "draw_present_us": self.render.draw_present_us,
+            "map_us": self.render.map_us,
+            "copy_us": self.render.copy_us,
+            "unmap_us": self.render.unmap_us,
+            "fence_wait_us": self.render.fence_wait_us,
+            "draw_us": self.render.draw_us,
+            "swap_us": self.render.swap_us,
+            "busy_retries": self.render.busy_retries,
             "recv_to_present_us": self.recv_to_present_us, "render_driver": self.render_driver,
         })
     }
@@ -132,6 +139,14 @@ pub(crate) struct RenderTimes {
     pub texture_recreate_us: u64,
     pub texture_update_us: u64,
     pub draw_present_us: u64,
+    // CPU wall time inside driver calls, not GPU execution duration.
+    pub map_us: u64,
+    pub copy_us: u64,
+    pub unmap_us: u64,
+    pub fence_wait_us: u64,
+    pub draw_us: u64,
+    pub swap_us: u64,
+    pub busy_retries: u64,
 }
 
 /// Follows the frame through the single-slot handoff. A shutdown with a pending

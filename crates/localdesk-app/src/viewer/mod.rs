@@ -514,6 +514,7 @@ impl ViewerTelemetryRecorder {
             inter_frame_jitter_ms,
             active_jitter_ms,
             active_jitter_samples,
+            transit_jitter_ms: rep.and_then(|r| r.transit_jitter),
             backpressure,
             transport,
             log_dropped_events: log_dropped_events(),
@@ -940,6 +941,22 @@ impl ViewerLatest {
 
     fn has_frame(&self) -> bool {
         self.slot.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    // Requeue only if the decoder has not already supplied something newer.
+    // Leave the newest frame pending even on a completely static desktop.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn defer_if_latest(&self, mut frame: ViewerFrame) -> Result<bool> {
+        let mut guard = self.slot.lock().map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
+        if guard.is_some() {
+            drop(guard);
+            if let Some(p) = &mut frame.3 {
+                p.overwritten();
+            }
+            return Ok(false);
+        }
+        *guard = Some(frame);
+        Ok(true)
     }
 
     fn take_frame(&self) -> Result<Option<ViewerFrame>> {
@@ -2253,6 +2270,8 @@ impl ViewerDisplay {
         let vdrv = video.current_video_driver().to_string();
         let mut builder = video.window(title, win_w, win_h);
         builder.position_centered().resizable().allow_highdpi();
+        #[cfg(test)]
+        builder.hidden();
         let window = builder.build().context("create SDL2 window")?;
         let mut canvas = window
             .into_canvas()
@@ -2290,7 +2309,7 @@ impl ViewerDisplay {
     // GL registration happens on the first real frame and again on resize.
     // Change backend once, keeping the session, including any queued CUDA frame.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    fn present_gl_or_fallback(
+    pub(super) fn present_gl_or_fallback(
         &mut self,
         frame: &mut DecodedFrame,
         prefer_cuda: &AtomicBool,
@@ -3737,6 +3756,8 @@ fn run_sdl_inner(
                 }
             }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let mut busy = false;
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             if let Some(name) = display.present_gl_or_fallback(
                 &mut frame,
                 &shared.prefer_cuda_zero_copy,
@@ -3745,7 +3766,10 @@ fn run_sdl_inner(
                     let hud = gl_hud_overlay.as_ref();
                     let cursor = gl_overlay.as_ref();
                     match frame {
-                        DecodedFrame::Cuda(cuda) => gl.present_cuda(cuda, hud, cursor, times),
+                        DecodedFrame::Cuda(cuda) => {
+                            busy = !gl.try_present_cuda(cuda, hud, cursor, times)?;
+                            Ok(())
+                        }
                         DecodedFrame::Cpu(raw) => gl.present_cpu(raw, hud, cursor, times),
                     }
                 },
@@ -3764,6 +3788,20 @@ fn run_sdl_inner(
                 if let Some(p) = &mut sample {
                     *p.render() = RenderTimes::default();
                 }
+            }
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if busy {
+                if !latest.defer_if_latest((frame, ts, decode_start_us, sample))? {
+                    if let Ok(guard) = shared.recorder_slot.lock() {
+                        if let Some(rec) = guard.as_ref() {
+                            rec.counters.present_overwritten.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                // Poll next tick without blocking input, spinning, or accounting
+                // a deferred frame as presented. New SDL events wake us early.
+                pending_first_event = event_pump.wait_event_timeout(1);
+                continue;
             }
             let uploaded = match (&mut display, frame) {
                 (ViewerDisplay::Sdl(canvas), DecodedFrame::Cpu(raw)) => {
@@ -4774,6 +4812,26 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
+    fn busy_ring_retries_last_frame_without_displacing_a_newer_one() -> Result<()> {
+        use localdesk_core::{ScreenCapturer, SyntheticCapturer};
+        let latest = ViewerLatest::new();
+        let mut cap = SyntheticCapturer::new(16, 16);
+        let mut next = || -> Result<ViewerFrame> {
+            Ok((DecodedFrame::Cpu(cap.next_frame()?.unwrap()), FrameTimestamps::default(), 0, None))
+        };
+        let first = next()?;
+        assert!(latest.defer_if_latest(first)?);
+        let pending = latest.take_frame()?.unwrap();
+        let newer = next()?;
+        let seq = newer.0.seq();
+        assert!(latest.push(newer).is_none());
+        assert!(!latest.defer_if_latest(pending)?);
+        assert_eq!(latest.take_frame()?.unwrap().0.seq(), seq);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
     fn desktop_fallback_cannot_be_undone_by_late_window_init() {
         let mut shared = ViewerUiShared::new(String::new(), String::new());
         shared.prepare_desktop(ViewerRenderPref::CudaGl);
@@ -4968,7 +5026,8 @@ mod tests {
         assert!(matches!(row["convert_branch"].as_str(), Some("yuv444_avx2" | "yuv444_scalar")));
         for k in ["packet_prepare_us", "decode_submit_receive_us", "hw_download_us",
                   "hw_download_retries", "cpu_convert_us", "decode_total_us", "ui_wait_us",
-                  "texture_recreate_us", "texture_update_us", "draw_present_us", "payload_bytes"] {
+                  "texture_recreate_us", "texture_update_us", "draw_present_us", "payload_bytes",
+                  "map_us", "copy_us", "unmap_us", "fence_wait_us", "draw_us", "swap_us", "busy_retries"] {
             assert!(row[k].is_u64(), "{k}");
         }
         Ok(())
@@ -5054,6 +5113,7 @@ mod tests {
             jitter: StageSummary { p50_ms: 0.5, p95_ms: 1.2, p99_ms: 1.5 },
             active_jitter: Some(StageSummary { p50_ms: 0.5, p95_ms: 1.2, p99_ms: 1.5 }),
             active_jitter_samples: 28,
+            transit_jitter: Some(StageSummary::default()),
         };
         let grabbed_with_stats = format_viewer_title(&ViewerTitleParams {
             one_to_one: true,
