@@ -4,6 +4,17 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-19
+
+### Added
+- **Local frame diagnostics (`1429bff`)**. Set `LOCALDESK_DECODE_PROFILE` to a JSONL file to record decode stages in Viewer and verify. Viewer also records presentation timings and frames replaced before presentation. Profiling is off by default. The wire format and standard telemetry schema are unchanged.
+- **Windows CUDA-GL presentation (`89db419`)**. The desktop Viewer now defaults to `auto` on Windows and Linux. Windows loads `nvcuda.dll` from the system directory and checks the OpenGL device with `cuGLGetDevices_v2`. Zero-copy accepts 8-bit YUV444P and NV12 CUDA surfaces. The Viewer falls back to SDL if initialization or interop fails. Set `LOCALDESK_VIEWER_RENDER=sdl` to skip CUDA-GL.
+
+### Validation and known issues
+- On an RTX 4070 Ti SUPER, the T7-b 1080p HEVC 4:4:4 test at 20 fps measured lower receive-to-present P50/P95/P99 with CUDA-GL in each of P2, P3, P5 and P8. At P8 with video/memory clocks of 1185/405 MHz and PCIe Gen1, P95 fell from 31.97 to 21.94 ms and P99 from 60.91 to 26.30 ms (42 SDL and 111 CUDA-GL frames). The runs spent different amounts of time in each state. Across all states, P95 rose from 12.67 to 14.24 ms at 20 fps and from 3.52 to 4.44 ms at 60 fps.
+- After the startup fix, T7-c recorded zero downloads on all 1,559 decoded frames, including frame zero in both runs. Presentation continued through a window resize from 1280×720 to 1920×1080 and back. These pre-release runs used synthetic video.
+- Intermittent 1440p stalls, the wired-network comparison, two-hour color stability and field checks of fallback on non-NVIDIA and multi-GPU systems remain open.
+
 ## [1.10.2] - 2026-12-19
 
 ### Fixed
