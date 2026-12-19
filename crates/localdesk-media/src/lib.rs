@@ -1237,7 +1237,7 @@ unsafe extern "C" fn select_hw_pix_fmt(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Underlying pixel format of a zero-copy NVDEC CUDA surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CudaSwPixFmt {
@@ -1245,7 +1245,18 @@ pub enum CudaSwPixFmt {
     Yuv444p,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl CudaSwPixFmt {
+    fn from_ffmpeg(fmt: ffi::AVPixelFormat) -> Option<Self> {
+        match fmt {
+            ffi::AV_PIX_FMT_NV12 => Some(Self::Nv12),
+            ffi::AV_PIX_FMT_YUV444P => Some(Self::Yuv444p),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[repr(C)]
 struct AvCudaDeviceContext {
     cuda_ctx: *mut c_void,
@@ -1253,7 +1264,7 @@ struct AvCudaDeviceContext {
     internal: *mut c_void,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 /// Zero-copy NVDEC-decoded CUDA GPU frame keeping its ref-counted `AVFrame` alive until drop.
 pub struct DecodedCudaFrame {
     frame: AVFrame,
@@ -1269,12 +1280,12 @@ pub struct DecodedCudaFrame {
     pub capture_us: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 // SAFETY: `frame` owns a ref-counted FFmpeg `AVBufferRef` keeping the CUDA surfaces and
 // parent `AVHWFramesContext` valid across thread moves until dropped or read on the UI thread.
 unsafe impl Send for DecodedCudaFrame {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl std::fmt::Debug for DecodedCudaFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DecodedCudaFrame")
@@ -1291,7 +1302,7 @@ impl std::fmt::Debug for DecodedCudaFrame {
 #[derive(Debug)]
 pub enum DecodedFrame {
     Cpu(RawFrame),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     Cuda(DecodedCudaFrame),
 }
 
@@ -1299,7 +1310,7 @@ impl DecodedFrame {
     pub fn seq(&self) -> u64 {
         match self {
             Self::Cpu(f) => f.seq,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(f) => f.seq,
         }
     }
@@ -1307,7 +1318,7 @@ impl DecodedFrame {
     pub fn width(&self) -> u32 {
         match self {
             Self::Cpu(f) => f.width,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(f) => f.width,
         }
     }
@@ -1315,7 +1326,7 @@ impl DecodedFrame {
     pub fn height(&self) -> u32 {
         match self {
             Self::Cpu(f) => f.height,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(f) => f.height,
         }
     }
@@ -1323,7 +1334,7 @@ impl DecodedFrame {
     pub fn capture_us(&self) -> u64 {
         match self {
             Self::Cpu(f) => f.capture_us,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(f) => f.capture_us,
         }
     }
@@ -1331,7 +1342,7 @@ impl DecodedFrame {
     pub fn into_recyclable_buffer(self) -> Option<Vec<u8>> {
         match self {
             Self::Cpu(f) => Some(f.data),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Cuda(_) => None,
         }
     }
@@ -1618,11 +1629,7 @@ impl FfmpegH264Decoder {
             _hw_state: hw_state,
             sw_frame: AVFrame::new(),
             sw_frame_hw_fmt: ffi::AV_PIX_FMT_NONE,
-            output: CpuFrameConverter {
-                recycled_bufs: Vec::with_capacity(2),
-                sws_cache: DecoderSwsCache::new(),
-                i420_frame: AVFrame::new(),
-            },
+            output: CpuFrameConverter::new(),
         }
     }
 
@@ -1710,13 +1717,13 @@ impl FfmpegH264Decoder {
         let (frame, ts) = self.decode_frame_with_profile(packet, false, profile)?;
         match frame {
             DecodedFrame::Cpu(raw) => Ok((raw, ts)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             DecodedFrame::Cuda(cuda) => Ok((self.download_cuda_to_cpu(&cuda)?, ts)),
         }
     }
 
     /// Decodes `packet`, keeping the surface in CUDA device memory (`DecodedFrame::Cuda`)
-    /// when `prefer_cuda_zero_copy` is `true` on Linux NVDEC, or falling back cleanly to CPU.
+    /// when `prefer_cuda_zero_copy` is `true` on Linux or Windows NVDEC, or falling back cleanly to CPU.
     pub fn decode_frame_with_timestamps(
         &mut self,
         packet: &EncodedPacket,
@@ -1820,7 +1827,7 @@ impl FfmpegH264Decoder {
             Err(err) => return Err(err),
         };
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if prefer_cuda_zero_copy && av_frame.format == ffi::AV_PIX_FMT_CUDA {
             if let Some(cuda_frame) = try_wrap_cuda_frame(&av_frame, &packet.header) {
                 self.had_decoded_frame = true;
@@ -1950,7 +1957,7 @@ impl FfmpegH264Decoder {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     /// Transfers a CUDA-resident decoded frame to system memory and extracts a CPU `RawFrame`.
     pub fn download_cuda_to_cpu(&mut self, cuda: &DecodedCudaFrame) -> Result<RawFrame> {
         self.transfer_hw_frame_to_sw(&cuda.frame, None)
@@ -1959,7 +1966,28 @@ impl FfmpegH264Decoder {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl DecodedCudaFrame {
+    /// Recover the in-flight frame if interop fails after decode. Subsequent
+    /// frames go through the decoder's cached CPU conversion path as usual.
+    pub fn download_for_sdl(&self) -> Result<RawFrame> {
+        let mut sw = AVFrame::new();
+        sw.hwframe_transfer_data(&self.frame).context("download in-flight CUDA frame")?;
+        // SAFETY: the new software frame is uniquely owned here.
+        unsafe { sw.deref_mut().color_range = self.frame.color_range };
+        CpuFrameConverter::new().convert(&sw, self.seq, self.capture_us).map(|(raw, _)| raw)
+    }
+}
+
 impl CpuFrameConverter {
+    fn new() -> Self {
+        Self {
+            recycled_bufs: Vec::with_capacity(2),
+            sws_cache: DecoderSwsCache::new(),
+            i420_frame: AVFrame::new(),
+        }
+    }
+
     fn convert(
         &mut self,
         decoded_ref: &AVFrame,
@@ -2025,7 +2053,7 @@ fn nv12_direct_enabled() -> bool {
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn try_wrap_cuda_frame(av_frame: &AVFrame, header: &VideoFrameHeader) -> Option<DecodedCudaFrame> {
     if av_frame.hw_frames_ctx.is_null() || av_frame.width <= 0 || av_frame.height <= 0 {
         return None;
@@ -2034,17 +2062,16 @@ fn try_wrap_cuda_frame(av_frame: &AVFrame, header: &VideoFrameHeader) -> Option<
     let height = u32::try_from(av_frame.height).ok()?;
     // SAFETY: `av_frame.hw_frames_ctx` is a live `AVBufferRef*` pointing to `AVHWFramesContext`.
     let (sw_pix_fmt, cuda_ctx, cuda_stream) = unsafe {
-        let frames_ctx = &*((*av_frame.hw_frames_ctx).data as *const ffi::AVHWFramesContext);
-        let sw_fmt = match frames_ctx.sw_format {
-            f if f == ffi::AV_PIX_FMT_NV12 => CudaSwPixFmt::Nv12,
-            f if f == ffi::AV_PIX_FMT_YUV444P => CudaSwPixFmt::Yuv444p,
-            _ => return None,
-        };
+        let frames_ctx = ((*av_frame.hw_frames_ctx).data as *const ffi::AVHWFramesContext).as_ref()?;
+        let sw_fmt = CudaSwPixFmt::from_ffmpeg(frames_ctx.sw_format)?;
+        if sw_fmt == CudaSwPixFmt::Nv12 && (width % 2 != 0 || height % 2 != 0) {
+            return None;
+        }
         if frames_ctx.device_ctx.is_null() {
             return None;
         }
         let dev_ctx = &*frames_ctx.device_ctx;
-        if dev_ctx.hwctx.is_null() {
+        if dev_ctx.type_ != ffi::AV_HWDEVICE_TYPE_CUDA || dev_ctx.hwctx.is_null() {
             return None;
         }
         let cuda_hw = &*(dev_ctx.hwctx as *const AvCudaDeviceContext);
@@ -3089,6 +3116,17 @@ pub fn decode_image_to_png(mime: &str, bytes: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use localdesk_core::{ScreenCapturer, SyntheticCapturer};
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn cuda_interop_accepts_only_8_bit_nv12_and_yuv444p() {
+        assert_eq!(CudaSwPixFmt::from_ffmpeg(ffi::AV_PIX_FMT_NV12), Some(CudaSwPixFmt::Nv12));
+        assert_eq!(CudaSwPixFmt::from_ffmpeg(ffi::AV_PIX_FMT_YUV444P), Some(CudaSwPixFmt::Yuv444p));
+        for fmt in [ffi::AV_PIX_FMT_P010LE, ffi::AV_PIX_FMT_YUV444P10LE,
+                    ffi::AV_PIX_FMT_YUV444P16LE, ffi::AV_PIX_FMT_YUV420P] {
+            assert_eq!(CudaSwPixFmt::from_ffmpeg(fmt), None);
+        }
+    }
 
     #[test]
     fn decode_profile_software_reports_real_conversion_and_preserves_pixels() -> Result<()> {
@@ -4243,13 +4281,19 @@ mod tests {
             .unwrap();
             let pkt = enc.encode(&raw, true).unwrap();
             let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).unwrap();
-            let (d, _) = dec.decode_frame_with_timestamps(&pkt, cfg!(target_os = "linux")).unwrap();
+            let (d, _) = dec
+                .decode_frame_with_timestamps(&pkt, cfg!(any(target_os = "linux", target_os = "windows")))
+                .unwrap();
             let cpu = match d {
                 DecodedFrame::Cpu(r) => r,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 DecodedFrame::Cuda(c) => {
                     assert_eq!((c.width, c.height), (w, h));
-                    dec.download_cuda_to_cpu(&c).unwrap()
+                    let cpu = dec.download_cuda_to_cpu(&c).unwrap();
+                    let recovered = c.download_for_sdl().unwrap();
+                    assert_eq!(recovered.format, cpu.format);
+                    assert_eq!(recovered.data, cpu.data);
+                    cpu
                 }
             };
             let out_bgra = raw_frame_to_bgra(&cpu).unwrap();
@@ -4413,11 +4457,11 @@ mod tests {
                 keyframe_seqs.push(seq);
             }
             let (decoded, _) = dec
-                .decode_frame_with_timestamps(&pkt, cfg!(target_os = "linux"))
+                .decode_frame_with_timestamps(&pkt, cfg!(any(target_os = "linux", target_os = "windows")))
                 .expect("decode NVENC intra-refresh frame");
             match decoded {
                 DecodedFrame::Cpu(r) => assert_eq!(r.seq, seq),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 DecodedFrame::Cuda(c) => assert_eq!(c.seq, seq),
             }
         }

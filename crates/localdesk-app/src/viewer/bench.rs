@@ -8,7 +8,6 @@ use localdesk_core::{percentile_f64, LatencyStats, RawFrame, StageSummary};
 use localdesk_media::{DecodedFrame, FfmpegH264Decoder};
 use localdesk_proto::{unix_now_us, FrameTimestamps, PixelFormat};
 use sdl2::event::Event;
-use sdl2::pixels::PixelFormatEnum;
 
 use super::{
     connect_client_session, fit_window_size, parse_welcome_info, present_frame,
@@ -426,19 +425,16 @@ fn cursor_at_target(pos: Option<(f32, f32)>, target: (f32, f32)) -> bool {
     pos.is_some_and(|(x, y)| (x - target.0).abs() < TOLERANCE && (y - target.1).abs() < TOLERANCE)
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn classify_decoded_patch(display: Option<&ViewerDisplay>, frame: &DecodedFrame) -> Result<PatchColor> {
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn classify_decoded_patch(
+    gl: &crate::cuda_gl::CudaGlPresenter,
+    frame: &DecodedFrame,
+) -> Result<PatchColor> {
     match frame {
         DecodedFrame::Cpu(raw) => classify_center_patch(raw),
-        #[cfg(target_os = "linux")]
-        DecodedFrame::Cuda(cuda) => {
-            let Some(ViewerDisplay::CudaGl(gl)) = display else {
-                bail!("CUDA patch requires a CUDA-GL display");
-            };
-            gl.sample_cuda_center_rgb(cuda)
-                .map(|(r, g, b)| classify_rgb_patch(u64::from(r), u64::from(g), u64::from(b)))
-                .context("sample CUDA center pixel")
-        }
+        DecodedFrame::Cuda(cuda) => gl.sample_cuda_center_rgb(cuda)
+            .map(|(r, g, b)| classify_rgb_patch(u64::from(r), u64::from(g), u64::from(b)))
+            .context("sample CUDA center pixel"),
     }
 }
 
@@ -516,7 +512,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 None
             };
 
-            let (video_driver, renderer_name) = sdl_state
+            let (video_driver, mut renderer_name) = sdl_state
                 .as_ref()
                 .map(|(_, _, _, _, vd, rn)| (vd.clone(), rn.clone()))
                 .unwrap_or_else(|| ("headless".to_string(), "none".to_string()));
@@ -525,63 +521,68 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 Some((_sdl, _video, d, ep, _, _)) => (Some(d), Some(ep)),
                 None => (None, None),
             };
-            let texture_creator = match display_opt.as_ref() {
-                Some(ViewerDisplay::Sdl(c)) => Some(c.texture_creator()),
-                _ => None,
-            };
+            let texture_creator = super::SdlCreator::new();
             let mut tex_w = info.stream_w.max(16);
             let mut tex_h = info.stream_h.max(16);
             let mut tex_format = PixelFormat::I420;
-            let mut texture_opt = match texture_creator.as_ref() {
-                Some(tc) => Some(
-                    tc.create_texture_streaming(PixelFormatEnum::IYUV, tex_w, tex_h)
-                        .context("create bench SDL2 streaming texture")?,
-                ),
+            let mut texture_opt = match display_opt.as_ref() {
+                Some(display) => display.sdl_texture(&texture_creator, tex_w, tex_h)?,
                 None => None,
             };
             let mut stream_w = info.stream_w;
             let mut stream_h = info.stream_h;
             let mut patch = (opts_run.mtp_probes > 0).then_some(PatchColor::Other);
 
-            let mut handle_frame = |frame: DecodedFrame,
+            let mut handle_frame = |mut frame: DecodedFrame,
                                     mut ts: FrameTimestamps,
-                                    sample: Option<&mut PatchColor>| -> Result<_> {
+                                    mut sample: Option<&mut PatchColor>| -> Result<_> {
                 stream_w = frame.width();
                 stream_h = frame.height();
-                if let Some(color) = sample {
-                    *color = classify_decoded_patch(display_opt.as_ref(), &frame)?;
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                if let Some(display) = display_opt.as_mut() {
+                    if let Some(name) = display.present_gl_or_fallback(
+                        &mut frame,
+                        &shared_run.prefer_cuda_zero_copy,
+                        |gl, frame| {
+                            if let Some(color) = sample.as_deref_mut() {
+                                *color = classify_decoded_patch(gl, frame)?;
+                            }
+                            match frame {
+                                DecodedFrame::Cuda(cuda) => gl.present_cuda(cuda, None, None, None),
+                                DecodedFrame::Cpu(raw) => gl.present_cpu(raw, None, None, None),
+                            }
+                        },
+                    )? {
+                        renderer_name = name;
+                        tex_w = stream_w;
+                        tex_h = stream_h;
+                        tex_format = PixelFormat::I420;
+                        texture_opt = display.sdl_texture(&texture_creator, tex_w, tex_h)?;
+                    }
                 }
-                match (display_opt.as_mut(), &frame) {
-                    (Some(ViewerDisplay::Sdl(c)), DecodedFrame::Cpu(raw)) => {
-                        if let (Some(tc), Some(tex)) =
-                            (texture_creator.as_ref(), texture_opt.as_mut())
-                        {
-                            let _ = present_frame(
-                                c,
-                                &mut SdlTexTarget {
-                                    creator: tc,
-                                    texture: tex,
-                                    tex_w: &mut tex_w,
-                                    tex_h: &mut tex_h,
-                                    tex_format: &mut tex_format,
-                                },
-                                raw,
-                                None,
-                                None,
-                            )?;
+                if let DecodedFrame::Cpu(raw) = &frame {
+                    if !display_opt.as_ref().is_some_and(ViewerDisplay::is_cuda_gl) {
+                        if let Some(color) = sample {
+                            *color = classify_center_patch(raw)?;
                         }
                     }
-                    #[cfg(target_os = "linux")]
-                    (Some(ViewerDisplay::CudaGl(gl)), DecodedFrame::Cuda(cuda)) => {
-                        gl.present_cuda(cuda, None, None)?;
+                    if let (Some(ViewerDisplay::Sdl(c)), Some(tc), Some(tex)) =
+                        (display_opt.as_mut(), texture_creator.get(), texture_opt.as_mut())
+                    {
+                        let _ = present_frame(
+                            c,
+                            &mut SdlTexTarget {
+                                creator: tc,
+                                texture: tex,
+                                tex_w: &mut tex_w,
+                                tex_h: &mut tex_h,
+                                tex_format: &mut tex_format,
+                            },
+                            raw,
+                            None,
+                            None,
+                        )?;
                     }
-                    #[cfg(target_os = "linux")]
-                    (Some(ViewerDisplay::CudaGl(gl)), DecodedFrame::Cpu(raw)) => {
-                        gl.present_cpu(raw, None, None)?;
-                    }
-                    (None, _) => {}
-                    #[cfg(target_os = "linux")]
-                    (Some(ViewerDisplay::Sdl(_)), DecodedFrame::Cuda(_)) => {}
                 }
                 ts.present_us = unix_now_us();
                 if let Some(buf) = frame.into_recyclable_buffer() {
@@ -1284,7 +1285,7 @@ mod tests {
                 };
                 assert_eq!(classify_center_patch(&f_nv12).unwrap(), expected);
 
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 {
                     let (r, g, b) = crate::cuda_gl::yuv_pixel_to_rgb(y_val, u_val, v_val, false);
                     assert_eq!(classify_rgb_patch(r as u64, g as u64, b as u64), expected);

@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -6,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 #[cfg(target_os = "windows")]
 use localdesk_core::ClipboardBackend as _;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::cuda_gl::{CudaGlPresenter, GlCursorOverlay, GlHudOverlay};
 #[cfg(target_os = "linux")]
 use crate::linux_clipboard::{LinuxClipboard, LinuxClipboardEvent};
@@ -1015,6 +1016,23 @@ pub(super) struct ViewerUiShared {
 }
 
 impl ViewerUiShared {
+    // Desktop only, before publishing the shared state to either worker. Let
+    // QUIC and decode start while the UI thread is still creating the window.
+    fn prepare_desktop(&mut self, pref: ViewerRenderPref) {
+        self.prefer_cuda_zero_copy.store(
+            cfg!(any(target_os = "linux", target_os = "windows")) && pref != ViewerRenderPref::Sdl,
+            Ordering::Release,
+        );
+    }
+
+    fn display_opened(&self, is_cuda_gl: bool) {
+        // Never re-enable CUDA if the decoder already rejected a surface.
+        // An in-flight CUDA frame is recovered by present_gl_or_fallback.
+        if !is_cuda_gl {
+            self.prefer_cuda_zero_copy.store(false, Ordering::Release);
+        }
+    }
+
     pub(super) fn new(host_name: String, encoder_label: String) -> Self {
         Self {
             profile: Profile::default(),
@@ -1591,12 +1609,18 @@ pub(super) fn spawn_session_workers(
 
             let mut sample = profile.start(&pkt);
             let decode_start_us = unix_now_us();
+            let requested_cuda = prefer_cuda_rx.load(Ordering::Acquire);
             match decoder.decode_frame_with_profile(
                 &pkt,
-                prefer_cuda_rx.load(Ordering::Acquire),
+                requested_cuda,
                 sample.as_mut().map(|p| p.decode()),
             ) {
                 Ok((frame, ts)) => {
+                    // Only disable interop if a requested surface was unavailable.
+                    #[cfg(target_os = "windows")]
+                    if requested_cuda && matches!(frame, DecodedFrame::Cpu(_)) {
+                        prefer_cuda_rx.store(false, Ordering::Release);
+                    }
                     if let Some(p) = &mut sample {
                         p.decoded(decode_start_us, frame.width(), frame.height());
                     }
@@ -1929,9 +1953,8 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
 
     let mut shared = ViewerUiShared::new(info.host_name.clone(), info.encoder_label.clone());
     shared.profile = profile;
-    let shared = Arc::new(shared);
-
     if let Some(target_frames) = opts.headless_frames {
+        let shared = Arc::new(shared);
         let workers =
             spawn_session_workers(session, &info, decoder, opts.addr, &shared, true);
         let ui_result = run_headless_loop(HeadlessLoopConfig {
@@ -1953,6 +1976,9 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         return ui_result;
     }
 
+    let pref = ViewerRenderPref::from_env();
+    shared.prepare_desktop(pref);
+    let shared = Arc::new(shared);
     let (ui_closed_tx, ui_closed_rx) = tokio::sync::watch::channel(false);
     let enable_input = opts.enable_input;
     let initial_fullscreen = opts.fullscreen;
@@ -1961,12 +1987,13 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let init_h = info.stream_h;
     let shared_sdl = Arc::clone(&shared);
     let mut sdl_handle = tokio::task::spawn_blocking(move || {
-        let res = run_sdl_loop(
+        let res = run_sdl_inner(
             init_w,
             init_h,
             enable_input,
             initial_fullscreen,
             initial_osd,
+            pref,
             &shared_sdl,
         );
         shared_sdl.ui_closed.store(true, Ordering::Release);
@@ -2136,6 +2163,12 @@ enum ViewerRenderPref {
     Sdl,
 }
 
+impl ViewerRenderPref {
+    fn from_env() -> Self {
+        parse_viewer_render_pref(std::env::var("LOCALDESK_VIEWER_RENDER").ok().as_deref())
+    }
+}
+
 fn parse_viewer_render_pref(val: Option<&str>) -> ViewerRenderPref {
     match val.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("sdl" | "canvas" | "software") => ViewerRenderPref::Sdl,
@@ -2144,9 +2177,39 @@ fn parse_viewer_render_pref(val: Option<&str>) -> ViewerRenderPref {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn try_cuda_gl<T>(pref: ViewerRenderPref, init: impl FnOnce() -> Result<T>) -> Option<T> {
+    if pref == ViewerRenderPref::Sdl {
+        return None;
+    }
+    match init() {
+        Ok(gl) => Some(gl),
+        Err(err) => {
+            warn!(error = %err, "CUDA-GL presenter unavailable; falling back to SDL2 Canvas");
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn needs_sdl_fallback(prefer_cuda: &AtomicBool, present: impl FnOnce() -> Result<()>) -> bool {
+    if !prefer_cuda.load(Ordering::Acquire) {
+        warn!("decoder cannot supply a supported CUDA surface; falling back to SDL2 Canvas");
+        return true;
+    }
+    if let Err(err) = present() {
+        prefer_cuda.store(false, Ordering::Release);
+        warn!(error = %err, "CUDA-GL presentation failed; falling back to SDL2 Canvas");
+        return true;
+    }
+    false
+}
+
+type SdlCreator = OnceCell<sdl2::render::TextureCreator<sdl2::video::WindowContext>>;
+
 pub(super) enum ViewerDisplay {
     Sdl(sdl2::render::Canvas<sdl2::video::Window>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     CudaGl(CudaGlPresenter),
 }
 
@@ -2158,20 +2221,36 @@ impl ViewerDisplay {
         win_h: u32,
         fullscreen: bool,
     ) -> Result<(Self, String, String)> {
-        let vdrv = video.current_video_driver().to_string();
-        let pref = parse_viewer_render_pref(
-            std::env::var("LOCALDESK_VIEWER_RENDER").ok().as_deref(),
-        );
-        let _ = pref;
-        #[cfg(target_os = "linux")]
-        if pref != ViewerRenderPref::Sdl {
-            match CudaGlPresenter::new(video, title, win_w, win_h, fullscreen) {
-                Ok(gl) => return Ok((Self::CudaGl(gl), vdrv, "cuda-gl".to_string())),
-                Err(err) => {
-                    warn!(error = %err, "CUDA-GL presenter unavailable; falling back to SDL2 Canvas");
-                }
-            }
+        Self::open_with_pref(
+            video, title, win_w, win_h, fullscreen, ViewerRenderPref::from_env(),
+        )
+    }
+
+    fn open_with_pref(
+        video: &sdl2::VideoSubsystem,
+        title: &str,
+        win_w: u32,
+        win_h: u32,
+        fullscreen: bool,
+        pref: ViewerRenderPref,
+    ) -> Result<(Self, String, String)> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if let Some(gl) = try_cuda_gl(pref, || {
+            CudaGlPresenter::new(video, title, win_w, win_h, fullscreen)
+        }) {
+            return Ok((Self::CudaGl(gl), video.current_video_driver().into(), "cuda-gl".into()));
         }
+        Self::open_sdl(video, title, win_w, win_h, fullscreen)
+    }
+
+    fn open_sdl(
+        video: &sdl2::VideoSubsystem,
+        title: &str,
+        win_w: u32,
+        win_h: u32,
+        fullscreen: bool,
+    ) -> Result<(Self, String, String)> {
+        let vdrv = video.current_video_driver().to_string();
         let mut builder = video.window(title, win_w, win_h);
         builder.position_centered().resizable().allow_highdpi();
         let window = builder.build().context("create SDL2 window")?;
@@ -2192,10 +2271,62 @@ impl ViewerDisplay {
         Ok((Self::Sdl(canvas), vdrv, rname))
     }
 
+    fn sdl_texture<'a>(
+        &self,
+        creator: &'a SdlCreator,
+        w: u32,
+        h: u32,
+    ) -> Result<Option<sdl2::render::Texture<'a>>> {
+        match self {
+            Self::Sdl(canvas) => creator.get_or_init(|| canvas.texture_creator())
+                .create_texture_streaming(PixelFormatEnum::IYUV, w, h)
+                .map(Some)
+                .context("create SDL2 IYUV streaming texture"),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::CudaGl(_) => Ok(None),
+        }
+    }
+
+    // GL registration happens on the first real frame and again on resize.
+    // Change backend once, keeping the session, including any queued CUDA frame.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn present_gl_or_fallback(
+        &mut self,
+        frame: &mut DecodedFrame,
+        prefer_cuda: &AtomicBool,
+        present: impl FnOnce(&mut CudaGlPresenter, &DecodedFrame) -> Result<()>,
+    ) -> Result<Option<String>> {
+        let mut switched = None;
+        if let Self::CudaGl(gl) = self {
+            if !needs_sdl_fallback(prefer_cuda, || present(gl, frame)) {
+                return Ok(None);
+            }
+            let window = gl.window();
+            let (w, h) = window.size();
+            let fullscreen = window.fullscreen_state() != sdl2::video::FullscreenType::Off;
+            let (mut sdl, _, name) = Self::open_sdl(
+                window.subsystem(), window.title(), w.max(1), h.max(1), fullscreen,
+            )?;
+            if !fullscreen {
+                let (x, y) = window.position();
+                sdl.window_mut().set_position(
+                    sdl2::video::WindowPos::Positioned(x),
+                    sdl2::video::WindowPos::Positioned(y),
+                );
+            }
+            *self = sdl;
+            switched = Some(name);
+        }
+        if let DecodedFrame::Cuda(cuda) = frame {
+            *frame = DecodedFrame::Cpu(cuda.download_for_sdl()?);
+        }
+        Ok(switched)
+    }
+
     fn window(&self) -> &sdl2::video::Window {
         match self {
             Self::Sdl(c) => c.window(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::CudaGl(gl) => gl.window(),
         }
     }
@@ -2203,7 +2334,7 @@ impl ViewerDisplay {
     fn window_mut(&mut self) -> &mut sdl2::video::Window {
         match self {
             Self::Sdl(c) => c.window_mut(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::CudaGl(gl) => gl.window_mut(),
         }
     }
@@ -2211,30 +2342,12 @@ impl ViewerDisplay {
     pub(super) fn is_cuda_gl(&self) -> bool {
         match self {
             Self::Sdl(_) => false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::CudaGl(_) => true,
         }
     }
 }
 
-
-fn run_sdl_loop(
-    initial_w: u32,
-    initial_h: u32,
-    enable_input: bool,
-    initial_fullscreen: bool,
-    initial_osd: bool,
-    shared: &ViewerUiShared,
-) -> Result<()> {
-    run_sdl_inner(
-        initial_w,
-        initial_h,
-        enable_input,
-        initial_fullscreen,
-        initial_osd,
-        shared,
-    )
-}
 
 #[derive(Default)]
 pub(super) struct RemoteCursorState {
@@ -2610,11 +2723,11 @@ pub(crate) fn is_osd_toggle_shortcut(
         && keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD)
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_variables))]
 fn format_renderer_label(display: &ViewerDisplay, rname: &str, zero_copy: bool) -> String {
     match display {
         ViewerDisplay::Sdl(_) => format!("SDL ({rname})"),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         ViewerDisplay::CudaGl(_) => {
             if zero_copy {
                 "CUDA-GL (0-copy)".to_string()
@@ -2782,6 +2895,7 @@ fn run_sdl_inner(
     enable_input: bool,
     initial_fullscreen: bool,
     initial_osd: bool,
+    pref: ViewerRenderPref,
     shared: &ViewerUiShared,
 ) -> Result<()> {
     let latest = &shared.latest;
@@ -2833,38 +2947,26 @@ fn run_sdl_inner(
         monitor_badge: None,
         report: None,
     });
-    let (mut display, _vdrv, rname) = ViewerDisplay::open(
+    let (mut display, _vdrv, mut rname) = ViewerDisplay::open_with_pref(
         &video,
         &initial_title,
         win_w,
         win_h,
         initial_fullscreen,
+        pref,
     )?;
-    shared
-        .prefer_cuda_zero_copy
-        .store(display.is_cuda_gl(), Ordering::Release);
+    shared.display_opened(display.is_cuda_gl());
     let mut fullscreen =
         display.window().fullscreen_state() != sdl2::video::FullscreenType::Off;
 
     let mut key_grab = ViewerKeyGrab::new(display.window(), Arc::clone(latest));
     let mut hook_events: Vec<(u32, bool)> = Vec::with_capacity(32);
 
-    let texture_creator = match &display {
-        ViewerDisplay::Sdl(c) => Some(c.texture_creator()),
-        #[cfg(target_os = "linux")]
-        ViewerDisplay::CudaGl(_) => None,
-    };
-
+    let texture_creator = SdlCreator::new();
     let mut tex_w = stream_w;
     let mut tex_h = stream_h;
     let mut tex_format = PixelFormat::I420;
-    let mut texture = match texture_creator.as_ref() {
-        Some(tc) => Some(
-            tc.create_texture_streaming(PixelFormatEnum::IYUV, tex_w, tex_h)
-                .context("create SDL2 IYUV streaming texture")?,
-        ),
-        None => None,
-    };
+    let mut texture = display.sdl_texture(&texture_creator, tex_w, tex_h)?;
     let mut last_frame: Option<RawFrame> = None;
     let mut redraw_state = ViewerRedrawState::default();
 
@@ -3434,7 +3536,7 @@ fn run_sdl_inner(
             && !cur_host_locked_for_cursor;
         if show_overlay_cursor {
             if let (Some(tc), Some(ref bmp)) =
-                (texture_creator.as_ref(), cursor_snap.shape.as_ref())
+                (texture_creator.get(), cursor_snap.shape.as_ref())
             {
                 let needs_tex = overlay_cursor
                     .as_ref()
@@ -3477,7 +3579,7 @@ fn run_sdl_inner(
             let (lw, lh) = display.window().size();
             let (dw, dh) = match &display {
                 ViewerDisplay::Sdl(c) => c.output_size().unwrap_or((lw, lh)),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 ViewerDisplay::CudaGl(gl) => gl.window().drawable_size(),
             };
             let scale = choose_osd_scale(dw, dh, lw, lh);
@@ -3504,7 +3606,7 @@ fn run_sdl_inner(
                 format_input_block_banner_rows(cur_input_block.as_deref().unwrap_or(""))
             };
             if osd_cache.update(rows, scale) {
-                if let Some(tc) = texture_creator.as_ref() {
+                if let Some(tc) = texture_creator.get() {
                     let (ow, oh) = osd_cache.dimensions();
                     if ow > 0 && oh > 0 {
                         let reuse = overlay_osd
@@ -3564,7 +3666,7 @@ fn run_sdl_inner(
             }),
             _ => None,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let gl_overlay = match (
             show_overlay_cursor,
             cursor_snap.shape.as_deref(),
@@ -3590,7 +3692,7 @@ fn run_sdl_inner(
             }),
             _ => None,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let gl_hud_overlay = if show_osd {
             let (ow, oh) = osd_cache.dimensions();
             if ow > 0 && oh > 0 && !osd_cache.rgba().is_empty() {
@@ -3608,7 +3710,7 @@ fn run_sdl_inner(
         };
 
         let mut resolution_changed = false;
-        if let Some((frame, mut ts, decode_start_us, mut sample)) = maybe_frame {
+        if let Some((mut frame, mut ts, decode_start_us, mut sample)) = maybe_frame {
             let fw = frame.width();
             let fh = frame.height();
             let old_w = stream_w;
@@ -3634,11 +3736,40 @@ fn run_sdl_inner(
                     let _ = display.window_mut().set_size(stream_w, stream_h);
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let Some(name) = display.present_gl_or_fallback(
+                &mut frame,
+                &shared.prefer_cuda_zero_copy,
+                |gl, frame| {
+                    let times = sample.as_mut().map(|p| p.render());
+                    let hud = gl_hud_overlay.as_ref();
+                    let cursor = gl_overlay.as_ref();
+                    match frame {
+                        DecodedFrame::Cuda(cuda) => gl.present_cuda(cuda, hud, cursor, times),
+                        DecodedFrame::Cpu(raw) => gl.present_cpu(raw, hud, cursor, times),
+                    }
+                },
+            )? {
+                rname = name;
+                tex_w = fw;
+                tex_h = fh;
+                tex_format = PixelFormat::I420;
+                texture = display.sdl_texture(&texture_creator, fw, fh)?;
+                if grabbed {
+                    coalescer.emit_release_all(ctrl_tx, &mut tracker);
+                    grabbed = false;
+                }
+                key_grab = ViewerKeyGrab::new(display.window(), Arc::clone(latest));
+                osd_force_refresh = show_osd;
+                if let Some(p) = &mut sample {
+                    *p.render() = RenderTimes::default();
+                }
+            }
             let uploaded = match (&mut display, frame) {
                 (ViewerDisplay::Sdl(canvas), DecodedFrame::Cpu(raw)) => {
                     last_frame_zero_copy = false;
                     let ok = if let (Some(tc), Some(tex)) =
-                        (texture_creator.as_ref(), texture.as_mut())
+                        (texture_creator.get(), texture.as_mut())
                     {
                         present_frame_timed(
                             canvas,
@@ -3662,33 +3793,23 @@ fn run_sdl_inner(
                     }
                     ok
                 }
-                #[cfg(target_os = "linux")]
-                (ViewerDisplay::CudaGl(gl), DecodedFrame::Cuda(cuda)) => {
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                (ViewerDisplay::CudaGl(_), DecodedFrame::Cuda(_)) => {
                     last_frame_zero_copy = true;
-                    let start = sample.as_ref().map(|_| Instant::now());
-                    gl.present_cuda(&cuda, gl_hud_overlay.as_ref(), gl_overlay.as_ref())?;
-                    if let (Some(p), Some(t)) = (&mut sample, start) {
-                        p.render().draw_present_us = t.elapsed().as_micros() as u64;
-                    }
                     if let Some(old) = last_frame.take() {
                         push_recycled_frame_buf(recycle_pool, old.data);
                     }
                     true
                 }
-                #[cfg(target_os = "linux")]
-                (ViewerDisplay::CudaGl(gl), DecodedFrame::Cpu(raw)) => {
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                (ViewerDisplay::CudaGl(_), DecodedFrame::Cpu(raw)) => {
                     last_frame_zero_copy = false;
-                    let start = sample.as_ref().map(|_| Instant::now());
-                    gl.present_cpu(&raw, gl_hud_overlay.as_ref(), gl_overlay.as_ref())?;
-                    if let (Some(p), Some(t)) = (&mut sample, start) {
-                        p.render().draw_present_us = t.elapsed().as_micros() as u64;
-                    }
                     if let Some(old) = last_frame.replace(raw) {
                         push_recycled_frame_buf(recycle_pool, old.data);
                     }
                     true
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 (ViewerDisplay::Sdl(_), DecodedFrame::Cuda(_)) => false,
             };
             if let Some(started) = changed_started {
@@ -3721,13 +3842,13 @@ fn run_sdl_inner(
             }
         } else if redraw_state.take_redraw() {
             match &mut display {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 ViewerDisplay::CudaGl(gl) => {
                     gl.redraw_current_surface(gl_hud_overlay.as_ref(), gl_overlay.as_ref());
                 }
                 ViewerDisplay::Sdl(canvas) => {
                     if let (Some(ref frame), Some(tc), Some(tex)) =
-                        (last_frame.as_ref(), texture_creator.as_ref(), texture.as_mut())
+                        (last_frame.as_ref(), texture_creator.get(), texture.as_mut())
                     {
                         if frame.width == tex_w
                             && frame.height == tex_h
@@ -4621,6 +4742,126 @@ mod tests {
     use super::*;
 
 
+    #[test]
+    fn render_preference_defaults_to_auto_and_respects_overrides() {
+        use ViewerRenderPref::*;
+        for val in [None, Some(""), Some("  "), Some("unknown"), Some(" Auto ")] {
+            assert_eq!(parse_viewer_render_pref(val), Auto);
+        }
+        for val in ["sdl", " Canvas ", "SOFTWARE"] {
+            assert_eq!(parse_viewer_render_pref(Some(val)), Sdl);
+        }
+        for val in [" CUDA_GL ", "cudagl", "gl", "OpenGL"] {
+            assert_eq!(parse_viewer_render_pref(Some(val)), CudaGl);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn desktop_first_decode_uses_pref_before_window_opens() {
+        use ViewerRenderPref::*;
+        for pref in [Sdl, CudaGl, Auto] {
+            let mut shared = ViewerUiShared::new(String::new(), String::new());
+            // Headless returns before desktop preparation.
+            assert!(!shared.prefer_cuda_zero_copy.load(Ordering::Acquire));
+            shared.prepare_desktop(pref);
+            let worker = Arc::clone(&shared.prefer_cuda_zero_copy);
+            assert_eq!(worker.load(Ordering::Acquire), pref != Sdl);
+            shared.display_opened(pref != Sdl);
+            assert_eq!(worker.load(Ordering::Acquire), pref != Sdl);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn desktop_fallback_cannot_be_undone_by_late_window_init() {
+        let mut shared = ViewerUiShared::new(String::new(), String::new());
+        shared.prepare_desktop(ViewerRenderPref::CudaGl);
+        let worker = Arc::clone(&shared.prefer_cuda_zero_copy);
+        worker.store(false, Ordering::Release); // unsupported first surface
+        shared.display_opened(true);
+        assert!(needs_sdl_fallback(&worker, || panic!("interop re-enabled")));
+        assert!(!worker.load(Ordering::Acquire));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn desktop_open_failure_recovers_in_flight_frame_for_sdl() -> Result<()> {
+        use localdesk_core::{ScreenCapturer, SyntheticCapturer, VideoEncoder};
+        use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
+        const CHILD: &str = "LOCALDESK_TEST_GL_OPEN_FAILURE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("desktop_open_failure_recovers_in_flight_frame_for_sdl")
+                .env(CHILD, "1")
+                .env("SDL_VIDEODRIVER", "dummy")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let mut shared = ViewerUiShared::new(String::new(), String::new());
+        let pref = ViewerRenderPref::CudaGl;
+        shared.prepare_desktop(pref);
+        let worker = Arc::clone(&shared.prefer_cuda_zero_copy);
+        let mut cap = SyntheticCapturer::new(320, 192);
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            width: 320,
+            height: 192,
+            fps: 60,
+            bitrate_kbps: 1200,
+            preference: EncoderPreference::X264,
+            chroma: ChromaFormat::Yuv420,
+        })?;
+        let mut decoder = FfmpegH264Decoder::new_for_codec(enc.codec())?;
+        let packet = enc.encode(&cap.next_frame()?.unwrap(), true)?;
+        let (mut frame, _) =
+            decoder.decode_frame_with_timestamps(&packet, worker.load(Ordering::Acquire))?;
+        eprintln!("in-flight fallback decoder={}", decoder.name());
+        if decoder.name() == "h264-cuda" {
+            assert!(matches!(frame, DecodedFrame::Cuda(_)));
+        }
+        let seq = frame.seq();
+        let gl = try_cuda_gl::<()>(pref, || bail!("driver unavailable"));
+        shared.display_opened(gl.is_some());
+        assert!(!worker.load(Ordering::Acquire));
+        let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
+        let video = sdl.video().map_err(anyhow::Error::msg)?;
+        let canvas = video
+            .window("fallback", 320, 192)
+            .hidden()
+            .build()?
+            .into_canvas()
+            .software()
+            .build()?;
+        let mut display = ViewerDisplay::Sdl(canvas);
+        let switched = display.present_gl_or_fallback(&mut frame, &worker, |_, _| {
+            panic!("SDL must not attempt CUDA interop")
+        })?;
+        assert!(switched.is_none());
+        assert!(matches!(frame, DecodedFrame::Cpu(_)));
+        assert_eq!(frame.seq(), seq);
+        let next = enc.encode(&cap.next_frame()?.unwrap(), false)?;
+        let (frame, _) =
+            decoder.decode_frame_with_timestamps(&next, worker.load(Ordering::Acquire))?;
+        assert!(matches!(frame, DecodedFrame::Cpu(_)));
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn gl_fallback_handles_missing_driver_and_runtime_failure_once() {
+        use ViewerRenderPref::*;
+        assert_eq!(try_cuda_gl::<()>(Sdl, || panic!("SDL must not load CUDA")), None);
+        assert_eq!(try_cuda_gl::<()>(CudaGl, || bail!("driver unavailable")), None);
+        assert_eq!(try_cuda_gl::<()>(Auto, || bail!("non-NVIDIA context")), None);
+        assert_eq!(try_cuda_gl(Auto, || Ok(42)), Some(42));
+        let prefer = AtomicBool::new(true);
+        assert!(!needs_sdl_fallback(&prefer, || Ok(())));
+        assert!(needs_sdl_fallback(&prefer, || bail!("register failed")));
+        assert!(!prefer.load(Ordering::Acquire));
+        assert!(needs_sdl_fallback(&prefer, || panic!("disabled interop retried")));
+    }
+
     // Use child-only environment overrides: other tests run concurrently and
     // must never see a changed SDL driver or a shared diagnostic destination.
     #[test]
@@ -4684,7 +4925,7 @@ mod tests {
         }
         let raw = match frame {
             DecodedFrame::Cpu(raw) => raw,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             DecodedFrame::Cuda(_) => bail!("CPU frame required"),
         };
         let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
@@ -5852,7 +6093,7 @@ mod tests {
                             let tp0 = Instant::now();
                             let _ = gl.sample_cuda_center_rgb(&cu).unwrap();
                             let tp1 = Instant::now();
-                            gl.present_cuda(&cu, None, None).unwrap();
+                            gl.present_cuda(&cu, None, None, None).unwrap();
                             let t2 = Instant::now();
                             if idx >= warmup {
                                 dec_ms.push((t1 - t0).as_secs_f64() * 1000.0);
@@ -5869,7 +6110,7 @@ mod tests {
                 if let Some(sample_cpu) = cached_cpu_frames.first() {
                     for _ in 0..30 {
                         let t0 = Instant::now();
-                        gl.present_cpu(sample_cpu, None, None).unwrap();
+                        gl.present_cpu(sample_cpu, None, None, None).unwrap();
                         cpu_via_gl_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
                     }
                 }
@@ -6169,7 +6410,7 @@ mod tests {
                         hotspot_y: 2,
                         position: benchmark_cursor_position(i),
                     };
-                    gl.present_cuda(&cu, None, Some(&ov)).unwrap();
+                    gl.present_cuda(&cu, None, Some(&ov), None).unwrap();
                     let t2 = Instant::now();
                     if let Some(gf) = gl_finish {
                         unsafe { gf() };
@@ -6462,10 +6703,10 @@ mod tests {
                         match frame {
                             DecodedFrame::Cuda(cu) => {
                                 saw_cuda = true;
-                                gl.present_cuda(&cu, None, Some(&ov)).unwrap();
+                                gl.present_cuda(&cu, None, Some(&ov), None).unwrap();
                             }
                             DecodedFrame::Cpu(raw) => {
-                                gl.present_cpu(&raw, None, Some(&ov)).unwrap();
+                                gl.present_cpu(&raw, None, Some(&ov), None).unwrap();
                             }
                         }
                         let dt = t0.elapsed().as_secs_f64() * 1000.0;
@@ -6504,10 +6745,10 @@ mod tests {
                         };
                         match frame {
                             DecodedFrame::Cuda(cu) => {
-                                gl.present_cuda(&cu, Some(&hud), Some(&ov)).unwrap();
+                                gl.present_cuda(&cu, Some(&hud), Some(&ov), None).unwrap();
                             }
                             DecodedFrame::Cpu(raw) => {
-                                gl.present_cpu(&raw, Some(&hud), Some(&ov)).unwrap();
+                                gl.present_cpu(&raw, Some(&hud), Some(&ov), None).unwrap();
                             }
                         }
                         let dt = t0.elapsed().as_secs_f64() * 1000.0;

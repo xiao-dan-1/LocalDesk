@@ -1,6 +1,6 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::time::Instant;
 
@@ -8,17 +8,83 @@ use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::RawFrame;
 use localdesk_media::{CudaSwPixFmt, DecodedCudaFrame};
 use localdesk_proto::PixelFormat;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::viewer::{compute_viewport_rect, OverlayPosition};
 
-const RTLD_LAZY: c_int = 0x1;
-const RTLD_LOCAL: c_int = 0x0;
+use crate::decode_profile::RenderTimes;
 
-extern "C" {
-    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> c_int;
+#[cfg(target_os = "linux")]
+mod driver {
+    use super::*;
+    use std::ffi::c_int;
+    pub const NAME: &str = "libcuda.so.1";
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+        pub(super) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    pub fn open() -> Result<Library> {
+        // RTLD_LAZY | RTLD_LOCAL
+        let handle = unsafe { dlopen(c"libcuda.so.1".as_ptr(), 1) };
+        if handle.is_null() {
+            bail!("{NAME} unavailable");
+        }
+        Ok(Library(handle))
+    }
+
+    pub(super) use self::dlsym as symbol;
+    pub(super) struct Library(pub(super) *mut c_void);
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            unsafe { dlclose(self.0) };
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod driver {
+    use super::*;
+    pub const NAME: &str = "nvcuda.dll";
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryA(buf: *mut u8, size: u32) -> u32;
+        fn LoadLibraryA(path: *const c_char) -> *mut c_void;
+        fn GetProcAddress(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(handle: *mut c_void) -> i32;
+    }
+
+    pub(super) struct Library(pub(super) *mut c_void);
+
+    pub fn open() -> Result<Library> {
+        // Only use the system driver, never search the viewer's working directory.
+        let mut path = [0u8; 32768];
+        let n = unsafe { GetSystemDirectoryA(path.as_mut_ptr(), path.len() as u32) } as usize;
+        let suffix = b"\\nvcuda.dll\0";
+        if n == 0 || n + suffix.len() > path.len() {
+            bail!("cannot resolve system directory for {NAME}");
+        }
+        path[n..n + suffix.len()].copy_from_slice(suffix);
+        let handle = unsafe { LoadLibraryA(path.as_ptr().cast()) };
+        if handle.is_null() {
+            bail!("{NAME} unavailable: {}", std::io::Error::last_os_error());
+        }
+        Ok(Library(handle))
+    }
+
+    pub unsafe fn symbol(handle: *mut c_void, name: *const c_char) -> *mut c_void {
+        unsafe { GetProcAddress(handle, name) }
+    }
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            unsafe { FreeLibrary(self.0) };
+        }
+    }
 }
 
 const GL_VENDOR: u32 = 0x1F00;
@@ -87,47 +153,44 @@ impl Default for CudaMemcpy2d {
 }
 
 struct CudaDriverApi {
-    lib_handle: *mut c_void,
-    ctx_push_current: unsafe extern "C" fn(*mut c_void) -> i32,
-    ctx_pop_current: unsafe extern "C" fn(*mut *mut c_void) -> i32,
-    graphics_gl_register_image: unsafe extern "C" fn(*mut *mut c_void, u32, u32, u32) -> i32,
-    graphics_unregister_resource: unsafe extern "C" fn(*mut c_void) -> i32,
-    graphics_map_resources: unsafe extern "C" fn(u32, *mut *mut c_void, *mut c_void) -> i32,
-    graphics_unmap_resources: unsafe extern "C" fn(u32, *mut *mut c_void, *mut c_void) -> i32,
+    _library: driver::Library,
+    #[cfg(target_os = "windows")]
+    ctx_get_device: unsafe extern "system" fn(*mut i32) -> i32,
+    #[cfg(target_os = "windows")]
+    gl_get_devices: unsafe extern "system" fn(*mut u32, *mut i32, u32, u32) -> i32,
+    ctx_push_current: unsafe extern "system" fn(*mut c_void) -> i32,
+    ctx_pop_current: unsafe extern "system" fn(*mut *mut c_void) -> i32,
+    graphics_gl_register_image: unsafe extern "system" fn(*mut *mut c_void, u32, u32, u32) -> i32,
+    graphics_unregister_resource: unsafe extern "system" fn(*mut c_void) -> i32,
+    graphics_map_resources: unsafe extern "system" fn(u32, *mut *mut c_void, *mut c_void) -> i32,
+    graphics_unmap_resources: unsafe extern "system" fn(u32, *mut *mut c_void, *mut c_void) -> i32,
     graphics_subresource_get_mapped_array:
-        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u32, u32) -> i32,
-    memcpy_2d_async: unsafe extern "C" fn(*const CudaMemcpy2d, *mut c_void) -> i32,
-    memcpy_dtoh: unsafe extern "C" fn(*mut c_void, u64, usize) -> i32,
-    stream_synchronize: unsafe extern "C" fn(*mut c_void) -> i32,
-}
-
-impl Drop for CudaDriverApi {
-    fn drop(&mut self) {
-        if !self.lib_handle.is_null() {
-            unsafe {
-                let _ = dlclose(self.lib_handle);
-            }
-        }
-    }
+        unsafe extern "system" fn(*mut *mut c_void, *mut c_void, u32, u32) -> i32,
+    memcpy_2d_async: unsafe extern "system" fn(*const CudaMemcpy2d, *mut c_void) -> i32,
+    memcpy_dtoh: unsafe extern "system" fn(*mut c_void, u64, usize) -> i32,
+    stream_synchronize: unsafe extern "system" fn(*mut c_void) -> i32,
 }
 
 unsafe fn load_cuda_sym<T>(lib: *mut c_void, name: &CStr) -> Result<T> {
-    let ptr = unsafe { dlsym(lib, name.as_ptr()) };
+    let ptr = unsafe { driver::symbol(lib, name.as_ptr()) };
     if ptr.is_null() {
-        bail!("missing symbol {} in libcuda.so.1", name.to_string_lossy());
+        bail!("missing symbol {} in {}", name.to_string_lossy(), driver::NAME);
     }
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
 impl CudaDriverApi {
     fn load() -> Result<Self> {
-        let lib_handle = unsafe { dlopen(c"libcuda.so.1".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
-        if lib_handle.is_null() {
-            bail!("libcuda.so.1 unavailable");
-        }
-        let res = (|| unsafe {
+        let library = driver::open()?;
+        let lib_handle = library.0;
+        // Library is dropped on any missing symbol and outlives every function pointer.
+        unsafe {
             Ok(Self {
-                lib_handle,
+                _library: library,
+                #[cfg(target_os = "windows")]
+                ctx_get_device: load_cuda_sym(lib_handle, c"cuCtxGetDevice")?,
+                #[cfg(target_os = "windows")]
+                gl_get_devices: load_cuda_sym(lib_handle, c"cuGLGetDevices_v2")?,
                 ctx_push_current: load_cuda_sym(lib_handle, c"cuCtxPushCurrent_v2")?,
                 ctx_pop_current: load_cuda_sym(lib_handle, c"cuCtxPopCurrent_v2")?,
                 graphics_gl_register_image: load_cuda_sym(
@@ -148,57 +211,75 @@ impl CudaDriverApi {
                 memcpy_dtoh: load_cuda_sym(lib_handle, c"cuMemcpyDtoH_v2")?,
                 stream_synchronize: load_cuda_sym(lib_handle, c"cuStreamSynchronize")?,
             })
-        })();
-        if res.is_err() {
-            unsafe {
-                let _ = dlclose(lib_handle);
-            }
         }
-        res
+    }
+
+    #[cfg(target_os = "windows")]
+    fn check_gl_device(&self) -> Result<()> {
+        let mut device = -1;
+        let mut count = 0;
+        let mut devices = [-1; 16];
+        check_cu(unsafe { (self.ctx_get_device)(&mut device) }, "cuCtxGetDevice")?;
+        // CU_GL_DEVICE_LIST_ALL. Called with the decoder's context current.
+        check_cu(
+            unsafe { (self.gl_get_devices)(&mut count, devices.as_mut_ptr(), devices.len() as u32, 1) },
+            "cuGLGetDevices_v2",
+        )?;
+        if !gl_matches_decoder(device, count, &devices) {
+            bail!("decoder CUDA device {device} does not match the current GL context");
+        }
+        Ok(())
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn gl_matches_decoder(device: i32, count: u32, devices: &[i32]) -> bool {
+    device >= 0 && devices.get(..count as usize).is_some_and(|ids| ids.contains(&device))
+}
+
 struct GlFns {
-    viewport: unsafe extern "C" fn(i32, i32, i32, i32),
-    clear_color: unsafe extern "C" fn(f32, f32, f32, f32),
-    clear: unsafe extern "C" fn(u32),
-    enable: unsafe extern "C" fn(u32),
-    disable: unsafe extern "C" fn(u32),
-    blend_func: unsafe extern "C" fn(u32, u32),
-    get_string: unsafe extern "C" fn(u32) -> *const u8,
-    pixel_storei: unsafe extern "C" fn(u32, i32),
-    gen_textures: unsafe extern "C" fn(i32, *mut u32),
-    delete_textures: unsafe extern "C" fn(i32, *const u32),
-    bind_texture: unsafe extern "C" fn(u32, u32),
-    tex_parameteri: unsafe extern "C" fn(u32, u32, i32),
-    tex_image_2d: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
-    tex_sub_image_2d: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
-    active_texture: unsafe extern "C" fn(u32),
-    draw_arrays: unsafe extern "C" fn(u32, i32, i32),
-    gen_vertex_arrays: unsafe extern "C" fn(i32, *mut u32),
-    delete_vertex_arrays: unsafe extern "C" fn(i32, *const u32),
-    bind_vertex_array: unsafe extern "C" fn(u32),
-    create_shader: unsafe extern "C" fn(u32) -> u32,
-    shader_source: unsafe extern "C" fn(u32, i32, *const *const c_char, *const i32),
-    compile_shader: unsafe extern "C" fn(u32),
-    get_shaderiv: unsafe extern "C" fn(u32, u32, *mut i32),
-    get_shader_info_log: unsafe extern "C" fn(u32, i32, *mut i32, *mut c_char),
-    create_program: unsafe extern "C" fn() -> u32,
-    attach_shader: unsafe extern "C" fn(u32, u32),
-    link_program: unsafe extern "C" fn(u32),
-    get_programiv: unsafe extern "C" fn(u32, u32, *mut i32),
-    get_program_info_log: unsafe extern "C" fn(u32, i32, *mut i32, *mut c_char),
-    delete_shader: unsafe extern "C" fn(u32),
-    delete_program: unsafe extern "C" fn(u32),
-    use_program: unsafe extern "C" fn(u32),
-    get_uniform_location: unsafe extern "C" fn(u32, *const c_char) -> i32,
-    uniform1i: unsafe extern "C" fn(i32, i32),
-    uniform4f: unsafe extern "C" fn(i32, f32, f32, f32, f32),
+    viewport: unsafe extern "system" fn(i32, i32, i32, i32),
+    clear_color: unsafe extern "system" fn(f32, f32, f32, f32),
+    clear: unsafe extern "system" fn(u32),
+    enable: unsafe extern "system" fn(u32),
+    disable: unsafe extern "system" fn(u32),
+    blend_func: unsafe extern "system" fn(u32, u32),
+    get_string: unsafe extern "system" fn(u32) -> *const u8,
+    get_error: unsafe extern "system" fn() -> u32,
+    pixel_storei: unsafe extern "system" fn(u32, i32),
+    gen_textures: unsafe extern "system" fn(i32, *mut u32),
+    delete_textures: unsafe extern "system" fn(i32, *const u32),
+    bind_texture: unsafe extern "system" fn(u32, u32),
+    tex_parameteri: unsafe extern "system" fn(u32, u32, i32),
+    tex_image_2d: unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+    tex_sub_image_2d: unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+    active_texture: unsafe extern "system" fn(u32),
+    draw_arrays: unsafe extern "system" fn(u32, i32, i32),
+    gen_vertex_arrays: unsafe extern "system" fn(i32, *mut u32),
+    delete_vertex_arrays: unsafe extern "system" fn(i32, *const u32),
+    bind_vertex_array: unsafe extern "system" fn(u32),
+    create_shader: unsafe extern "system" fn(u32) -> u32,
+    shader_source: unsafe extern "system" fn(u32, i32, *const *const c_char, *const i32),
+    compile_shader: unsafe extern "system" fn(u32),
+    get_shaderiv: unsafe extern "system" fn(u32, u32, *mut i32),
+    get_shader_info_log: unsafe extern "system" fn(u32, i32, *mut i32, *mut c_char),
+    create_program: unsafe extern "system" fn() -> u32,
+    attach_shader: unsafe extern "system" fn(u32, u32),
+    link_program: unsafe extern "system" fn(u32),
+    get_programiv: unsafe extern "system" fn(u32, u32, *mut i32),
+    get_program_info_log: unsafe extern "system" fn(u32, i32, *mut i32, *mut c_char),
+    delete_shader: unsafe extern "system" fn(u32),
+    delete_program: unsafe extern "system" fn(u32),
+    use_program: unsafe extern "system" fn(u32),
+    get_uniform_location: unsafe extern "system" fn(u32, *const c_char) -> i32,
+    uniform1i: unsafe extern "system" fn(i32, i32),
+    uniform4f: unsafe extern "system" fn(i32, f32, f32, f32, f32),
 }
 
 unsafe fn load_gl_sym<T>(video: &sdl2::VideoSubsystem, name: &str) -> Result<T> {
     let ptr = video.gl_get_proc_address(name);
-    if ptr.is_null() {
+    // WGL can also return invalid non-null sentinel values.
+    if matches!(ptr as usize, 0..=3 | usize::MAX) {
         bail!("missing OpenGL symbol {name}");
     }
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
@@ -215,6 +296,7 @@ impl GlFns {
                 disable: load_gl_sym(video, "glDisable")?,
                 blend_func: load_gl_sym(video, "glBlendFunc")?,
                 get_string: load_gl_sym(video, "glGetString")?,
+                get_error: load_gl_sym(video, "glGetError")?,
                 pixel_storei: load_gl_sym(video, "glPixelStorei")?,
                 gen_textures: load_gl_sym(video, "glGenTextures")?,
                 delete_textures: load_gl_sym(video, "glDeleteTextures")?,
@@ -274,8 +356,8 @@ pub struct GlHudOverlay<'a> {
 }
 
 pub struct CudaGlPresenter {
-    window: sdl2::video::Window,
     _gl_ctx: sdl2::video::GLContext,
+    window: sdl2::video::Window,
     gl: GlFns,
     cuda: CudaDriverApi,
     vao: u32,
@@ -466,6 +548,36 @@ fn check_cu(rc: i32, op: &str) -> Result<()> {
     bail!("{op} failed with CUresult={rc}");
 }
 
+// Host-side timings include all driver waits. Leave steady-state recreation
+// at zero and avoid reading the clock when profiling is disabled.
+#[inline]
+fn measure<T>(us: Option<&mut u64>, run: impl FnOnce() -> T) -> T {
+    let Some(us) = us else { return run() };
+    let start = Instant::now();
+    let result = run();
+    *us = start.elapsed().as_micros() as u64;
+    result
+}
+
+fn present_stages<T>(
+    state: &mut T,
+    mut times: Option<&mut RenderTimes>,
+    recreate: bool,
+    create: impl FnOnce(&mut T) -> Result<()>,
+    update: impl FnOnce(&mut T) -> Result<()>,
+    draw: impl FnOnce(&mut T),
+) -> Result<()> {
+    if let Some(t) = times.as_deref_mut() {
+        *t = RenderTimes::default();
+    }
+    if recreate {
+        measure(times.as_deref_mut().map(|t| &mut t.texture_recreate_us), || create(state))?;
+    }
+    measure(times.as_deref_mut().map(|t| &mut t.texture_update_us), || update(state))?;
+    measure(times.map(|t| &mut t.draw_present_us), || draw(state));
+    Ok(())
+}
+
 impl CudaGlPresenter {
     pub fn new(
         video: &sdl2::VideoSubsystem,
@@ -476,11 +588,19 @@ impl CudaGlPresenter {
     ) -> Result<Self> {
         let cuda = CudaDriverApi::load()?;
 
-        let gl_attr = video.gl_attr();
-        gl_attr.set_context_profile(sdl2::video::GLProfile::Core);
-        gl_attr.set_context_version(3, 3);
-        gl_attr.set_double_buffer(true);
-        gl_attr.set_accelerated_visual(true);
+        // The high-level SDL2 attribute setters panic on failure.
+        use sdl2::sys::SDL_GLattr::*;
+        for (attr, value) in [
+            (SDL_GL_CONTEXT_PROFILE_MASK, sdl2::sys::SDL_GLprofile::SDL_GL_CONTEXT_PROFILE_CORE as i32),
+            (SDL_GL_CONTEXT_MAJOR_VERSION, 3),
+            (SDL_GL_CONTEXT_MINOR_VERSION, 3),
+            (SDL_GL_DOUBLEBUFFER, 1),
+            (SDL_GL_ACCELERATED_VISUAL, 1),
+        ] {
+            if unsafe { sdl2::sys::SDL_GL_SetAttribute(attr, value) } != 0 {
+                bail!("set OpenGL attribute {}: {}", attr as u32, sdl2::get_error());
+            }
+        }
 
         let mut builder = video.window(title, win_w, win_h);
         builder.position_centered().resizable().allow_highdpi().opengl();
@@ -504,16 +624,21 @@ impl CudaGlPresenter {
         let version = unsafe { gl_str(&gl, GL_VERSION) };
         if !gl_vendor_supports_cuda_interop(&vendor, &renderer) {
             bail!(
-                "OpenGL context is not NVIDIA (vendor={vendor}, renderer={renderer}); CUDA-GL interop requires an NVIDIA GL context (on Optimus laptops, run with __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia)"
+                "OpenGL context is not NVIDIA (vendor={vendor}, renderer={renderer}); CUDA-GL interop requires an NVIDIA GL context"
             );
         }
         info!(
             gl_vendor = %vendor,
             gl_renderer = %renderer,
             gl_version = %version,
-            "initialized Linux CUDA-GL zero-copy presenter"
+            "initialized CUDA-GL zero-copy presenter"
         );
 
+        let video_prog = link_program(&gl, VIDEO_VERT_SRC, VIDEO_FRAG_SRC)?;
+        let cursor_prog = link_program(&gl, CURSOR_VERT_SRC, CURSOR_FRAG_SRC).map_err(|err| {
+            unsafe { (gl.delete_program)(video_prog) };
+            err
+        })?;
         let mut vao = 0u32;
         let mut planes = [0u32; 3];
         let mut cursor_tex = 0u32;
@@ -525,21 +650,6 @@ impl CudaGlPresenter {
             (gl.gen_textures)(1, &mut cursor_tex);
             (gl.gen_textures)(1, &mut hud_tex);
         }
-        let video_prog = link_program(&gl, VIDEO_VERT_SRC, VIDEO_FRAG_SRC)?;
-        let cursor_prog = match link_program(&gl, CURSOR_VERT_SRC, CURSOR_FRAG_SRC) {
-            Ok(p) => p,
-            Err(err) => {
-                unsafe {
-                    (gl.delete_program)(video_prog);
-                    (gl.delete_textures)(3, planes.as_ptr());
-                    (gl.delete_textures)(1, &cursor_tex);
-                    (gl.delete_textures)(1, &hud_tex);
-                    (gl.delete_vertex_arrays)(1, &vao);
-                }
-                return Err(err);
-            }
-        };
-
         let u_mode = unsafe { (gl.get_uniform_location)(video_prog, c"u_mode".as_ptr()) };
         let u_full_range =
             unsafe { (gl.get_uniform_location)(video_prog, c"u_full_range".as_ptr()) };
@@ -557,7 +667,7 @@ impl CudaGlPresenter {
             );
         }
 
-        Ok(Self {
+        let presenter = Self {
             window,
             _gl_ctx: gl_ctx,
             gl,
@@ -582,7 +692,11 @@ impl CudaGlPresenter {
             hud_ver: 0,
             hud_tex_w: 0,
             hud_tex_h: 0,
-        })
+        };
+        if vao == 0 || planes.contains(&0) || cursor_tex == 0 || hud_tex == 0 {
+            bail!("OpenGL resource allocation failed");
+        }
+        Ok(presenter)
     }
 
     pub fn window(&self) -> &sdl2::video::Window {
@@ -593,27 +707,35 @@ impl CudaGlPresenter {
         &mut self.window
     }
 
-    fn unregister_cuda_resources(&mut self) {
+    fn unregister_cuda_resources(&mut self) -> Result<()> {
         if self.cuda_res_count == 0 {
-            return;
+            return Ok(());
         }
-        let pushed = !self.cuda_ctx.is_null()
-            && unsafe { (self.cuda.ctx_push_current)(self.cuda_ctx) } == 0;
+        check_cu(
+            unsafe { (self.cuda.ctx_push_current)(self.cuda_ctx) },
+            "cuCtxPushCurrent(unregister)",
+        )?;
+        let mut result = Ok(());
         for slot in &mut self.cuda_res[..self.cuda_res_count] {
             if !slot.is_null() {
-                unsafe {
-                    let _ = (self.cuda.graphics_unregister_resource)(*slot);
+                let rc = unsafe { (self.cuda.graphics_unregister_resource)(*slot) };
+                if rc == 0 {
+                    *slot = ptr::null_mut();
+                } else {
+                    // Keep the failed handle for the final cleanup attempt in Drop.
+                    result = check_cu(rc, "cuGraphicsUnregisterResource");
                 }
-                *slot = ptr::null_mut();
             }
         }
-        self.cuda_res_count = 0;
-        if pushed {
-            let mut popped = ptr::null_mut();
-            unsafe {
-                let _ = (self.cuda.ctx_pop_current)(&mut popped);
-            }
+        if result.is_ok() {
+            self.cuda_res_count = 0;
         }
+        let mut popped = ptr::null_mut();
+        let pop = check_cu(
+            unsafe { (self.cuda.ctx_pop_current)(&mut popped) },
+            "cuCtxPopCurrent(unregister)",
+        );
+        result.and(pop)
     }
 
     fn setup_texture_2d(
@@ -644,7 +766,23 @@ impl CudaGlPresenter {
         }
     }
 
-    fn ensure_surface(
+    fn needs_surface(
+        &self,
+        w: u32,
+        h: u32,
+        mode: GlSurfaceMode,
+        is_full_range: bool,
+        cuda_ctx: Option<*mut c_void>,
+    ) -> bool {
+        self.tex_w != w
+            || self.tex_h != h
+            || self.tex_mode != Some(mode)
+            || self.tex_full_range != is_full_range
+            || (self.cuda_res_count > 0) != cuda_ctx.is_some()
+            || cuda_ctx.is_some_and(|ctx| self.cuda_ctx != ctx)
+    }
+
+    fn recreate_surface(
         &mut self,
         w: u32,
         h: u32,
@@ -652,18 +790,8 @@ impl CudaGlPresenter {
         is_full_range: bool,
         register_cuda_ctx: Option<*mut c_void>,
     ) -> Result<()> {
-        let want_cuda = register_cuda_ctx.is_some();
-        let has_cuda = self.cuda_res_count > 0;
-        if self.tex_w == w
-            && self.tex_h == h
-            && self.tex_mode == Some(mode)
-            && self.tex_full_range == is_full_range
-            && has_cuda == want_cuda
-        {
-            return Ok(());
-        }
-
-        self.unregister_cuda_resources();
+        self.unregister_cuda_resources()?;
+        self.tex_mode = None;
 
         let iw = w as i32;
         let ih = h as i32;
@@ -722,6 +850,11 @@ impl CudaGlPresenter {
             (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
 
+        let gl_error = unsafe { (self.gl.get_error)() };
+        if gl_error != 0 {
+            bail!("OpenGL texture setup failed: {gl_error:#x}");
+        }
+
         if let Some(cuda_ctx) = register_cuda_ctx {
             let t0 = Instant::now();
             self.cuda_ctx = cuda_ctx;
@@ -730,6 +863,8 @@ impl CudaGlPresenter {
                 "cuCtxPushCurrent",
             )?;
             let reg_res = (|| -> Result<()> {
+                #[cfg(target_os = "windows")]
+                self.cuda.check_gl_device()?;
                 for i in 0..plane_count {
                     let mut res = ptr::null_mut();
                     check_cu(
@@ -749,11 +884,14 @@ impl CudaGlPresenter {
                 Ok(())
             })();
             let mut popped = ptr::null_mut();
-            unsafe {
-                let _ = (self.cuda.ctx_pop_current)(&mut popped);
-            }
-            if let Err(err) = reg_res {
-                self.unregister_cuda_resources();
+            let pop = check_cu(
+                unsafe { (self.cuda.ctx_pop_current)(&mut popped) },
+                "cuCtxPopCurrent",
+            );
+            if let Err(err) = reg_res.and(pop) {
+                if let Err(cleanup) = self.unregister_cuda_resources() {
+                    warn!(error = %cleanup, "partial CUDA registration cleanup failed");
+                }
                 return Err(err);
             }
             debug!(
@@ -778,19 +916,23 @@ impl CudaGlPresenter {
         frame: &DecodedCudaFrame,
         hud_overlay: Option<&GlHudOverlay<'_>>,
         cursor_overlay: Option<&GlCursorOverlay<'_>>,
+        times: Option<&mut RenderTimes>,
     ) -> Result<()> {
         let mode = match frame.sw_pix_fmt {
             CudaSwPixFmt::Nv12 => GlSurfaceMode::Nv12,
             CudaSwPixFmt::Yuv444p => GlSurfaceMode::Yuv444p,
         };
-        self.ensure_surface(
-            frame.width,
-            frame.height,
-            mode,
-            frame.is_full_range,
-            Some(frame.cuda_ctx),
-        )?;
+        let (w, h, full, ctx) = (frame.width, frame.height, frame.is_full_range, Some(frame.cuda_ctx));
+        let recreate = self.needs_surface(w, h, mode, full, ctx);
+        present_stages(
+            self, times, recreate,
+            |gl| gl.recreate_surface(w, h, mode, full, ctx),
+            |gl| gl.copy_cuda_planes(frame),
+            |gl| gl.draw_current_surface(hud_overlay, cursor_overlay),
+        )
+    }
 
+    fn copy_cuda_planes(&mut self, frame: &DecodedCudaFrame) -> Result<()> {
         let count = self.cuda_res_count as u32;
         check_cu(
             unsafe { (self.cuda.ctx_push_current)(frame.cuda_ctx) },
@@ -858,22 +1000,18 @@ impl CudaGlPresenter {
                     frame.cuda_stream,
                 )
             };
+            // Even a partial copy may have enqueued work against the AVFrame.
+            let sync_rc = unsafe { (self.cuda.stream_synchronize)(frame.cuda_stream) };
             inner?;
             check_cu(unmap_rc, "cuGraphicsUnmapResources")?;
-            check_cu(
-                unsafe { (self.cuda.stream_synchronize)(frame.cuda_stream) },
-                "cuStreamSynchronize",
-            )?;
-            Ok(())
+            check_cu(sync_rc, "cuStreamSynchronize")
         })();
         let mut popped = ptr::null_mut();
-        unsafe {
-            let _ = (self.cuda.ctx_pop_current)(&mut popped);
-        }
-        copy_res?;
-
-        self.draw_current_surface(hud_overlay, cursor_overlay);
-        Ok(())
+        let pop = check_cu(
+            unsafe { (self.cuda.ctx_pop_current)(&mut popped) },
+            "cuCtxPopCurrent",
+        );
+        copy_res.and(pop)
     }
 
     pub fn present_cpu(
@@ -881,6 +1019,7 @@ impl CudaGlPresenter {
         frame: &RawFrame,
         hud_overlay: Option<&GlHudOverlay<'_>>,
         cursor_overlay: Option<&GlCursorOverlay<'_>>,
+        times: Option<&mut RenderTimes>,
     ) -> Result<()> {
         let mode = match frame.format {
             PixelFormat::Nv12 => GlSurfaceMode::Nv12,
@@ -888,9 +1027,17 @@ impl CudaGlPresenter {
             PixelFormat::Bgra => GlSurfaceMode::Bgra,
             other => bail!("CudaGlPresenter does not support CPU format {other:?}"),
         };
-        let is_full_range = false;
-        self.ensure_surface(frame.width, frame.height, mode, is_full_range, None)?;
+        let (w, h) = (frame.width, frame.height);
+        let recreate = self.needs_surface(w, h, mode, false, None);
+        present_stages(
+            self, times, recreate,
+            |gl| gl.recreate_surface(w, h, mode, false, None),
+            |gl| gl.upload_cpu(frame, mode),
+            |gl| gl.draw_current_surface(hud_overlay, cursor_overlay),
+        )
+    }
 
+    fn upload_cpu(&self, frame: &RawFrame, mode: GlSurfaceMode) -> Result<()> {
         let w = frame.width as i32;
         let h = frame.height as i32;
         unsafe {
@@ -988,12 +1135,11 @@ impl CudaGlPresenter {
                         base.add(y_len + uv_len).cast(),
                     );
                 }
-                GlSurfaceMode::Yuv444p => unreachable!(),
+                GlSurfaceMode::Yuv444p => bail!("planar YUV444 requires a CUDA frame"),
             }
             (self.gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
 
-        self.draw_current_surface(hud_overlay, cursor_overlay);
         Ok(())
     }
 
@@ -1225,17 +1371,21 @@ impl CudaGlPresenter {
             Ok(yuv_pixel_to_rgb(y_byte, u_byte, v_byte, frame.is_full_range))
         })();
         let mut popped = ptr::null_mut();
-        unsafe {
-            let _ = (self.cuda.ctx_pop_current)(&mut popped);
-        }
+        check_cu(unsafe { (self.cuda.ctx_pop_current)(&mut popped) }, "cuCtxPopCurrent")?;
         res
     }
 }
 
 impl Drop for CudaGlPresenter {
     fn drop(&mut self) {
-        let _ = self.window.gl_make_current(&self._gl_ctx);
-        self.unregister_cuda_resources();
+        let current = self.window.gl_make_current(&self._gl_ctx).is_ok();
+        if let Err(err) = self.unregister_cuda_resources() {
+            warn!(error = %err, "failed to unregister CUDA textures during shutdown");
+        }
+        if !current {
+            // Do not issue GL deletes against a different context.
+            return;
+        }
         unsafe {
             (self.gl.delete_program)(self.video_prog);
             (self.gl.delete_program)(self.cursor_prog);
@@ -1268,15 +1418,69 @@ pub fn yuv_pixel_to_rgb(y: u8, u: u8, v: u8, is_full_range: bool) -> (u8, u8, u8
 fn gl_vendor_supports_cuda_interop(vendor: &str, renderer: &str) -> bool {
     let lower_v = vendor.to_ascii_lowercase();
     let lower_r = renderer.to_ascii_lowercase();
-    !lower_r.contains("llvmpipe")
+    !lower_r.is_empty()
+        && !lower_r.contains("llvmpipe")
         && !lower_r.contains("softpipe")
         && !lower_r.contains("swrast")
-        && lower_v.contains("nvidia")
+        && !lower_r.contains("gdi generic")
+        && !lower_r.contains("swiftshader")
+        && lower_v.starts_with("nvidia")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::gl_vendor_supports_cuda_interop;
+    use super::*;
+
+    #[test]
+    fn gl_timings_separate_creation_upload_and_swap() -> Result<()> {
+        let mut times = RenderTimes::default();
+        let mut calls = Vec::new();
+        let record = |v: &mut Vec<u8>, n| {
+            v.push(n);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        for recreate in [true, false] {
+            present_stages(
+                &mut calls, Some(&mut times), recreate,
+                |v| { record(v, 1); Ok(()) },
+                |v| { record(v, 2); Ok(()) },
+                |v| record(v, 3),
+            )?;
+            assert_eq!(times.texture_recreate_us > 0, recreate);
+            assert!(times.texture_update_us > 0);
+            assert!(times.draw_present_us > 0);
+        }
+        assert_eq!(calls, [1, 2, 3, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn gl_failed_registration_or_upload_never_swaps() {
+        for fail_registration in [true, false] {
+            let mut calls = Vec::new();
+            let res = present_stages(
+                &mut calls, None, true,
+                |v| {
+                    v.push(1);
+                    if fail_registration { bail!("register"); }
+                    Ok(())
+                },
+                |v| { v.push(2); bail!("map") },
+                |v| v.push(3),
+            );
+            assert!(res.is_err());
+            assert_eq!(calls.len(), if fail_registration { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn gl_device_guard_rejects_wrong_adapter_and_incomplete_lists() {
+        assert!(gl_matches_decoder(1, 2, &[0, 1]));
+        assert!(!gl_matches_decoder(1, 1, &[0, 1]));
+        assert!(!gl_matches_decoder(0, 0, &[0]));
+        assert!(!gl_matches_decoder(0, 2, &[0]));
+        assert!(!gl_matches_decoder(-1, 1, &[-1]));
+    }
 
     #[test]
     fn gl_vendor_guard_requires_hardware_nvidia_context() {
@@ -1289,6 +1493,8 @@ mod tests {
             "Mesa Intel(R) UHD Graphics"
         ));
         assert!(!gl_vendor_supports_cuda_interop("Mesa", "llvmpipe"));
+        assert!(!gl_vendor_supports_cuda_interop("Microsoft", "GDI Generic"));
+        assert!(!gl_vendor_supports_cuda_interop("NVIDIA Corporation", ""));
         assert!(!gl_vendor_supports_cuda_interop("NVIDIA Corporation", "llvmpipe"));
     }
 }

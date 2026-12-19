@@ -1,6 +1,6 @@
 mod bench_suite;
 mod bulk;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda_gl;
 mod deadline;
 mod decode_profile;
