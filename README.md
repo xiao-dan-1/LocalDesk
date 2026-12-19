@@ -22,7 +22,7 @@ One question guides our architecture, performance optimizations, and feature cho
 
 ## Release status
 
-The current version for Linux and Windows is [v1.11.1](CHANGELOG.md#1111---2026-12-19). The Host now checks bitrate utilization before raising the encoder limit and spaces consecutive HEVC NVENC bitrate reductions to reduce keyframe bursts.
+The current version for Linux and Windows is [v1.12.0](CHANGELOG.md#1120---2026-12-20). The Viewer uses asynchronous three-slot CUDA-GL presentation, and telemetry reports transit jitter separately from capture frame pacing.
 
 [v1.11.0](CHANGELOG.md#1110---2026-12-19) enabled CUDA-GL by default on compatible Windows systems and added opt-in per-frame diagnostics on both platforms.
 

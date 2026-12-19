@@ -4,6 +4,19 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-20
+
+### Added
+- **Asynchronous CUDA-GL presentation**. The Viewer rotates three presentation slots and defers releasing decoded CUDA frames until the asynchronous upload is complete. Non-blocking fence polling avoids the former per-frame stream synchronization on the UI thread.
+- **Transit jitter telemetry**. Optional `transit_jitter_ms` summarizes the absolute difference between successive presentation and capture intervals. It uses RFC 3550 interarrival differences with percentiles instead of a smoothed estimator. Duplicate capture timestamps are skipped and clock regressions reset the reference. The OSD jitter display prefers this measure while retaining the existing 15/30 ms warning thresholds. Existing telemetry fields remain available.
+
+### Fixed
+- **Concurrent NVIDIA decoder tests**. Serialize tests that share `libnvcuvid` state to avoid intermittent concurrent test crashes.
+
+### Validation and known issues
+- On Windows with an RTX 4070 Ti SUPER, P8 samples of `texture_update + draw_present` fell from 5.41/7.87 ms P50/P95 to 0.165/0.246 ms. The 1080p 4:4:4 run requested 20 fps at 600 kbps and delivered about 10 fps. P8 graphics clocks ranged from 210 to 405 MHz. Performance at 20 fps with 1185/405 MHz clocks and PCIe Gen1 remains unverified. These timings measure UI thread blocking, excluding display scanout.
+- The three-slot CUDA-GL path still requires broader field validation across GPU vendors, hybrid-GPU laptops, long-duration color stability and resize/fallback conditions.
+
 ## [1.11.1] - 2026-12-19
 
 ### Fixed
