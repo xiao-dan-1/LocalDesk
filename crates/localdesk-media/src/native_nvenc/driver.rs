@@ -1,66 +1,8 @@
 use super::abi::*;
 use anyhow::{ensure, Context, Result};
-use std::{
-    ffi::{c_char, CStr},
-    ptr::null_mut,
-    sync::Arc,
-};
+use crate::gpu_driver::Library;
+use std::{ptr::null_mut, sync::Arc};
 
-#[cfg(unix)]
-#[link(name = "dl")]
-extern "C" {
-    fn dlopen(path: *const c_char, mode: i32) -> Ptr;
-    fn dlsym(lib: Ptr, name: *const c_char) -> Ptr;
-    fn dlclose(lib: Ptr) -> i32;
-}
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetSystemDirectoryA(path: *mut u8, size: u32) -> u32;
-    fn LoadLibraryA(path: *const c_char) -> Ptr;
-    fn GetProcAddress(lib: Ptr, name: *const c_char) -> Ptr;
-    fn FreeLibrary(lib: Ptr) -> i32;
-}
-struct Library(Ptr);
-impl Library {
-    fn open(name: &CStr) -> Result<Self> {
-        #[cfg(unix)]
-        let handle = unsafe { dlopen(name.as_ptr(), 2) };
-        #[cfg(windows)]
-        let handle = {
-            let mut path = [0u8; 32768];
-            let n = unsafe { GetSystemDirectoryA(path.as_mut_ptr(), path.len() as u32) } as usize;
-            let suffix = name.to_bytes_with_nul();
-            ensure!(
-                n > 0 && n + 1 + suffix.len() <= path.len(),
-                "invalid system directory"
-            );
-            path[n] = b'\\';
-            path[n + 1..n + 1 + suffix.len()].copy_from_slice(suffix);
-            unsafe { LoadLibraryA(path.as_ptr().cast()) }
-        };
-        ensure!(!handle.is_null(), "cannot open {name:?}");
-        Ok(Self(handle))
-    }
-    fn symbol(&self, name: &CStr) -> Result<Ptr> {
-        #[cfg(unix)]
-        let p = unsafe { dlsym(self.0, name.as_ptr()) };
-        #[cfg(windows)]
-        let p = unsafe { GetProcAddress(self.0, name.as_ptr()) };
-        ensure!(!p.is_null(), "missing {name:?}");
-        Ok(p)
-    }
-}
-impl Drop for Library {
-    fn drop(&mut self) {
-        unsafe {
-            #[cfg(unix)]
-            dlclose(self.0);
-            #[cfg(windows)]
-            FreeLibrary(self.0);
-        }
-    }
-}
 macro_rules! symbol {
     ($lib:expr, $name:expr, ($($t:ty),*)) => {{
         let p = $lib.symbol($name)?;
@@ -87,11 +29,7 @@ pub(super) struct Driver {
 }
 impl Driver {
     pub fn load() -> Result<Self> {
-        let lib = Library::open(if cfg!(windows) {
-            c"nvEncodeAPI64.dll"
-        } else {
-            c"libnvidia-encode.so.1"
-        })?;
+        let lib = Library::nvenc()?;
         let query = symbol!(lib, c"NvEncodeAPIGetMaxSupportedVersion", (*mut u32));
         let mut max = 0;
         check(
@@ -146,11 +84,7 @@ impl Drop for Current<'_> {
 }
 impl Cuda {
     pub fn new() -> Result<Arc<Self>> {
-        let lib = Library::open(if cfg!(windows) {
-            c"nvcuda.dll"
-        } else {
-            c"libcuda.so.1"
-        })?;
+        let lib = Library::cuda_eager()?;
         let init = symbol!(lib, c"cuInit", (u32));
         let dev = symbol!(lib, c"cuDeviceGet", (*mut i32, i32));
         let create = symbol!(lib, c"cuCtxCreate_v2", (*mut Ptr, u32, i32));

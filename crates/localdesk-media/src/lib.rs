@@ -24,6 +24,11 @@ use rsmpeg::swscale::SwsContext;
 use rsmpeg::UnsafeDerefMut;
 use tracing::{debug, info, warn};
 
+#[cfg(any(target_os = "linux", windows))]
+pub mod gpu_driver;
+mod drop_order;
+use drop_order::DropOrder;
+
 /// Preferred video encoder backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderPreference {
@@ -286,7 +291,7 @@ impl DesktopEncoder {
             }
         }
         let device = previous.and_then(|p| match &p.active {
-            ActiveEncoder::Ffmpeg(f) => Some(&f.device),
+            ActiveEncoder::Ffmpeg(f) => Some(f.codec_ctx.backing()),
             #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
             _ => None,
         });
@@ -489,10 +494,7 @@ pub struct FfmpegH264Encoder {
     bitrate_kbps: u32,
     max_bitrate_kbps: u32,
     input_pix_fmt: ffi::AVPixelFormat,
-    codec_ctx: AVCodecContext,
-    device: EncoderDevice,
-    #[cfg(target_os = "windows")]
-    d3d11: Option<D3D11EncoderState>,
+    codec_ctx: DropOrder<AVCodecContext, EncoderDevice>,
     #[cfg(target_os = "windows")]
     d3d11_disabled: bool,
     input_frame: AVFrame,
@@ -514,7 +516,7 @@ impl FfmpegH264Encoder {
 
     /// Keep the previous encoder usable if opening its replacement fails.
     pub fn rebuild(&mut self, config: EncoderConfig) -> Result<()> {
-        *self = Self::open(config, &self.device)?;
+        *self = Self::open(config, self.codec_ctx.backing())?;
         Ok(())
     }
 
@@ -591,6 +593,7 @@ impl FfmpegH264Encoder {
             "initialized video encoder"
         );
 
+        let codec_ctx = DropOrder::new(codec_ctx, device);
         let input_pix_fmt = kind.input_format(chroma);
 
         let mut input_frame = AVFrame::new();
@@ -611,9 +614,6 @@ impl FfmpegH264Encoder {
             max_bitrate_kbps: bitrate_kbps,
             input_pix_fmt,
             codec_ctx,
-            device,
-            #[cfg(target_os = "windows")]
-            d3d11: None,
             #[cfg(target_os = "windows")]
             d3d11_disabled: false,
             input_frame,
@@ -718,6 +718,8 @@ impl FfmpegH264Encoder {
     fn ensure_d3d11_encoder(&mut self, gpu: &GpuRawFrame) -> Result<bool> {
         let dev_gen = gpu.surface.device_generation();
         if self
+            .codec_ctx
+            .backing()
             .d3d11
             .as_ref()
             .is_some_and(|state| state.device_gen == dev_gen)
@@ -784,10 +786,9 @@ impl FfmpegH264Encoder {
         )?;
         apply_bitrate_to_ctx(&mut new_ctx, self.bitrate_kbps, self.max_bitrate_kbps);
 
-        // Assign `codec_ctx` before `d3d11` so the previous NVENC session closes cleanly before
-        // any prior `AVD3D11VADeviceContext` COM references are dropped.
-        self.codec_ctx = new_ctx;
-        self.d3d11 = Some(state);
+        // FFmpeg owns the AddRef transferred above. Replace the entire pair
+        // so the old NVENC session closes before its D3D11 references.
+        self.codec_ctx = DropOrder::new(new_ctx, EncoderDevice { d3d11: Some(state) });
         self.input_pix_fmt = ffi::AV_PIX_FMT_D3D11;
 
         info!(
@@ -807,7 +808,7 @@ impl FfmpegH264Encoder {
 
     #[cfg(target_os = "windows")]
     fn restore_cpu_encoder(&mut self) -> Result<()> {
-        if self.d3d11.is_none() {
+        if self.codec_ctx.backing().d3d11.is_none() {
             return Ok(());
         }
         let mut new_ctx = try_open_encoder_with_hw(
@@ -820,8 +821,7 @@ impl FfmpegH264Encoder {
             None,
         )?;
         apply_bitrate_to_ctx(&mut new_ctx, self.bitrate_kbps, self.max_bitrate_kbps);
-        self.codec_ctx = new_ctx;
-        self.d3d11 = None;
+        self.codec_ctx = DropOrder::new(new_ctx, EncoderDevice::default());
         self.input_pix_fmt = ffi::AV_PIX_FMT_BGRA;
         Ok(())
     }
@@ -836,6 +836,8 @@ impl FfmpegH264Encoder {
         let rebuilt = self.ensure_d3d11_encoder(gpu)?;
         *fallback_eligible = rebuilt;
         let hw_frames_ctx = self
+            .codec_ctx
+            .backing()
             .d3d11
             .as_ref()
             .ok_or_else(|| anyhow!("missing D3D11 encoder state"))?
@@ -1057,7 +1059,7 @@ impl VideoEncoder for FfmpegH264Encoder {
     ) -> Result<EncodedPacket> {
         match frame {
             CapturedFrame::Cpu(raw) => {
-                if self.d3d11.is_some() {
+                if self.codec_ctx.backing().d3d11.is_some() {
                     self.restore_cpu_encoder()?;
                     self.encode(raw, true)
                 } else {
@@ -1159,6 +1161,8 @@ fn build_nvenc_opts(
 /// each codec is live, including the brief overlap during a resize.
 #[derive(Default)]
 struct EncoderDevice {
+    #[cfg(windows)]
+    d3d11: Option<D3D11EncoderState>,
     #[cfg(target_os = "linux")]
     cuda: Option<AVHWDeviceContext>,
 }
@@ -1830,8 +1834,7 @@ pub struct FfmpegH264Decoder {
     last_pkt_w: u32,
     last_pkt_h: u32,
     next_decode_pts: i64,
-    codec_ctx: std::mem::ManuallyDrop<AVCodecContext>,
-    _hw_state: Option<Box<HwFormatState>>,
+    codec_ctx: DropOrder<AVCodecContext, Option<Box<HwFormatState>>>,
     sw_frame: AVFrame,
     sw_frame_hw_fmt: ffi::AVPixelFormat,
     output: CpuFrameConverter,
@@ -1843,19 +1846,8 @@ struct CpuFrameConverter {
     i420_frame: AVFrame,
 }
 
-impl Drop for FfmpegH264Decoder {
-    fn drop(&mut self) {
-        // SAFETY: `codec_ctx` is never moved out or replaced after construction;
-        // dropping it before `_hw_state` guarantees `codec_ctx.opaque` stays
-        // valid until `avcodec_free_context` finishes regardless of field order.
-        unsafe {
-            std::mem::ManuallyDrop::drop(&mut self.codec_ctx);
-        }
-    }
-}
-
-// SAFETY: `FfmpegH264Decoder` exclusively owns its FFmpeg contexts and `_hw_state`
-// is only read by `codec_ctx`'s `get_format` callback during `&mut self` calls.
+// SAFETY: the decoder exclusively owns its codec and boxed callback state.
+// The get_format callback accesses that state only during exclusive codec calls.
 unsafe impl Send for FfmpegH264Decoder {}
 
 struct SharedHwDevice(AVHWDeviceContext);
@@ -1968,8 +1960,7 @@ impl FfmpegH264Decoder {
         codec: VideoCodec,
         active_backend_name: &'static str,
         target_hw_fmt: ffi::AVPixelFormat,
-        codec_ctx: AVCodecContext,
-        hw_state: Option<Box<HwFormatState>>,
+        codec_ctx: DropOrder<AVCodecContext, Option<Box<HwFormatState>>>,
     ) -> Self {
         Self {
             codec,
@@ -1981,8 +1972,7 @@ impl FfmpegH264Decoder {
             last_pkt_w: 0,
             last_pkt_h: 0,
             next_decode_pts: 0,
-            codec_ctx: std::mem::ManuallyDrop::new(codec_ctx),
-            _hw_state: hw_state,
+            codec_ctx,
             sw_frame: AVFrame::new(),
             sw_frame_hw_fmt: ffi::AV_PIX_FMT_NONE,
             output: CpuFrameConverter::new(),
@@ -2001,27 +1991,32 @@ impl FfmpegH264Decoder {
 
         let mut ctx = AVCodecContext::new(&av_codec);
         ctx.set_flags(ctx.flags | ffi::AV_CODEC_FLAG_LOW_DELAY as i32);
-        let mut hw_state = Box::new(HwFormatState {
+        let hw_state = Box::new(HwFormatState {
             target_hw_fmt,
             fell_back_to_sw: AtomicBool::new(false),
         });
-        // SAFETY: `hw_state` is heap-pinned in `Self::_hw_state` (dropped after `codec_ctx`),
-        // and `thread_count = 1` keeps low-delay decode without multi-frame buffering.
-        unsafe {
-            ctx.deref_mut().thread_count = 1;
-            ctx.deref_mut().opaque = (&mut *hw_state as *mut HwFormatState).cast::<c_void>();
-        }
-        ctx.set_hw_device_ctx(hw_dev);
-        ctx.set_get_format(Some(select_hw_pix_fmt));
-        ctx.open(None)
-            .with_context(|| format!("open {codec:?} decoder with {hw_name}"))?;
+        let owner = DropOrder::try_init(ctx, Some(hw_state), |ctx, state| {
+            let hw = state
+                .as_deref_mut()
+                .context("missing decoder callback state")?;
+            // SAFETY: the box has a stable address. DropOrder frees the codec
+            // before its opaque callback state, even when open() fails.
+            unsafe {
+                ctx.deref_mut().thread_count = 1;
+                ctx.deref_mut().opaque = std::ptr::from_mut(hw).cast();
+            }
+            ctx.set_hw_device_ctx(hw_dev);
+            ctx.set_get_format(Some(select_hw_pix_fmt));
+            ctx.open(None)
+                .map(drop)
+                .with_context(|| format!("open {codec:?} decoder with {hw_name}"))
+        })?;
 
         Ok(Self::from_ctx(
             codec,
             hw_backend_name(codec, hw_name),
             target_hw_fmt,
-            ctx,
-            Some(hw_state),
+            owner,
         ))
     }
 
@@ -2042,8 +2037,7 @@ impl FfmpegH264Decoder {
             codec,
             sw_backend_name(codec),
             ffi::AV_PIX_FMT_NONE,
-            ctx,
-            None,
+            DropOrder::new(ctx, None),
         ))
     }
 
@@ -2250,7 +2244,8 @@ impl FfmpegH264Decoder {
             }
         } else if self.target_hw_fmt != ffi::AV_PIX_FMT_NONE && !self.hw_fallback_logged {
             let get_format_fallback = self
-                ._hw_state
+                .codec_ctx
+                .backing()
                 .as_ref()
                 .is_some_and(|s| s.fell_back_to_sw.load(Ordering::Acquire));
             warn!(
@@ -3480,17 +3475,14 @@ pub fn decode_image_to_png(mime: &str, bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+mod decoder_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use localdesk_core::{ScreenCapturer, SyntheticCapturer};
 
-    // These tests share the process-wide hardware decoder device. Concurrent
-    // teardown/reconfiguration crashed inside libnvcuvid on the RTX 2070.
-    // Hold the guard until the last decoder and its frames have been dropped.
-    fn hardware_decoder_test() -> std::sync::MutexGuard<'static, ()> {
-        static DEVICE: Mutex<()> = Mutex::new(());
-        DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+    use super::decoder_fixture::{software, HardwareDecoders, TestDecoder};
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -3576,7 +3568,7 @@ mod tests {
     #[ignore = "requires NVENC/NVDEC, measures both codecs on 1080p BGRA"]
     fn native_hardware() -> Result<()> {
         use localdesk_core::{evaluate_bgra_quality, FineTextCapturer, ScreenCapturer};
-        let _guard = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         let mut quality = Vec::new();
         for chroma in [ChromaFormat::Yuv444, ChromaFormat::Yuv420] {
             let cfg = EncoderConfig {
@@ -3599,7 +3591,7 @@ mod tests {
                     VideoCodec::H264
                 }
             );
-            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec())?;
+            let mut dec = fixture.open(enc.codec())?;
             let mut src = FineTextCapturer::new(1920, 1080);
             let mut x = src.next_frame()?.unwrap();
             let mut sizes = [0usize; 6];
@@ -3777,8 +3769,8 @@ mod tests {
                 chroma,
             })?;
             let packet = enc.encode(&capture.next_frame()?.unwrap(), true)?;
-            let mut plain = FfmpegH264Decoder::new_software(VideoCodec::H264)?;
-            let mut measured = FfmpegH264Decoder::new_software(VideoCodec::H264)?;
+            let mut plain = software(VideoCodec::H264)?;
+            let mut measured = software(VideoCodec::H264)?;
             let (expected, _) = plain.decode_with_timestamps(&packet)?;
             let mut sample = DecodeProfile {
                 hw_download_retries: 7,
@@ -3814,7 +3806,7 @@ mod tests {
 
     #[test]
     fn x264_encode_decode_30_frames() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         let mut cap = SyntheticCapturer::new(640, 360);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
             width: 640,
@@ -3825,7 +3817,7 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
         })
         .expect("init libx264 encoder");
-        let mut dec = FfmpegH264Decoder::new().expect("init H.264 decoder");
+        let mut dec = fixture.open(VideoCodec::H264).expect("init H.264 decoder");
 
         let mut enc_us_sum = 0u64;
         let mut dec_us_sum = 0u64;
@@ -3865,7 +3857,7 @@ mod tests {
 
     #[test]
     fn auto_encoder_smoke_test() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         let mut cap = SyntheticCapturer::new(640, 360);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
             width: 640,
@@ -3876,7 +3868,7 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
         })
         .expect("init auto encoder");
-        let mut dec = FfmpegH264Decoder::new().expect("init H.264 decoder");
+        let mut dec = fixture.open(VideoCodec::H264).expect("init H.264 decoder");
 
         println!("auto selected encoder: {}", enc.name());
         for _ in 0..15 {
@@ -3890,7 +3882,7 @@ mod tests {
 
     #[test]
     fn nvenc_and_x264_yuv444_roundtrip() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         for pref in [EncoderPreference::Auto, EncoderPreference::X264] {
             let mut cap = SyntheticCapturer::new(640, 360);
             let mut enc = FfmpegH264Encoder::new(EncoderConfig {
@@ -3902,7 +3894,7 @@ mod tests {
                 chroma: ChromaFormat::Yuv444,
             })
             .expect("init yuv444 encoder");
-            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).expect("init decoder");
+            let mut dec = fixture.open(enc.codec()).expect("init decoder");
 
             for _ in 0..10 {
                 let raw = cap.next_frame().unwrap().unwrap();
@@ -4011,7 +4003,7 @@ mod tests {
 
     #[test]
     fn hevc_nvenc_444_roundtrip_and_decode_latency() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         if !available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
             return;
         }
@@ -4026,7 +4018,7 @@ mod tests {
         }) else {
             return;
         };
-        let mut dec = FfmpegH264Decoder::new_for_codec(VideoCodec::Hevc)
+        let mut dec = fixture.open(VideoCodec::Hevc)
             .expect("init HEVC decoder");
         assert_eq!(enc.codec(), VideoCodec::Hevc);
         assert_eq!(dec.codec(), VideoCodec::Hevc);
@@ -4046,12 +4038,12 @@ mod tests {
 
     #[test]
     fn hevc_and_h264_decoder_handles_midstream_resolution_change() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         for (pref, chroma) in [
             (EncoderPreference::Auto, ChromaFormat::Yuv444),
             (EncoderPreference::X264, ChromaFormat::Yuv420),
         ] {
-            let mut dec: Option<FfmpegH264Decoder> = None;
+            let mut dec: Option<TestDecoder<'_>> = None;
             for (w, h) in [(640u32, 360u32), (960u32, 540u32), (640u32, 360u32)] {
                 let mut cap = SyntheticCapturer::new(w, h);
                 let mut enc = FfmpegH264Encoder::new(EncoderConfig {
@@ -4064,7 +4056,7 @@ mod tests {
                 })
                 .expect("init encoder for dynamic resolution test");
                 let decoder = dec.get_or_insert_with(|| {
-                    FfmpegH264Decoder::new_for_codec(enc.codec()).expect("init decoder")
+                    fixture.open(enc.codec()).expect("init decoder")
                 });
                 for _ in 0..5 {
                     let raw = cap.next_frame().unwrap().unwrap();
@@ -4157,7 +4149,7 @@ mod tests {
                 chroma,
             };
             let mut encoder = FfmpegH264Encoder::new(config).unwrap();
-            let device = encoder.device.cuda.as_ref().unwrap().clone();
+            let device = encoder.codec_ctx.backing().cuda.as_ref().unwrap().clone();
             for (width, height) in [(960, 540), (640, 360)] {
                 encoder
                     .rebuild(EncoderConfig {
@@ -4167,7 +4159,10 @@ mod tests {
                     })
                     .unwrap();
                 assert!(!encoder.codec_ctx.hw_device_ctx.is_null());
-                assert_eq!(encoder.device.cuda.as_ref().unwrap().data, device.data);
+                assert_eq!(
+                    encoder.codec_ctx.backing().cuda.as_ref().unwrap().data,
+                    device.data
+                );
                 let mut source = SyntheticCapturer::new(width, height);
                 let frame = source.next_frame().unwrap().unwrap();
                 let packet = encoder.encode(&frame, true).unwrap();
@@ -4177,26 +4172,29 @@ mod tests {
             drop(encoder);
             assert_eq!(device.get_ref_count(), 1);
             let mut other = FfmpegH264Encoder::new(config).unwrap();
-            assert_ne!(other.device.cuda.as_ref().unwrap().data, device.data);
+            assert_ne!(
+                other.codec_ctx.backing().cuda.as_ref().unwrap().data,
+                device.data
+            );
             other
                 .rebuild(EncoderConfig {
                     preference: EncoderPreference::X264,
                     ..config
                 })
                 .unwrap();
-            assert!(other.device.cuda.is_none());
+            assert!(other.codec_ctx.backing().cuda.is_none());
         }
     }
 
     #[test]
     fn prewarm_hw_decoder_is_idempotent() {
-        let _device = hardware_decoder_test();
-        assert_eq!(prewarm_hw_decoder(), prewarm_hw_decoder());
+        let fixture = HardwareDecoders::acquire();
+        assert_eq!(fixture.prewarm(), fixture.prewarm());
     }
 
     #[test]
     fn encoder_dynamic_bitrate_reconfig_reduces_output_size() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         let mut prefs = vec![EncoderPreference::X264];
         if available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
             prefs.insert(0, EncoderPreference::Auto);
@@ -4249,7 +4247,7 @@ mod tests {
             }) else {
                 continue;
             };
-            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).expect("init decoder");
+            let mut dec = fixture.open(enc.codec()).expect("init decoder");
 
             let mut high_bytes = 0usize;
             for seq in 0..30u64 {
@@ -4418,7 +4416,7 @@ mod tests {
 
     #[test]
     fn bug3_fine_text_yuv444_beats_yuv420_chroma_and_retains_1px_strokes() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         use localdesk_core::{evaluate_bgra_quality, FineTextCapturer};
         let eval_chroma = |chroma: ChromaFormat| {
             let mut cap = FineTextCapturer::new(1280, 720);
@@ -4431,7 +4429,7 @@ mod tests {
                 chroma,
             })
             .expect("init x264");
-            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).expect("init decoder");
+            let mut dec = fixture.open(enc.codec()).expect("init decoder");
             let mut last = None;
             for _ in 0..4 {
                 let raw = cap.next_frame().unwrap().unwrap();
@@ -4457,7 +4455,7 @@ mod tests {
 
     #[test]
     fn bug6_reencoding_same_static_frame_seq_uses_monotonic_pts() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         let mut cap = SyntheticCapturer::new(320, 180);
         let raw = cap.next_frame().unwrap().unwrap();
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
@@ -4469,7 +4467,7 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
         })
         .unwrap();
-        let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).unwrap();
+        let mut dec = fixture.open(enc.codec()).unwrap();
         for _ in 0..6 {
             let pkt = enc.encode(&raw, true).expect("re-encode cached static frame");
             assert!(pkt.header.is_keyframe);
@@ -4779,7 +4777,7 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
         })
         .unwrap();
-        let mut dec = FfmpegH264Decoder::new_software(VideoCodec::H264).unwrap();
+        let mut dec = software(VideoCodec::H264).unwrap();
 
         let p0 = enc.encode(&cap.next_frame().unwrap().unwrap(), true).unwrap();
         assert!(dec.decode_with_timestamps(&p0).is_ok());
@@ -4890,7 +4888,7 @@ mod tests {
 
     #[test]
     fn nvenc_color_accuracy_and_cuda_zerocopy_probe() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         // Test primary colors on Solid 256x256 tiles (Turing HEVC NVENC min supported dim is >=144)
         let (w, h) = (256u32, 256u32);
         let primaries: [(&str, [u8; 4]); 4] = [
@@ -4924,7 +4922,7 @@ mod tests {
             })
             .unwrap();
             let pkt = enc.encode(&raw, true).unwrap();
-            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).unwrap();
+            let mut dec = fixture.open(enc.codec()).unwrap();
             let (d, _) = dec
                 .decode_frame_with_timestamps(&pkt, cfg!(any(target_os = "linux", target_os = "windows")))
                 .unwrap();
@@ -5024,9 +5022,10 @@ mod tests {
     }
 
     fn decode_profiled(
-        dec: &mut FfmpegH264Decoder,
+        dec: &mut TestDecoder<'_>,
         packet: &EncodedPacket,
     ) -> Result<(RawFrame, u64, u64, u64, u64)> {
+        let dec = &mut **dec;
         let t0 = std::time::Instant::now();
         let mut av_pkt = AVPacket::new();
         let len_i32 = i32::try_from(packet.payload.len()).context("packet too large")?;
@@ -5074,7 +5073,7 @@ mod tests {
 
     #[test]
     fn nvenc_intra_refresh_suppresses_periodic_idr_and_honors_forced_idr() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         if !available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
             return;
         }
@@ -5090,7 +5089,7 @@ mod tests {
             return;
         };
         let mut dec =
-            FfmpegH264Decoder::new_for_codec(VideoCodec::Hevc).expect("init HEVC decoder");
+            fixture.open(VideoCodec::Hevc).expect("init HEVC decoder");
 
         let mut keyframe_seqs = Vec::new();
         for seq in 0..90u64 {
@@ -5120,7 +5119,7 @@ mod tests {
     #[test]
     #[ignore]
     fn profile_1440p_copy_and_codec_breakdown() {
-        let _device = hardware_decoder_test();
+        let fixture = HardwareDecoders::acquire();
         let mut cap = SyntheticCapturer::new(2560, 1440);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
             width: 2560,
@@ -5131,7 +5130,7 @@ mod tests {
             chroma: ChromaFormat::Yuv444,
         })
         .expect("init 1440p 4:4:4 encoder");
-        let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec()).expect("init 1440p decoder");
+        let mut dec = fixture.open(enc.codec()).expect("init 1440p decoder");
 
         let warmup = 10usize;
         let measured = 180usize;

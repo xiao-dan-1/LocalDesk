@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::RawFrame;
-use localdesk_media::{CudaSwPixFmt, DecodedCudaFrame};
+use localdesk_media::{gpu_driver::Library, CudaSwPixFmt, DecodedCudaFrame};
 use localdesk_proto::PixelFormat;
 use tracing::{debug, info, warn};
 
@@ -14,78 +14,8 @@ use crate::viewer::{compute_viewport_rect, OverlayPosition};
 
 use crate::decode_profile::RenderTimes;
 
-#[cfg(target_os = "linux")]
-mod driver {
-    use super::*;
-    use std::ffi::c_int;
-    pub const NAME: &str = "libcuda.so.1";
-
-    extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlclose(handle: *mut c_void) -> c_int;
-        pub(super) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-
-    pub fn open() -> Result<Library> {
-        // RTLD_LAZY | RTLD_LOCAL
-        let handle = unsafe { dlopen(c"libcuda.so.1".as_ptr(), 1) };
-        if handle.is_null() {
-            bail!("{NAME} unavailable");
-        }
-        Ok(Library(handle))
-    }
-
-    pub(super) use self::dlsym as symbol;
-    pub(super) struct Library(pub(super) *mut c_void);
-
-    impl Drop for Library {
-        fn drop(&mut self) {
-            unsafe { dlclose(self.0) };
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-mod driver {
-    use super::*;
-    pub const NAME: &str = "nvcuda.dll";
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetSystemDirectoryA(buf: *mut u8, size: u32) -> u32;
-        fn LoadLibraryA(path: *const c_char) -> *mut c_void;
-        fn GetProcAddress(handle: *mut c_void, name: *const c_char) -> *mut c_void;
-        fn FreeLibrary(handle: *mut c_void) -> i32;
-    }
-
-    pub(super) struct Library(pub(super) *mut c_void);
-
-    pub fn open() -> Result<Library> {
-        // Only use the system driver, never search the viewer's working directory.
-        let mut path = [0u8; 32768];
-        let n = unsafe { GetSystemDirectoryA(path.as_mut_ptr(), path.len() as u32) } as usize;
-        let suffix = b"\\nvcuda.dll\0";
-        if n == 0 || n + suffix.len() > path.len() {
-            bail!("cannot resolve system directory for {NAME}");
-        }
-        path[n..n + suffix.len()].copy_from_slice(suffix);
-        let handle = unsafe { LoadLibraryA(path.as_ptr().cast()) };
-        if handle.is_null() {
-            bail!("{NAME} unavailable: {}", std::io::Error::last_os_error());
-        }
-        Ok(Library(handle))
-    }
-
-    pub unsafe fn symbol(handle: *mut c_void, name: *const c_char) -> *mut c_void {
-        unsafe { GetProcAddress(handle, name) }
-    }
-
-    impl Drop for Library {
-        fn drop(&mut self) {
-            unsafe { FreeLibrary(self.0) };
-        }
-    }
-}
+mod cleanup;
+use cleanup::{Device, GlCurrent};
 
 const GL_VENDOR: u32 = 0x1F00;
 const GL_RENDERER: u32 = 0x1F01;
@@ -153,7 +83,7 @@ impl Default for CudaMemcpy2d {
 }
 
 struct CudaDriverApi {
-    _library: driver::Library,
+    _library: Library,
     #[cfg(target_os = "windows")]
     ctx_get_device: unsafe extern "system" fn(*mut i32) -> i32,
     #[cfg(target_os = "windows")]
@@ -171,45 +101,42 @@ struct CudaDriverApi {
     stream_synchronize: unsafe extern "system" fn(*mut c_void) -> i32,
 }
 
-unsafe fn load_cuda_sym<T>(lib: *mut c_void, name: &CStr) -> Result<T> {
-    let ptr = unsafe { driver::symbol(lib, name.as_ptr()) };
-    if ptr.is_null() {
-        bail!("missing symbol {} in {}", name.to_string_lossy(), driver::NAME);
-    }
+unsafe fn load_cuda_sym<T: Copy>(lib: &Library, name: &CStr) -> Result<T> {
+    let ptr = lib.symbol(name)?;
+    // SAFETY: callers supply the driver's exact function pointer ABI.
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
 impl CudaDriverApi {
     fn load() -> Result<Self> {
-        let library = driver::open()?;
-        let lib_handle = library.0;
+        let library = Library::cuda()?;
         // Library is dropped on any missing symbol and outlives every function pointer.
         unsafe {
             Ok(Self {
-                _library: library,
                 #[cfg(target_os = "windows")]
-                ctx_get_device: load_cuda_sym(lib_handle, c"cuCtxGetDevice")?,
+                ctx_get_device: load_cuda_sym(&library, c"cuCtxGetDevice")?,
                 #[cfg(target_os = "windows")]
-                gl_get_devices: load_cuda_sym(lib_handle, c"cuGLGetDevices_v2")?,
-                ctx_push_current: load_cuda_sym(lib_handle, c"cuCtxPushCurrent_v2")?,
-                ctx_pop_current: load_cuda_sym(lib_handle, c"cuCtxPopCurrent_v2")?,
+                gl_get_devices: load_cuda_sym(&library, c"cuGLGetDevices_v2")?,
+                ctx_push_current: load_cuda_sym(&library, c"cuCtxPushCurrent_v2")?,
+                ctx_pop_current: load_cuda_sym(&library, c"cuCtxPopCurrent_v2")?,
                 graphics_gl_register_image: load_cuda_sym(
-                    lib_handle,
+                    &library,
                     c"cuGraphicsGLRegisterImage",
                 )?,
                 graphics_unregister_resource: load_cuda_sym(
-                    lib_handle,
+                    &library,
                     c"cuGraphicsUnregisterResource",
                 )?,
-                graphics_map_resources: load_cuda_sym(lib_handle, c"cuGraphicsMapResources")?,
-                graphics_unmap_resources: load_cuda_sym(lib_handle, c"cuGraphicsUnmapResources")?,
+                graphics_map_resources: load_cuda_sym(&library, c"cuGraphicsMapResources")?,
+                graphics_unmap_resources: load_cuda_sym(&library, c"cuGraphicsUnmapResources")?,
                 graphics_subresource_get_mapped_array: load_cuda_sym(
-                    lib_handle,
+                    &library,
                     c"cuGraphicsSubResourceGetMappedArray",
                 )?,
-                memcpy_2d_async: load_cuda_sym(lib_handle, c"cuMemcpy2DAsync_v2")?,
-                memcpy_dtoh: load_cuda_sym(lib_handle, c"cuMemcpyDtoH_v2")?,
-                stream_synchronize: load_cuda_sym(lib_handle, c"cuStreamSynchronize")?,
+                memcpy_2d_async: load_cuda_sym(&library, c"cuMemcpy2DAsync_v2")?,
+                memcpy_dtoh: load_cuda_sym(&library, c"cuMemcpyDtoH_v2")?,
+                stream_synchronize: load_cuda_sym(&library, c"cuStreamSynchronize")?,
+                _library: library,
             })
         }
     }
@@ -374,8 +301,48 @@ const GL_CONDITION_SATISFIED: u32 = 0x911C;
 // protects both the FFmpeg input and the GL output. Redraws extend the fence.
 enum Flight<T, F> {
     Idle,
-    Uploading { source: T, mapped: bool },
+    Uploading(T),
+    Mapped(T),
+    ReadyToDraw(T),
+    Interrupted(T),
     Drawing { source: T, fence: F },
+}
+
+impl<T, F> Flight<T, F> {
+    fn mapped(&mut self) -> Result<&T> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Uploading(source) => *self = Self::Mapped(source),
+            old => {
+                *self = old;
+                bail!("map without a retained upload");
+            }
+        }
+        self.mapped_source()
+    }
+
+    fn mapped_source(&self) -> Result<&T> {
+        match self {
+            Self::Mapped(source) => Ok(source),
+            _ => bail!("CUDA source is not mapped"),
+        }
+    }
+
+    fn unmapped(&mut self, copy: Result<()>) -> Result<()> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Mapped(source) => {
+                *self = if copy.is_ok() {
+                    Self::ReadyToDraw(source)
+                } else {
+                    Self::Interrupted(source)
+                };
+                copy
+            }
+            old => {
+                *self = old;
+                bail!("unmap without a mapping");
+            }
+        }
+    }
 }
 
 struct Slot<T, F> {
@@ -411,7 +378,10 @@ impl<T, F> Ring<T, F> {
         retain: impl FnOnce() -> T,
         mut ready: impl FnMut(&F) -> Result<bool>,
     ) -> Result<bool> {
-        if matches!(self.slots[self.current].flight, Flight::Uploading { .. }) {
+        if !matches!(
+            self.slots[self.current].flight,
+            Flight::Idle | Flight::Drawing { .. }
+        ) {
             bail!("incomplete CUDA upload");
         }
         for offset in 0..SLOT_COUNT {
@@ -421,11 +391,11 @@ impl<T, F> Ring<T, F> {
                 Flight::Idle => {}
                 Flight::Drawing { fence, .. } if ready(fence)? => {}
                 Flight::Drawing { .. } => continue,
-                Flight::Uploading { .. } => bail!("incomplete CUDA upload"),
+                _ => bail!("incomplete CUDA upload"),
             }
             // No public index-based overwrite: only this transition can
             // replace a submitted frame, and only after its fence signaled.
-            slot.flight = Flight::Uploading { source: retain(), mapped: false };
+            slot.flight = Flight::Uploading(retain());
             self.next = (i + 1) % SLOT_COUNT;
             self.current = i;
             return Ok(true);
@@ -433,13 +403,18 @@ impl<T, F> Ring<T, F> {
         Ok(false)
     }
 
-    fn submitted(&mut self, fence: F) {
+    fn submitted(&mut self, fence: F) -> Result<()> {
         let flight = &mut self.slots[self.current].flight;
-        let source = match std::mem::replace(flight, Flight::Idle) {
-            Flight::Uploading { source, mapped: false } | Flight::Drawing { source, .. } => source,
-            _ => unreachable!("draw requires an unmapped upload or a redraw"),
-        };
-        *flight = Flight::Drawing { source, fence };
+        match std::mem::replace(flight, Flight::Idle) {
+            Flight::ReadyToDraw(source) | Flight::Drawing { source, .. } => {
+                *flight = Flight::Drawing { source, fence };
+                Ok(())
+            }
+            old => {
+                *flight = old;
+                bail!("draw requires a completed unmap or a redraw");
+            }
+        }
     }
 
     fn release_completed(&mut self) {
@@ -829,60 +804,17 @@ impl CudaGlPresenter {
         &mut self.window
     }
 
-    // Cold path only. Keep all frame references (and their CUDA context)
-    // through unregistration, including partial setup and failed copies.
-    fn drain(&mut self, current: bool) -> Result<()> {
-        if self.cuda_ctx.is_null() {
-            return Ok(());
-        }
-        if current {
-            unsafe { (self.gl.finish)() };
-        }
-        check_cu(unsafe { (self.cuda.ctx_push_current)(self.cuda_ctx) }, "cuCtxPushCurrent(drain)")?;
-        let mut result = Ok(());
-        for slot in &mut self.ring.slots {
-            let pending = match &mut slot.flight {
-                Flight::Uploading { source, mapped } => {
-                    if *mapped {
-                        let rc = unsafe {
-                            (self.cuda.graphics_unmap_resources)(
-                                slot.registered as u32, slot.resources.as_mut_ptr(), source.cuda_stream,
-                            )
-                        };
-                        *mapped = rc != 0;
-                        result = result.and(check_cu(rc, "cuGraphicsUnmapResources(drain)"));
-                    }
-                    Some(source.cuda_stream)
-                }
-                Flight::Drawing { source, .. } if !current => Some(source.cuda_stream),
-                _ => None,
-            };
-            if let Some(stream) = pending {
-                // An interrupted upload may have queued a prefix of the planes
-                // without ever reaching GL. No GL fence covers that prefix.
-                let rc = unsafe { (self.cuda.stream_synchronize)(stream) };
-                result = result.and(check_cu(rc, "cuStreamSynchronize(drain)"));
-            }
-            for handle in &mut slot.resources[..slot.registered] {
-                if !handle.is_null() {
-                    let rc = unsafe { (self.cuda.graphics_unregister_resource)(*handle) };
-                    if rc == 0 {
-                        *handle = ptr::null_mut();
-                    } else {
-                        result = result.and(check_cu(rc, "cuGraphicsUnregisterResource"));
-                    }
-                }
-            }
-            if slot.resources.iter().all(|h| h.is_null()) {
-                slot.registered = 0;
-            }
-        }
-        let mut popped = ptr::null_mut();
-        let pop = check_cu(unsafe { (self.cuda.ctx_pop_current)(&mut popped) }, "cuCtxPopCurrent(drain)");
-        result.and(pop)?;
-        self.cuda_ctx = ptr::null_mut();
+    fn release_surface(&mut self) -> Result<()> {
         self.tex_mode = None;
-        self.ring.release_completed();
+        let device = Device {
+            window: &self.window,
+            context: &self._gl_ctx,
+            gl: &self.gl,
+            cuda: &self.cuda,
+        };
+        let current = GlCurrent::acquire(&device)?;
+        current.drain(&mut self.ring, &mut self.cuda_ctx)?;
+        current.delete_planes(&mut self.ring);
         Ok(())
     }
 
@@ -938,10 +870,8 @@ impl CudaGlPresenter {
         is_full_range: bool,
         register_cuda_ctx: Option<*mut c_void>,
     ) -> Result<()> {
-        self.drain(true)?;
-        self.tex_mode = None;
-        // Free unused planes as well (e.g. 4:4:4 -> NV12 or CUDA -> CPU).
-        self.delete_planes();
+        // Also retire unused planes when switching from 4:4:4 to NV12 or CPU.
+        self.release_surface()?;
         let mut plane_count = 0;
         let count = if register_cuda_ctx.is_some() { SLOT_COUNT } else { 1 };
         for slot in &mut self.ring.slots[..count] {
@@ -988,7 +918,7 @@ impl CudaGlPresenter {
                 "cuCtxPopCurrent",
             );
             if let Err(err) = reg_res.and(pop) {
-                if let Err(cleanup) = self.drain(true) {
+                if let Err(cleanup) = self.release_surface() {
                     warn!(error = %cleanup, "partial CUDA registration cleanup failed");
                 }
                 return Err(err);
@@ -1008,15 +938,6 @@ impl CudaGlPresenter {
         self.tex_mode = Some(mode);
         self.tex_full_range = is_full_range;
         Ok(())
-    }
-
-    fn delete_planes(&mut self) {
-        for slot in &mut self.ring.slots {
-            if slot.registered == 0 {
-                unsafe { (self.gl.delete_textures)(3, slot.planes.as_ptr()) };
-                slot.planes = [0; 3];
-            }
-        }
     }
 
     fn allocate_planes(
@@ -1143,8 +1064,7 @@ impl CudaGlPresenter {
             return Ok(false);
         };
 
-        // Pin before the first driver call. On ANY error the slot stays
-        // Uploading until drain, including failures after a partial copy.
+        // The source stays pinned through every partial upload until drain.
         self.busy_since = None;
         self.copy_cuda_planes(times.as_deref_mut())?;
         if let (Some(t), Some(start)) = (times.as_deref_mut(), start) {
@@ -1168,16 +1088,16 @@ impl CudaGlPresenter {
         self.ring.submitted(Fence {
             handle: ptr::NonNull::new(handle).context("glFenceSync failed")?,
             delete: Some(self.gl.delete_sync),
-        });
-        Ok(())
+        })
     }
 
     fn copy_cuda_planes(&mut self, mut times: Option<&mut RenderTimes>) -> Result<()> {
         let slot = &mut self.ring.slots[self.ring.current];
         let count = slot.registered as u32;
-        let Flight::Uploading { source: frame, mapped } = &mut slot.flight else {
+        let Flight::Uploading(frame) = &slot.flight else {
             bail!("CUDA copy without a retained source");
         };
+        let stream = frame.cuda_stream;
         check_cu(
             unsafe { (self.cuda.ctx_push_current)(frame.cuda_ctx) },
             "cuCtxPushCurrent",
@@ -1188,12 +1108,12 @@ impl CudaGlPresenter {
                     (self.cuda.graphics_map_resources)(
                         count,
                         slot.resources.as_mut_ptr(),
-                        frame.cuda_stream,
+                        stream,
                     )
                 },
                 "cuGraphicsMapResources",
             ))?;
-            *mapped = true;
+            let frame = slot.flight.mapped()?;
             let inner = measure(times.as_deref_mut().map(|t| &mut t.copy_us), || -> Result<()> {
                 let plane_dims: [(usize, usize); 3] = match frame.sw_pix_fmt {
                     CudaSwPixFmt::Yuv444p => [
@@ -1242,14 +1162,11 @@ impl CudaGlPresenter {
                 (self.cuda.graphics_unmap_resources)(
                     count,
                     slot.resources.as_mut_ptr(),
-                    frame.cuda_stream,
+                    stream,
                 )
             });
-            if unmap_rc == 0 {
-                *mapped = false;
-            }
-            inner?;
-            check_cu(unmap_rc, "cuGraphicsUnmapResources")
+            check_cu(unmap_rc, "cuGraphicsUnmapResources")?;
+            slot.flight.unmapped(inner)
         })();
         let mut popped = ptr::null_mut();
         let pop = check_cu(
@@ -1404,7 +1321,20 @@ impl CudaGlPresenter {
         if !self.cuda_ctx.is_null() {
             if let Err(err) = self.fence_current() {
                 // The previous fence cannot protect this extra draw.
-                unsafe { (self.gl.finish)() };
+                let device = Device {
+                    window: &self.window,
+                    context: &self._gl_ctx,
+                    gl: &self.gl,
+                    cuda: &self.cuda,
+                };
+                match GlCurrent::acquire(&device) {
+                    Ok(current) => current.finish(),
+                    Err(bind) => {
+                        self.tex_mode = None;
+                        warn!(error = %bind, "lost GL context on redraw");
+                        return;
+                    }
+                }
                 warn!(error = %err, "synchronously drained redraw after fence failure");
             }
         }
@@ -1633,34 +1563,31 @@ impl CudaGlPresenter {
 
 impl Drop for CudaGlPresenter {
     fn drop(&mut self) {
-        let current = self.window.gl_make_current(&self._gl_ctx).is_ok();
-        if !current {
-            // The lost GL context owns its remaining syncs. Never delete a
-            // foreign context's handles, even if CUDA cleanup also fails.
-            for slot in &mut self.ring.slots {
-                if let Flight::Drawing { fence, .. } = &mut slot.flight {
-                    fence.delete = None;
+        let device = Device {
+            window: &self.window,
+            context: &self._gl_ctx,
+            gl: &self.gl,
+            cuda: &self.cuda,
+        };
+        let objects = cleanup::Objects {
+            programs: [self.video_prog, self.cursor_prog],
+            overlays: [self.cursor_tex, self.hud_tex],
+            vao: self.vao,
+        };
+        for attempt in 1..=2 {
+            match cleanup::teardown(&device, &mut self.ring, &mut self.cuda_ctx, &objects) {
+                Ok(()) => return,
+                Err(err) if self.cuda_ctx.is_null() => {
+                    warn!(error = %err, "GL context lost, skipped GL object deletion");
+                    return;
                 }
+                Err(err) => warn!(error = %err, attempt, "GPU cleanup failed during shutdown"),
             }
         }
-        if let Err(err) = self.drain(current) {
-            warn!(error = %err, "retrying CUDA cleanup after driver error");
-            if let Err(err) = self.drain(current) {
-                warn!(error = %err, "failed to unregister CUDA textures during shutdown");
-            }
-        }
-        if !current {
-            // Do not issue GL deletes against a different context.
-            return;
-        }
-        unsafe {
-            (self.gl.delete_program)(self.video_prog);
-            (self.gl.delete_program)(self.cursor_prog);
-            self.delete_planes();
-            (self.gl.delete_textures)(1, &self.cursor_tex);
-            (self.gl.delete_textures)(1, &self.hud_tex);
-            (self.gl.delete_vertex_arrays)(1, &self.vao);
-        }
+        // Drop cannot report failure. If even the final retry could not
+        // prove completion, do not let FFmpeg reuse in-flight storage.
+        tracing::error!("驱动清理二次失败，为避免 GPU 在途显存 UAF 主动滞留 ring");
+        std::mem::forget(std::mem::replace(&mut self.ring, Ring::new()));
     }
 }
 
@@ -1707,9 +1634,11 @@ mod tests {
         for i in 0..SLOT_COUNT {
             assert!(ring.try_begin(|| frames.clone(), |_| Ok(false))?);
             assert_eq!(ring.current, i);
-            ring.submitted((i, fences.clone()));
+            ring.slots[i].flight.mapped()?;
+            ring.slots[i].flight.unmapped(Ok(()))?;
+            ring.submitted((i, fences.clone()))?;
         }
-        ring.submitted((9, fences.clone())); // overlay redraw replaces just the fence
+        ring.submitted((9, fences.clone()))?; // overlay redraw replaces just the fence
         let mut polls = 0;
         assert!(!ring.try_begin(|| unreachable!(), |_| { polls += 1; Ok(false) })?);
         assert_eq!(polls, SLOT_COUNT);
@@ -1722,13 +1651,34 @@ mod tests {
         assert_eq!(ring.current, 1);
         assert_eq!(Rc::strong_count(&frames), 3);
         assert_eq!(Rc::strong_count(&fences), 3);
-        ring.submitted((10, fences.clone()));
+        ring.slots[ring.current].flight.mapped()?;
+        ring.slots[ring.current].flight.unmapped(Ok(()))?;
+        ring.submitted((10, fences.clone()))?;
         assert!(!ring.try_begin(|| unreachable!(), |(id, _)| Ok(*id == 2))?);
         ring.release_completed();
         assert_eq!(Rc::strong_count(&frames), 1);
         assert_eq!(Rc::strong_count(&fences), 1);
         assert!(ring.try_begin(|| frames.clone(), |_| unreachable!())?);
         assert_eq!(ring.current, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_or_interrupted_upload_cannot_be_submitted() -> Result<()> {
+        let mut ring = Ring::new();
+        assert!(ring.submitted(0).is_err());
+        assert!(ring.try_begin(|| 42, |_| Ok(true))?);
+        assert!(ring.submitted(1).is_err());
+        let i = ring.current;
+        assert_eq!(*ring.slots[i].flight.mapped()?, 42);
+        assert!(ring.submitted(2).is_err());
+        assert!(matches!(ring.slots[i].flight, Flight::Mapped(42)));
+        assert!(ring.slots[i]
+            .flight
+            .unmapped(Err(anyhow!("copy failed")))
+            .is_err());
+        assert!(ring.submitted(3).is_err());
+        assert!(matches!(ring.slots[i].flight, Flight::Interrupted(42)));
         Ok(())
     }
 
@@ -1743,7 +1693,9 @@ mod tests {
         ring.release_completed();
         assert_eq!(Rc::strong_count(&token), 1);
         assert!(ring.try_begin(|| token.clone(), |_| unreachable!()).unwrap());
-        ring.submitted(token.clone());
+        ring.slots[ring.current].flight.mapped().unwrap();
+        ring.slots[ring.current].flight.unmapped(Ok(())).unwrap();
+        ring.submitted(token.clone()).unwrap();
         drop(ring);
         assert_eq!(Rc::strong_count(&token), 1);
     }
@@ -1840,7 +1792,7 @@ mod tests {
             bail!("missing in-flight source");
         };
         let source = source.clone();
-        gl.drain(true)?;
+        gl.release_surface()?;
         assert!(gl.ring.slots.iter().all(|s| s.registered == 0 && matches!(s.flight, Flight::Idle)));
         // Intercept only the teardown under test. Forward to the actual
         // driver, counting successful releases after the presenter is gone.

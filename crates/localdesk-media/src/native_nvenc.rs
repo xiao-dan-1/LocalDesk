@@ -19,6 +19,26 @@ use std::{
 };
 use tracing::{info, warn};
 
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum EncodeCap {
+    DynamicBitrate = 20,
+    IntraRefresh = 25,
+    Yuv444 = 33,
+}
+
+const TUNING_ULTRA_LOW_LATENCY: u32 = 3;
+const FIELD_MODE_FRAME: u32 = 1;
+const PICTURE_STRUCT_FRAME: u32 = 1;
+const PICTURE_TYPE_IDR: u32 = 3;
+const FRAME_INTERVAL_NO_B_FRAMES: u32 = 1;
+const TARGET_QUALITY: u8 = 18;
+const AVC_CHROMA_420: u32 = 1;
+const LIMITED_BT601_VUI: [u32; 7] = [1, 5, 0, 1, 6, 6, 6];
+const RATE_CONTROL_VBR: u32 = 1;
+const ENABLE_PICTURE_TYPE_DECISION: u32 = 1;
+// resetEncoder=0, forceIDR=0. Preserve reference pictures and RC history.
+const RECONFIG_PRESERVE_REF_AND_RC: u32 = 0;
 const FORCE_IDR: u32 = 2;
 const OUTPUT_HEADERS: u32 = 4;
 const EOS: u32 = 8;
@@ -54,17 +74,28 @@ fn rates(rc: &mut Rate, k: u32, ceiling: u32) {
     }
 }
 
+// Only the caller-owned candidate is updated. The live configuration is
+// replaced after the synchronous reconfigure call succeeds.
+fn reconfigure_params(init: Init, next: &mut Config, kbps: u32, ceiling: u32) -> Reconfigure {
+    rates(&mut next.rc, kbps, ceiling);
+    let mut request = Reconfigure::new();
+    request.params = init;
+    request.params.cfg = from_mut(next);
+    request.flags = RECONFIG_PRESERVE_REF_AND_RC;
+    request
+}
+
 fn configure(c: &mut Config, cfg: EncoderConfig, hevc: bool, ir: bool) {
     c.profile = if hevc { REXT } else { HIGH };
     c.gop = cfg.fps.saturating_mul(10);
-    c.interval = 1;
-    c.field_mode = 1;
+    c.interval = FRAME_INTERVAL_NO_B_FRAMES;
+    c.field_mode = FIELD_MODE_FRAME;
     c.rc = Rate::new();
-    c.rc.mode = 1; // VBR
+    c.rc.mode = RATE_CONTROL_VBR;
     c.rc.flags = ZERO_REORDER;
     if ir {
         c.rc.flags |= LIMIT_QP;
-        c.rc.cq = 18;
+        c.rc.cq = TARGET_QUALITY;
     }
     rates(&mut c.rc, cfg.bitrate_kbps, cfg.bitrate_kbps);
     let period = if ir {
@@ -77,7 +108,7 @@ fn configure(c: &mut Config, cfg: EncoderConfig, hevc: bool, ir: bool) {
     // Driver RGB conversion must match the viewer's limited BT.601 matrix.
     // VUI starts at byte 64 (HEVC) / 72 (AVC), videoSignalTypePresent at +8.
     let signal = if hevc { 18 } else { 20 };
-    p[signal..signal + 7].copy_from_slice(&[1, 5, 0, 1, 6, 6, 6]);
+    p[signal..signal + LIMITED_BT601_VUI.len()].copy_from_slice(&LIMITED_BT601_VUI);
     if hevc {
         p[4] = (p[4] & !(IR_HEVC | CHROMA_444)) | CHROMA_444 | if ir { IR_HEVC } else { 0 };
         p[5] = c.gop;
@@ -88,7 +119,7 @@ fn configure(c: &mut Config, cfg: EncoderConfig, hevc: bool, ir: bool) {
         p[2] = c.gop;
         p[13] = period;
         p[14] = count;
-        p[48] = 1;
+        p[48] = AVC_CHROMA_420;
     }
 }
 
@@ -229,9 +260,9 @@ impl Native {
         ensure!(!s.session.is_null(), "empty NVENC session");
         let hevc = codec == VideoCodec::Hevc;
         let guid = if hevc { HEVC } else { AVC };
-        let cap = |n| -> Result<bool> {
+        let cap = |n: EncodeCap| -> Result<bool> {
             let mut c = Caps::new();
-            c.query = n;
+            c.query = n as u32;
             let mut v = 0;
             let f = t.caps.context("missing getEncodeCaps")?;
             check(
@@ -241,15 +272,15 @@ impl Native {
             Ok(v != 0)
         };
         ensure!(
-            cap(20)? && (!hevc || cap(33)?),
+            cap(EncodeCap::DynamicBitrate)? && (!hevc || cap(EncodeCap::Yuv444)?),
             "no dynamic bitrate or 4:4:4 support"
         );
-        let ir = try_ir && cap(25).unwrap_or(false);
+        let ir = try_ir && cap(EncodeCap::IntraRefresh).unwrap_or(false);
         let mut preset = Preset::new();
         preset.cfg = Config::new();
         let query = t.preset.context("missing getPresetConfigEx")?;
         check(
-            unsafe { query(s.session, guid, P1, 3, &mut preset) },
+            unsafe { query(s.session, guid, P1, TUNING_ULTRA_LOW_LATENCY, &mut preset) },
             "getPresetConfigEx",
         )?;
         *s.config = preset.cfg;
@@ -265,8 +296,8 @@ impl Native {
         init.max_h = spec.height;
         init.fps = spec.fps;
         init.den = 1;
-        init.ptd = 1;
-        init.tuning = 3;
+        init.ptd = ENABLE_PICTURE_TYPE_DECISION;
+        init.tuning = TUNING_ULTRA_LOW_LATENCY;
         init.cfg = from_mut(&mut *s.config);
         *retry = ir;
         s.call(t.init, from_mut(&mut init).cast(), "initializeEncoder")?;
@@ -326,11 +357,7 @@ impl Native {
     pub fn reconfigure(&mut self, k: u32) -> Result<()> {
         let _bound = self.cu.as_ref().map(|cu| cu.enter()).transpose()?;
         let mut next = self.config.clone();
-        rates(&mut next.rc, k, self.spec.bitrate_kbps);
-        let mut r = Reconfigure::new();
-        r.params = self.init;
-        r.params.cfg = from_mut(&mut *next);
-        r.flags = 0; // resetEncoder=0, forceIDR=0. Preserve reference pictures and RC history.
+        let mut r = reconfigure_params(self.init, &mut next, k, self.spec.bitrate_kbps);
         self.call(
             self.driver.table.reconfigure,
             from_mut(&mut r).cast(),
@@ -454,7 +481,7 @@ impl Native {
         p.input = self.mapped;
         p.output = self.output;
         p.format = map.format;
-        p.structure = 1;
+        p.structure = PICTURE_STRUCT_FRAME;
         if key || self.pts == 0 {
             p.flags = FORCE_IDR | OUTPUT_HEADERS
         }
@@ -476,7 +503,7 @@ impl Native {
         self.call(t.unmap, self.mapped, "unmapInputResource")?;
         self.mapped = null_mut();
         self.pts += 1;
-        let is_keyframe = lock.picture_type == 3;
+        let is_keyframe = lock.picture_type == PICTURE_TYPE_IDR;
         ensure!(p.flags == 0 || is_keyframe, "NVENC did not honor IDR");
         Ok(EncodedPacket {
             header: VideoFrameHeader {
@@ -615,6 +642,47 @@ mod tests {
         assert_eq!(enc.name(), "hevc_nvenc");
         assert!(!enc.supports_idr_free_reconfig() && enc.needs_drop_spacing());
         Ok(())
+    }
+
+    #[test]
+    fn reconfigure_keeps_reference_chain_and_points_to_candidate_rc() {
+        for hevc in [false, true] {
+            for ir in [false, true] {
+                let mut spec = config();
+                if !hevc {
+                    spec.chroma = ChromaFormat::Yuv420;
+                }
+                let mut live = Config::new();
+                configure(&mut live, spec, hevc, ir);
+                let mut init = Init::new();
+                init.cfg = from_mut(&mut live);
+                init.width = spec.width;
+                let mut candidate = live;
+                for rate in [12_000, 8400, 5880, 4116, 2000, 250, 12_000, 12_000] {
+                    let r = reconfigure_params(init, &mut candidate, rate, spec.bitrate_kbps);
+                    assert_eq!(r.version, 0xf001000c);
+                    assert_eq!(r.params.version, 0xf005000c);
+                    assert_eq!(r.flags, 0);
+                    assert_eq!(r.params.width, spec.width);
+                    assert_ne!(r.params.cfg, init.cfg);
+                    assert!(std::ptr::eq(r.params.cfg, &candidate));
+                    let rc = &candidate.rc;
+                    let top = rate == spec.bitrate_kbps;
+                    assert_eq!(rc.average, if ir && top { 0 } else { rate * 1000 });
+                    assert_eq!(rc.peak, rate * if top { 1350 } else { 1050 });
+                    assert_eq!(
+                        rc.vbv,
+                        if ir && top {
+                            0
+                        } else {
+                            (rate * if top { 200 } else { 125 }).max(100_000)
+                        }
+                    );
+                    assert_eq!(rc.cq, if ir { 18 } else { 0 });
+                    assert_eq!(live.rc.peak, 16_200_000);
+                }
+            }
+        }
     }
 
     #[test]

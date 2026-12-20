@@ -210,84 +210,121 @@ layout!(Lock, 1544, version(2, false), {
     _tail: [u8; 1476],
 });
 
+const fn assert_api_12_offsets() {
+    macro_rules! check {
+        ($t:ty, $($f:ident = $n:literal),+) => {
+            assert!(std::mem::offset_of!($t, version) == 0);
+            $(assert!(std::mem::offset_of!($t, $f) == $n,
+                concat!(stringify!($t), ".", stringify!($f), " offset mismatch"));)+
+        };
+    }
+    check!(
+        Table,
+        caps = 64,
+        init = 96,
+        create_output = 120,
+        destroy_output = 128,
+        encode = 136,
+        lock = 144,
+        unlock = 152,
+        map = 208,
+        unmap = 216,
+        close = 224,
+        open = 240,
+        register = 248,
+        unregister = 256,
+        reconfigure = 264,
+        preset = 320
+    );
+    check!(OpenParams, kind = 4, device = 8, api = 24);
+    check!(Caps, query = 4);
+    check!(Preset, cfg = 8);
+    check!(
+        Config,
+        profile = 4,
+        gop = 20,
+        interval = 24,
+        field_mode = 32,
+        rc = 40,
+        codec = 168
+    );
+    check!(
+        Rate,
+        mode = 4,
+        average = 20,
+        peak = 24,
+        vbv = 28,
+        initial = 32,
+        flags = 36,
+        max_qp = 52,
+        cq = 88,
+        fraction = 89,
+        lookahead = 90
+    );
+    check!(
+        Init,
+        codec = 4,
+        preset = 20,
+        width = 36,
+        height = 40,
+        dar_w = 44,
+        dar_h = 48,
+        fps = 52,
+        den = 56,
+        ptd = 64,
+        cfg = 88,
+        max_w = 96,
+        max_h = 100,
+        tuning = 136
+    );
+    check!(Reconfigure, params = 8, flags = 1816);
+    check!(Output, handle = 16);
+    check!(
+        Register,
+        kind = 4,
+        width = 8,
+        height = 12,
+        pitch = 16,
+        index = 20,
+        resource = 24,
+        handle = 32,
+        format = 40,
+        usage = 44
+    );
+    check!(Map, handle = 16, mapped = 24, format = 32);
+    check!(
+        Picture,
+        width = 4,
+        height = 8,
+        pitch = 12,
+        flags = 16,
+        index = 20,
+        pts = 24,
+        duration = 32,
+        input = 40,
+        output = 48,
+        format = 64,
+        structure = 68
+    );
+    check!(
+        Lock,
+        output = 8,
+        len = 36,
+        pts = 40,
+        data = 56,
+        picture_type = 64
+    );
+}
+
+const _: () = assert_api_12_offsets();
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::offset_of;
+
     #[test]
     fn api_12_offsets() {
-        macro_rules! check {
-            ($t:ty, $($f:ident = $n:literal),+) => {
-                $(assert_eq!(offset_of!($t, $f), $n);)+
-            };
-        }
-        check!(
-            Table,
-            caps = 64,
-            init = 96,
-            create_output = 120,
-            destroy_output = 128,
-            encode = 136,
-            lock = 144,
-            unlock = 152,
-            map = 208,
-            unmap = 216,
-            close = 224,
-            open = 240,
-            register = 248,
-            unregister = 256,
-            reconfigure = 264,
-            preset = 320
-        );
-        check!(OpenParams, device = 8, api = 24);
-        check!(Preset, cfg = 8);
-        check!(
-            Config,
-            profile = 4,
-            gop = 20,
-            interval = 24,
-            field_mode = 32,
-            rc = 40,
-            codec = 168
-        );
-        check!(
-            Rate,
-            average = 20,
-            peak = 24,
-            vbv = 28,
-            flags = 36,
-            max_qp = 52,
-            cq = 88,
-            lookahead = 90
-        );
-        check!(
-            Init,
-            codec = 4,
-            preset = 20,
-            ptd = 64,
-            cfg = 88,
-            max_w = 96,
-            tuning = 136
-        );
-        check!(Reconfigure, params = 8, flags = 1816);
-        check!(
-            Register,
-            pitch = 16,
-            resource = 24,
-            handle = 32,
-            format = 40
-        );
-        check!(Map, handle = 16, mapped = 24, format = 32);
-        check!(
-            Picture,
-            flags = 16,
-            pts = 24,
-            input = 40,
-            output = 48,
-            format = 64,
-            structure = 68
-        );
-        check!(Lock, len = 36, pts = 40, data = 56, picture_type = 64);
+        assert_api_12_offsets();
         assert_eq!(Reconfigure::new().flags & 3, 0);
         assert_eq!(Config::new().version, 0xf008000c);
     }
