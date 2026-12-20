@@ -42,6 +42,11 @@ use spa::pod::Pod;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tracing::{debug, info, warn};
 
+mod gdm;
+mod owned_stream;
+
+use owned_stream::ActiveStream;
+
 const GNOME_INHIBIT_SUSPEND_AND_IDLE: u32 = 4 | 8;
 
 enum PortalSessionGuard {
@@ -2847,126 +2852,14 @@ pub async fn unlock_via_gdm_direct(password: &str) -> Result<()> {
         .await
         .context("call GDM OpenReauthenticationChannel")?;
 
-    let p2p_conn = zbus::connection::Builder::address(address.as_str())
-        .context("parse GDM reauthentication socket address")?
-        .p2p()
-        .build()
+    let channel = zbus::connection::Builder::address(address.as_str())
+        .context("parse GDM reauthentication socket address")?;
+    gdm::SubscribedGdmVerifier::subscribe(channel)
+        .await?
+        .begin_verification(&username)
+        .await?
+        .unlock(password, query_gnome_screen_locked)
         .await
-        .context("connect to GDM P2P reauthentication channel")?;
-
-    // Subscribe to all P2P messages BEFORE calling BeginVerificationForUser so
-    // an immediate SecretInfoQuery / VerificationFailed signal cannot be missed.
-    let mut stream = zbus::MessageStream::from(&p2p_conn);
-    p2p_conn
-        .call_method(
-            None::<&str>,
-            "/org/gnome/DisplayManager/Session",
-            Some("org.gnome.DisplayManager.UserVerifier"),
-            "BeginVerificationForUser",
-            &(GDM_PASSWORD_SERVICE, username.as_str()),
-        )
-        .await
-        .context("call GDM UserVerifier.BeginVerificationForUser")?;
-
-    let outcome = tokio::time::timeout(GDM_REAUTH_TIMEOUT, async {
-        let mut state = GdmVerifierState::new();
-        while let Some(item) = stream.next().await {
-            let msg = item.context("read GDM P2P D-Bus message")?;
-            let header = msg.header();
-            if header.message_type() != zbus::message::Type::Signal {
-                continue;
-            }
-            if header.interface().map(|i| i.as_str())
-                != Some("org.gnome.DisplayManager.UserVerifier")
-            {
-                continue;
-            }
-            let member = header.member().map(|m| m.as_str());
-            let step = match member {
-                Some("SecretInfoQuery") => {
-                    let (svc, _query): (String, String) = msg
-                        .body()
-                        .deserialize()
-                        .context("decode SecretInfoQuery")?;
-                    state.handle_signal(GdmSignal::SecretInfoQuery(&svc))
-                }
-                Some("VerificationComplete") => {
-                    let (svc,): (String,) = msg
-                        .body()
-                        .deserialize()
-                        .context("decode VerificationComplete")?;
-                    state.handle_signal(GdmSignal::VerificationComplete(&svc))
-                }
-                Some("VerificationFailed") => {
-                    let (svc,): (String,) = msg
-                        .body()
-                        .deserialize()
-                        .context("decode VerificationFailed")?;
-                    state.handle_signal(GdmSignal::VerificationFailed(&svc))
-                }
-                Some("Problem") => {
-                    let (svc, text): (String, String) =
-                        msg.body().deserialize().context("decode Problem")?;
-                    state.handle_signal(GdmSignal::Problem(&svc, &text))
-                }
-                Some("ServiceUnavailable") => {
-                    let (svc, text): (String, String) = msg
-                        .body()
-                        .deserialize()
-                        .context("decode ServiceUnavailable")?;
-                    state.handle_signal(GdmSignal::ServiceUnavailable(&svc, &text))
-                }
-                Some("ConversationStopped") => {
-                    let (svc,): (String,) = msg
-                        .body()
-                        .deserialize()
-                        .context("decode ConversationStopped")?;
-                    state.handle_signal(GdmSignal::ConversationStopped(&svc))
-                }
-                _ => state.handle_signal(GdmSignal::Other),
-            };
-
-            match step {
-                GdmStep::WaitMore => {}
-                GdmStep::AnswerPassword => {
-                    p2p_conn
-                        .call_method(
-                            None::<&str>,
-                            "/org/gnome/DisplayManager/Session",
-                            Some("org.gnome.DisplayManager.UserVerifier"),
-                            "AnswerQuery",
-                            &(GDM_PASSWORD_SERVICE, password),
-                        )
-                        .await
-                        .context("call GDM UserVerifier.AnswerQuery")?;
-                }
-                GdmStep::Complete => {
-                    return confirm_screen_unlocked_with(
-                        50,
-                        Duration::from_millis(100),
-                        query_gnome_screen_locked,
-                    )
-                    .await;
-                }
-                GdmStep::Fail(reason) => bail!("{reason}"),
-                GdmStep::CancelAndFail(reason) => {
-                    let _ = cancel_gdm_verifier(&p2p_conn).await;
-                    bail!("{reason}");
-                }
-            }
-        }
-        bail!("GDM reauthentication stream closed unexpectedly")
-    })
-    .await;
-
-    match outcome {
-        Ok(res) => res,
-        Err(_) => {
-            let _ = tokio::time::timeout(Duration::from_millis(500), cancel_gdm_verifier(&p2p_conn))
-                .await;
-            bail!("GDM reauthentication timed out after 15s")
-        }
-    }
 }
 
 async fn confirm_screen_unlocked_with<F, Fut>(
@@ -2987,19 +2880,6 @@ where
     bail!(
         "GDM reauthentication completed, but GNOME screen remained locked (host may be in a non-graphical logind session)"
     );
-}
-
-async fn cancel_gdm_verifier(p2p_conn: &zbus::Connection) -> Result<()> {
-    p2p_conn
-        .call_method(
-            None::<&str>,
-            "/org/gnome/DisplayManager/Session",
-            Some("org.gnome.DisplayManager.UserVerifier"),
-            "Cancel",
-            &(),
-        )
-        .await?;
-    Ok(())
 }
 
 fn enter_standby(runtime: &WaylandRuntime, state: CaptureAvailabilityState, reason: &str) {
@@ -3463,13 +3343,6 @@ struct StreamState {
     recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
     cursor_pending: Arc<AtomicBool>,
     cursor_state: Arc<Mutex<WaylandCursorState>>,
-}
-
-struct ActiveStream {
-    // Keep `_listener` declared before `stream` so the listener drops first.
-    _listener: pw::stream::StreamListener<StreamState>,
-    stream: pw::stream::StreamRc,
-    switched_out: Rc<Cell<bool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -3959,6 +3832,7 @@ fn connect_active_stream(
         })
         .register()
         .context("register PipeWire stream listener")?;
+    let active = ActiveStream::new(listener, stream, switched_out);
 
     let shm_pod_bytes = build_enum_format_pod(effective_pw_fps)?;
     let dmabuf_pod_bytes = if enable_dmabuf {
@@ -3977,22 +3851,10 @@ fn connect_active_stream(
             .ok_or_else(|| anyhow!("failed to build SPA EnumFormat Pod"))?,
     );
 
-    stream
-        .connect(
-            spa::utils::Direction::Input,
-            Some(node_id),
-            pw::stream::StreamFlags::AUTOCONNECT
-                | pw::stream::StreamFlags::MAP_BUFFERS
-                | pw::stream::StreamFlags::RT_PROCESS,
-            &mut params,
-        )
+    active
+        .connect(node_id, &mut params)
         .context("connect PipeWire input stream")?;
-
-    Ok(ActiveStream {
-        _listener: listener,
-        stream,
-        switched_out,
-    })
+    Ok(active)
 }
 
 fn run_pipewire_loop(
@@ -4035,15 +3897,12 @@ fn run_pipewire_loop(
             let active_stream = Rc::clone(&active_stream);
             move |cmd| match cmd {
                 PwCommand::Quit => {
-                    if let Some(prev) = active_stream.borrow_mut().take() {
-                        prev.switched_out.set(true);
-                        drop(prev);
-                    }
+                    drop(active_stream.take());
                     mainloop.quit();
                 }
                 PwCommand::SetActive(active) => {
                     if let Some(ref cur) = *active_stream.borrow() {
-                        match cur.stream.set_active(active) {
+                        match cur.set_active(active) {
                             Ok(()) => {
                                 info!(generation = gen, active, "updated PipeWire capture stream active state");
                             }
@@ -4065,10 +3924,7 @@ fn run_pipewire_loop(
                     portal_size,
                     reply_tx,
                 } => {
-                    if let Some(prev) = active_stream.borrow_mut().take() {
-                        prev.switched_out.set(true);
-                        drop(prev);
-                    }
+                    drop(active_stream.take());
                     let (lock, cvar) = &*latest;
                     if let Ok(mut guard) = lock.lock() {
                         *guard = None;
