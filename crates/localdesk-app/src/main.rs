@@ -115,7 +115,7 @@ enum Commands {
     #[command(name = "__gdm-unlock-helper", hide = true)]
     GdmUnlockHelper,
     Loopback(LoopbackArgs),
-        Verify(VerifyArgs),
+    Verify(VerifyArgs),
     /// Run unified reproducible benchmark suites (`local`, `remote`, `compare`).
     Bench(BenchArgs),
     /// Run deterministic quantitative remote benchmark (Cursor-RTT, Motion-to-Photon, 60Hz smoothness).
@@ -457,7 +457,56 @@ struct BenchCompareArgs {
     json: bool,
 }
 
+enum Dispatch {
+    Immediate(ImmediateCommand),
+    Observed(ObservedCommand),
+}
+
+enum ImmediateCommand {
+    BenchCompare(BenchCompareArgs),
+    CheckTelemetry(CheckTelemetryArgs),
+    GdmUnlockHelper,
+    Monitors,
+    AuthorizeMonitors(AuthorizeMonitorsArgs),
+    Doctor,
+    Hosts(HostsArgs),
+}
+
+enum ObservedCommand {
+    Host(HostArgs),
+    Viewer(ViewerArgs),
+    Unlock(UnlockArgs),
+    Loopback(LoopbackArgs),
+    Verify(VerifyArgs),
+    BenchLocal(BenchLocalArgs),
+    BenchRemoteSuite(BenchRemoteSuiteArgs),
+    BenchRemote(BenchRemoteArgs),
+}
+
 impl Commands {
+    fn classify(self) -> Dispatch {
+        use Dispatch::{Immediate, Observed};
+        match self {
+            Self::Host(args) => Observed(ObservedCommand::Host(args)),
+            Self::Viewer(args) => Observed(ObservedCommand::Viewer(args)),
+            Self::Unlock(args) => Observed(ObservedCommand::Unlock(args)),
+            Self::Loopback(args) => Observed(ObservedCommand::Loopback(args)),
+            Self::Verify(args) => Observed(ObservedCommand::Verify(args)),
+            Self::BenchRemote(args) => Observed(ObservedCommand::BenchRemote(args)),
+            Self::Bench(args) => match args.action {
+                BenchAction::Local(args) => Observed(ObservedCommand::BenchLocal(args)),
+                BenchAction::Remote(args) => Observed(ObservedCommand::BenchRemoteSuite(args)),
+                BenchAction::Compare(args) => Immediate(ImmediateCommand::BenchCompare(args)),
+            },
+            Self::CheckTelemetry(args) => Immediate(ImmediateCommand::CheckTelemetry(args)),
+            Self::GdmUnlockHelper => Immediate(ImmediateCommand::GdmUnlockHelper),
+            Self::Monitors => Immediate(ImmediateCommand::Monitors),
+            Self::AuthorizeMonitors(args) => Immediate(ImmediateCommand::AuthorizeMonitors(args)),
+            Self::Doctor => Immediate(ImmediateCommand::Doctor),
+            Self::Hosts(args) => Immediate(ImmediateCommand::Hosts(args)),
+        }
+    }
+
     fn console_log(&self) -> ConsoleLog {
         let json = match self {
             Self::BenchRemote(args) => args.json,
@@ -587,88 +636,92 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(cli: Cli) -> Result<()> {
-    if let Commands::Bench(BenchArgs {
-        action: BenchAction::Compare(args),
-    }) = cli.command
-    {
-        return bench_suite::run_bench_compare(bench_suite::BenchCompareOptions {
-            baseline: args.baseline,
-            candidate: args.candidate,
-            fail_on_regression: args.fail_on_regression,
-            json: args.json,
-        });
-    }
-    if let Commands::CheckTelemetry(args) = cli.command {
-        return telemetry_check::run_check_telemetry(telemetry_check::CheckTelemetryOptions {
-            file: args.file,
-            log_dir: cli.log_dir,
-            role: args.role,
-            session_id: args.session_id,
-            peer: args.peer,
-            last_intervals: args.last_intervals,
-            allow_sw: args.allow_sw,
-            min_frames: args.min_frames,
-            min_duration_secs: args.min_duration_secs,
-            max_encode_p95_ms: args.max_encode_p95_ms,
-            max_total_p95_ms: args.max_total_p95_ms,
-            max_total_p99_ms: args.max_total_p99_ms,
-            max_present_p95_ms: args.max_present_p95_ms,
-            max_jitter_p95_ms: args.max_jitter_p95_ms,
-            max_dropped_frames: args.max_dropped_frames,
-            max_loss_rate_pct: args.max_loss_rate_pct,
-        });
-    }
-    if matches!(cli.command, Commands::GdmUnlockHelper) {
-        #[cfg(target_os = "linux")]
-        {
-            use std::io::BufRead;
-            let mut buf = String::new();
-            if let Err(err) = std::io::stdin().lock().read_line(&mut buf) {
-                drop(host::PasswordScrub(&mut buf));
-                eprintln!("failed to read password from stdin: {err}");
-                std::process::exit(1);
-            }
-            while buf.ends_with(['\n', '\r']) {
-                buf.pop();
-            }
-            let secret = host::PasswordScrub(&mut buf);
-            let result = localdesk_capture_linux::unlock_via_gdm_direct(secret.0).await;
-            drop(secret);
-            match result {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    eprintln!("{err}");
-                    std::process::exit(1);
-                }
-            }
+    let console_log = cli.command.console_log();
+    match cli.command.classify() {
+        Dispatch::Immediate(command) => run_immediate(command, cli.log_dir).await,
+        Dispatch::Observed(command) => {
+            let _obs_guard = observability::init_observability(
+                cli.log_level.as_deref(),
+                cli.log_dir,
+                console_log,
+            )?;
+            run_observed(command).await
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            eprintln!("GDM unlock helper is only supported on Linux");
+    }
+}
+
+async fn run_immediate(command: ImmediateCommand, log_dir: Option<PathBuf>) -> Result<()> {
+    match command {
+        ImmediateCommand::BenchCompare(args) => {
+            bench_suite::run_bench_compare(bench_suite::BenchCompareOptions {
+                baseline: args.baseline,
+                candidate: args.candidate,
+                fail_on_regression: args.fail_on_regression,
+                json: args.json,
+            })
+        }
+        ImmediateCommand::CheckTelemetry(args) => {
+            telemetry_check::run_check_telemetry(telemetry_check::CheckTelemetryOptions {
+                file: args.file,
+                log_dir,
+                role: args.role,
+                session_id: args.session_id,
+                peer: args.peer,
+                last_intervals: args.last_intervals,
+                allow_sw: args.allow_sw,
+                min_frames: args.min_frames,
+                min_duration_secs: args.min_duration_secs,
+                max_encode_p95_ms: args.max_encode_p95_ms,
+                max_total_p95_ms: args.max_total_p95_ms,
+                max_total_p99_ms: args.max_total_p99_ms,
+                max_present_p95_ms: args.max_present_p95_ms,
+                max_jitter_p95_ms: args.max_jitter_p95_ms,
+                max_dropped_frames: args.max_dropped_frames,
+                max_loss_rate_pct: args.max_loss_rate_pct,
+            })
+        }
+        ImmediateCommand::GdmUnlockHelper => run_gdm_unlock_helper().await,
+        ImmediateCommand::Monitors => run_monitors().await,
+        ImmediateCommand::AuthorizeMonitors(args) => run_authorize_monitors(args.view_only).await,
+        ImmediateCommand::Doctor => run_doctor().await,
+        ImmediateCommand::Hosts(args) => run_hosts(args),
+    }
+}
+
+async fn run_gdm_unlock_helper() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::BufRead;
+        let mut buf = String::new();
+        if let Err(err) = std::io::stdin().lock().read_line(&mut buf) {
+            drop(host::PasswordScrub(&mut buf));
+            eprintln!("failed to read password from stdin: {err}");
             std::process::exit(1);
         }
+        while buf.ends_with(['\n', '\r']) {
+            buf.pop();
+        }
+        let secret = host::PasswordScrub(&mut buf);
+        let result = localdesk_capture_linux::unlock_via_gdm_direct(secret.0).await;
+        drop(secret);
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
     }
-    if matches!(cli.command, Commands::Monitors) {
-        return run_monitors().await;
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("GDM unlock helper is only supported on Linux");
+        std::process::exit(1);
     }
-    if let Commands::AuthorizeMonitors(args) = cli.command {
-        return run_authorize_monitors(args.view_only).await;
-    }
-    if matches!(cli.command, Commands::Doctor) {
-        return run_doctor().await;
-    }
-    if let Commands::Hosts(args) = cli.command {
-        return run_hosts(args);
-    }
+}
 
-    let _obs_guard = observability::init_observability(
-        cli.log_level.as_deref(),
-        cli.log_dir,
-        cli.command.console_log(),
-    )?;
-
-    match cli.command {
-        Commands::Host(args) => {
+async fn run_observed(command: ObservedCommand) -> Result<()> {
+    match command {
+        ObservedCommand::Host(args) => {
             run_host(HostOptions {
                 bind: args.bind,
                 source: args.source.into(),
@@ -686,7 +739,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             })
             .await
         }
-        Commands::Viewer(args) => {
+        ObservedCommand::Viewer(args) => {
             let kh = load_default_known_hosts()?;
             let addr = resolve_host_target(
                 args.target.as_deref(),
@@ -709,7 +762,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             })
             .await
         }
-        Commands::Unlock(args) => {
+        ObservedCommand::Unlock(args) => {
             let kh = load_default_known_hosts()?;
             let addr = resolve_host_target(
                 args.target.as_deref(),
@@ -726,7 +779,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             })
             .await
         }
-        Commands::Loopback(args) => {
+        ObservedCommand::Loopback(args) => {
             let chroma: ChromaFormat = args.chroma.into();
             let chroma_label = observability::chroma_tag(chroma);
             let prepared = prepare_host(HostOptions {
@@ -780,50 +833,45 @@ async fn async_main(cli: Cli) -> Result<()> {
             let _ = host_task.await;
             viewer_res
         }
-        Commands::Verify(args) => {
+        ObservedCommand::Verify(args) => {
             verify::run_verify(args.encoder.into(), args.width, args.height, args.require_hw).await
         }
-        Commands::Bench(args) => match args.action {
-            BenchAction::Local(local_args) => {
-                bench_suite::run_bench_local(bench_suite::BenchLocalOptions {
-                    encoder: local_args.encoder.into(),
-                    width: local_args.width,
-                    height: local_args.height,
-                    require_hw: local_args.require_hw,
-                    rounds: local_args.rounds,
-                    out: local_args.out,
-                    json: local_args.json,
-                })
-                .await
-            }
-            BenchAction::Remote(remote_args) => {
-                let kh = load_default_known_hosts()?;
-                let addr = resolve_host_target(
-                    remote_args.target.as_deref(),
-                    remote_args.addr.as_deref(),
-                    kh.as_ref(),
-                )?;
-                bench_suite::run_bench_remote_suite(bench_suite::BenchRemoteSuiteOptions {
-                    addr,
-                    fingerprint: remote_args.fingerprint,
-                    token: remote_args.token,
-                    duration_secs: remote_args.duration_secs,
-                    cursor_probes: remote_args.cursor_probes,
-                    mtp_probes: remote_args.mtp_probes,
-                    headless: remote_args.headless,
-                    rounds: remote_args.rounds,
-                    require_hw: remote_args.require_hw,
-                    host_ssh: remote_args.host_ssh,
-                    out: remote_args.out,
-                    json: remote_args.json,
-                })
-                .await
-            }
-            BenchAction::Compare(_) => {
-                unreachable!("Bench compare is handled before observability initialization")
-            }
-        },
-        Commands::BenchRemote(args) => {
+        ObservedCommand::BenchLocal(local_args) => {
+            bench_suite::run_bench_local(bench_suite::BenchLocalOptions {
+                encoder: local_args.encoder.into(),
+                width: local_args.width,
+                height: local_args.height,
+                require_hw: local_args.require_hw,
+                rounds: local_args.rounds,
+                out: local_args.out,
+                json: local_args.json,
+            })
+            .await
+        }
+        ObservedCommand::BenchRemoteSuite(remote_args) => {
+            let kh = load_default_known_hosts()?;
+            let addr = resolve_host_target(
+                remote_args.target.as_deref(),
+                remote_args.addr.as_deref(),
+                kh.as_ref(),
+            )?;
+            bench_suite::run_bench_remote_suite(bench_suite::BenchRemoteSuiteOptions {
+                addr,
+                fingerprint: remote_args.fingerprint,
+                token: remote_args.token,
+                duration_secs: remote_args.duration_secs,
+                cursor_probes: remote_args.cursor_probes,
+                mtp_probes: remote_args.mtp_probes,
+                headless: remote_args.headless,
+                rounds: remote_args.rounds,
+                require_hw: remote_args.require_hw,
+                host_ssh: remote_args.host_ssh,
+                out: remote_args.out,
+                json: remote_args.json,
+            })
+            .await
+        }
+        ObservedCommand::BenchRemote(args) => {
             let kh = load_default_known_hosts()?;
             let addr = resolve_host_target(
                 args.target.as_deref(),
@@ -841,24 +889,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 json: args.json,
             })
             .await
-        }
-        Commands::Monitors => {
-            unreachable!("Monitors is handled before observability initialization")
-        }
-        Commands::AuthorizeMonitors(_) => {
-            unreachable!("AuthorizeMonitors is handled before observability initialization")
-        }
-        Commands::Doctor => {
-            unreachable!("Doctor is handled before observability initialization")
-        }
-        Commands::CheckTelemetry(_) => {
-            unreachable!("CheckTelemetry is handled before observability initialization")
-        }
-        Commands::GdmUnlockHelper => {
-            unreachable!("GdmUnlockHelper is handled before observability initialization")
-        }
-        Commands::Hosts(_) => {
-            unreachable!("Hosts is handled before observability initialization")
         }
     }
 }
@@ -1252,6 +1282,39 @@ async fn run_doctor() -> Result<()> {
 mod tests {
     use super::*;
     use localdesk_transport::KnownHostEntry;
+
+    #[test]
+    fn command_dispatch_classifies_every_cli_path() {
+        let classify = |args: &str| {
+            Cli::try_parse_from(std::iter::once("localdesk").chain(args.split_whitespace()))
+                .unwrap()
+                .command
+                .classify()
+        };
+        for args in [
+            "bench compare a.json b.json",
+            "check-telemetry",
+            "__gdm-unlock-helper",
+            "monitors",
+            "authorize-monitors",
+            "doctor",
+            "hosts",
+        ] {
+            assert!(matches!(classify(args), Dispatch::Immediate(_)), "{args}");
+        }
+        for args in [
+            "host",
+            "viewer 127.0.0.1:19443",
+            "unlock 127.0.0.1:19443",
+            "loopback",
+            "verify",
+            "bench local",
+            "bench remote 127.0.0.1:19443",
+            "bench-remote 127.0.0.1:19443",
+        ] {
+            assert!(matches!(classify(args), Dispatch::Observed(_)), "{args}");
+        }
+    }
 
     #[test]
     fn only_json_output_reserves_stdout_for_benchmark_results() {

@@ -28,7 +28,7 @@ use localdesk_proto::{
     MonitorInfoMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
-    BulkMessage, HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
+    HostIdentity, HostInfo, HostSession, QuicHost, QuicStatsSnapshot, SessionHandle,
     CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL, CLOSE_CODE_PROTOCOL_ERROR,
 };
 use tokio::sync::mpsc;
@@ -2017,32 +2017,13 @@ fn spawn_session_task(
 
     let clip_guard = Arc::new(std::sync::Mutex::new(ClipboardGuard::new()));
     let img_guard = Arc::new(std::sync::Mutex::new(ClipboardImageGuard::new()));
-    let latest_out_png: Arc<(std::sync::Mutex<Option<Vec<u8>>>, tokio::sync::Notify)> =
-        Arc::new((std::sync::Mutex::new(None), tokio::sync::Notify::new()));
+    let latest_out_png = Arc::new(crate::bulk::OutgoingPng::default());
 
-    let stop_bulk_tx = Arc::clone(&session_stop);
-    let out_png_slot = Arc::clone(&latest_out_png);
-    let bulk_send_task = tokio::spawn(async move {
-        loop {
-            if stop_bulk_tx.load(Ordering::Acquire) {
-                break;
-            }
-            let maybe_png = out_png_slot.0.lock().ok().and_then(|mut g| g.take());
-            if let Some(png) = maybe_png {
-                let png_len = png.len();
-                if let Err(err) = bulk_tx.send_bulk(&BulkMessage::ClipboardImagePng(png)).await {
-                    warn!(bytes = png_len, error = %err, "host bulk clipboard image send failed");
-                } else {
-                    info!(bytes = png_len, direction = "host->viewer", "sent clipboard image sync");
-                }
-                continue;
-            }
-            tokio::select! {
-                _ = out_png_slot.1.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-            }
-        }
-    });
+    let bulk_send_task = tokio::spawn(Arc::clone(&latest_out_png).send_images(
+        bulk_tx,
+        Arc::clone(&session_stop),
+        "host->viewer",
+    ));
 
     let stop_bulk_rx = Arc::clone(&session_stop);
     let img_guard_bulk_rx = Arc::clone(&img_guard);
@@ -2170,10 +2151,7 @@ fn spawn_session_task(
                     .ok()
                     .is_some_and(|mut g| g.should_send_local(&raw_png));
                 if send_ok {
-                    if let Ok(mut slot) = out_png_poll.0.lock() {
-                        *slot = Some(raw_png);
-                    }
-                    out_png_poll.1.notify_one();
+                    out_png_poll.enqueue(raw_png);
                 }
             }
         }

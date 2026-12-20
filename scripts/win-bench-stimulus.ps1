@@ -1,5 +1,6 @@
 param(
-    [int]$TimeoutSecs = 120
+    [int]$TimeoutSecs = 120,
+    [string]$ReadyFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -108,7 +109,7 @@ public class BenchStimulusForm : Form
         }
     }
 
-    public static void RunStimulus(int timeoutSecs)
+    public static void RunStimulus(int timeoutSecs, string readyFile)
     {
         timeBeginPeriod(1);
         try
@@ -120,6 +121,16 @@ public class BenchStimulusForm : Form
                 form.SyncFromCursor();
                 form.Invalidate();
                 form.Update();
+
+                if (!String.IsNullOrEmpty(readyFile))
+                {
+                    using (var process = Process.GetCurrentProcess())
+                    {
+                        string marker = "READY " + process.Id + " " + process.StartTime.ToUniversalTime().Ticks;
+                        System.IO.File.WriteAllText(readyFile + ".tmp", marker);
+                        System.IO.File.Move(readyFile + ".tmp", readyFile);
+                    }
+                }
 
                 var sw = Stopwatch.StartNew();
                 long timeoutMs = (long)timeoutSecs * 1000L;
@@ -167,4 +178,4 @@ public class BenchStimulusForm : Form
 '@
 
 Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms,System.Drawing
-[BenchStimulusForm]::RunStimulus($TimeoutSecs)
+[BenchStimulusForm]::RunStimulus($TimeoutSecs, $ReadyFile)

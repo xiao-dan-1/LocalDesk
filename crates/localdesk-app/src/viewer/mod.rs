@@ -11,6 +11,7 @@ use localdesk_core::ClipboardBackend as _;
 use crate::cuda_gl::{CudaGlPresenter, GlCursorOverlay, GlHudOverlay};
 #[cfg(target_os = "linux")]
 use crate::linux_clipboard::{LinuxClipboard, LinuxClipboardEvent};
+use crate::bulk::OutgoingPng;
 use crate::decode_profile::{FrameProfile, Profile, RenderTimes};
 use crate::osd::{
     choose_osd_scale, compute_osd_rect, format_input_block_banner_rows, format_osd_lines,
@@ -30,7 +31,7 @@ use localdesk_proto::{
     PointerAction, VideoCodec, MAX_CURSOR_DIM, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
 };
 use localdesk_transport::{
-    default_config_dir, sanitize_host_alias, validate_host_alias, BulkMessage, ClientSession,
+    default_config_dir, sanitize_host_alias, validate_host_alias, ClientSession,
     ConnectFailure, DisconnectKind, KnownHostEntry, KnownHosts, PairingRejectedError, QuicClient,
     QuicStatsSnapshot, SessionHandle, CLOSE_CODE_NORMAL,
 };
@@ -1056,7 +1057,7 @@ pub(super) struct ViewerUiShared {
     pub(super) clock_offset_us: Arc<AtomicI64>,
     incoming_clip: Arc<Mutex<Option<String>>>,
     incoming_clip_png: Arc<Mutex<Option<Vec<u8>>>>,
-    outgoing_clip_png_slot: Arc<(Mutex<Option<Vec<u8>>>, tokio::sync::Notify)>,
+    outgoing_clip_png_slot: Arc<OutgoingPng>,
     pub(super) remote_cursor: Arc<Mutex<RemoteCursorState>>,
     ctrl_slot: ControlTxSlot,
     conn_state: Arc<AtomicConnState>,
@@ -1097,7 +1098,7 @@ impl ViewerUiShared {
             clock_offset_us: Arc::new(AtomicI64::new(0)),
             incoming_clip: Arc::new(Mutex::new(None)),
             incoming_clip_png: Arc::new(Mutex::new(None)),
-            outgoing_clip_png_slot: Arc::new((Mutex::new(None), tokio::sync::Notify::new())),
+            outgoing_clip_png_slot: Arc::new(OutgoingPng::default()),
             remote_cursor: Arc::new(Mutex::new(RemoteCursorState::default())),
             ctrl_slot: Arc::new(Mutex::new(None)),
             conn_state: Arc::new(AtomicConnState::new(ConnState::Connected)),
@@ -1284,29 +1285,11 @@ pub(super) fn spawn_session_workers(
         Arc::clone(&telemetry_counters),
     ));
 
-    let stop_bulk_tx = Arc::clone(&session_stop);
-    let out_png_slot = Arc::clone(&shared.outgoing_clip_png_slot);
-    let bulk_send_task = tokio::spawn(async move {
-        loop {
-            if stop_bulk_tx.load(Ordering::Acquire) {
-                break;
-            }
-            let maybe_png = out_png_slot.0.lock().ok().and_then(|mut g| g.take());
-            if let Some(png) = maybe_png {
-                let png_len = png.len();
-                if let Err(err) = bulk_tx.send_bulk(&BulkMessage::ClipboardImagePng(png)).await {
-                    warn!(bytes = png_len, error = %err, "viewer bulk clipboard image send failed");
-                } else {
-                    info!(bytes = png_len, direction = "viewer->host", "sent clipboard image sync");
-                }
-                continue;
-            }
-            tokio::select! {
-                _ = out_png_slot.1.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-            }
-        }
-    });
+    let bulk_send_task = tokio::spawn(Arc::clone(&shared.outgoing_clip_png_slot).send_images(
+        bulk_tx,
+        Arc::clone(&session_stop),
+        "viewer->host",
+    ));
 
     let stop_bulk_rx = Arc::clone(&session_stop);
     let in_png_slot = Arc::clone(&shared.incoming_clip_png);
@@ -4536,17 +4519,45 @@ fn toggle_one_to_one(
 }
 
 
-fn enqueue_outgoing_png(slot: &(Mutex<Option<Vec<u8>>>, tokio::sync::Notify), png: Vec<u8>) {
-    if let Ok(mut guard) = slot.0.lock() {
-        *guard = Some(png);
+#[derive(Default)]
+struct ClipboardForwarder {
+    text: ClipboardGuard,
+    image: ClipboardImageGuard,
+    last_local_clip: Option<String>,
+}
+
+impl ClipboardForwarder {
+    fn forward_local_text(&mut self, text: String, ctrl: &ControlTxSlot) {
+        if self.last_local_clip.as_ref() == Some(&text) {
+            return;
+        }
+        if let Some(to_send) = self.text.should_send_local(&text) {
+            send_control_msg(ctrl, ControlMsg::ClipboardText(to_send));
+        }
+        self.last_local_clip = Some(text);
     }
-    slot.1.notify_one();
+
+    #[cfg(any(target_os = "linux", windows, test))]
+    fn forward_local_png(
+        &mut self,
+        png: Vec<u8>,
+        outgoing: &OutgoingPng,
+        backend: Option<&'static str>,
+    ) {
+        if self.image.should_send_local(&png) {
+            info!(
+                bytes = png.len(),
+                direction = "viewer->host",
+                backend,
+                "queued clipboard image sync"
+            );
+            outgoing.enqueue(png);
+        }
+    }
 }
 
 struct ViewerClipboardSync {
-    clip_guard: ClipboardGuard,
-    img_guard: ClipboardImageGuard,
-    last_local_clip: Option<String>,
+    forwarder: ClipboardForwarder,
     #[cfg(target_os = "windows")]
     win_clip: localdesk_capture_windows::WindowsClipboard,
     #[cfg(target_os = "linux")]
@@ -4566,9 +4577,10 @@ impl ViewerClipboardSync {
         #[cfg(not(target_os = "linux"))]
         let last_local_clip = video.clipboard().clipboard_text().ok();
         Self {
-            clip_guard: ClipboardGuard::new(),
-            img_guard: ClipboardImageGuard::new(),
-            last_local_clip,
+            forwarder: ClipboardForwarder {
+                last_local_clip,
+                ..Default::default()
+            },
             #[cfg(target_os = "windows")]
             win_clip: localdesk_capture_windows::WindowsClipboard::new(),
             #[cfg(target_os = "linux")]
@@ -4601,50 +4613,28 @@ impl ViewerClipboardSync {
         &mut self,
         video: &sdl2::VideoSubsystem,
         ctrl_slot: &ControlTxSlot,
-        outgoing_png: &(Mutex<Option<Vec<u8>>>, tokio::sync::Notify),
+        outgoing_png: &OutgoingPng,
     ) {
         #[cfg(target_os = "windows")]
         {
+            use localdesk_capture_windows::WinClipboardChange;
             let _ = video;
             if let Some(change) = self.win_clip.poll_local_change_item() {
                 match change {
-                    localdesk_capture_windows::WinClipboardChange::Text(text) => {
-                        if self.last_local_clip.as_deref() != Some(text.as_str()) {
-                            self.last_local_clip = Some(text.clone());
-                            if let Some(to_send) = self.clip_guard.should_send_local(&text) {
-                                send_control_msg(ctrl_slot, ControlMsg::ClipboardText(to_send));
+                    WinClipboardChange::Text(text) => {
+                        self.forwarder.forward_local_text(text, ctrl_slot);
+                    }
+                    WinClipboardChange::ImagePng(png) => {
+                        self.forwarder.forward_local_png(png, outgoing_png, None);
+                    }
+                    WinClipboardChange::ImageBgra { width, height, bgra } => {
+                        match localdesk_media::encode_bgra_to_png(width, height, &bgra) {
+                            Ok(png) => self.forwarder.forward_local_png(png, outgoing_png, None),
+                            Err(err) => {
+                                warn!(error = %err, "viewer failed to encode CF_DIB clipboard image to PNG");
                             }
                         }
                     }
-                    localdesk_capture_windows::WinClipboardChange::ImagePng(png) => {
-                        if self.img_guard.should_send_local(&png) {
-                            info!(
-                                bytes = png.len(),
-                                direction = "viewer->host",
-                                "queued clipboard image sync"
-                            );
-                            enqueue_outgoing_png(outgoing_png, png);
-                        }
-                    }
-                    localdesk_capture_windows::WinClipboardChange::ImageBgra {
-                        width,
-                        height,
-                        bgra,
-                    } => match localdesk_media::encode_bgra_to_png(width, height, &bgra) {
-                        Ok(png) => {
-                            if self.img_guard.should_send_local(&png) {
-                                info!(
-                                    bytes = png.len(),
-                                    direction = "viewer->host",
-                                    "queued clipboard image sync"
-                                );
-                                enqueue_outgoing_png(outgoing_png, png);
-                            }
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "viewer failed to encode CF_DIB clipboard image to PNG");
-                        }
-                    },
                 }
             }
         }
@@ -4653,48 +4643,24 @@ impl ViewerClipboardSync {
             for ev in self.linux_clip.poll_local() {
                 match ev {
                     LinuxClipboardEvent::Text(text) => {
-                        if self.last_local_clip.as_deref() != Some(text.as_str()) {
-                            self.last_local_clip = Some(text.clone());
-                            if let Some(to_send) = self.clip_guard.should_send_local(&text) {
-                                send_control_msg(ctrl_slot, ControlMsg::ClipboardText(to_send));
-                            }
-                        }
+                        self.forwarder.forward_local_text(text, ctrl_slot);
                     }
-                    LinuxClipboardEvent::ImagePng(png) => {
-                        if self.img_guard.should_send_local(&png) {
-                            info!(
-                                bytes = png.len(),
-                                direction = "viewer->host",
-                                backend = self.linux_clip.backend_name(),
-                                "queued clipboard image sync"
-                            );
-                            enqueue_outgoing_png(outgoing_png, png);
-                        }
-                    }
+                    LinuxClipboardEvent::ImagePng(png) => self.forwarder.forward_local_png(
+                        png,
+                        outgoing_png,
+                        Some(self.linux_clip.backend_name()),
+                    ),
                 }
             }
-            if !self.linux_clip.handles_text_natively() {
-                if let Ok(text) = video.clipboard().clipboard_text() {
-                    if self.last_local_clip.as_deref() != Some(text.as_str()) {
-                        self.last_local_clip = Some(text.clone());
-                        if let Some(to_send) = self.clip_guard.should_send_local(&text) {
-                            send_control_msg(ctrl_slot, ControlMsg::ClipboardText(to_send));
-                        }
-                    }
-                }
+            if self.linux_clip.handles_text_natively() {
+                return;
             }
         }
-        #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
-        {
-            let _ = outgoing_png;
-            if let Ok(text) = video.clipboard().clipboard_text() {
-                if self.last_local_clip.as_deref() != Some(text.as_str()) {
-                    self.last_local_clip = Some(text.clone());
-                    if let Some(to_send) = self.clip_guard.should_send_local(&text) {
-                        send_control_msg(ctrl_slot, ControlMsg::ClipboardText(to_send));
-                    }
-                }
-            }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let _ = outgoing_png;
+        #[cfg(not(target_os = "windows"))]
+        if let Ok(text) = video.clipboard().clipboard_text() {
+            self.forwarder.forward_local_text(text, ctrl_slot);
         }
     }
 
@@ -4705,37 +4671,37 @@ impl ViewerClipboardSync {
         incoming_png: &Mutex<Option<Vec<u8>>>,
     ) {
         if let Some(remote_text) = incoming_text.lock().ok().and_then(|mut g| g.take()) {
-            if let Some(clean_text) = self.clip_guard.accept_remote(&remote_text) {
+            if let Some(clean_text) = self.forwarder.text.accept_remote(&remote_text) {
                 #[cfg(target_os = "windows")]
                 {
                     let _ = video;
                     if self.win_clip.set_text(&clean_text).is_ok() {
-                        self.last_local_clip = Some(clean_text);
+                        self.forwarder.last_local_clip = Some(clean_text);
                     }
                 }
                 #[cfg(target_os = "linux")]
                 {
                     if self.linux_clip.handles_text_natively() {
                         match self.linux_clip.set_text(&clean_text) {
-                            Ok(()) => self.last_local_clip = Some(clean_text),
+                            Ok(()) => self.forwarder.last_local_clip = Some(clean_text),
                             Err(err) => {
                                 warn!(error = %err, "viewer linux clipboard set_text failed");
                             }
                         }
                     } else if video.clipboard().set_clipboard_text(&clean_text).is_ok() {
-                        self.last_local_clip = Some(clean_text);
+                        self.forwarder.last_local_clip = Some(clean_text);
                     }
                 }
                 #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
                 {
                     if video.clipboard().set_clipboard_text(&clean_text).is_ok() {
-                        self.last_local_clip = Some(clean_text);
+                        self.forwarder.last_local_clip = Some(clean_text);
                     }
                 }
             }
         }
         if let Some(remote_png) = incoming_png.lock().ok().and_then(|mut g| g.take()) {
-            if self.img_guard.accept_remote(&remote_png) {
+            if self.forwarder.image.accept_remote(&remote_png) {
                 #[cfg(target_os = "windows")]
                 {
                     let dib = localdesk_media::decode_png_to_bgra(&remote_png)
@@ -4806,6 +4772,43 @@ mod tests {
 
     use super::*;
 
+
+    #[test]
+    fn clipboard_text_deduplicates_local_changes_and_remote_echoes() {
+        let (tx, mut rx) = ControlTx::channel();
+        let ctrl = Arc::new(Mutex::new(Some(tx)));
+        let mut forwarder = ClipboardForwarder {
+            last_local_clip: Some("initial".into()),
+            ..Default::default()
+        };
+        forwarder.forward_local_text("initial".into(), &ctrl);
+        forwarder.forward_local_text("local".into(), &ctrl);
+        forwarder.forward_local_text("local".into(), &ctrl);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            input::QueuedControl::Single(ControlMsg::ClipboardText("local".into()))
+        );
+        assert!(forwarder.text.accept_remote("remote").is_some());
+        forwarder.forward_local_text("remote".into(), &ctrl);
+        forwarder.forward_local_text(String::new(), &ctrl);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn clipboard_png_deduplicates_local_changes_and_remote_echoes() {
+        let mut forwarder = ClipboardForwarder::default();
+        let slot = OutgoingPng::default();
+        let local = localdesk_proto::PNG_SIGNATURE.to_vec();
+        let mut remote = local.clone();
+        remote.push(1);
+        forwarder.forward_local_png(local.clone(), &slot, None);
+        assert_eq!(slot.take().as_ref(), Some(&local));
+        forwarder.forward_local_png(local, &slot, None);
+        assert!(forwarder.image.accept_remote(&remote));
+        forwarder.forward_local_png(remote, &slot, Some("test"));
+        forwarder.forward_local_png(vec![0], &slot, None);
+        assert!(slot.take().is_none());
+    }
 
     #[test]
     fn render_preference_defaults_to_auto_and_respects_overrides() {

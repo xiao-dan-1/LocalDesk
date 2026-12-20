@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source "$ROOT/scripts/lib/check-gates.sh"
 
 usage() {
   echo "Usage: $0 [--no-hw | --hw-full]"
@@ -38,7 +39,7 @@ unset CARGO_ENCODED_RUSTFLAGS RUST_TEST_THREADS
 export RUSTFLAGS="${RUSTFLAGS:-} -D warnings"
 
 echo "[check 2/7] cargo test --locked --offline --workspace"
-cargo test --locked --offline --workspace
+run_checked_tests workspace --locked --offline --workspace
 
 echo "[check 3/7] Linux release"
 cargo build --release --locked --offline
@@ -74,18 +75,13 @@ else
 fi
 
 echo "[check 7/7] hardware verification ($hw)"
-verify_hw() {
-  echo "verify ${1}x${2} --require-hw"
-  XDG_CONFIG_HOME="$work/config" "$CARGO_TARGET_DIR/release/localdesk" \
-    --log-dir "$work/verify-$2" verify --width "$1" --height "$2" --require-hw
-}
 if [[ $hw == skip ]]; then
   echo "SKIP: hardware gates disabled by --no-hw"
 else
   verify_hw 1920 1080
   if [[ $hw == full ]]; then
     verify_hw 2560 1440
-    cargo test --release --locked --offline -p localdesk-media --lib \
+    run_checked_tests native_hardware --release --locked --offline -p localdesk-media --lib \
       tests::native_hardware -- --exact --ignored --nocapture
   fi
 fi

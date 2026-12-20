@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Local-only regression checks. No Windows session, SSH server or GPU is required.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+work=$(mktemp -d /var/tmp/localdesk-script-tests.XXXXXXXX)
+trap 'rm -r -- "$work"' EXIT
+export TMPDIR="$work/tmp" CARGO_TARGET_DIR="$work/target" MOCK="$work/mock"
+mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR/release" "$MOCK/bin" "$MOCK/tasks" "$MOCK/temp"
+export LOCALDESK_BIN="$MOCK/bin/localdesk" PATH="$MOCK/bin:$PATH"
+export STIMULUS="$ROOT/scripts/win-bench-stimulus.ps1"
+export XAUTHORITY="$MOCK/Xauthority"
+
+cat > "$MOCK/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == -o && $2 == BatchMode=yes && $3 == g16 && $4 == *'-EncodedCommand '* ]]
+ps=$(printf '%s' "${4##* }" | base64 -d | iconv -f UTF-16LE -t UTF-8)
+printf '%s\n' "$ps" >> "$MOCK/commands"
+op=$(sed -n "1s/^.*'\\(.*\\)'$/\\1/p" <<<"$ps")
+task=$(sed -n "2s/^.*'\\(.*\\)'$/\\1/p" <<<"$ps")
+folder=$(sed -n "3s/^.*'\\(.*\\)'$/\\1/p" <<<"$ps")
+id=${task#LocalDeskBenchStimulus-}
+[[ $id =~ ^[a-f0-9-]{36}$ && $task == LocalDeskBenchStimulus-"$id" ]]
+[[ $folder == localdesk-bench-stimulus-"$id" ]]
+dir="$MOCK/temp/$folder"
+printf '%s %s %s %s\n' "$op" "$id" "$task" "$folder" >> "$MOCK/events"
+case "$op" in
+  start)
+    mkdir "$dir"
+    touch "$MOCK/tasks/$task"
+    base64 -d > "$dir/stimulus.ps1"
+    cmp "$STIMULUS" "$dir/stimulus.ps1"
+    if [[ $SCENARIO == ready ]]; then echo 'READY 123 456' > "$dir/ready.txt"; fi
+    ;;
+  status)
+    [[ -e "$MOCK/tasks/$task" && -d $dir ]]
+    if [[ -f "$dir/ready.txt" ]]; then
+      printf 'READY 123\r\n'
+    elif [[ $SCENARIO == delayed ]]; then
+      echo 'READY 123 456' > "$dir/ready.txt"
+    fi
+    ;;
+  cleanup)
+    rm "$MOCK/tasks/$task"
+    rm -r -- "$dir"
+    ;;
+  *) exit 2 ;;
+esac
+SSH
+
+cat > "$LOCALDESK_BIN" <<'BIN'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -n $DISPLAY && -n $WAYLAND_DISPLAY && -n $XDG_RUNTIME_DIR ]]
+grep -qx 'READY 123 456' "$MOCK"/temp/localdesk-bench-stimulus-*/ready.txt
+echo "bench $*" >> "$MOCK/events"
+exit "${BENCH_EXIT:-0}"
+BIN
+
+cat > "$MOCK/bin/sleep" <<'SLEEP'
+#!/usr/bin/env bash
+[[ $1 == 0.2 ]] || exit 6
+echo poll >> "$MOCK/events"
+/bin/sleep "$1"
+SLEEP
+chmod +x "$MOCK/bin/"*
+[[ $(command -v ssh) == "$MOCK/bin/ssh" ]]
+touch "$MOCK/tasks/LocalDeskBenchStimulus-unrelated"
+mkdir "$MOCK/temp/unrelated"
+
+run_bench_case() {
+  local script=$1 scenario=$2 expected=$3 order=$4 rc=0
+  : > "$MOCK/events"
+  SCENARIO=$scenario LOCALDESK_BENCH_READY_TIMEOUT=2 \
+    "$ROOT/scripts/$script" 127.0.0.1:19443 "$work/out.json" > "$work/$scenario.log" 2>&1 || rc=$?
+  [[ $rc == "$expected" ]] || { cat "$work/$scenario.log"; return 1; }
+  local actions
+  actions=$(cut -d' ' -f1 "$MOCK/events" | paste -sd ' ')
+  if [[ $scenario == timeout ]]; then
+    [[ $actions == 'start status '* && $actions == *' cleanup' && $actions != *bench* ]]
+    grep -q 'timed out' "$work/$scenario.log"
+  else
+    [[ $actions == "$order" ]]
+  fi
+  [[ $(find "$MOCK/tasks" "$MOCK/temp" -mindepth 1 | wc -l) == 2 ]]
+  [[ -e "$MOCK/tasks/LocalDeskBenchStimulus-unrelated" && -d "$MOCK/temp/unrelated" ]]
+  head -1 "$MOCK/events" >> "$MOCK/runs"
+  echo "PASS: $scenario rc=$rc [$actions]"
+}
+
+run_bench_case bench-remote-g16.sh ready 0 'start status bench bench cleanup'
+run_bench_case bench-unified-g16.sh delayed 0 'start status poll status bench cleanup'
+run_bench_case bench-remote-g16.sh timeout 1 ''
+BENCH_EXIT=17 run_bench_case bench-unified-g16.sh ready 17 'start status bench cleanup'
+for field in 2 3 4; do
+  [[ $(cut -d' ' -f"$field" "$MOCK/runs" | sort -u | wc -l) == 4 ]]
+done
+cat "$MOCK/runs"
+if grep -Eiq 'localdesk-win64|Win32_Process|Get-Process +(-Name|powershell)|Stop-Process +-Name' "$MOCK/commands"; then
+  echo 'Unexpected production path or global process lookup' >&2
+  exit 1
+fi
+grep -Fq 'Join-Path $env:TEMP $folder' "$MOCK/commands"
+grep -Fq 'Get-Process -Id ([int]$Matches[1])' "$MOCK/commands"
+grep -Fq 'Stop-Process -InputObject $owner' "$MOCK/commands"
+grep -Fq 'StartTime.ToUniversalTime().Ticks' "$MOCK/commands"
+grep -Fq -- '-ReadyFile "{2}"' "$MOCK/commands"
+echo 'PASS: distinct run IDs, tasks and directories; no production path or broad process lookup'
+
+source "$ROOT/scripts/lib/check-gates.sh"
+for scope in workspace native_hardware; do
+  rc=0
+  assert_tests_ran "$scope" <<< 'test result: ok. 0 passed; 0 failed;' || rc=$?
+  [[ $rc == 1 ]]
+  assert_tests_ran "$scope" <<< 'test result: ok. 1 passed; 0 failed;'
+  echo "PASS: $scope zero rc=$rc positive rc=0"
+done
+filtered='test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out;'
+assert_tests_ran native_hardware <<< "$filtered"
+if assert_tests_ran workspace <<< "$filtered"; then exit 1; fi
+if assert_tests_ran workspace </dev/null; then exit 1; fi
+cargo() { echo 'test result: ok. 1 passed; 0 failed;'; return 23; }
+rc=0
+run_checked_tests workspace --workspace || rc=$?
+[[ $rc == 23 ]]
+echo 'PASS: cargo failure preserved'
+
+cat > "$CARGO_TARGET_DIR/release/localdesk" <<'BIN'
+#!/usr/bin/env bash
+exit 19
+BIN
+chmod +x "$CARGO_TARGET_DIR/release/localdesk"
+package_temperature() { echo n/a; }
+package_throttle_count() { echo n/a; }
+rc=0
+verify_hw 1920 1080 > "$work/failed-verify" || rc=$?
+[[ $rc == 19 ]]
+grep -Fq '[cpu before] package_temp=n/a' "$work/failed-verify"
+grep -Fq 'package_throttle_count_delta=n/a' "$work/failed-verify"
+echo 'PASS: missing sensors and failed verification preserve rc=19'
