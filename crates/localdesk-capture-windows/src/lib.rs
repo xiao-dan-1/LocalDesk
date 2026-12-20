@@ -1277,6 +1277,15 @@ mod win_impl {
             self.device_gen
         }
 
+        fn d3d11_input(&self) -> Option<localdesk_core::D3d11Input> {
+            let owner = Arc::new((self.device.clone(), self.texture.clone()));
+            // SAFETY: the cloned COM references outlive NVENC registration.
+            // The caller holds the frame during map/encode/unmap.
+            Some(unsafe {
+                localdesk_core::D3d11Input::new(owner.0.as_raw(), owner.1.as_raw(), owner)
+            })
+        }
+
         fn addref_d3d11_device(&self) -> Option<*mut c_void> {
             // `clone()` AddRefs the COM pointer; `into_raw()` transfers that single reference to
             // FFmpeg's `AVD3D11VADeviceContext`, which always calls `Release()` on teardown.

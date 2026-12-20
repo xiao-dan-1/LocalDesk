@@ -24,10 +24,49 @@ pub struct RawFrame {
     pub capture_us: u64,
 }
 
+/// COM references independent of the capture ring's Arc count.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct D3d11Input {
+    device: *mut c_void,
+    texture: *mut c_void,
+    _owner: Arc<dyn Send + Sync>,
+}
+
+#[cfg(windows)]
+impl D3d11Input {
+    /// # Safety
+    /// The owner must keep this multithread-protected ID3D11Device and its
+    /// BGRA ID3D11Texture2D alive. Pixels are leased by the captured frame.
+    pub unsafe fn new(
+        device: *mut c_void,
+        texture: *mut c_void,
+        owner: Arc<dyn Send + Sync>,
+    ) -> Self {
+        Self {
+            device,
+            texture,
+            _owner: owner,
+        }
+    }
+
+    pub fn device(&self) -> *mut c_void {
+        self.device
+    }
+    pub fn texture(&self) -> *mut c_void {
+        self.texture
+    }
+}
+
 /// Opaque GPU-resident captured frame handle (e.g., Windows DXGI `ID3D11Texture2D`).
 pub trait GpuCaptureSurface: Send + Sync + std::fmt::Debug {
     /// Monotonic generation ID incremented whenever the backing GPU device is recreated.
     fn device_generation(&self) -> u64;
+
+    #[cfg(windows)]
+    fn d3d11_input(&self) -> Option<D3d11Input> {
+        None
+    }
 
     /// Returns a newly `AddRef`'d raw `ID3D11Device*` whose single COM reference is
     /// transferred to FFmpeg (`AVD3D11VADeviceContext`), which releases it on teardown.
@@ -313,6 +352,11 @@ pub fn push_recycled_frame_buffer(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>, max_ent
 
 /// Low-latency video encoder abstraction (NVENC / VA-API / QSV / x264).
 pub trait VideoEncoder: Send {
+    /// True only if the active backend can change bitrate without requesting an IDR.
+    fn supports_idr_free_reconfig(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str;
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket>;
     fn encode_captured(
@@ -329,6 +373,66 @@ pub trait VideoEncoder: Send {
         }
     }
     fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
+}
+
+/// A sample of the local video sender, before consuming a reference picture.
+/// A pending write is local backpressure, not a QUIC delivery acknowledgement.
+#[derive(Default, Debug, Copy, Clone)]
+pub struct EncodePressure {
+    pub pending_us: u64,
+    pub queued: usize,
+    pub rtt_rise_us: u64,
+    pub recent_bytes: usize,
+    pub target_kbps: u32,
+}
+impl EncodePressure {
+    pub fn defer(&self, key: bool, capacity: usize) -> bool {
+        if key || self.pending_us == 0 {
+            return false;
+        }
+        // Preserve the original hard stop independently of rate and RTT measurements.
+        if capacity == 0 && self.pending_us >= 25_000 {
+            return true;
+        }
+        if self.pending_us < 4_000 || self.rtt_rise_us < 6_000 || self.target_kbps == 0 {
+            return false;
+        }
+        // Estimate one picture's serialization time at the published ABR rate.
+        let send_us = (self.recent_bytes as u64).saturating_mul(8000) / u64::from(self.target_kbps);
+        (self.queued > 0 || self.pending_us >= 8_000)
+            && self.pending_us.saturating_add(send_us.min(20_000)) >= 16_000
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rising_send_queue_preserves_keys_and_ignores_idle_rtt() {
+    let p = EncodePressure {
+        pending_us: 5_000,
+        queued: 1,
+        rtt_rise_us: 9_000,
+        recent_bytes: 24_000,
+        target_kbps: 12_000,
+    };
+    assert!(p.defer(false, 1));
+    assert!(!p.defer(true, 1));
+    assert!(!EncodePressure { pending_us: 0, ..p }.defer(false, 1));
+    assert!(!EncodePressure {
+        rtt_rise_us: 0,
+        ..p
+    }
+    .defer(false, 1));
+    assert!(!EncodePressure {
+        recent_bytes: 200,
+        ..p
+    }
+    .defer(false, 1));
+    let stalled = EncodePressure {
+        pending_us: 25_000,
+        ..Default::default()
+    };
+    assert!(stalled.defer(false, 0));
+    assert!(!stalled.defer(true, 0));
 }
 
 /// One 500ms interval snapshot fed into [`AbrController`].

@@ -33,7 +33,7 @@ pub enum EncoderPreference {
     X264,
 }
 
-/// Configuration for `FfmpegH264Encoder`.
+/// Configuration shared by the desktop and FFmpeg encoders.
 #[derive(Debug, Clone, Copy)]
 pub struct EncoderConfig {
     pub width: u32,
@@ -93,6 +93,275 @@ impl Drop for D3D11EncoderState {
             if !self.hw_device_ctx.is_null() {
                 ffi::av_buffer_unref(&mut self.hw_device_ctx);
             }
+        }
+    }
+}
+
+#[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+mod native_nvenc;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum BackendChoice {
+    Auto,
+    Native,
+    Ffmpeg,
+}
+impl BackendChoice {
+    fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ffmpeg" => Self::Ffmpeg,
+            "native" => Self::Native,
+            "auto" | "" => Self::Auto,
+            _ => {
+                warn!("unknown LOCALDESK_NVENC_BACKEND, using auto");
+                Self::Auto
+            }
+        }
+    }
+}
+
+enum ActiveEncoder {
+    #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+    Native(Box<native_nvenc::Native>),
+    #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+    Retired(VideoCodec),
+    Ffmpeg(Box<FfmpegH264Encoder>),
+}
+
+/// Inspect Annex B NALs for verification without equating every key packet
+/// with an IDR. The three-byte prefix also matches four-byte start codes.
+pub fn annex_b_has_idr(packet: &EncodedPacket) -> bool {
+    packet.payload.windows(4).any(|p| {
+        p[..3] == [0, 0, 1]
+            && match packet.header.codec {
+                VideoCodec::H264 => p[3] & 31 == 5,
+                VideoCodec::Hevc => matches!((p[3] >> 1) & 63, 19 | 20),
+            }
+    })
+}
+
+/// Host encoder. Selection and runtime fallback are centralized here so that
+/// the transport can observe the actual backend after resize or device loss.
+pub struct DesktopEncoder {
+    active: ActiveEncoder,
+    config: EncoderConfig,
+    choice: BackendChoice,
+    bitrate: u32,
+}
+impl DesktopEncoder {
+    pub fn new(config: EncoderConfig) -> Result<Self> {
+        let choice =
+            BackendChoice::parse(&std::env::var("LOCALDESK_NVENC_BACKEND").unwrap_or_default());
+        Self::open(config, choice, None)
+    }
+    fn open(config: EncoderConfig, choice: BackendChoice, previous: Option<&Self>) -> Result<Self> {
+        Self::select(config, choice, previous, || {
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            {
+                let old = previous.and_then(|p| match &p.active {
+                    ActiveEncoder::Native(n) => Some(n.as_ref()),
+                    _ => None,
+                });
+                native_nvenc::Native::create(config, old)
+                    .map(|n| ActiveEncoder::Native(Box::new(n)))
+            }
+            #[cfg(not(all(target_pointer_width = "64", any(target_os = "linux", windows))))]
+            bail!("native NVENC requires Linux or Windows 64-bit")
+        })
+    }
+    fn select(
+        config: EncoderConfig,
+        choice: BackendChoice,
+        previous: Option<&Self>,
+        native: impl FnOnce() -> Result<ActiveEncoder>,
+    ) -> Result<Self> {
+        if choice != BackendChoice::Ffmpeg && config.preference != EncoderPreference::X264 {
+            match native() {
+                Ok(active) => {
+                    return Ok(Self {
+                        active,
+                        config,
+                        choice,
+                        bitrate: config.bitrate_kbps,
+                    })
+                }
+                Err(err) => warn!(?choice, %err, "native NVENC unavailable, using FFmpeg"),
+            }
+        }
+        let device = previous.and_then(|p| match &p.active {
+            ActiveEncoder::Ffmpeg(f) => Some(&f.device),
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            _ => None,
+        });
+        let ff = Self::ffmpeg(config, device.unwrap_or(&EncoderDevice::default()))?;
+        Ok(Self {
+            active: ActiveEncoder::Ffmpeg(Box::new(ff)),
+            config,
+            choice,
+            bitrate: config.bitrate_kbps,
+        })
+    }
+    fn ffmpeg(config: EncoderConfig, device: &EncoderDevice) -> Result<FfmpegH264Encoder> {
+        match FfmpegH264Encoder::open(config, device) {
+            Err(err)
+                if matches!(
+                    config.preference,
+                    EncoderPreference::Nvenc | EncoderPreference::HevcNvenc
+                ) =>
+            {
+                warn!(%err, "hardware encoder unavailable, using libx264");
+                FfmpegH264Encoder::new(EncoderConfig {
+                    preference: EncoderPreference::X264,
+                    ..config
+                })
+            }
+            r => r,
+        }
+    }
+    pub fn rebuild(&mut self, config: EncoderConfig) -> Result<()> {
+        *self = Self::open(config, self.choice, Some(self))?;
+        Ok(())
+    }
+    pub fn codec(&self) -> VideoCodec {
+        match &self.active {
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Native(n) => n.codec(),
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Retired(codec) => *codec,
+            ActiveEncoder::Ffmpeg(f) => f.codec(),
+        }
+    }
+    pub fn output_resolution(&self) -> (u32, u32) {
+        match &self.active {
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Native(_) | ActiveEncoder::Retired(_) => {
+                (self.config.width, self.config.height)
+            }
+            ActiveEncoder::Ffmpeg(f) => f.output_resolution(),
+        }
+    }
+    pub fn needs_drop_spacing(&self) -> bool {
+        !self.supports_idr_free_reconfig() && self.codec() == VideoCodec::Hevc
+    }
+    #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+    fn fallback(&mut self, err: anyhow::Error) -> Result<()> {
+        warn!(%err, "retiring native NVENC session, switching to FFmpeg");
+        // Retire *before* opening another session. Driver errors can leave a
+        // mapping or lock live, and FFmpeg may itself need the last NVENC slot.
+        self.active = ActiveEncoder::Retired(self.codec());
+        self.restore()
+    }
+    #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+    fn restore(&mut self) -> Result<()> {
+        let mut f = Self::ffmpeg(self.config, &EncoderDevice::default())?;
+        f.set_bitrate_kbps(self.bitrate);
+        self.active = ActiveEncoder::Ffmpeg(Box::new(f));
+        Ok(())
+    }
+    pub fn encode_shared(
+        &mut self,
+        frame: &Arc<CapturedFrame>,
+        force: bool,
+    ) -> Result<EncodedPacket> {
+        match &mut self.active {
+            ActiveEncoder::Ffmpeg(f) => f.encode_shared(frame, force),
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Native(_) | ActiveEncoder::Retired(_) => {
+                self.encode_captured(frame, force)
+            }
+        }
+    }
+    pub fn update_rate(&mut self, k: u32) -> Result<()> {
+        let k = k.clamp(250, self.config.bitrate_kbps.max(250));
+        if k == self.bitrate {
+            return Ok(());
+        }
+        match &mut self.active {
+            ActiveEncoder::Ffmpeg(f) => f.set_bitrate_kbps(k),
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Retired(_) => {
+                self.restore()?;
+                return self.update_rate(k);
+            }
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Native(n) => {
+                if let Err(e) = n.reconfigure(k) {
+                    self.fallback(e)?;
+                    return self.update_rate(k);
+                }
+            }
+        }
+        self.bitrate = k;
+        Ok(())
+    }
+}
+impl VideoEncoder for DesktopEncoder {
+    fn name(&self) -> &'static str {
+        match &self.active {
+            ActiveEncoder::Ffmpeg(f) => f.name(),
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Native(n) => n.name(),
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Retired(_) => "unavailable",
+        }
+    }
+    fn supports_idr_free_reconfig(&self) -> bool {
+        match &self.active {
+            ActiveEncoder::Ffmpeg(f) => f.supports_idr_free_reconfig(),
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Native(_) => true,
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Retired(_) => false,
+        }
+    }
+    fn set_bitrate_kbps(&mut self, k: u32) {
+        if let Err(err) = self.update_rate(k) {
+            warn!(%err,"bitrate update failed")
+        }
+    }
+    fn encode(&mut self, raw: &RawFrame, force: bool) -> Result<EncodedPacket> {
+        match &mut self.active {
+            ActiveEncoder::Ffmpeg(f) => f.encode(raw, force),
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Retired(_) => {
+                self.restore()?;
+                self.encode(raw, true)
+            }
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Native(n) => match n.cpu(raw, force, self.bitrate) {
+                Ok(p) => Ok(p),
+                Err(err) => {
+                    self.fallback(err)?;
+                    self.encode(raw, true)
+                }
+            },
+        }
+    }
+    fn encode_captured(&mut self, frame: &CapturedFrame, force: bool) -> Result<EncodedPacket> {
+        match &mut self.active {
+            ActiveEncoder::Ffmpeg(f) => f.encode_captured(frame, force),
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Retired(_) => {
+                self.restore()?;
+                self.encode_captured(frame, true)
+            }
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Native(n) => match frame {
+                CapturedFrame::Cpu(x) => self.encode(x, force),
+                #[cfg(windows)]
+                CapturedFrame::Gpu(gpu) => match n.surface(gpu, force, self.bitrate) {
+                    Ok(p) => Ok(p),
+                    Err(err) => {
+                        self.fallback(err)?;
+                        self.encode_captured(frame, true)
+                    }
+                },
+                #[cfg(not(windows))]
+                CapturedFrame::Gpu(gpu) => {
+                    let _ = n;
+                    self.encode(&gpu.to_cpu_raw_frame()?, force)
+                }
+            },
         }
     }
 }
@@ -2835,7 +3104,10 @@ fn scale_avframe_to_tight_bgra(
         w as i32,
         h as i32,
         ffi::AV_PIX_FMT_BGRA,
-        (ffi::SWS_BILINEAR | ffi::SWS_ACCURATE_RND) as _,
+        // Use full horizontal chroma interpolation for RGB output. The
+        // reduced precision path truncates dark limited-range BT.601 values
+        // even on uniform patches (e.g. YUV 36/131/126 turns into BGR 29/22/19).
+        (ffi::SWS_BILINEAR | ffi::SWS_ACCURATE_RND | ffi::SWS_FULL_CHR_H_INT) as _,
         None,
         None,
         None,
@@ -3126,6 +3398,230 @@ mod tests {
     fn hardware_decoder_test() -> std::sync::MutexGuard<'static, ()> {
         static DEVICE: Mutex<()> = Mutex::new(());
         DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run in isolation with CUDA_VISIBLE_DEVICES=-1"]
+    fn auto_without_cuda_uses_software() -> Result<()> {
+        assert_eq!(std::env::var("CUDA_VISIBLE_DEVICES")?, "-1");
+        let mut enc = DesktopEncoder::new(EncoderConfig {
+            width: 320,
+            height: 180,
+            fps: 60,
+            bitrate_kbps: 2000,
+            preference: EncoderPreference::Auto,
+            chroma: ChromaFormat::Yuv444,
+        })?;
+        assert_eq!(enc.name(), "libx264");
+        assert!(!enc.supports_idr_free_reconfig());
+        let frame = RawFrame {
+            width: 320,
+            height: 180,
+            stride: 1280,
+            seq: 0,
+            capture_us: 0,
+            format: PixelFormat::Bgra,
+            data: vec![0; 320 * 180 * 4],
+            dirty_rects: Vec::new(),
+        };
+        assert!(enc.encode(&frame, false)?.header.is_keyframe);
+        Ok(())
+    }
+
+    #[test]
+    fn nvenc_backend_choices() {
+        for (input, expected) in [
+            ("", BackendChoice::Auto),
+            ("auto", BackendChoice::Auto),
+            (" Native ", BackendChoice::Native),
+            ("FFMPEG", BackendChoice::Ffmpeg),
+            ("unknown", BackendChoice::Auto),
+        ] {
+            assert_eq!(BackendChoice::parse(input), expected);
+        }
+    }
+
+    #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+    #[test]
+    #[ignore = "requires NVENC/NVDEC, measures both codecs on 1080p BGRA"]
+    fn native_hardware() -> Result<()> {
+        use localdesk_core::{evaluate_bgra_quality, FineTextCapturer, ScreenCapturer};
+        let _guard = hardware_decoder_test();
+        let mut quality = Vec::new();
+        for chroma in [ChromaFormat::Yuv444, ChromaFormat::Yuv420] {
+            let cfg = EncoderConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_kbps: 12000,
+                chroma,
+                preference: EncoderPreference::Auto,
+            };
+            let mut enc = DesktopEncoder::open(cfg, BackendChoice::Native, None)?;
+            let hevc = chroma == ChromaFormat::Yuv444;
+            assert!(enc.supports_idr_free_reconfig());
+            assert!(!enc.needs_drop_spacing());
+            assert_eq!(
+                enc.codec(),
+                if hevc {
+                    VideoCodec::Hevc
+                } else {
+                    VideoCodec::H264
+                }
+            );
+            let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec())?;
+            let mut src = FineTextCapturer::new(1920, 1080);
+            let mut x = src.next_frame()?.unwrap();
+            let mut sizes = [0usize; 6];
+            let mut times = vec![];
+            for (step, k) in [12000, 8400, 5880, 4116, 2000, 12000]
+                .into_iter()
+                .enumerate()
+            {
+                if step > 0 {
+                    enc.update_rate(k)?
+                }
+                let mut peak = 0;
+                for i in 0..90 {
+                    let seq = 90 * step + i;
+                    x.seq = seq as u64;
+                    x.capture_us = unix_now_us();
+                    // Same 512 x 288 animated region at each step, matching the M2-a workload.
+                    let mut seed = 0x71417u32.wrapping_mul(1 + i as u32);
+                    for y in (0..288).step_by(8) {
+                        for bx in (0..512).step_by(8) {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 17;
+                            seed ^= seed << 5;
+                            let a = (seed >> 24) as u8;
+                            let b = (seed >> 16) as u8;
+                            for j in y..y + 8 {
+                                let start = (j * 1920 + bx) * 4;
+                                for (col, pix) in
+                                    x.data[start..start + 32].chunks_exact_mut(4).enumerate()
+                                {
+                                    let g = if (col + j) % 8 < 4 { a } else { b };
+                                    pix.copy_from_slice(&[g, g, g, 255])
+                                }
+                            }
+                        }
+                    }
+                    let t = Instant::now();
+                    let pkt = enc.encode(&x, false)?;
+                    if seq >= 30 {
+                        times.push(t.elapsed().as_micros())
+                    }
+                    assert!(enc.supports_idr_free_reconfig());
+                    let idr = annex_b_has_idr(&pkt);
+                    assert_eq!(idr, seq == 0, "extra IDR at {seq}");
+                    assert_eq!(pkt.header.is_keyframe, idr);
+                    sizes[step] += pkt.payload.len();
+                    peak = peak.max(pkt.payload.len());
+                    let raw = dec.decode(&pkt)?;
+                    assert_eq!(dec.name(), if hevc { "hevc-cuda" } else { "h264-cuda" });
+                    assert_eq!(raw.seq, x.seq);
+                    dec.recycle_buffer(raw.data);
+                }
+                eprintln!(
+                    "{} {k} kbps avg={} peak={peak}",
+                    enc.name(),
+                    sizes[step] / 90
+                );
+            }
+            times.sort_unstable();
+            eprintln!(
+                "{} decoded=540 extra_idr=0 reduction={:.2}% encode p50/p95 us={}/{}",
+                enc.name(),
+                100. - 100. * sizes[4] as f64 / sizes[0] as f64,
+                times[254],
+                times[484]
+            );
+            assert!(sizes[4] * 100 <= sizes[0] * 40);
+            // Check recovery on the same reference chain, before the GOP
+            // boundary and before any resize or explicit keyframe request.
+            for seq in 540..585 {
+                let mut frame = src.next_frame()?.unwrap();
+                frame.seq = seq;
+                let pkt = enc.encode(&frame, false)?;
+                assert!(!annex_b_has_idr(&pkt) && !pkt.header.is_keyframe && enc.supports_idr_free_reconfig());
+                let raw = dec.decode(&pkt)?;
+                assert_eq!(dec.name(), if hevc { "hevc-cuda" } else { "h264-cuda" });
+                if seq == 584 {
+                    let q =
+                        evaluate_bgra_quality(&frame.data, &raw_frame_to_bgra(&raw)?, 1920, 1080)
+                            .ssim_luma;
+                    eprintln!("{} pre-resize FineText SSIM={q:.8}", enc.name());
+                    quality.push(q);
+                }
+                dec.recycle_buffer(raw.data);
+            }
+            for (width, height) in [(1280, 720), (1920, 1080)] {
+                let start = Instant::now();
+                enc.rebuild(EncoderConfig {
+                    width,
+                    height,
+                    ..cfg
+                })?;
+                let mut fine = FineTextCapturer::new(width, height);
+                for i in 0..12 {
+                    let mut frame = fine.next_frame()?.unwrap();
+                    frame.seq += 540;
+                    let pkt = enc.encode(&frame, i == 6)?;
+                    assert!(enc.supports_idr_free_reconfig());
+                    assert_eq!(annex_b_has_idr(&pkt), i == 0 || i == 6);
+                    assert_eq!(pkt.header.is_keyframe, i == 0 || i == 6);
+                    let raw = dec.decode(&pkt)?;
+                    assert_eq!((raw.width, raw.height), (width, height));
+                    if i == 0 {
+                        eprintln!(
+                            "{} resize {}x{} through decode {:?}",
+                            enc.name(),
+                            width,
+                            height,
+                            start.elapsed()
+                        )
+                    }
+                    if i == 11 && width == 1920 {
+                        let q = evaluate_bgra_quality(
+                            &frame.data,
+                            &raw_frame_to_bgra(&raw)?,
+                            width,
+                            height,
+                        )
+                        .ssim_luma;
+                        eprintln!("{} FineText SSIM={q:.8}", enc.name());
+                        quality.push(q);
+                    }
+                    dec.recycle_buffer(raw.data);
+                }
+            }
+        }
+        assert_eq!(quality.len(), 4);
+        assert!(quality.iter().all(|q| *q >= 0.999), "{quality:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn nv12_dark_neutrals_follow_limited_bt601() -> Result<()> {
+        let mut data = vec![36; 32 * 32];
+        data.extend([131, 126].repeat(16 * 16));
+        let raw = RawFrame {
+            width: 32,
+            height: 32,
+            stride: 32,
+            seq: 0,
+            capture_us: 0,
+            format: PixelFormat::Nv12,
+            data,
+            dirty_rects: vec![],
+        };
+        // Limited-range BT.601, rounded independently of the scaler.
+        let pixel = [29u8, 24, 20, 255];
+        for p in raw_frame_to_bgra(&raw)?.chunks_exact(4) {
+            assert!(p.iter().zip(pixel).all(|(&a, b)| a.abs_diff(b) <= 1));
+        }
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]

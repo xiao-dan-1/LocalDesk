@@ -11,8 +11,8 @@ use localdesk_core::{
     ScreenCapturer, SyntheticCapturer, VideoDecoder, VideoEncoder,
 };
 use localdesk_media::{
-    decode_png_to_bgra, encode_bgra_to_png, raw_frame_to_bgra, EncoderConfig, EncoderPreference,
-    FfmpegH264Decoder, FfmpegH264Encoder,
+    annex_b_has_idr, decode_png_to_bgra, encode_bgra_to_png, raw_frame_to_bgra, DesktopEncoder,
+    EncoderConfig, EncoderPreference, FfmpegH264Decoder,
 };
 use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
 use localdesk_proto::{
@@ -1964,7 +1964,7 @@ async fn measure_congestion_and_abr(
     vhost.shutdown().await;
 
     // 2. In-place dynamic bitrate reconfiguration + post-recovery SSIM check.
-    let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+    let mut enc = DesktopEncoder::new(EncoderConfig {
         width,
         height,
         fps: 60,
@@ -2008,20 +2008,25 @@ async fn measure_congestion_and_abr(
     };
 
     let mut high_bytes = 0usize;
+    let mut extra_idrs = 0usize;
     for seq in 0..25u64 {
         let pkt = enc.encode(&make_textured(seq), false)?;
         if seq > 0 {
+            extra_idrs += usize::from(annex_b_has_idr(&pkt));
             high_bytes += pkt.payload.len();
+        } else if !annex_b_has_idr(&pkt) {
+            bail!("Suite 8 expected an initial Annex B IDR");
         }
         let d = dec.decode(&pkt)?;
         dec.recycle_buffer(d.data);
     }
     let high_avg = (high_bytes / 24).max(1);
 
-    enc.set_bitrate_kbps(1_500);
+    enc.update_rate(1_500)?;
     let mut low_bytes = 0usize;
     for i in 0..35u64 {
         let pkt = enc.encode(&make_textured(25 + i), false)?;
+        extra_idrs += usize::from(annex_b_has_idr(&pkt));
         if i >= 10 {
             low_bytes += pkt.payload.len();
         }
@@ -2031,7 +2036,7 @@ async fn measure_congestion_and_abr(
     let low_avg = low_bytes / 25;
     let reduction_pct = (1.0 - (low_avg as f64 / high_avg as f64)) * 100.0;
 
-    enc.set_bitrate_kbps(12_000);
+    enc.update_rate(12_000)?;
     let mut fine = FineTextCapturer::new(width, height);
     let mut rec_ssim = 0.0;
     for i in 0..6u64 {
@@ -2039,6 +2044,11 @@ async fn measure_congestion_and_abr(
             .next_frame()?
             .ok_or_else(|| anyhow!("FineTextCapturer returned None"))?;
         let pkt = enc.encode(&raw, i == 0)?;
+        let idr = annex_b_has_idr(&pkt);
+        if i == 0 && !idr {
+            bail!("Suite 8 missing requested recovery IDR");
+        }
+        extra_idrs += usize::from(i != 0 && idr);
         let decoded = dec.decode(&pkt)?;
         if i == 5 {
             let bgra = raw_frame_to_bgra(&decoded)?;
@@ -2059,10 +2069,11 @@ async fn measure_congestion_and_abr(
             suite: "8. Congestion & ABR",
             metric: "Dynamic Bitrate Reconfig",
             measured: format!(
-                "{high_avg}->{low_avg} B (-{reduction_pct:.1}%), rec_ssim={rec_ssim:.4}"
+                "{high_avg}->{low_avg} B (-{reduction_pct:.1}%), rec_ssim={rec_ssim:.4}, extra_idrs={extra_idrs}, {}", enc.name()
             ),
             threshold: ">=30% & >=0.96",
-            passed: low_avg * 100 <= high_avg * 70 && rec_ssim >= 0.96,
+            passed: low_avg * 100 <= high_avg * 70 && rec_ssim >= 0.96
+                && (!enc.supports_idr_free_reconfig() || extra_idrs == 0),
         },
     ])
 }

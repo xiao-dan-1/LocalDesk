@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -16,10 +17,12 @@ use localdesk_capture_windows::{
 };
 use localdesk_core::{
     AbrController, AbrSample, CaptureAvailabilityState, CapturedFrame, ClipboardBackend,
-    CursorUpdate, EncodedPacket, InputBlockStatus, InputInjector, LatencyStats, ScreenCapturer,
+    CursorUpdate, EncodePressure, EncodedPacket, InputBlockStatus, InputInjector, LatencyStats, ScreenCapturer,
     StageSummary, SyntheticCapturer, VideoEncoder,
 };
-use localdesk_media::{EncoderConfig, EncoderPreference, FfmpegH264Encoder};
+use localdesk_media::{DesktopEncoder, EncoderConfig, EncoderPreference};
+#[cfg(test)]
+use localdesk_media::FfmpegH264Encoder;
 use localdesk_proto::{
     unix_now_us, ChromaFormat, ClipboardGuard, ClipboardImageGuard, ControlMsg, DatagramMsg,
     MonitorInfoMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME,
@@ -91,7 +94,7 @@ impl std::fmt::Debug for HostOptions {
 pub struct PreparedHost {
     pub quic_host: QuicHost,
     pub capturer: Box<dyn ScreenCapturer>,
-    pub encoder: FfmpegH264Encoder,
+    pub encoder: DesktopEncoder,
     pub encoder_cfg: EncoderConfig,
     pub injector: Option<Box<dyn InputInjector>>,
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
@@ -325,7 +328,7 @@ fn prepare_host_with_capturer_identity(params: PrepareHostParams) -> Result<Prep
         preference: encoder_pref,
         chroma,
     };
-    let encoder = FfmpegH264Encoder::new(encoder_cfg.clone()).context("initialize video encoder")?;
+    let encoder = DesktopEncoder::new(encoder_cfg).context("initialize video encoder")?;
 
     let (enc_w, enc_h) = encoder.output_resolution();
     let host_info = HostInfo {
@@ -421,9 +424,8 @@ impl HostTelemetryMeta {
 }
 
 const PLI_MIN_INTERVAL: Duration = Duration::from_millis(250);
-const STALE_SEND_STALL_US: u64 = 25_000;
 const ABR_TICK_INTERVAL: Duration = Duration::from_millis(500);
-// HEVC NVENC emits an IDR on each rate change. Keep the first drop immediate,
+// FFmpeg HEVC NVENC emits an IDR on each rate change. Keep the first drop immediate,
 // then collapse successive cuts into the latest still-congested target.
 const NVENC_DROP_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -482,7 +484,7 @@ struct HostAbrLoop {
     max_bitrate_kbps: u32,
     applied_bitrate_kbps: u32,
     last_apply_at: Option<Instant>,
-    hevc_nvenc: bool,
+    space_drops: bool,
     last_drop_at: Option<Instant>,
     last_sample_at: Option<Instant>,
     target_bitrate: Arc<AtomicU32>,
@@ -497,7 +499,7 @@ impl HostAbrLoop {
         max_bitrate_kbps: u32,
         target_bitrate: Arc<AtomicU32>,
         initial_quic: QuicStatsSnapshot,
-        hevc_nvenc: bool,
+        space_drops: bool,
     ) -> Self {
         let initial_kbps = max_bitrate_kbps.max(500);
         target_bitrate.store(initial_kbps, Ordering::Release);
@@ -506,7 +508,7 @@ impl HostAbrLoop {
             max_bitrate_kbps: initial_kbps,
             applied_bitrate_kbps: initial_kbps,
             last_apply_at: None,
-            hevc_nvenc,
+            space_drops,
             last_drop_at: None,
             last_sample_at: None,
             target_bitrate,
@@ -560,7 +562,7 @@ impl HostAbrLoop {
             self.abr.recovery_ready().then_some(
                 decision.map_or("deferred_recovery", |dec| dec.reason),
             )
-        } else if self.hevc_nvenc && self.abr.congested_at_floor() {
+        } else if self.space_drops && self.abr.congested_at_floor() {
             Some("congestion_at_floor")
         } else {
             decision
@@ -569,7 +571,7 @@ impl HostAbrLoop {
         };
         if let Some(reason) = reason {
             let dropping = desired_kbps < self.applied_bitrate_kbps;
-            if self.hevc_nvenc
+            if self.space_drops
                 && dropping
                 && self.last_drop_at.is_some_and(|t| now.duration_since(t) < NVENC_DROP_INTERVAL)
             {
@@ -618,6 +620,7 @@ async fn send_video_tracked(
     pkt: &EncodedPacket,
     counters: &HostSessionCounters,
 ) -> Result<()> {
+    counters.send_bytes.store(pkt.payload.len() as u64, Ordering::Relaxed);
     counters
         .send_started_us
         .store(unix_now_us(), Ordering::Release);
@@ -659,8 +662,59 @@ fn spawn_video_send_task(
     (sent_rx, handle)
 }
 
+/// Samples only completed writes. Expire inflation after an idle period.
+#[derive(Default)]
+struct RecentRtt(VecDeque<(Instant, u64)>);
+impl RecentRtt {
+    fn due(&self, now: Instant) -> bool {
+        self.0.back().is_none_or(|(at, _)| now.duration_since(*at) >= Duration::from_millis(10))
+    }
+    fn sample(&mut self, now: Instant, rtt: u64) -> u64 {
+        while self
+            .0
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_millis(300))
+        {
+            self.0.pop_front();
+        }
+        if rtt == 0 {
+            return 0;
+        }
+        self.0.push_back((now, rtt));
+        let min = self.0.iter().map(|&(_, r)| r).min().unwrap_or(rtt);
+        rtt.saturating_sub(min)
+    }
+}
+
+impl HostSessionCounters {
+    fn should_defer(&self, key: bool, capacity: usize, max_capacity: usize, kbps: u32) -> bool {
+        let started = self.send_started_us.load(Ordering::Acquire);
+        if key || started == 0 {
+            return false;
+        }
+        let now = unix_now_us();
+        let fresh = now.saturating_sub(self.rtt_sample_us.load(Ordering::Acquire)) <= 150_000;
+        EncodePressure {
+            pending_us: now.saturating_sub(started),
+            queued: max_capacity.saturating_sub(capacity),
+            recent_bytes: self.send_bytes.load(Ordering::Relaxed) as usize,
+            rtt_rise_us: if fresh {
+                self.rtt_rise_us.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            target_kbps: kbps,
+        }
+        .defer(key, capacity)
+    }
+}
+
 #[derive(Default)]
 struct HostSessionCounters {
+    rtt_sample_us: AtomicU64,
+    rtt_rise_us: AtomicU64,
+    send_bytes: AtomicU64,
+    backend: std::sync::Mutex<Option<(&'static str, bool)>>,
     encode_errors: AtomicU64,
     queue_backpressure: AtomicU64,
     send_dropped: AtomicU64,
@@ -1373,7 +1427,24 @@ async fn serve_sessions_inner(
             let mut prev_state = init_state;
             let mut capture_active = true;
             let mut redraw_pacer = ContinuousRedrawPacer::new(frame_interval);
-            let mut active_bitrate_kbps = max_bitrate_kbps;
+            let mut published = None;
+            let mut encode = |encoder: &mut DesktopEncoder, frame: &Arc<CapturedFrame>,
+                              key: bool, sid: u64, counters: &HostSessionCounters| {
+                let desired = target_bitrate_cap.load(Ordering::Acquire);
+                let packet = encoder.update_rate(desired)
+                    .and_then(|()| encoder.encode_shared(frame, key));
+                // Capture may switch backends on resize, device loss or RC failure.
+                let state = (sid, encoder.name(), encoder.needs_drop_spacing());
+                if published != Some(state) {
+                    if let Ok(mut b) = counters.backend.lock() {
+                        *b = Some((state.1, state.2));
+                    }
+                    let (w, h) = encoder.output_resolution();
+                    quic_host_cap.update_stream_info(w, h, encoder.codec(), state.1);
+                    published = Some(state);
+                }
+                packet
+            };
             while !stop_cap.load(Ordering::Acquire) && !capture_stop_thread.load(Ordering::Acquire) {
                 let avail = capturer.is_available();
                 let cur_state = capturer.availability_state();
@@ -1536,7 +1607,6 @@ async fn serve_sessions_inner(
                             match encoder.rebuild(next_cfg) {
                                 Ok(()) => {
                                     encoder_cfg = next_cfg;
-                                    active_bitrate_kbps = max_bitrate_kbps;
                                     let (enc_w, enc_h) = encoder.output_resolution();
                                     quic_host_cap.update_stream_info(
                                         enc_w,
@@ -1574,22 +1644,15 @@ async fn serve_sessions_inner(
                         deferred_for = None;
                         if let Some((sid, tx, counters)) = slot_opt {
                             let key = fk_cap.swap(false, Ordering::AcqRel);
-                            let send_stalled = !key
-                                && tx.capacity() == 0
-                                && matches!(
-                                    counters.send_started_us.load(Ordering::Acquire),
-                                    started if started != 0 && unix_now_us().saturating_sub(started) >= STALE_SEND_STALL_US
-                                );
+                            let desired_kbps = target_bitrate_cap.load(Ordering::Acquire);
+                            let send_stalled = counters.should_defer(
+                                key, tx.capacity(), tx.max_capacity(), desired_kbps,
+                            );
                             if send_stalled {
                                 // A damage-driven desktop may never produce another update.
                                 deferred_for = Some(sid);
                                 counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
                             } else if let Some(frame_ref) = last_frame.as_ref() {
-                                let desired_kbps = target_bitrate_cap.load(Ordering::Acquire);
-                                if desired_kbps != active_bitrate_kbps {
-                                    encoder.set_bitrate_kbps(desired_kbps);
-                                    active_bitrate_kbps = desired_kbps;
-                                }
                                 let encode_start = Instant::now();
                                 let pace_anchor = frame_pace_anchor(
                                     encode_start,
@@ -1598,9 +1661,11 @@ async fn serve_sessions_inner(
                                     unix_now_us(),
                                     frame_interval,
                                 );
-                                let res = encoder.encode_shared(frame_ref, key);
+                                let res = encode(&mut encoder, frame_ref, key, sid, &counters);
                                 if res.is_ok() {
                                     redraw_pacer.mark_encoded(pace_anchor);
+                                } else {
+                                    deferred_for = Some(sid);
                                 }
                                 dispatch_encoded_frame(
                                     &tx, &counters, &fk_cap, &mut last_emitted_seq, res, key,
@@ -1616,8 +1681,12 @@ async fn serve_sessions_inner(
                                 && !stream_paused_cap.load(Ordering::Acquire))
                             {
                                 if let Some(cached) = last_frame.as_ref() {
-                                    deferred_for = None;
-                                    let res = encoder.encode_shared(cached, key);
+                                    // Bypass admission once the queue drains. Keep the
+                                    // last update pending if encoding itself failed.
+                                    let res = encode(&mut encoder, cached, key, sid, &counters);
+                                    if res.is_ok() {
+                                        deferred_for = None;
+                                    }
                                     dispatch_encoded_frame(
                                         &tx, &counters, &fk_cap, &mut last_emitted_seq, res, key,
                                     );
@@ -1867,7 +1936,7 @@ fn spawn_session_task(
         max_bitrate_kbps,
         Arc::clone(target_bitrate),
         conn.stats(),
-        meta.encoder == "hevc_nvenc",
+        false, // published by the encoder before its first packet
     );
     let target_bitrate_reset = Arc::clone(target_bitrate);
 
@@ -2245,6 +2314,7 @@ fn spawn_session_task(
         telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         telemetry_tick.tick().await;
 
+        let mut recent_rtt = RecentRtt::default();
         let mut ctrl_done = false;
         loop {
             tokio::select! {
@@ -2253,9 +2323,23 @@ fn spawn_session_task(
                     if stop_video.load(Ordering::Relaxed) {
                         break;
                     }
+                    let now = Instant::now();
+                    if recent_rtt.due(now) {
+                        let rise = recent_rtt.sample(now, conn_video.stats().rtt_us);
+                        counters.rtt_rise_us.store(rise, Ordering::Relaxed);
+                        counters.rtt_sample_us.store(sent_done_us, Ordering::Release);
+                    }
                     telemetry.record_sent_header(&header, payload_len, sent_done_us);
                 }
                 _ = abr_tick.tick() => {
+                    if let Ok(backend) = counters.backend.lock() {
+                        if let Some((name, space)) = *backend {
+                            abr_loop.space_drops = space;
+                            if telemetry.meta.encoder != name {
+                                telemetry.meta.encoder = name.into();
+                            }
+                        }
+                    }
                     abr_loop.step(conn_video.stats(), &counters);
                 }
                 _ = telemetry_tick.tick() => {
@@ -4150,10 +4234,10 @@ mod tests {
         abr_trace_for_encoder(ticks, true)
     }
 
-    fn abr_trace_for_encoder(ticks: &[AbrSample], hevc_nvenc: bool) -> Vec<(u32, u32)> {
+    fn abr_trace_for_encoder(ticks: &[AbrSample], space_drops: bool) -> Vec<(u32, u32)> {
         let published = Arc::new(AtomicU32::new(0));
         let mut stats = QuicStatsSnapshot::default();
-        let mut host = HostAbrLoop::new(12_000, published.clone(), stats, hevc_nvenc);
+        let mut host = HostAbrLoop::new(12_000, published.clone(), stats, space_drops);
         let counters = HostSessionCounters::default();
         let start = Instant::now();
         let mut targets = Vec::new();
@@ -4229,6 +4313,21 @@ mod tests {
         let trace = abr_trace(&ticks);
         assert!(trace[5..23].iter().all(|&pair| pair == (12_000, 10_200)));
         assert_eq!(trace[23], (12_000, 12_000));
+    }
+
+    #[test]
+    fn recent_rtt_expires_and_native_drops_are_immediate() {
+        let mut window = RecentRtt::default();
+        let now = Instant::now();
+        assert_eq!(window.sample(now, 4_000), 0);
+        assert!(!window.due(now + Duration::from_millis(5)));
+        assert!(window.due(now + Duration::from_millis(10)));
+        assert_eq!(window.sample(now + Duration::from_millis(20), 13_000), 9_000);
+        assert_eq!(window.sample(now + Duration::from_secs(1), 13_000), 0);
+        let severe = AbrSample { congestion_events: 2, ..clean_abr_tick() };
+        let ticks = [severe; 2];
+        assert_eq!(abr_trace_for_encoder(&ticks, false)[1], (5880, 5880));
+        assert_eq!(abr_trace_for_encoder(&ticks, true)[1], (5880, 8400));
     }
 
     fn nvenc_drop_trace() -> Vec<(u32, u32)> {
