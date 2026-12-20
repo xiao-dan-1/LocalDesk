@@ -87,6 +87,29 @@ struct D3D11EncoderState {
 }
 
 #[cfg(target_os = "windows")]
+impl D3D11EncoderState {
+    fn destination<'a>(
+        &self,
+        frame: &'a mut AVFrame,
+    ) -> Result<localdesk_core::BorrowedD3d11Texture<'a>> {
+        let rc = unsafe { ffi::av_hwframe_get_buffer(self.hw_frames_ctx, frame.as_mut_ptr(), 0) };
+        if rc < 0 {
+            bail!("av_hwframe_get_buffer(D3D11) failed: {rc}");
+        }
+        // SAFETY: this pool belongs to device_gen. The exclusive AVFrame borrow
+        // keeps its texture and array slice leased until the copy completes.
+        unsafe {
+            localdesk_core::BorrowedD3d11Texture::from_raw(
+                frame.data[0].cast(),
+                frame.data[1] as usize as u32,
+                self.device_gen,
+            )
+        }
+        .context("FFmpeg returned a null D3D11 texture")
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl Drop for D3D11EncoderState {
     fn drop(&mut self) {
         // SAFETY: `hw_frames_ctx` and `hw_device_ctx` are owned `AVBufferRef*` handles created
@@ -835,23 +858,16 @@ impl FfmpegH264Encoder {
     ) -> Result<EncodedPacket> {
         let rebuilt = self.ensure_d3d11_encoder(gpu)?;
         *fallback_eligible = rebuilt;
-        let hw_frames_ctx = self
+        let state = self
             .codec_ctx
             .backing()
             .d3d11
             .as_ref()
-            .ok_or_else(|| anyhow!("missing D3D11 encoder state"))?
-            .hw_frames_ctx;
+            .context("missing D3D11 encoder state")?;
 
         let mut hw_frame = AVFrame::new();
-        let rc = unsafe { ffi::av_hwframe_get_buffer(hw_frames_ctx, hw_frame.as_mut_ptr(), 0) };
-        if rc < 0 {
-            bail!("av_hwframe_get_buffer(D3D11) failed: {rc}");
-        }
-        let dst_texture = hw_frame.data[0] as *mut c_void;
-        let dst_subresource = hw_frame.data[1] as usize as u32;
-        gpu.surface
-            .copy_to_d3d11_texture(dst_texture, dst_subresource)?;
+        let dst = state.destination(&mut hw_frame)?;
+        gpu.surface.copy_to_d3d11_texture(dst)?;
         Self::encode_avframe_inner(
             &mut self.codec_ctx,
             self.kind.name(),

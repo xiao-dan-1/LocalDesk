@@ -131,8 +131,6 @@ struct Registration {
 pub(super) struct Native {
     driver: Driver,
     cu: Option<Arc<Cuda>>,
-    #[cfg(windows)]
-    generation: u64,
     session: Ptr,
     #[cfg(windows)]
     device: Option<localdesk_core::D3d11Input>,
@@ -167,20 +165,15 @@ impl Native {
         #[cfg(windows)]
         if let Some(old) = previous {
             if let Some(lease) = &old.device {
-                return Self::direct(cfg, lease, old.generation);
+                return Self::direct(cfg, lease);
             }
         }
         Self::cuda(cfg, previous)
     }
     #[cfg(windows)]
-    fn direct(
-        cfg: EncoderConfig,
-        lease: &localdesk_core::D3d11Input,
-        generation: u64,
-    ) -> Result<Self> {
+    fn direct(cfg: EncoderConfig, lease: &localdesk_core::D3d11Input) -> Result<Self> {
         let mut next = Self::open(cfg, None, lease.device())?;
         next.device = Some(lease.clone());
-        next.generation = generation;
         Ok(next)
     }
     fn cuda(cfg: EncoderConfig, previous: Option<&Self>) -> Result<Self> {
@@ -248,8 +241,6 @@ impl Native {
             mapped: null_mut(),
             locked: false,
             pts: 0,
-            #[cfg(windows)]
-            generation: 0,
         };
         let mut o = OpenParams::new();
         o.device = device;
@@ -417,12 +408,13 @@ impl Native {
             .surface
             .d3d11_input()
             .context("D3D11 handles unavailable")?;
-        let generation = x.surface.device_generation();
         if self.cu.is_some()
-            || self.generation != generation
-            || self.device.as_ref().map(|d| d.device()) != Some(lease.device())
+            || self.device.as_ref().is_none_or(|current| {
+                current.device_generation() != lease.device_generation()
+                    || current.device() != lease.device()
+            })
         {
-            let mut next = Self::direct(self.spec, &lease, generation)?;
+            let mut next = Self::direct(self.spec, &lease)?;
             if k != self.spec.bitrate_kbps {
                 next.reconfigure(k)?
             }

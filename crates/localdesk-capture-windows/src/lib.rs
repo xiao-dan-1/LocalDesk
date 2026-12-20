@@ -1,5 +1,8 @@
 //! Windows desktop capture (DXGI Desktop Duplication) and input injection (`SendInput`).
 
+#[cfg(any(windows, test))]
+mod dxgi;
+
 use anyhow::{anyhow, bail, Result};
 use localdesk_core::{input_pixel, InputBlockStatus};
 
@@ -1084,7 +1087,7 @@ mod win_impl {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
@@ -1127,7 +1130,7 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
@@ -1177,6 +1180,7 @@ mod win_impl {
         WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
     };
 
+    use super::dxgi::{AcquiredFrameGuard, MultithreadD3D11Device};
     use super::{
         cf_dib_to_bgra, evaluate_windows_input_block, monitor_norm_to_virtual_abs,
         parse_d3d11_zerocopy_env, pointer_shape_to_rgba, select_monitor_index,
@@ -1187,7 +1191,6 @@ mod win_impl {
     };
 
     const GPU_SURFACE_RING_LEN: usize = 3;
-    static NEXT_D3D11_DEVICE_GEN: AtomicU64 = AtomicU64::new(1);
 
     fn read_texture_via_staging(
         context: &ID3D11DeviceContext,
@@ -1247,76 +1250,114 @@ mod win_impl {
     }
 
     struct D3D11CapturedSurface {
-        device: ID3D11Device,
-        context: ID3D11DeviceContext,
+        device: Arc<MultithreadD3D11Device<ID3D11Device>>,
         texture: ID3D11Texture2D,
         staging: Arc<Mutex<ID3D11Texture2D>>,
         width: u32,
         height: u32,
-        device_gen: u64,
     }
 
-    // SAFETY: `device` has `ID3D11Multithread::SetMultithreadProtected(true)` enabled on creation,
-    // all D3D11 COM interfaces support multithreaded access under that guard, and `staging` is
-    // serialized by its `Mutex`.
-    unsafe impl Send for D3D11CapturedSurface {}
-    unsafe impl Sync for D3D11CapturedSurface {}
+    struct GpuRing {
+        device: Arc<MultithreadD3D11Device<ID3D11Device>>,
+        slots: Vec<Arc<D3D11CapturedSurface>>,
+        staging: Arc<Mutex<ID3D11Texture2D>>,
+        bounds: MonitorBounds,
+    }
+
+    impl GpuRing {
+        fn new(
+            device: MultithreadD3D11Device<ID3D11Device>,
+            staging: Arc<Mutex<ID3D11Texture2D>>,
+            bounds: MonitorBounds,
+        ) -> Result<Self> {
+            let mut ring = Self {
+                device: Arc::new(device),
+                slots: Vec::with_capacity(GPU_SURFACE_RING_LEN),
+                staging,
+                bounds,
+            };
+            for _ in 0..GPU_SURFACE_RING_LEN {
+                ring.slots.push(ring.allocate()?);
+            }
+            Ok(ring)
+        }
+
+        fn allocate(&self) -> Result<Arc<D3D11CapturedSurface>> {
+            let (width, height) = (self.bounds.width, self.bounds.height);
+            let texture = create_gpu_surface_texture(self.device.as_device(), width, height)?;
+            Ok(Arc::new(D3D11CapturedSurface {
+                device: Arc::clone(&self.device),
+                texture,
+                staging: Arc::clone(&self.staging),
+                width,
+                height,
+            }))
+        }
+
+        fn acquire(&mut self) -> Result<Arc<D3D11CapturedSurface>> {
+            if let Some(slot) = self.slots.iter().find(|slot| Arc::strong_count(slot) == 1) {
+                return Ok(Arc::clone(slot));
+            }
+            let slot = self.allocate()?;
+            if self.slots.len() < GPU_SURFACE_RING_LEN + 2 {
+                self.slots.push(Arc::clone(&slot));
+            }
+            Ok(slot)
+        }
+    }
 
     impl std::fmt::Debug for D3D11CapturedSurface {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("D3D11CapturedSurface")
                 .field("width", &self.width)
                 .field("height", &self.height)
-                .field("device_gen", &self.device_gen)
+                .field("device_gen", &self.device.generation())
                 .finish()
         }
     }
 
     impl GpuCaptureSurface for D3D11CapturedSurface {
         fn device_generation(&self) -> u64 {
-            self.device_gen
+            self.device.generation()
         }
 
         fn d3d11_input(&self) -> Option<localdesk_core::D3d11Input> {
-            let owner = Arc::new((self.device.clone(), self.texture.clone()));
-            // SAFETY: the cloned COM references outlive NVENC registration.
-            // The caller holds the frame during map/encode/unmap.
-            Some(unsafe {
-                localdesk_core::D3d11Input::new(owner.0.as_raw(), owner.1.as_raw(), owner)
-            })
+            let owner = Arc::new((self.device.as_device().clone(), self.texture.clone()));
+            // SAFETY: these COM references belong to the same verified device and
+            // outlive registration. The frame leases the pixels during encode.
+            unsafe {
+                localdesk_core::D3d11Input::new(
+                    owner.0.as_raw(),
+                    owner.1.as_raw(),
+                    self.device.generation(),
+                    owner,
+                )
+            }
         }
 
         fn addref_d3d11_device(&self) -> Option<*mut c_void> {
             // `clone()` AddRefs the COM pointer; `into_raw()` transfers that single reference to
             // FFmpeg's `AVD3D11VADeviceContext`, which always calls `Release()` on teardown.
-            Some(self.device.clone().into_raw())
+            Some(self.device.as_device().clone().into_raw())
         }
 
         fn copy_to_d3d11_texture(
             &self,
-            dst_texture: *mut c_void,
-            dst_subresource: u32,
+            dst: localdesk_core::BorrowedD3d11Texture<'_>,
         ) -> Result<()> {
-            if dst_texture.is_null() {
-                bail!("destination D3D11 texture pointer is null");
-            }
-            // SAFETY: `dst_texture` is a live `ID3D11Texture2D*` owned by FFmpeg's AVFrame pool
-            // on the same D3D11 device; `from_raw_borrowed` does not take ownership or Release.
-            let dst = unsafe { ID3D11Texture2D::from_raw_borrowed(&dst_texture) }
-                .ok_or_else(|| anyhow!("invalid destination ID3D11Texture2D pointer"))?;
-            unsafe {
-                self.context.CopySubresourceRegion(
-                    dst,
-                    dst_subresource,
-                    0,
-                    0,
-                    0,
-                    &self.texture,
-                    0,
-                    None,
-                );
-            }
-            Ok(())
+            dst.copy_on(self.device.generation(), |texture, subresource| {
+                let ptr = texture.as_ptr();
+                // SAFETY: the destination lease covers this copy and its device
+                // generation was checked before entering the callback.
+                let dst = unsafe { ID3D11Texture2D::from_raw_borrowed(&ptr) }
+                    .context("invalid destination ID3D11Texture2D pointer")?;
+                unsafe {
+                    self.device.context().CopySubresourceRegion(
+                        dst, subresource, 0, 0, 0, &self.texture, 0, None,
+                    );
+                }
+                Ok(())
+            })
         }
 
         fn download_bgra(&self) -> Result<Vec<u8>> {
@@ -1325,7 +1366,7 @@ mod win_impl {
                 .lock()
                 .map_err(|_| anyhow!("DXGI staging texture mutex poisoned"))?;
             read_texture_via_staging(
-                &self.context,
+                self.device.context(),
                 &staging,
                 &self.texture,
                 self.width,
@@ -1344,13 +1385,11 @@ mod win_impl {
     }
 
     struct DxgiPipeline {
-        device: ID3D11Device,
         context: ID3D11DeviceContext,
         output1: IDXGIOutput1,
         duplication: IDXGIOutputDuplication,
         staging: Arc<Mutex<ID3D11Texture2D>>,
-        gpu_ring: Vec<Arc<D3D11CapturedSurface>>,
-        device_gen: u64,
+        gpu_ring: Option<GpuRing>,
         bounds: MonitorBounds,
         clean_bgra: Option<Vec<u8>>,
         monitors: Vec<MonitorInfo>,
@@ -1507,12 +1546,6 @@ mod win_impl {
         let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
         let context =
             context.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-        }
-        let device_gen = NEXT_D3D11_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
         let output1: IDXGIOutput1 = chosen
             .output
             .cast()
@@ -1543,23 +1576,22 @@ mod win_impl {
             staging.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?,
         ));
 
-        let mut gpu_ring = Vec::with_capacity(GPU_SURFACE_RING_LEN);
-        for _ in 0..GPU_SURFACE_RING_LEN {
-            let texture = create_gpu_surface_texture(
-                &device,
-                chosen.info.bounds.width,
-                chosen.info.bounds.height,
-            )?;
-            gpu_ring.push(Arc::new(D3D11CapturedSurface {
-                device: device.clone(),
-                context: context.clone(),
-                texture,
-                staging: Arc::clone(&staging),
-                width: chosen.info.bounds.width,
-                height: chosen.info.bounds.height,
-                device_gen,
-            }));
-        }
+        let gpu_ring = match MultithreadD3D11Device::new(device) {
+            Ok(protected) => {
+                info!(
+                    device_gen = protected.generation(),
+                    "verified D3D11 multithread protection"
+                );
+                Some(GpuRing::new(protected, Arc::clone(&staging), chosen.info.bounds)?)
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "D3D11 multithread protection unavailable, disabling GPU sharing and using CPU staging"
+                );
+                None
+            }
+        };
 
         let clean_bgra = match capture_gdi_desktop_bgra(chosen.info.bounds) {
             Ok(buf) => {
@@ -1578,13 +1610,11 @@ mod win_impl {
 
         let active_monitor_index = chosen.info.index;
         Ok(DxgiPipeline {
-            device,
             context,
             output1,
             duplication,
             staging,
             gpu_ring,
-            device_gen,
             bounds: chosen.info.bounds,
             clean_bgra,
             monitors: infos,
@@ -1594,13 +1624,11 @@ mod win_impl {
 
     /// DXGI Desktop Duplication screen capturer for Windows 8+/10/11.
     pub struct DxgiCapturer {
-        device: ID3D11Device,
         context: ID3D11DeviceContext,
         output1: IDXGIOutput1,
         duplication: Option<IDXGIOutputDuplication>,
         staging: Arc<Mutex<ID3D11Texture2D>>,
-        gpu_ring: Vec<Arc<D3D11CapturedSurface>>,
-        device_gen: u64,
+        gpu_ring: Option<GpuRing>,
         gpu_zerocopy_enabled: bool,
         bounds: MonitorBounds,
         monitors: Vec<MonitorInfo>,
@@ -1663,20 +1691,18 @@ mod win_impl {
                 std::env::var("LOCALDESK_WIN_D3D11_ZEROCOPY").ok().as_deref(),
             );
             info!(
-                gpu_zerocopy_enabled,
-                device_gen = pipe.device_gen,
+                gpu_zerocopy_enabled = gpu_zerocopy_enabled && pipe.gpu_ring.is_some(),
+                device_gen = pipe.gpu_ring.as_ref().map(|ring| ring.device.generation()),
                 "initialized DXGI Desktop Duplication capturer"
             );
 
             let shared_bounds = Arc::new(Mutex::new(pipe.bounds));
             Ok(Self {
-                device: pipe.device,
                 context: pipe.context,
                 output1: pipe.output1,
                 duplication: Some(pipe.duplication),
                 staging: pipe.staging,
                 gpu_ring: pipe.gpu_ring,
-                device_gen: pipe.device_gen,
                 gpu_zerocopy_enabled,
                 bounds: pipe.bounds,
                 monitors: pipe.monitors,
@@ -1717,13 +1743,11 @@ mod win_impl {
 
             match acquire_dxgi_pipeline(self.monitor_selector.as_deref(), fallback_to_primary) {
                 Ok(pipe) => {
-                    self.device = pipe.device;
                     self.context = pipe.context;
                     self.output1 = pipe.output1;
                     self.duplication = Some(pipe.duplication);
                     self.staging = pipe.staging;
                     self.gpu_ring = pipe.gpu_ring;
-                    self.device_gen = pipe.device_gen;
                     self.bounds = pipe.bounds;
                     self.monitors = pipe.monitors;
                     self.active_monitor_index = pipe.active_monitor_index;
@@ -1945,53 +1969,27 @@ mod win_impl {
             }
         }
 
-        fn acquire_gpu_surface_slot(&mut self) -> Result<Arc<D3D11CapturedSurface>> {
-            if let Some(slot) = self
-                .gpu_ring
-                .iter()
-                .find(|slot| Arc::strong_count(slot) == 1)
-            {
-                return Ok(Arc::clone(slot));
-            }
-            let texture = create_gpu_surface_texture(
-                &self.device,
-                self.bounds.width,
-                self.bounds.height,
-            )?;
-            let slot = Arc::new(D3D11CapturedSurface {
-                device: self.device.clone(),
-                context: self.context.clone(),
-                texture,
-                staging: Arc::clone(&self.staging),
-                width: self.bounds.width,
-                height: self.bounds.height,
-                device_gen: self.device_gen,
-            });
-            if self.gpu_ring.len() < GPU_SURFACE_RING_LEN + 2 {
-                self.gpu_ring.push(Arc::clone(&slot));
-            }
-            Ok(slot)
-        }
-
         fn acquire_frame_inner(&mut self, allow_gpu: bool) -> Result<Option<CapturedFrame>> {
-            if self.duplication.is_none() {
+            let Some(duplication) = &self.duplication else {
                 std::thread::sleep(Duration::from_millis(50));
                 let _ = self.recreate_duplication("retry_after_loss");
                 return Ok(None);
-            }
+            };
 
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
 
             let acquire_res = unsafe {
-                self.duplication
-                    .as_ref()
-                    .unwrap()
-                    .AcquireNextFrame(50, &mut frame_info, &mut resource)
+                duplication.AcquireNextFrame(50, &mut frame_info, &mut resource)
             };
-
-            match acquire_res {
-                Ok(()) => {}
+            let mut acquired = match acquire_res {
+                Ok(()) => {
+                    let duplication = duplication.clone();
+                    AcquiredFrameGuard::new(move || {
+                        // SAFETY: this guard owns one successful acquisition on this duplication.
+                        let _ = unsafe { duplication.ReleaseFrame() };
+                    })
+                }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     if let Some(clean) = self.initial_gate.take_fallback_if_pending() {
                         return Ok(Some(CapturedFrame::Cpu(
@@ -2010,7 +2008,7 @@ mod win_impl {
                     return Ok(None);
                 }
                 Err(e) => return Err(e).context("AcquireNextFrame failed"),
-            }
+            };
 
             // Stamp immediately on AcquireNextFrame return so GPU CopyResource or
             // CPU staging CopyResource + Map/memcpy and ReleaseFrame are observable in telemetry.
@@ -2020,15 +2018,9 @@ mod win_impl {
 
             if frame_info.LastPresentTime != 0 {
                 if let Some(res) = resource {
-                    let src_tex: ID3D11Texture2D = match res.cast() {
-                        Ok(tex) => tex,
-                        Err(err) => {
-                            if let Some(ref dupl) = self.duplication {
-                                let _ = unsafe { dupl.ReleaseFrame() };
-                            }
-                            return Err(err).context("cast IDXGIResource to ID3D11Texture2D");
-                        }
-                    };
+                    let src_tex: ID3D11Texture2D = res
+                        .cast()
+                        .context("cast IDXGIResource to ID3D11Texture2D")?;
 
                     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe {
@@ -2036,9 +2028,7 @@ mod win_impl {
                     }
                     if src_desc.Width != self.bounds.width || src_desc.Height != self.bounds.height
                     {
-                        if let Some(ref dupl) = self.duplication {
-                            let _ = unsafe { dupl.ReleaseFrame() };
-                        }
+                        acquired.release();
                         warn!(
                             old_w = self.bounds.width,
                             old_h = self.bounds.height,
@@ -2050,47 +2040,27 @@ mod win_impl {
                         return Ok(None);
                     }
 
-                    if allow_gpu && self.gpu_zerocopy_enabled {
-                        match self.acquire_gpu_surface_slot() {
-                            Ok(slot) => {
-                                unsafe {
-                                    self.context.CopyResource(&slot.texture, &src_tex);
-                                }
-                                gpu_surface = Some(slot);
-                                self.initial_gate.on_real_frame();
-                            }
-                            Err(err) => {
-                                if let Some(ref dupl) = self.duplication {
-                                    let _ = unsafe { dupl.ReleaseFrame() };
-                                }
-                                return Err(err);
-                            }
+                    if let Some(ring) = self.gpu_ring.as_mut().filter(|_| allow_gpu) {
+                        let slot = ring.acquire()?;
+                        unsafe {
+                            slot.device.context().CopyResource(&slot.texture, &src_tex);
                         }
+                        gpu_surface = Some(slot);
                     } else {
-                        let read_res = match self.staging.lock() {
-                            Ok(staging_guard) => read_texture_via_staging(
-                                &self.context,
-                                &staging_guard,
-                                &src_tex,
-                                self.bounds.width,
-                                self.bounds.height,
-                                &mut self.recycled_bufs,
-                            ),
-                            Err(_) => Err(anyhow!("DXGI staging texture mutex poisoned")),
-                        };
-                        match read_res {
-                            Ok(buf) => {
-                                pixel_data = Some(buf);
-                                self.initial_gate.on_real_frame();
-                            }
-                            Err(err) => {
-                                if let Some(ref dupl) = self.duplication {
-                                    let _ = unsafe { dupl.ReleaseFrame() };
-                                }
-                                return Err(err);
-                            }
-                        }
+                        let staging = self
+                            .staging
+                            .lock()
+                            .map_err(|_| anyhow!("DXGI staging texture mutex poisoned"))?;
+                        pixel_data = Some(read_texture_via_staging(
+                            &self.context,
+                            &staging,
+                            &src_tex,
+                            self.bounds.width,
+                            self.bounds.height,
+                            &mut self.recycled_bufs,
+                        )?);
                     }
+                    self.initial_gate.on_real_frame();
                 }
             }
 
@@ -2098,9 +2068,7 @@ mod win_impl {
                 self.update_pointer_from_info(&frame_info);
             }
 
-            if let Some(ref dupl) = self.duplication {
-                let _ = unsafe { dupl.ReleaseFrame() };
-            }
+            drop(acquired);
 
             if let Some(surface) = gpu_surface {
                 self.initial_gate.on_real_frame();

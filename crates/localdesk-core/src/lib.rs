@@ -24,39 +24,10 @@ pub struct RawFrame {
     pub capture_us: u64,
 }
 
-/// COM references independent of the capture ring's Arc count.
-#[cfg(windows)]
-#[derive(Clone)]
-pub struct D3d11Input {
-    device: *mut c_void,
-    texture: *mut c_void,
-    _owner: Arc<dyn Send + Sync>,
-}
-
-#[cfg(windows)]
-impl D3d11Input {
-    /// # Safety
-    /// The owner must keep this multithread-protected ID3D11Device and its
-    /// BGRA ID3D11Texture2D alive. Pixels are leased by the captured frame.
-    pub unsafe fn new(
-        device: *mut c_void,
-        texture: *mut c_void,
-        owner: Arc<dyn Send + Sync>,
-    ) -> Self {
-        Self {
-            device,
-            texture,
-            _owner: owner,
-        }
-    }
-
-    pub fn device(&self) -> *mut c_void {
-        self.device
-    }
-    pub fn texture(&self) -> *mut c_void {
-        self.texture
-    }
-}
+mod d3d11;
+pub use d3d11::BorrowedD3d11Texture;
+#[cfg(any(windows, test))]
+pub use d3d11::D3d11Input;
 
 /// Opaque GPU-resident captured frame handle (e.g., Windows DXGI `ID3D11Texture2D`).
 pub trait GpuCaptureSurface: Send + Sync + std::fmt::Debug {
@@ -76,11 +47,7 @@ pub trait GpuCaptureSurface: Send + Sync + std::fmt::Debug {
 
     /// GPU-to-GPU copy from this captured texture into an FFmpeg D3D11 destination texture
     /// and subresource index on the same D3D11 device.
-    fn copy_to_d3d11_texture(
-        &self,
-        _dst_texture: *mut c_void,
-        _dst_subresource: u32,
-    ) -> Result<()> {
+    fn copy_to_d3d11_texture(&self, _dst: BorrowedD3d11Texture<'_>) -> Result<()> {
         anyhow::bail!("surface does not support D3D11 texture copy")
     }
 
@@ -2114,7 +2081,12 @@ mod tests {
         };
         assert_eq!(g.surface.device_generation(), 5);
         assert!(g.surface.addref_d3d11_device().is_none());
-        assert!(g.surface.copy_to_d3d11_texture(std::ptr::null_mut(), 0).is_err());
+        // SAFETY: this mock never dereferences the stand-in texture.
+        let mut texture = 0u8;
+        let dst = unsafe {
+            BorrowedD3d11Texture::from_raw(std::ptr::from_mut(&mut texture).cast(), 0, 5)
+        };
+        assert!(g.surface.copy_to_d3d11_texture(dst.unwrap()).is_err());
 
         let cpu_converted = g.to_cpu_raw_frame().unwrap();
         assert_eq!(cpu_converted.seq, 42);
