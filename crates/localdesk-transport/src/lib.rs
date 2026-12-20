@@ -1494,12 +1494,15 @@ impl QuicHost {
                     client_name,
                 } => {
                     if pairing_token != self.identity.pairing_token {
-                        let _ = control_tx
+                        control_tx
                             .send_control(&ControlMsg::Reject {
                                 reason: "invalid pairing token".to_string(),
                             })
-                            .await;
-                        let _ = control_tx.send.finish();
+                            .await?;
+                        control_tx.send.finish()?;
+                        // A connection close can discard queued stream data. Wait for an
+                        // ACK or peer close within the existing handshake deadline.
+                        let _ = control_tx.send.stopped().await;
                         conn.close(CLOSE_CODE_AUTH_REJECTED.into(), b"invalid pairing token");
                         bail!("rejected client '{client_name}': invalid pairing token");
                     }
@@ -1546,6 +1549,13 @@ impl QuicHost {
             .ok_or_else(|| anyhow!("QUIC host endpoint closed"))?;
         self.complete_handshake(incoming).await
     }
+}
+
+/// An explicit Reject reply, distinct from TLS, transport and protocol failures.
+#[derive(Debug, thiserror::Error)]
+#[error("host rejected pairing: {reason}")]
+pub struct PairingRejectedError {
+    pub reason: String,
 }
 
 /// QUIC client connector for the Viewer.
@@ -1671,7 +1681,7 @@ impl QuicClient {
                 )),
                 ControlMsg::Reject { reason } => {
                     conn.close(CLOSE_CODE_AUTH_REJECTED.into(), reason.as_bytes());
-                    bail!("host rejected pairing: {reason}");
+                    Err(PairingRejectedError { reason: reason.clone() }.into())
                 }
                 other => {
                     conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"unexpected handshake reply");

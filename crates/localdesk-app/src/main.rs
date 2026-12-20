@@ -623,14 +623,17 @@ async fn async_main(cli: Cli) -> Result<()> {
             use std::io::BufRead;
             let mut buf = String::new();
             if let Err(err) = std::io::stdin().lock().read_line(&mut buf) {
+                drop(host::PasswordScrub(&mut buf));
                 eprintln!("failed to read password from stdin: {err}");
                 std::process::exit(1);
             }
             while buf.ends_with(['\n', '\r']) {
                 buf.pop();
             }
-            let secret = host::PasswordScrub(buf);
-            match localdesk_capture_linux::unlock_via_gdm_direct(&secret.0).await {
+            let secret = host::PasswordScrub(&mut buf);
+            let result = localdesk_capture_linux::unlock_via_gdm_direct(secret.0).await;
+            drop(secret);
+            match result {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     eprintln!("{err}");

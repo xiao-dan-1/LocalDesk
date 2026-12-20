@@ -9,8 +9,8 @@ use localdesk_proto::{
     VideoFrameHeader,
 };
 use localdesk_transport::{
-    DisconnectKind, HostIdentity, HostInfo, QuicClient, QuicHost, CLOSE_CODE_EVICTED_TAKEOVER,
-    CLOSE_CODE_NORMAL,
+    DisconnectKind, HostIdentity, HostInfo, PairingRejectedError, QuicClient, QuicHost,
+    CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL,
 };
 
 fn localhost_any() -> SocketAddr {
@@ -207,7 +207,10 @@ async fn rejects_wrong_pairing_token() {
     let host_task = tokio::spawn(async move { host.accept().await });
     let client_res = QuicClient::connect(addr, &fingerprint, &wrong_token, "bad-viewer").await;
 
-    assert!(client_res.is_err(), "client should fail on wrong pairing token");
+    let error = client_res.err().expect("client should fail on wrong pairing token");
+    let rejected = error.downcast_ref::<PairingRejectedError>().expect("expected Reject");
+    assert_eq!(rejected.reason, "invalid pairing token");
+    assert_eq!(error.to_string(), "host rejected pairing: invalid pairing token");
     let host_res = host_task.await.expect("join host task");
     assert!(host_res.is_err(), "host should reject wrong pairing token");
 }
@@ -238,10 +241,8 @@ async fn rejects_wrong_cert_fingerprint() {
     });
 
     let client_res = QuicClient::connect(addr, &wrong_fingerprint, &token, "viewer").await;
-    assert!(
-        client_res.is_err(),
-        "client should fail TLS verification on mismatched fingerprint"
-    );
+    let error = client_res.err().expect("client should fail TLS verification on mismatched fingerprint");
+    assert!(error.downcast_ref::<PairingRejectedError>().is_none());
 
     let _ = host_task.await;
 }

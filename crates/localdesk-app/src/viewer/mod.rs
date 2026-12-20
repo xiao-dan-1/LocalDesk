@@ -5402,18 +5402,42 @@ mod tests {
             chroma: ChromaFormat::Yuv420,
         })
         .expect("x264 test encoder");
-        let idr_raw = RawFrame {
+        let mut idr_raw = RawFrame {
             seq: 0,
             width: 320,
             height: 240,
             stride: 320 * 4,
             format: PixelFormat::Bgra,
-            data: vec![64u8; 320 * 240 * 4],
+            data: vec![32u8; 320 * 240 * 4],
             dirty_rects: Vec::new(),
             capture_us: unix_now_us(),
         };
         let pkt0 = enc.encode(&idr_raw, true).expect("encode idr");
-        let pkt1 = pkt0.clone();
+        idr_raw.seq = 101;
+        idr_raw.capture_us = unix_now_us();
+        idr_raw.data.fill(224);
+        let pkt1 = enc.encode(&idr_raw, true).expect("encode restart IDR");
+        assert!(localdesk_media::annex_b_has_idr(&pkt0));
+        assert!(localdesk_media::annex_b_has_idr(&pkt1));
+
+        async fn expect_frame(latest: &ViewerLatest, seq: u64, gray: u8) {
+            let frame = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some((frame, ..)) = latest.take_frame().expect("take frame") {
+                        break frame;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("expected decoded frame");
+            assert_eq!((frame.width(), frame.height(), frame.seq()), (320, 240, seq));
+            let DecodedFrame::Cpu(raw) = frame else { panic!("expected CPU output") };
+            let bgra = localdesk_media::raw_frame_to_bgra(&raw).expect("convert decoded pixels");
+            let center = (120 * 320 + 160) * 4;
+            let rgb = &bgra[center..center + 3];
+            assert!(rgb.iter().all(|v| v.abs_diff(gray) <= 8), "seq={seq}, pixels={rgb:?}");
+        }
 
         // Part A: Recoverable host restart auto-reconnects and restores video + control.
         let id_a = HostIdentity::generate().expect("identity A");
@@ -5435,10 +5459,11 @@ mod tests {
         .expect("bind host1");
         let addr_a = host1.local_addr().expect("addr_a");
 
+        let (consumed, first_delivered) = tokio::sync::oneshot::channel();
         let host_task_a = tokio::spawn(async move {
             let s1 = host1.accept().await.expect("accept s1");
             s1.video.send_video_frame(&pkt0).await.expect("send pkt0");
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            first_delivered.await.expect("first frame was not consumed");
             s1.handle().close(CLOSE_CODE_NORMAL, b"host shutting down");
             drop(s1);
             host1.close();
@@ -5501,6 +5526,8 @@ mod tests {
             Some(ev_tx_a),
         ));
 
+        expect_frame(&shared_a.latest, 0, 32).await;
+        consumed.send(()).expect("signal first frame consumed");
         let mut events_a = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while tokio::time::Instant::now() < deadline {
@@ -5521,20 +5548,7 @@ mod tests {
             events_a.contains(&SupervisorEvent::Connected(2)),
             "expected reconnected session 2, got {events_a:?}"
         );
-        // Confirm IDR frame from reconnected Host #2 arrived.
-        let got_reconnected_frame = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(Some((f, _, _, _))) = shared_a.latest.take_frame() {
-                    if f.width() == 320 && f.height() == 240 {
-                        return true;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or(false);
-        assert!(got_reconnected_frame, "expected decoded frame after reconnect");
+        expect_frame(&shared_a.latest, 101, 224).await;
 
         shared_a.ui_closed.store(true, Ordering::Release);
         let _ = ui_tx_a.send(true);

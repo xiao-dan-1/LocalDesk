@@ -120,6 +120,15 @@ impl BackendChoice {
     }
 }
 
+/// Read-only classification of the currently active codec, independent of display names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodecBackend {
+    NativeNvenc,
+    FfmpegHardware,
+    Software,
+    Unavailable,
+}
+
 enum ActiveEncoder {
     #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
     Native(Box<native_nvenc::Native>),
@@ -240,6 +249,17 @@ impl DesktopEncoder {
             ActiveEncoder::Ffmpeg(f) => f.output_resolution(),
         }
     }
+    pub fn backend(&self) -> CodecBackend {
+        match &self.active {
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Native(_) => CodecBackend::NativeNvenc,
+            #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+            ActiveEncoder::Retired(_) => CodecBackend::Unavailable,
+            ActiveEncoder::Ffmpeg(f) if f.is_nvenc_backend() => CodecBackend::FfmpegHardware,
+            ActiveEncoder::Ffmpeg(_) => CodecBackend::Software,
+        }
+    }
+
     pub fn needs_drop_spacing(&self) -> bool {
         !self.supports_idr_free_reconfig() && self.codec() == VideoCodec::Hevc
     }
@@ -619,7 +639,6 @@ impl FfmpegH264Encoder {
         Ok(EncodedPacket { header, payload })
     }
 
-    #[cfg(target_os = "windows")]
     fn is_nvenc_backend(&self) -> bool {
         self.backend_name == "hevc_nvenc" || self.backend_name == "h264_nvenc"
     }
@@ -1979,6 +1998,14 @@ impl FfmpegH264Decoder {
         packet: &EncodedPacket,
     ) -> Result<(RawFrame, FrameTimestamps)> {
         self.decode_cpu_with_profile(packet, None)
+    }
+
+    pub fn backend(&self) -> CodecBackend {
+        if self.target_hw_fmt != ffi::AV_PIX_FMT_NONE && !self.hw_fallback_logged {
+            CodecBackend::FfmpegHardware
+        } else {
+            CodecBackend::Software
+        }
     }
 
     pub fn decode_cpu_with_profile(

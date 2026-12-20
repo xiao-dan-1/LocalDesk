@@ -91,11 +91,14 @@ impl std::fmt::Debug for HostOptions {
     }
 }
 
+type EncoderObserver = Box<dyn FnMut(&DesktopEncoder) + Send>;
+
 pub struct PreparedHost {
     pub quic_host: QuicHost,
     pub capturer: Box<dyn ScreenCapturer>,
     pub encoder: DesktopEncoder,
     pub encoder_cfg: EncoderConfig,
+    pub(crate) encoder_observer: Option<EncoderObserver>,
     pub injector: Option<Box<dyn InputInjector>>,
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
     pub fps: u32,
@@ -346,6 +349,7 @@ fn prepare_host_with_capturer_identity(params: PrepareHostParams) -> Result<Prep
         capturer,
         encoder,
         encoder_cfg,
+        encoder_observer: None,
         injector: None,
         clipboard: None,
         fps: fps.max(1),
@@ -1062,15 +1066,22 @@ fn frame_pace_anchor(
         .unwrap_or(tick_start)
 }
 
-pub(crate) struct PasswordScrub(pub(crate) String);
+pub(crate) struct PasswordScrub<'a>(pub(crate) &'a mut str);
 
-impl Drop for PasswordScrub {
-    fn drop(&mut self) {
-        // SAFETY: zeroing UTF-8 bytes to all-zeros produces valid all-NUL UTF-8 before String drops.
-        unsafe {
-            self.0.as_bytes_mut().fill(0);
+fn scrub_utf8_bytes(secret: &mut str) {
+    // SAFETY: the exclusive slice stays valid throughout the writes. All zero
+    // bytes are valid UTF-8, and volatile stores survive dead-store elimination.
+    unsafe {
+        for byte in secret.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
         }
-        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+impl Drop for PasswordScrub<'_> {
+    fn drop(&mut self) {
+        scrub_utf8_bytes(self.0);
     }
 }
 
@@ -1126,11 +1137,11 @@ impl UnlockCoordinator {
         .await
     }
 
-    async fn unlock_with<F>(&self, password: String, attempt: F) -> ControlMsg
+    async fn unlock_with<F>(&self, mut password: String, attempt: F) -> ControlMsg
     where
         F: for<'a> FnOnce(&'a str) -> UnlockAttemptFuture<'a>,
     {
-        let pw = PasswordScrub(password);
+        let pw = PasswordScrub(&mut password);
         if pw.0.is_empty() {
             return ControlMsg::UnlockResult {
                 ok: false,
@@ -1148,7 +1159,7 @@ impl UnlockCoordinator {
             }
         }
 
-        match attempt(&pw.0).await {
+        match attempt(pw.0).await {
             Ok(()) => {
                 *last_fail_guard = None;
                 info!("remote host screen unlocked via GDM reauthentication");
@@ -1365,6 +1376,7 @@ async fn serve_sessions_inner(
         mut capturer,
         mut encoder,
         mut encoder_cfg,
+        mut encoder_observer,
         injector,
         clipboard,
         fps,
@@ -1433,6 +1445,9 @@ async fn serve_sessions_inner(
                 let desired = target_bitrate_cap.load(Ordering::Acquire);
                 let packet = encoder.update_rate(desired)
                     .and_then(|()| encoder.encode_shared(frame, key));
+                if let Some(observe) = &mut encoder_observer {
+                    observe(encoder);
+                }
                 // Capture may switch backends on resize, device loss or RC failure.
                 let state = (sid, encoder.name(), encoder.needs_drop_spacing());
                 if published != Some(state) {
@@ -3126,13 +3141,10 @@ mod tests {
 
     #[tokio::test]
     async fn bug15_unlock_coordinator_cooldown_and_password_scrub() {
-        // Verify PasswordScrub zeroes heap bytes before release.
-        let mut pw = PasswordScrub("hunter2-secret!".to_string());
-        unsafe {
-            pw.0.as_bytes_mut().fill(0);
-        }
-        assert!(pw.0.as_bytes().iter().all(|&b| b == 0));
-        drop(pw);
+        let mut storage = String::from("test-口令");
+        let len = storage.len();
+        drop(PasswordScrub(&mut storage));
+        assert_eq!(storage.as_bytes(), vec![0; len]);
 
         let coord = UnlockCoordinator::new();
         let empty = coord.unlock_with(String::new(), |_| Box::pin(async { Ok(()) })).await;

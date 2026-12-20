@@ -7,12 +7,12 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
     evaluate_bgra_quality, percentile_index, CaptureMonitor, ClipboardBackend, CursorBitmap,
-    CursorUpdate, FineTextCapturer, InputInjector, LatencyStats, QualityMetrics, RawFrame,
+    CursorUpdate, EncodedPacket, FineTextCapturer, InputInjector, LatencyStats, QualityMetrics, RawFrame,
     ScreenCapturer, SyntheticCapturer, VideoDecoder, VideoEncoder,
 };
 use localdesk_media::{
-    annex_b_has_idr, decode_png_to_bgra, encode_bgra_to_png, raw_frame_to_bgra, DesktopEncoder,
-    EncoderConfig, EncoderPreference, FfmpegH264Decoder,
+    annex_b_has_idr, decode_png_to_bgra, encode_bgra_to_png, raw_frame_to_bgra, CodecBackend,
+    DesktopEncoder, EncoderConfig, EncoderPreference, FfmpegH264Decoder,
 };
 use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
 use localdesk_proto::{
@@ -20,14 +20,13 @@ use localdesk_proto::{
     DatagramSeqGuard, InputEvent, InputStateTracker, MouseButton, PixelFormat, VideoCodec,
     MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, PNG_SIGNATURE,
 };
-use localdesk_transport::{BulkMessage, ClientSession, QuicClient};
+use localdesk_transport::{BulkMessage, ClientSession, PairingRejectedError, QuicClient};
 
 use serde::{Deserialize, Serialize};
 
 use crate::host::{
     prepare_host_with_capturer, serve_sessions, serve_single_session, PreparedHost,
 };
-use crate::observability::{is_hardware_decoder, is_hardware_encoder};
 use crate::sys_metrics::{ProcessResourceMonitor, ResourceSampleSummary};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,10 +101,166 @@ fn decoder_for_welcome(welcome: &ControlMsg) -> Result<FfmpegH264Decoder> {
     FfmpegH264Decoder::new_for_codec(codec)
 }
 
-fn welcome_encoder_name(welcome: &ControlMsg) -> String {
-    match welcome {
-        ControlMsg::Welcome { encoder_name, .. } if !encoder_name.is_empty() => encoder_name.clone(),
-        _ => "unknown".to_string(),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BackendSample {
+    name: &'static str,
+    backend: CodecBackend,
+    idr_free: Option<bool>,
+}
+
+impl BackendSample {
+    fn encoder(enc: &DesktopEncoder) -> Self {
+        Self {
+            name: enc.name(),
+            backend: enc.backend(),
+            idr_free: Some(enc.supports_idr_free_reconfig()),
+        }
+    }
+
+    fn decoder(dec: &FfmpegH264Decoder) -> Self {
+        Self {
+            name: dec.name(),
+            backend: dec.backend(),
+            idr_free: None,
+        }
+    }
+
+    fn hardware(self) -> bool {
+        matches!(
+            self.backend,
+            CodecBackend::NativeNvenc | CodecBackend::FfmpegHardware
+        )
+    }
+}
+
+// Index zero is the opened backend. Record changes even if the original backend returns.
+struct BackendTrace {
+    changes: Vec<(usize, BackendSample)>,
+    observations: usize,
+}
+
+impl BackendTrace {
+    fn new(initial: BackendSample) -> Self {
+        Self {
+            changes: vec![(0, initial)],
+            observations: 0,
+        }
+    }
+
+    fn observe(&mut self, sample: BackendSample) {
+        self.observations += 1;
+        if self.changes.last().is_none_or(|&(_, last)| last != sample) {
+            self.changes.push((self.observations, sample));
+        }
+    }
+
+    fn all_hw(&self) -> bool {
+        self.observations > 0 && self.changes.iter().all(|(_, s)| s.hardware())
+    }
+
+    fn all_native(&self) -> bool {
+        self.observations > 0
+            && self
+                .changes
+                .iter()
+                .all(|(_, s)| s.backend == CodecBackend::NativeNvenc)
+    }
+
+    fn fell_back(&self) -> bool {
+        self.changes.windows(2).any(|pair| {
+            let (before, after) = (pair[0].1, pair[1].1);
+            (before.hardware() && !after.hardware())
+                || (before.backend == CodecBackend::NativeNvenc && after.backend != before.backend)
+                || (before.idr_free == Some(true) && after.idr_free != Some(true))
+        })
+    }
+
+    fn passes_reconfig(&self, extra_idrs: usize) -> bool {
+        let promised = self.changes.iter().any(|(_, s)| s.idr_free == Some(true));
+        self.observations > 0 && (!promised || (!self.fell_back() && extra_idrs == 0))
+    }
+
+    fn names(&self) -> String {
+        self.changes
+            .iter()
+            .map(|(_, s)| s.name)
+            .collect::<Vec<_>>()
+            .join("->")
+    }
+
+    fn describe(&self) -> String {
+        let path = self
+            .changes
+            .iter()
+            .map(|(i, s)| {
+                let capability = s
+                    .idr_free
+                    .map(|v| format!("(idr_free={v})"))
+                    .unwrap_or_default();
+                format!("{i}:{}{capability}", s.name)
+            })
+            .collect::<Vec<_>>()
+            .join("->");
+        format!(
+            "observations={} path={path} switched={} fallback={}",
+            self.observations,
+            self.changes.len() > 1,
+            self.fell_back()
+        )
+    }
+}
+
+// Observe the in-process Host at the encode boundary, never via Welcome or a telemetry tick.
+fn watch_encoder(host: &mut PreparedHost) -> Arc<Mutex<BackendTrace>> {
+    let trace = Arc::new(Mutex::new(BackendTrace::new(BackendSample::encoder(
+        &host.encoder,
+    ))));
+    let writer = Arc::clone(&trace);
+    host.encoder_observer = Some(Box::new(move |enc| {
+        writer
+            .lock()
+            .expect("encoder trace poisoned")
+            .observe(BackendSample::encoder(enc));
+    }));
+    trace
+}
+
+fn finish_encoder_trace(trace: Arc<Mutex<BackendTrace>>, frames: usize) -> Result<BackendTrace> {
+    let trace = Arc::into_inner(trace)
+        .context("encoder observer still running")?
+        .into_inner()
+        .map_err(|_| anyhow!("encoder trace poisoned"))?;
+    if trace.observations < frames {
+        bail!(
+            "incomplete encoder trace: {} observations for {frames} frames",
+            trace.observations
+        );
+    }
+    Ok(trace)
+}
+
+struct CodecTrace {
+    encoder: BackendTrace,
+    decoder: BackendTrace,
+}
+
+impl CodecTrace {
+    fn all_hw(&self) -> bool {
+        self.encoder.all_hw() && self.decoder.all_hw()
+    }
+
+    fn passes_hw(&self) -> bool {
+        self.all_hw() && !self.encoder.fell_back() && !self.decoder.fell_back()
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "all_hw={} all_native_enc={} enc[{}] dec[{}]",
+            self.all_hw(),
+            self.encoder.all_native(),
+            self.encoder.describe(),
+            self.decoder.describe()
+        )
     }
 }
 
@@ -144,24 +299,43 @@ impl VerifyHost {
         QuicClient::connect(self.addr, &self.fp, &self.token, client_name).await
     }
 
-    async fn connect_rejected(&self, token: &str, client_name: &str) -> bool {
-        QuicClient::connect(self.addr, &self.fp, token, client_name)
-            .await
-            .is_err()
+    fn wrong_token(token: &str) -> Result<String> {
+        let number = token
+            .parse::<u32>()
+            .context("invalid verification host token")?;
+        Ok(format!("{:06}", (number + 1) % 1_000_000))
     }
 
-    async fn shutdown(self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = self.host_task.await;
+    async fn connect_rejected(&self, client_name: &str) -> Result<()> {
+        let token = Self::wrong_token(&self.token)?;
+        match QuicClient::connect(self.addr, &self.fp, &token, client_name).await {
+            Err(err) if err.downcast_ref::<PairingRejectedError>().is_some() => Ok(()),
+            Err(err) => Err(err).context("expected an explicit pairing rejection"),
+            Ok((client, _)) => {
+                client.close("unexpected authentication success");
+                bail!("Host accepted an invalid pairing token")
+            }
+        }
     }
 
     async fn shutdown_checked(self, label: &str) -> Result<()> {
         self.stop.store(true, Ordering::Release);
-        tokio::time::timeout(Duration::from_secs(5), self.host_task)
+        self.join_checked(label).await
+    }
+
+    async fn join_checked(mut self, label: &str) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), &mut self.host_task)
             .await
             .with_context(|| format!("{label} did not shut down cleanly"))?
-            .with_context(|| format!("{label} join error"))??;
-        Ok(())
+            .with_context(|| format!("{label} join error"))?
+            .with_context(|| format!("{label} host failed"))
+    }
+}
+
+impl Drop for VerifyHost {
+    fn drop(&mut self) {
+        // Early verification errors must also stop the local capture loop.
+        self.stop.store(true, Ordering::Release);
     }
 }
 
@@ -436,27 +610,23 @@ pub(crate) async fn run_verify_report(
         } else {
             None
         };
-        let (rep, enc_name, dec_name, bitrate_kbps) =
+        let (rep, trace, bitrate_kbps) =
             measure_latency_60fps(encoder, chroma, width, height)
                 .await
                 .with_context(|| format!("{label} benchmark"))?;
         if let Some(m) = monitor {
             steady_444_resources = Some(m.finish());
         }
-        let enc_hw = is_hardware_encoder(&enc_name);
-        let dec_hw = is_hardware_decoder(dec_name);
-        let hw_ok = enc_hw && dec_hw;
+        let enc_name = trace.encoder.names();
+        let dec_name = trace.decoder.names();
+        let hw_ok = trace.passes_hw();
+        let hw_tag = if hw_ok { "[HW]" } else { "[WARN: software or backend fallback]" };
+        let path = trace.describe();
         if !hw_ok {
-            tracing::warn!(
-                chroma = chroma_tag,
-                encoder = %enc_name,
-                decoder = dec_name,
-                "verify Suite 2 detected software codec fallback"
-            );
+            tracing::warn!(chroma = chroma_tag, %path, "verify Suite 2 hardware path not sustained");
         }
-        let hw_tag = if hw_ok { "[HW]" } else { "[WARN: SW fallback]" };
         codec_notes.push(format!(
-            "{chroma_tag} [{enc_name} -> {dec_name}] {hw_tag}: dec P50/P95={:.2}/{:.2}ms, enc P50/P95={:.2}/{:.2}ms, jitter P95={:.2}ms",
+            "{chroma_tag} [{enc_name} -> {dec_name}] {hw_tag}: dec P50/P95={:.2}/{:.2}ms, enc P50/P95={:.2}/{:.2}ms, jitter P95={:.2}ms, {path}",
             rep.decode.p50_ms,
             rep.decode.p95_ms,
             rep.encode.p50_ms,
@@ -465,8 +635,8 @@ pub(crate) async fn run_verify_report(
         ));
         let snap = VerifyLatencySnapshot {
             chroma: chroma_tag.to_string(),
-            encoder: enc_name.clone(),
-            decoder: dec_name.to_string(),
+            encoder: enc_name,
+            decoder: dec_name,
             hw_accel: hw_ok,
             fps: rep.fps,
             encode_p50_ms: rep.encode.p50_ms,
@@ -487,8 +657,8 @@ pub(crate) async fn run_verify_report(
             rows.push(CheckRow {
                 suite: label,
                 metric: "Codec HW Accel",
-                measured: format!("{enc_name} -> {dec_name}"),
-                threshold: "HW enc & dec",
+                measured: path,
+                threshold: "HW throughout, no fallback",
                 passed: hw_ok,
             });
         }
@@ -586,7 +756,7 @@ pub(crate) async fn run_verify_report(
         .context("Suite 7 (dynamic resolution)")?;
     rows.append(&mut dynamic_res_rows);
 
-    let mut abr_rows = measure_congestion_and_abr(encoder, width, height)
+    let mut abr_rows = measure_congestion_and_abr(encoder, width, height, require_hw)
         .await
         .context("Suite 8 (congestion & ABR)")?;
     rows.append(&mut abr_rows);
@@ -679,7 +849,7 @@ async fn measure_text_quality(
     }
 
     client.close("verify done");
-    vhost.shutdown().await;
+    vhost.shutdown_checked("Suite 1").await?;
 
     target_metrics.ok_or_else(|| anyhow!("never decoded target frame seq 4"))
 }
@@ -689,10 +859,10 @@ async fn measure_latency_60fps(
     chroma: ChromaFormat,
     width: u32,
     height: u32,
-) -> Result<(localdesk_core::LatencyReport, String, &'static str, f64)> {
+) -> Result<(localdesk_core::LatencyReport, CodecTrace, f64)> {
     let profile = crate::decode_profile::Profile::from_env()?;
     let capturer = Box::new(SyntheticCapturer::new(width, height));
-    let prepared = prepare_host_with_capturer(
+    let mut prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         capturer,
         encoder,
@@ -701,10 +871,10 @@ async fn measure_latency_60fps(
         60,
         true,
     )?;
+    let enc_trace = watch_encoder(&mut prepared);
     let vhost = VerifyHost::spawn(prepared, false)?;
 
     let (client, welcome) = vhost.connect("verify-latency").await?;
-    let enc_name = welcome_encoder_name(&welcome);
     const WARMUP_FRAMES: usize = 5;
     const SAMPLE_FRAMES: usize = 180;
     const TOTAL_FRAMES: usize = WARMUP_FRAMES + SAMPLE_FRAMES;
@@ -725,6 +895,7 @@ async fn measure_latency_60fps(
     });
 
     let mut decoder = decoder_for_welcome(&welcome)?;
+    let mut dec_trace = BackendTrace::new(BackendSample::decoder(&decoder));
     let mut stats = LatencyStats::new(SAMPLE_FRAMES);
     let mut sample_video_bytes: u64 = 0;
     let mut sample_t0: Option<Instant> = None;
@@ -740,6 +911,7 @@ async fn measure_latency_60fps(
             &pkt, sample.as_mut().map(|p| p.decode()),
         )?;
         ts.present_us = unix_now_us();
+        dec_trace.observe(BackendSample::decoder(&decoder));
         if let (Some(p), Some(start)) = (&mut sample, start_us) {
             p.decoded(start, raw.width, raw.height);
             p.verify(idx < WARMUP_FRAMES);
@@ -760,15 +932,18 @@ async fn measure_latency_60fps(
         .max(1e-6);
     let bitrate_kbps = (sample_video_bytes as f64) * 8.0 / 1000.0 / sample_secs;
 
-    let dec_name = decoder.name();
     client.close("verify done");
-    let _ = recv_task.await;
-    vhost.shutdown().await;
+    recv_task.await.context("Suite 2 receive task join error")?;
+    vhost.shutdown_checked("Suite 2").await?;
 
     let report = stats
         .report()
         .ok_or_else(|| anyhow!("no latency samples recorded"))?;
-    Ok((report, enc_name, dec_name, bitrate_kbps))
+    let trace = CodecTrace {
+        encoder: finish_encoder_trace(enc_trace, TOTAL_FRAMES)?,
+        decoder: dec_trace,
+    };
+    Ok((report, trace, bitrate_kbps))
 }
 
 async fn measure_pli_recovery(
@@ -841,7 +1016,7 @@ async fn measure_pli_recovery(
     }
 
     client.close("verify done");
-    vhost.shutdown().await;
+    vhost.shutdown_checked("Suite 3").await?;
 
     recovery_result.ok_or_else(|| anyhow!("did not receive recovery keyframe after PLI"))
 }
@@ -1250,10 +1425,8 @@ async fn measure_input_and_safety(
 
     // Simulate hard disconnect without sending ReleaseAll or key-up events.
     client_b.close("simulated viewer crash");
-    tokio::time::timeout(Duration::from_secs(5), vhost_b.host_task)
-        .await
-        .context("host session did not exit after client disconnect in Suite 5 Phase B")?
-        .context("host task join error in Suite 5 Phase B")??;
+    // The disconnect itself must stop this Host, without a verifier stop signal.
+    vhost_b.join_checked("Suite 5 Phase B").await?;
 
     let (residual_held, release_calls) = {
         let guard = state_b
@@ -1416,10 +1589,8 @@ async fn measure_session_lifecycle(
 
     let vhost = VerifyHost::spawn(prepared, true)?;
 
-    let mut bad_rejected = 0usize;
-    if vhost.connect_rejected("000000", "verify-bad-idle").await {
-        bad_rejected += 1;
-    }
+    vhost.connect_rejected("verify-bad-idle").await?;
+    let mut bad_rejected = 1usize;
 
     let mut reconnect_ok = 0usize;
     for cycle in 0..5usize {
@@ -1434,9 +1605,8 @@ async fn measure_session_lifecycle(
             let _ = decoder.decode(&pkt)?;
             decoded += 1;
             if cycle == 2 && f == 0 {
-                if vhost.connect_rejected("999999", "verify-bad-active").await {
-                    bad_rejected += 1;
-                }
+                vhost.connect_rejected("verify-bad-active").await?;
+                bad_rejected += 1;
             }
         }
         if decoded == 2 {
@@ -1900,13 +2070,26 @@ async fn measure_dynamic_resolution(
     ], max_ms))
 }
 
+fn checked_idr(pkt: &EncodedPacket) -> Result<bool> {
+    let idr = annex_b_has_idr(pkt);
+    if pkt.header.is_keyframe != idr {
+        bail!(
+            "Suite 8 seq={} header keyframe={} disagrees with Annex B IDR={idr}",
+            pkt.header.seq,
+            pkt.header.is_keyframe
+        );
+    }
+    Ok(idr)
+}
+
 async fn measure_congestion_and_abr(
     encoder: EncoderPreference,
     width: u32,
     height: u32,
+    require_hw: bool,
 ) -> Result<Vec<CheckRow>> {
     // 1. PLI Storm Throttling over a live serve_sessions host.
-    let prepared = prepare_host_with_capturer(
+    let mut prepared = prepare_host_with_capturer(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         Box::new(SyntheticCapturer::new(width, height)),
         encoder,
@@ -1915,18 +2098,27 @@ async fn measure_congestion_and_abr(
         60,
         true,
     )?;
+    let pli_trace = watch_encoder(&mut prepared);
     let vhost = VerifyHost::spawn(prepared, true)?;
-
     let (mut client, _) = vhost.connect("verify-pli-throttle").await?;
     // Drain the initial session IDR before issuing the burst.
     let init_deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_initial_idr = false;
     while Instant::now() < init_deadline {
-        let pkt = tokio::time::timeout(Duration::from_secs(1), client.video.recv_video_frame())
-            .await
-            .context("Suite 8 initial IDR timeout")??;
-        if pkt.header.is_keyframe {
+        let remaining = init_deadline.saturating_duration_since(Instant::now());
+        let pkt = tokio::time::timeout(
+            remaining.min(Duration::from_secs(1)),
+            client.video.recv_video_frame(),
+        )
+        .await
+        .context("Suite 8 initial IDR timeout")??;
+        if checked_idr(&pkt)? {
+            saw_initial_idr = true;
             break;
         }
+    }
+    if !saw_initial_idr {
+        bail!("Suite 8 never received the initial Annex B IDR before the PLI burst");
     }
 
     for i in 0..8usize {
@@ -1952,16 +2144,16 @@ async fn measure_congestion_and_abr(
         match tokio::time::timeout(rem, client.video.recv_video_frame()).await {
             Ok(Ok(pkt)) => {
                 burst_frames += 1;
-                if pkt.header.is_keyframe {
-                    burst_idrs += 1;
-                }
+                burst_idrs += usize::from(checked_idr(&pkt)?);
             }
-            Ok(Err(_)) | Err(_) => break,
+            Ok(Err(err)) => return Err(err).context("Suite 8 reading PLI burst"),
+            Err(_) => break,
         }
     }
 
     client.close("verify suite 8 done");
-    vhost.shutdown().await;
+    vhost.shutdown_checked("Suite 8").await?;
+    let pli_trace = finish_encoder_trace(pli_trace, 1 + burst_frames)?;
 
     // 2. In-place dynamic bitrate reconfiguration + post-recovery SSIM check.
     let mut enc = DesktopEncoder::new(EncoderConfig {
@@ -1973,6 +2165,10 @@ async fn measure_congestion_and_abr(
         chroma: ChromaFormat::Yuv444,
     })?;
     let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec())?;
+    let mut trace = CodecTrace {
+        encoder: BackendTrace::new(BackendSample::encoder(&enc)),
+        decoder: BackendTrace::new(BackendSample::decoder(&dec)),
+    };
     let stride = width * 4;
     let make_textured = |seq: u64| {
         let mut data = vec![0u8; (stride * height) as usize];
@@ -2011,32 +2207,39 @@ async fn measure_congestion_and_abr(
     let mut extra_idrs = 0usize;
     for seq in 0..25u64 {
         let pkt = enc.encode(&make_textured(seq), false)?;
+        trace.encoder.observe(BackendSample::encoder(&enc));
+        let idr = checked_idr(&pkt)?;
         if seq > 0 {
-            extra_idrs += usize::from(annex_b_has_idr(&pkt));
+            extra_idrs += usize::from(idr);
             high_bytes += pkt.payload.len();
-        } else if !annex_b_has_idr(&pkt) {
+        } else if !idr {
             bail!("Suite 8 expected an initial Annex B IDR");
         }
         let d = dec.decode(&pkt)?;
+        trace.decoder.observe(BackendSample::decoder(&dec));
         dec.recycle_buffer(d.data);
     }
     let high_avg = (high_bytes / 24).max(1);
 
     enc.update_rate(1_500)?;
+    trace.encoder.observe(BackendSample::encoder(&enc));
     let mut low_bytes = 0usize;
     for i in 0..35u64 {
         let pkt = enc.encode(&make_textured(25 + i), false)?;
-        extra_idrs += usize::from(annex_b_has_idr(&pkt));
+        trace.encoder.observe(BackendSample::encoder(&enc));
+        extra_idrs += usize::from(checked_idr(&pkt)?);
         if i >= 10 {
             low_bytes += pkt.payload.len();
         }
         let d = dec.decode(&pkt)?;
+        trace.decoder.observe(BackendSample::decoder(&dec));
         dec.recycle_buffer(d.data);
     }
     let low_avg = low_bytes / 25;
     let reduction_pct = (1.0 - (low_avg as f64 / high_avg as f64)) * 100.0;
 
     enc.update_rate(12_000)?;
+    trace.encoder.observe(BackendSample::encoder(&enc));
     let mut fine = FineTextCapturer::new(width, height);
     let mut rec_ssim = 0.0;
     for i in 0..6u64 {
@@ -2044,12 +2247,14 @@ async fn measure_congestion_and_abr(
             .next_frame()?
             .ok_or_else(|| anyhow!("FineTextCapturer returned None"))?;
         let pkt = enc.encode(&raw, i == 0)?;
-        let idr = annex_b_has_idr(&pkt);
+        trace.encoder.observe(BackendSample::encoder(&enc));
+        let idr = checked_idr(&pkt)?;
         if i == 0 && !idr {
             bail!("Suite 8 missing requested recovery IDR");
         }
         extra_idrs += usize::from(i != 0 && idr);
         let decoded = dec.decode(&pkt)?;
+        trace.decoder.observe(BackendSample::decoder(&dec));
         if i == 5 {
             let bgra = raw_frame_to_bgra(&decoded)?;
             rec_ssim = evaluate_bgra_quality(&raw.data, &bgra, width, height).ssim_luma;
@@ -2061,19 +2266,25 @@ async fn measure_congestion_and_abr(
         CheckRow {
             suite: "8. Congestion & ABR",
             metric: "PLI Storm Throttling",
-            measured: format!("idrs={burst_idrs}/8 bursts ({burst_frames}f)"),
-            threshold: "1..=3 IDRs",
-            passed: (1..=3).contains(&burst_idrs) && burst_frames >= 4,
+            measured: format!(
+                "initial_idr={saw_initial_idr}, idrs={burst_idrs}/8 bursts ({burst_frames}f), {}",
+                pli_trace.describe()
+            ),
+            threshold: "1..=3 IDRs, >=4 frames",
+            passed: (1..=3).contains(&burst_idrs) && burst_frames >= 4
+                && !pli_trace.fell_back() && (!require_hw || pli_trace.all_hw()),
         },
         CheckRow {
             suite: "8. Congestion & ABR",
             metric: "Dynamic Bitrate Reconfig",
             measured: format!(
-                "{high_avg}->{low_avg} B (-{reduction_pct:.1}%), rec_ssim={rec_ssim:.4}, extra_idrs={extra_idrs}, {}", enc.name()
+                "{high_avg}->{low_avg} B (-{reduction_pct:.1}%), rec_ssim={rec_ssim:.4}, extra_idrs={extra_idrs}, {}",
+                trace.describe()
             ),
-            threshold: ">=30% & >=0.96",
+            threshold: ">=30% & >=0.96, no fallback/extra IDR for IDR-free RC",
             passed: low_avg * 100 <= high_avg * 70 && rec_ssim >= 0.96
-                && (!enc.supports_idr_free_reconfig() || extra_idrs == 0),
+                && trace.encoder.passes_reconfig(extra_idrs)
+                && (!require_hw || trace.passes_hw()),
         },
     ])
 }
@@ -2767,4 +2978,177 @@ fn print_summary_table(width: u32, height: u32, rows: &[VerifyCheckItem], codec_
     let total = rows.len();
     let passed = rows.iter().filter(|r| r.passed).count();
     println!("SUMMARY: {passed}/{total} checks PASSED");
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    fn test_host(host_task: tokio::task::JoinHandle<Result<()>>) -> VerifyHost {
+        VerifyHost {
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            fp: "0".repeat(64),
+            token: "000000".into(),
+            stop: Arc::new(AtomicBool::new(false)),
+            host_task,
+        }
+    }
+
+    #[test]
+    fn wrong_token_always_differs_including_boundaries() -> Result<()> {
+        for token in ["000000", "000001", "123456", "999998", "999999"] {
+            let wrong = VerifyHost::wrong_token(token)?;
+            assert_ne!(wrong, token);
+            assert_eq!(wrong.len(), 6);
+            assert!(wrong.bytes().all(|b| b.is_ascii_digit()));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_is_not_a_pairing_rejection() -> Result<()> {
+        // A bound, silent UDP socket cannot send a Reject or be reused by another test.
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut host = test_host(tokio::spawn(async { Ok(()) }));
+        host.addr = silent.local_addr()?;
+        let err = host.connect_rejected("no-reply").await.unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>(), "{err:#}");
+        assert!(!err.is::<PairingRejectedError>());
+        host.shutdown_checked("silent endpoint").await
+    }
+
+    #[tokio::test]
+    async fn shutdown_propagates_host_error() {
+        let host = test_host(tokio::spawn(async { bail!("injected host failure") }));
+        let err = host.shutdown_checked("test").await.unwrap_err();
+        assert_eq!(err.root_cause().to_string(), "injected host failure");
+    }
+
+    #[tokio::test]
+    async fn shutdown_propagates_host_panic() {
+        let host = test_host(tokio::spawn(async { panic!("injected host panic") }));
+        let err = host.shutdown_checked("test").await.unwrap_err();
+        assert!(err
+            .downcast_ref::<tokio::task::JoinError>()
+            .is_some_and(|e| e.is_panic()));
+    }
+
+    const NATIVE: BackendSample = BackendSample {
+        name: "native_hevc_nvenc",
+        backend: CodecBackend::NativeNvenc,
+        idr_free: Some(true),
+    };
+    const CUDA: BackendSample = BackendSample {
+        name: "hevc-cuda",
+        backend: CodecBackend::FfmpegHardware,
+        idr_free: None,
+    };
+    const FFMPEG: BackendSample = BackendSample {
+        name: "hevc_nvenc",
+        backend: CodecBackend::FfmpegHardware,
+        idr_free: Some(false),
+    };
+
+    fn hardware_trace() -> CodecTrace {
+        let mut trace = CodecTrace {
+            encoder: BackendTrace::new(NATIVE),
+            decoder: BackendTrace::new(CUDA),
+        };
+        assert!(!trace.passes_hw());
+        trace.encoder.observe(NATIVE);
+        trace.decoder.observe(CUDA);
+        assert!(trace.passes_hw());
+        trace
+    }
+
+    #[test]
+    fn suite2_requires_encoder_observations_for_every_frame() {
+        let trace = Arc::new(Mutex::new(hardware_trace().encoder));
+        assert!(finish_encoder_trace(trace, 2).is_err());
+    }
+
+    #[test]
+    fn suite2_detects_transient_software_encode_and_decode() {
+        let mut trace = hardware_trace();
+        trace.encoder.observe(BackendSample {
+            name: "libx264",
+            backend: CodecBackend::Software,
+            idr_free: Some(false),
+        });
+        trace.encoder.observe(NATIVE);
+        assert!(!trace.passes_hw());
+        assert!(!trace.encoder.passes_reconfig(0));
+
+        let mut trace = hardware_trace();
+        trace.decoder.observe(BackendSample {
+            name: "hevc-sw",
+            backend: CodecBackend::Software,
+            idr_free: None,
+        });
+        trace.decoder.observe(CUDA);
+        assert!(!trace.passes_hw());
+        assert_eq!(trace.decoder.names(), "hevc-cuda->hevc-sw->hevc-cuda");
+    }
+
+    #[test]
+    fn native_to_ffmpeg_is_a_fallback_even_on_hardware() {
+        let mut trace = hardware_trace();
+        trace.encoder.observe(FFMPEG);
+        assert!(trace.all_hw());
+        assert!(!trace.encoder.all_native());
+        assert!(trace.encoder.fell_back());
+        assert!(!trace.passes_hw());
+        assert!(!trace.encoder.passes_reconfig(0));
+        assert!(!trace.encoder.passes_reconfig(1));
+        trace.encoder.observe(NATIVE);
+        assert!(!trace.passes_hw());
+        assert!(!trace.encoder.passes_reconfig(0));
+    }
+
+    #[test]
+    fn suite8_retains_idr_free_requirement_across_rate_changes() {
+        let mut trace = hardware_trace().encoder;
+        assert!(trace.passes_reconfig(0));
+        assert!(!trace.passes_reconfig(1));
+        trace.observe(BackendSample {
+            idr_free: Some(false),
+            ..NATIVE
+        });
+        assert!(!trace.passes_reconfig(0));
+        let mut ffmpeg = BackendTrace::new(FFMPEG);
+        ffmpeg.observe(FFMPEG);
+        assert!(ffmpeg.passes_reconfig(1));
+        ffmpeg.observe(NATIVE);
+        assert!(!ffmpeg.passes_reconfig(1));
+    }
+
+    #[test]
+    fn suite8_rejects_header_and_annex_b_mismatch() {
+        use localdesk_proto::VideoFrameHeader;
+        for (codec, p, idr) in [
+            (VideoCodec::H264, 0x41, 0x65),
+            (VideoCodec::Hevc, 0x02, 0x26),
+        ] {
+            let mut pkt = EncodedPacket {
+                header: VideoFrameHeader {
+                    seq: 7,
+                    width: 320,
+                    height: 240,
+                    codec,
+                    chroma: ChromaFormat::Yuv420,
+                    is_keyframe: true,
+                    timestamps: Default::default(),
+                    payload_len: 6,
+                },
+                payload: vec![0, 0, 0, 1, p, 1].into(),
+            };
+            assert!(checked_idr(&pkt).is_err());
+            pkt.header.is_keyframe = false;
+            assert!(!checked_idr(&pkt).unwrap());
+            pkt.payload = vec![0, 0, 0, 1, idr, 1].into();
+            assert!(checked_idr(&pkt).is_err());
+            pkt.header.is_keyframe = true;
+            assert!(checked_idr(&pkt).unwrap());
+        }
+    }
 }
