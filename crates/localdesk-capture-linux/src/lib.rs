@@ -5378,7 +5378,6 @@ mod tests {
             validate_pipewire_chunk(100, 100, usize::MAX - 10, 20, 400, 40_000),
             None
         );
-        // Negative or undersized stride rejected cleanly.
         assert_eq!(validate_pipewire_chunk(100, 100, 0, 40_000, -400, 40_000), None);
         assert_eq!(validate_pipewire_chunk(100, 100, 0, 40_000, 200, 40_000), None);
         assert_eq!(validate_pipewire_chunk(0, 100, 0, 40_000, 400, 40_000), None);
@@ -5806,7 +5805,6 @@ AutomaticLoginEnable=false
         let flipped = vec![matched[1].clone(), matched[0].clone()];
         assert_eq!(initial_portal_stream_index(&flipped), 1);
 
-        // Empty Mutter list falls back cleanly without panicking.
         let fallback = match_portal_streams_to_monitors(&[(99, Some((2560, 1440)), None)], &[]);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].name, "Monitor 1");
@@ -5952,7 +5950,6 @@ AutomaticLoginEnable=false
         );
         assert_eq!(slot, Some(101));
 
-        // Batch: newer valid frame replaces older valid frame.
         assert_eq!(
             select_latest_valid_video_buffer(
                 &mut slot,

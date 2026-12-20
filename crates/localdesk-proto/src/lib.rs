@@ -1638,7 +1638,6 @@ mod tests {
             assert!(tracker.release_all().is_empty());
         }
 
-        // ClipboardGuard anti-echo & size bounds across random payloads
         let mut host = ClipboardGuard::new();
         let mut viewer = ClipboardGuard::new();
         for i in 0..200u64 {

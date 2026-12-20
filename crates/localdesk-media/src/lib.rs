@@ -4176,7 +4176,6 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn bench_nvenc_idr_and_csc_honest() {
-        // 1. Probe hevc_nvenc IDR emission across bitrate changes
         let w = 1280u32;
         let h = 720u32;
         let stride = w * 4;
@@ -4686,10 +4685,9 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for iter in 0..50 {
+        for _ in 0..50 {
             let w = 2 * (8 + (next() % 40) as usize);
             let h = 2 * (8 + (next() % 24) as usize);
-            let _ = iter;
             let uv_w = w / 2;
             let uv_h = h / 2;
             let y_len = w * h;

@@ -319,7 +319,6 @@ mod tests {
             );
         }
 
-        // Spot check standard ANSI anchors.
         assert_eq!(hid_to_evdev(0x04), Some(30)); // A
         assert_eq!(hid_to_evdev(0x28), Some(28)); // Enter
         assert_eq!(hid_to_evdev(0x29), Some(1)); // Escape

@@ -1784,7 +1784,6 @@ mod tests {
         };
         let reader = X11ClipboardWorker::spawn(&sel).expect("spawn X11 reader worker");
 
-        // 1. Small PNG (~1 KB)
         let small_bgra = vec![0x42u8; 32 * 32 * 4];
         let small_png = encode_bgra_to_png(32, 32, &small_bgra).expect("encode small png");
         owner
@@ -1829,7 +1828,6 @@ mod tests {
             .expect("receive INCR big png from X11 selection");
         assert_eq!(got_big, LinuxClipboardEvent::ImagePng(big_png));
 
-        // 3. UTF-8 text
         let sample_text = "你好 LocalDesk clipboard 🚀".to_string();
         owner
             .send_cmd(WorkerCmd::SetText(sample_text.clone()))

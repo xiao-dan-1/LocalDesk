@@ -674,6 +674,21 @@ fn write_json_out(path: &Path, report: &UnifiedBenchReport) -> Result<()> {
     std::fs::write(path, body).with_context(|| format!("write report {}", path.display()))
 }
 
+fn output_report(report: &UnifiedBenchReport, out: Option<&Path>, json: bool) -> Result<()> {
+    if let Some(out_path) = out {
+        write_json_out(out_path, report)?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        print_unified_report(report);
+        if let Some(out_path) = out {
+            println!("Saved JSON report to {}", out_path.display());
+        }
+    }
+    Ok(())
+}
+
 fn print_unified_report(report: &UnifiedBenchReport) {
     let env = &report.environment;
     let dirty_mark = if env.git_dirty { "-dirty" } else { "" };
@@ -830,17 +845,7 @@ pub(crate) async fn run_bench_local(opts: BenchLocalOptions) -> Result<()> {
         rounds: BenchRounds::Local(rounds),
     };
 
-    if let Some(ref out_path) = opts.out {
-        write_json_out(out_path, &report)?;
-    }
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_unified_report(&report);
-        if let Some(ref out_path) = opts.out {
-            println!("Saved JSON report to {}", out_path.display());
-        }
-    }
+    output_report(&report, opts.out.as_deref(), opts.json)?;
 
     if !report.all_gates_passed {
         bail!("localdesk bench local failed one or more gates");
@@ -944,17 +949,7 @@ pub(crate) async fn run_bench_remote_suite(opts: BenchRemoteSuiteOptions) -> Res
         rounds[0].report.host_name, opts.addr
     )));
     let report = remote_report(&opts, environment, rounds)?;
-    if let Some(ref out_path) = opts.out {
-        write_json_out(out_path, &report)?;
-    }
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        print_unified_report(&report);
-        if let Some(ref out_path) = opts.out {
-            println!("Saved JSON report to {}", out_path.display());
-        }
-    }
+    output_report(&report, opts.out.as_deref(), opts.json)?;
 
     if !report.all_gates_passed {
         bail!("localdesk bench remote failed one or more gates");

@@ -418,22 +418,8 @@ fn format_p50_p95_fixed9(stage: Option<(f64, f64)>) -> String {
     }
 }
 
-fn format_rtt_cell5(rtt: Option<f64>) -> String {
-    match rtt {
-        Some(v) if v.is_finite() && v >= 0.0 => {
-            let clamped = v.min(9999.0);
-            if clamped >= 100.0 {
-                format!("{clamped:>5.0}")
-            } else {
-                format!("{clamped:>5.1}")
-            }
-        }
-        _ => "   --".to_string(),
-    }
-}
-
-fn format_jit_cell5(jit: Option<f64>) -> String {
-    match jit {
+fn format_ms_cell5(ms: Option<f64>) -> String {
+    match ms {
         Some(v) if v.is_finite() && v >= 0.0 => {
             let clamped = v.min(9999.0);
             if clamped >= 100.0 {
@@ -634,7 +620,7 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
         .unwrap_or(OsdColor::Muted);
 
     let tot_cell = format_p50_p95_fixed9(rep.map(|r| (r.total.p50_ms, r.total.p95_ms)));
-    let jit_cell = format_jit_cell5(jit_p95);
+    let jit_cell = format_ms_cell5(jit_p95);
     rows.push(OsdRow::Text(vec![
         OsdSpan::new("Delay  ", OsdColor::Muted),
         OsdSpan::new("P50/P95 (ms)     ", OsdColor::Muted),
@@ -673,8 +659,8 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
     } else {
         OsdColor::Muted
     };
-    let q_rtt_cell = format_rtt_cell5(s.quic_rtt_ms);
-    let min_rtt_cell = format_rtt_cell5(s.ping_min_rtt_ms);
+    let q_rtt_cell = format_ms_cell5(s.quic_rtt_ms);
+    let min_rtt_cell = format_ms_cell5(s.ping_min_rtt_ms);
     rows.push(OsdRow::Text(vec![
         OsdSpan::new("RTT    ", OsdColor::Muted),
         OsdSpan::new("QUIC ", OsdColor::Muted),
@@ -1098,7 +1084,6 @@ mod tests {
             );
         }
 
-        // Non-ASCII maps safely to '?'
         for y in 0..GLYPH_H {
             for x in 0..GLYPH_W {
                 assert_eq!(glyph_alpha_at('中', x, y), glyph_alpha_at('?', x, y));
@@ -1512,7 +1497,6 @@ mod tests {
         // HiDPI 1.75x / 2x laptop display scales up cleanly
         assert_eq!(choose_osd_scale(2240, 1260, 1280, 720), 2);
         assert_eq!(choose_osd_scale(2560, 1600, 1280, 800), 2);
-        // 4K+ native display scales 2x
         assert_eq!(choose_osd_scale(3840, 2160, 3840, 2160), 2);
     }
 

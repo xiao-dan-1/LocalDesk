@@ -1134,7 +1134,6 @@ mod tests {
         // First write brings current_bytes > 0 so next write past 16B attempts rotation.
         core.write_record(b"init\n", "2026-12-13")
             .expect("initial write");
-        // Occupy .001 with a directory so rotation advances cleanly to .002.
         fs::create_dir_all(dir.join("localdesk-2026-12-13.001.log")).unwrap();
         core.write_record(b"12345678901234567\n", "2026-12-13")
             .expect("write past 16 bytes advances seq past blocking dir");
@@ -1149,7 +1148,6 @@ mod tests {
             core.write_record(b"succeeds-without-thrashing\n", "2026-12-13").is_ok(),
             "subsequent write must not thrash rename until backed-off threshold"
         );
-        // Temp placeholder must never linger after rotation.
         let leftover_tmp = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())

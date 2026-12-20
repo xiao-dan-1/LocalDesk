@@ -2207,15 +2207,6 @@ async fn await_monitor_switch_result(
     let mut saw_idr = false;
     let mut ssim = 0.0;
 
-    while let Ok(msg) = ctrl_rx.try_recv() {
-        if matches!(
-            msg,
-            ControlMsg::MonitorList { active_index, .. } if active_index as usize == target_idx
-        ) {
-            saw_list = true;
-        }
-    }
-
     while Instant::now() < deadline && !(saw_list && saw_idr) {
         while let Ok(msg) = ctrl_rx.try_recv() {
             if matches!(
@@ -2627,7 +2618,6 @@ async fn measure_idle_suspend_and_image_clipboard(
     let bulk_tx = client_b.bulk_sender();
     let bulk_rx = client_b.bulk_receiver();
 
-    // Viewer -> Host 1080p PNG alongside concurrent control Ping.
     let msg_v2h = BulkMessage::ClipboardImagePng(png_v2h.clone());
     let (send_res, ping_v2h_ms) = tokio::join!(
         bulk_tx.send_bulk(&msg_v2h),
@@ -2659,7 +2649,6 @@ async fn measure_idle_suspend_and_image_clipboard(
         None => false,
     };
 
-    // Host -> Viewer 1080p PNG alongside concurrent control Ping.
     {
         let mut st = clip_state
             .lock()

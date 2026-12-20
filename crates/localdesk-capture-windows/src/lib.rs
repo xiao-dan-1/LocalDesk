@@ -3695,7 +3695,6 @@ mod tests {
                 pressed: false
             }
         );
-        // Right Win behaves identically.
         assert_eq!(
             s.handle_event(true, mk_ev(WIN_VK_RWIN, true, Some(WIN_HID_RIGHT_GUI))),
             HookKeyAction::SwallowAndForward {
@@ -4223,7 +4222,6 @@ mod tests {
                 let _ = cf_dib_to_bgra(&garbage);
             }
 
-            // Adversarial & valid PointerShape conversion tests.
             let kind = match next_u64() % 3 {
                 0 => PointerShapeKind::Monochrome,
                 1 => PointerShapeKind::Color,

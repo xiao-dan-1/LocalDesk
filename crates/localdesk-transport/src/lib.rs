@@ -2112,7 +2112,6 @@ mod tests {
         assert_eq!(r_h2c.unwrap(), BulkMessage::ClipboardImagePng(png_h2c));
         assert_eq!(r_c2h.unwrap(), BulkMessage::ClipboardImagePng(png_c2h));
 
-        // Control stream remains responsive alongside bulk sends.
         client_session
             .control_tx
             .send_control(&ControlMsg::Ping { client_us: 42 })
@@ -2123,7 +2122,6 @@ mod tests {
             ControlMsg::Ping { client_us: 42 }
         );
 
-        // Reject invalid magic on bulk stream without crashing connection.
         let bad_conn = client_session.conn.clone();
         let (mut bad_send, _bad_recv) = bad_conn.open_bi().await.unwrap();
         bad_send.write_all(b"BAD!12345").await.unwrap();

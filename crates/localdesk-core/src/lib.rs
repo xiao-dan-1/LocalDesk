@@ -1250,7 +1250,6 @@ mod tests {
     #[test]
     fn latency_stats_percentiles_and_window_eviction() {
         let mut stats = LatencyStats::new(100);
-        // Push 120 samples; oldest 20 (0..20ms) should be evicted leaving 20..120ms.
         for i in 0..120u64 {
             let base = 1_000_000 + i * 16_667;
             let encode = (i + 1) * 100; // 0.1ms .. 12.0ms
@@ -1473,18 +1472,15 @@ mod tests {
             });
         };
 
-        // Steady 60 Hz burst (10 frames)
         push(&mut stats, cap_t, pres_t);
         for _ in 0..9 {
             cap_t += 16_667;
             pres_t += 16_667;
             push(&mut stats, cap_t, pres_t);
         }
-        // Static desktop idle pause of 800 ms
         cap_t += 800_000;
         pres_t += 800_000;
         push(&mut stats, cap_t, pres_t);
-        // Resume steady 60 Hz burst (10 frames)
         for _ in 0..9 {
             cap_t += 16_667;
             pres_t += 16_667;
@@ -1633,7 +1629,6 @@ mod tests {
         assert_eq!(rec1.reason, "recovery");
         assert!(rec1.new_bitrate_kbps > 1_500);
 
-        // Continue clean ticks until reaching ceiling 12000.
         for _ in 0..30 {
             abr.update(clean);
         }

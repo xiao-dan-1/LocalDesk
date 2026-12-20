@@ -4014,7 +4014,7 @@ pub(crate) struct ViewerTitleParams<'a> {
     pub report: Option<&'a LatencyReport>,
 }
 
-pub(crate) fn next_monitor_index(monitors: &[MonitorInfoMsg], active: u32) -> Option<u32> {
+fn active_monitor_position(monitors: &[MonitorInfoMsg], active: u32) -> Option<usize> {
     if monitors.len() <= 1 {
         return None;
     }
@@ -4022,6 +4022,11 @@ pub(crate) fn next_monitor_index(monitors: &[MonitorInfoMsg], active: u32) -> Op
         .iter()
         .position(|m| m.index == active)
         .unwrap_or(0);
+    Some(pos)
+}
+
+pub(crate) fn next_monitor_index(monitors: &[MonitorInfoMsg], active: u32) -> Option<u32> {
+    let pos = active_monitor_position(monitors, active)?;
     Some(monitors[(pos + 1) % monitors.len()].index)
 }
 
@@ -4029,13 +4034,7 @@ pub(crate) fn format_monitor_badge(
     monitors: &[MonitorInfoMsg],
     active: u32,
 ) -> Option<String> {
-    if monitors.len() <= 1 {
-        return None;
-    }
-    let pos = monitors
-        .iter()
-        .position(|m| m.index == active)
-        .unwrap_or(0);
+    let pos = active_monitor_position(monitors, active)?;
     let name = monitors[pos].name.trim();
     let short_name = name.strip_prefix("\\\\.\\").unwrap_or(name);
     if short_name.is_empty() {
@@ -6614,7 +6613,6 @@ mod tests {
             input_block_reason: None,
         };
 
-        // --- A/B 1: SDL2 Canvas ---
         {
             let mut dec = FfmpegH264Decoder::new_for_codec(codec).unwrap();
             let win = video.window("OSD A/B: SDL", 1280, 720).resizable().build().unwrap();
@@ -6734,7 +6732,6 @@ mod tests {
             );
         }
 
-        // --- A/B 2: Linux CUDA-GL zero-copy ---
         #[cfg(target_os = "linux")]
         {
             match crate::cuda_gl::CudaGlPresenter::new(

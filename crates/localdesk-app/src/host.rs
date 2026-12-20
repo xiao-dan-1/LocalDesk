@@ -2579,7 +2579,6 @@ mod tests {
             .await
             .expect("send held key");
 
-        // Wait until Host injector sees the held key.
         for _ in 0..40 {
             if inj_state.lock().unwrap().tracker.active_count() == 1 {
                 break;
@@ -3341,7 +3340,6 @@ mod tests {
         assert_eq!(inj_state.lock().unwrap().tracker.active_count(), 0);
         assert!(inj_state.lock().unwrap().release_all_calls >= 1);
 
-        // New session sees updated HostInfo dimensions in Welcome.
         let (s2, w2) = QuicClient::connect(addr, &fp, &tok, "resize-v2").await.unwrap();
         assert!(matches!(
             w2,
@@ -4007,7 +4005,6 @@ mod tests {
                 prev_observed = emitted;
             }
 
-            // Directly test stale/out-of-order rejection invariant in VideoReorderBuffer.
             let mut raw_buf = VideoReorderBuffer::new(Duration::from_millis(500));
             let mk = |seq: u64, key: bool| EncodedPacket {
                 header: VideoFrameHeader {
@@ -4162,7 +4159,6 @@ mod tests {
             }
         }
 
-        // Transition false -> true.
         *block_status.lock().unwrap() = InputBlockStatus {
             blocked: true,
             reason: "UIPI: v2rayN.exe (High IL) > Host (Medium IL)".to_string(),
@@ -4208,7 +4204,6 @@ mod tests {
             }
         }
 
-        // Transition true -> false.
         *block_status.lock().unwrap() = InputBlockStatus::default();
         let mut saw_cleared = None;
         for _ in 0..8 {

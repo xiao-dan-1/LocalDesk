@@ -380,7 +380,6 @@ mod tests {
         assert!(buf.pending.is_empty());
         assert!(!buf.pli_sent_for_stall);
 
-        // Stream 1 stalls; stream 2 arrives and arms stall timer.
         let o2 = buf.push(mk_pkt(2, false), 2, 11, t0 + Duration::from_millis(10));
         assert!(o2.ready.is_empty());
         assert_eq!(buf.pending.len(), 1);
