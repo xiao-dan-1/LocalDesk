@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::host::{
     prepare_host_with_capturer, serve_sessions, serve_single_session, PreparedHost,
 };
+use crate::pli::PliRequest;
 use crate::sys_metrics::{ProcessResourceMonitor, ResourceSampleSummary};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,13 +125,6 @@ impl BackendSample {
             idr_free: None,
         }
     }
-
-    fn hardware(self) -> bool {
-        matches!(
-            self.backend,
-            CodecBackend::NativeNvenc | CodecBackend::FfmpegHardware
-        )
-    }
 }
 
 // Index zero is the opened backend. Record changes even if the original backend returns.
@@ -155,7 +149,7 @@ impl BackendTrace {
     }
 
     fn all_hw(&self) -> bool {
-        self.observations > 0 && self.changes.iter().all(|(_, s)| s.hardware())
+        self.observations > 0 && self.changes.iter().all(|(_, s)| s.backend.is_hardware())
     }
 
     fn all_native(&self) -> bool {
@@ -163,14 +157,14 @@ impl BackendTrace {
             && self
                 .changes
                 .iter()
-                .all(|(_, s)| s.backend == CodecBackend::NativeNvenc)
+                .all(|(_, s)| s.backend.is_native())
     }
 
     fn fell_back(&self) -> bool {
         self.changes.windows(2).any(|pair| {
             let (before, after) = (pair[0].1, pair[1].1);
-            (before.hardware() && !after.hardware())
-                || (before.backend == CodecBackend::NativeNvenc && after.backend != before.backend)
+            (before.backend.is_hardware() && !after.backend.is_hardware())
+                || (before.backend.is_native() && after.backend != before.backend)
                 || (before.idr_free == Some(true) && after.idr_free != Some(true))
         })
     }
@@ -986,9 +980,7 @@ async fn measure_pli_recovery(
             pli_sent_at = Some(Instant::now());
             client
                 .control_tx
-                .send_control(&ControlMsg::RequestKeyframe {
-                    reason: "simulated packet loss".to_string(),
-                })
+                .send_control(&PliRequest::SimulatedLoss.message())
                 .await?;
             continue;
         }
@@ -2124,9 +2116,7 @@ async fn measure_congestion_and_abr(
     for i in 0..8usize {
         client
             .control_tx
-            .send_control(&ControlMsg::RequestKeyframe {
-                reason: "decode error".to_string(),
-            })
+            .send_control(&PliRequest::DecodeError.message())
             .await?;
         if i + 1 < 8 {
             tokio::time::sleep(Duration::from_millis(10)).await;

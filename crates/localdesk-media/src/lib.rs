@@ -129,6 +129,94 @@ pub enum CodecBackend {
     Unavailable,
 }
 
+impl CodecBackend {
+    pub fn is_hardware(self) -> bool {
+        matches!(self, Self::NativeNvenc | Self::FfmpegHardware)
+    }
+
+    pub fn is_native(self) -> bool {
+        self == Self::NativeNvenc
+    }
+
+    /// Names are accepted only at report, telemetry and peer boundaries.
+    pub fn from_encoder_name(name: &str) -> Self {
+        match name {
+            "native_h264_nvenc" | "native_hevc_nvenc" => Self::NativeNvenc,
+            "libx264" | "libx265" | "x264" | "x265" | "sw" | "software" => Self::Software,
+            _ => match name.split_once('_') {
+                Some((codec, "nvenc" | "vaapi" | "amf" | "qsv" | "videotoolbox"))
+                    if known_video_codec(codec) =>
+                {
+                    Self::FfmpegHardware
+                }
+                _ => Self::Unavailable,
+            },
+        }
+    }
+
+    pub fn from_decoder_name(name: &str) -> Self {
+        match name.split_once('-') {
+            Some((codec, "cuda" | "d3d11va" | "vaapi" | "videotoolbox" | "qsv"))
+                if known_video_codec(codec) =>
+            {
+                Self::FfmpegHardware
+            }
+            Some((codec, "sw")) if known_video_codec(codec) => Self::Software,
+            _ if matches!(name, "sw" | "software") => Self::Software,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+fn known_video_codec(codec: &str) -> bool {
+    matches!(
+        codec,
+        "h264" | "hevc" | "h265" | "av1" | "vp8" | "vp9" | "mjpeg" | "mpeg2" | "prores"
+    )
+}
+
+#[derive(Clone, Copy)]
+enum FfmpegEncoderKind {
+    Nvenc(VideoCodec),
+    X264,
+}
+
+impl FfmpegEncoderKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Nvenc(VideoCodec::Hevc) => "hevc_nvenc",
+            Self::Nvenc(VideoCodec::H264) => "h264_nvenc",
+            Self::X264 => "libx264",
+        }
+    }
+
+    fn codec(self) -> VideoCodec {
+        match self {
+            Self::Nvenc(codec) => codec,
+            Self::X264 => VideoCodec::H264,
+        }
+    }
+
+    fn is_nvenc(self) -> bool {
+        matches!(self, Self::Nvenc(_))
+    }
+
+    fn backend(self) -> CodecBackend {
+        match self {
+            Self::Nvenc(_) => CodecBackend::FfmpegHardware,
+            Self::X264 => CodecBackend::Software,
+        }
+    }
+
+    fn input_format(self, chroma: ChromaFormat) -> ffi::AVPixelFormat {
+        match (self, chroma) {
+            (Self::Nvenc(_), _) => ffi::AV_PIX_FMT_BGRA,
+            (Self::X264, ChromaFormat::Yuv420) => ffi::AV_PIX_FMT_YUV420P,
+            (Self::X264, ChromaFormat::Yuv444) => ffi::AV_PIX_FMT_YUV444P,
+        }
+    }
+}
+
 enum ActiveEncoder {
     #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
     Native(Box<native_nvenc::Native>),
@@ -255,8 +343,7 @@ impl DesktopEncoder {
             ActiveEncoder::Native(_) => CodecBackend::NativeNvenc,
             #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
             ActiveEncoder::Retired(_) => CodecBackend::Unavailable,
-            ActiveEncoder::Ffmpeg(f) if f.is_nvenc_backend() => CodecBackend::FfmpegHardware,
-            ActiveEncoder::Ffmpeg(_) => CodecBackend::Software,
+            ActiveEncoder::Ffmpeg(f) => f.kind.backend(),
         }
     }
 
@@ -388,8 +475,7 @@ impl VideoEncoder for DesktopEncoder {
 
 /// Low-latency FFmpeg video encoder (`hevc_nvenc` / `h264_nvenc` / `libx264`).
 pub struct FfmpegH264Encoder {
-    backend_name: &'static str,
-    codec: VideoCodec,
+    kind: FfmpegEncoderKind,
     width: u32,
     height: u32,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -435,32 +521,24 @@ impl FfmpegH264Encoder {
 
         let chroma = config.chroma;
 
-        let candidates: &[(&str, VideoCodec)] = match config.preference {
-            EncoderPreference::Auto => {
-                if chroma == ChromaFormat::Yuv444 {
-                    &[
-                        ("hevc_nvenc", VideoCodec::Hevc),
-                        ("h264_nvenc", VideoCodec::H264),
-                        ("libx264", VideoCodec::H264),
-                    ]
-                } else {
-                    &[
-                        ("h264_nvenc", VideoCodec::H264),
-                        ("libx264", VideoCodec::H264),
-                    ]
-                }
+        use FfmpegEncoderKind::{Nvenc, X264};
+        let candidates: &[FfmpegEncoderKind] = match config.preference {
+            EncoderPreference::Auto if chroma == ChromaFormat::Yuv444 => {
+                &[Nvenc(VideoCodec::Hevc), Nvenc(VideoCodec::H264), X264]
             }
-            EncoderPreference::HevcNvenc => &[("hevc_nvenc", VideoCodec::Hevc)],
-            EncoderPreference::Nvenc => &[("h264_nvenc", VideoCodec::H264)],
-            EncoderPreference::X264 => &[("libx264", VideoCodec::H264)],
+            EncoderPreference::Auto => &[Nvenc(VideoCodec::H264), X264],
+            EncoderPreference::HevcNvenc => &[Nvenc(VideoCodec::Hevc)],
+            EncoderPreference::Nvenc => &[Nvenc(VideoCodec::H264)],
+            EncoderPreference::X264 => &[X264],
         };
 
         let mut last_err = None;
         let mut opened = None;
-        for &(name, c) in candidates {
+        for &kind in candidates {
+            let name = kind.name();
             // NVIDIA Turing+ NVENC driver crashes or corrupts heap on teardown when
             // `avcodec_open2` rejects sub-minimum frame sizes (< 144px for HEVC/H.264).
-            if (name == "hevc_nvenc" || name == "h264_nvenc") && (width < 144 || height < 144) {
+            if kind.is_nvenc() && (width < 144 || height < 144) {
                 last_err = Some((
                     name,
                     anyhow!("{name} requires dimensions >= 144x144 (got {width}x{height})"),
@@ -468,7 +546,7 @@ impl FfmpegH264Encoder {
                 continue;
             }
             let spec = EncoderOpenSpec {
-                name,
+                kind,
                 width,
                 height,
                 fps,
@@ -478,7 +556,7 @@ impl FfmpegH264Encoder {
             };
             match device.open(spec) {
                 Ok((ctx, device)) => {
-                    opened = Some((name, c, ctx, device));
+                    opened = Some((kind, ctx, device));
                     break;
                 }
                 Err(err) => {
@@ -489,7 +567,7 @@ impl FfmpegH264Encoder {
                 }
             }
         }
-        let (backend_name, codec, codec_ctx, device) = match opened {
+        let (kind, codec_ctx, device) = match opened {
             Some(ok) => ok,
             None => {
                 let (name, err) = last_err.expect("non-empty candidate list");
@@ -503,19 +581,12 @@ impl FfmpegH264Encoder {
             fps,
             bitrate_kbps,
             ?chroma,
-            ?codec,
-            encoder = backend_name,
+            codec = ?kind.codec(),
+            encoder = kind.name(),
             "initialized video encoder"
         );
 
-        let input_pix_fmt = if backend_name == "h264_nvenc" || backend_name == "hevc_nvenc" {
-            ffi::AV_PIX_FMT_BGRA
-        } else {
-            match chroma {
-                ChromaFormat::Yuv420 => ffi::AV_PIX_FMT_YUV420P,
-                ChromaFormat::Yuv444 => ffi::AV_PIX_FMT_YUV444P,
-            }
-        };
+        let input_pix_fmt = kind.input_format(chroma);
 
         let mut input_frame = AVFrame::new();
         input_frame.set_width(width as i32);
@@ -526,8 +597,7 @@ impl FfmpegH264Encoder {
             .context("allocate encoder input AVFrame buffer")?;
 
         Ok(Self {
-            backend_name,
-            codec,
+            kind,
             width,
             height,
             fps,
@@ -551,7 +621,7 @@ impl FfmpegH264Encoder {
     }
 
     pub fn codec(&self) -> VideoCodec {
-        self.codec
+        self.kind.codec()
     }
 
     pub fn output_resolution(&self) -> (u32, u32) {
@@ -639,10 +709,6 @@ impl FfmpegH264Encoder {
         Ok(EncodedPacket { header, payload })
     }
 
-    fn is_nvenc_backend(&self) -> bool {
-        self.backend_name == "hevc_nvenc" || self.backend_name == "h264_nvenc"
-    }
-
     #[cfg(target_os = "windows")]
     fn ensure_d3d11_encoder(&mut self, gpu: &GpuRawFrame) -> Result<bool> {
         let dev_gen = gpu.surface.device_generation();
@@ -703,7 +769,7 @@ impl FfmpegH264Encoder {
         }
 
         let mut new_ctx = try_open_encoder_with_hw(
-            self.backend_name,
+            self.kind,
             self.width,
             self.height,
             self.fps,
@@ -725,8 +791,8 @@ impl FfmpegH264Encoder {
             fps = self.fps,
             bitrate_kbps = self.bitrate_kbps,
             chroma = ?self.chroma,
-            codec = ?self.codec,
-            encoder = self.backend_name,
+            codec = ?self.kind.codec(),
+            encoder = self.kind.name(),
             device_gen = dev_gen,
             zero_copy = "d3d11",
             "switched video encoder to D3D11 zero-copy GPU input"
@@ -740,7 +806,7 @@ impl FfmpegH264Encoder {
             return Ok(());
         }
         let mut new_ctx = try_open_encoder_with_hw(
-            self.backend_name,
+            self.kind,
             self.width,
             self.height,
             self.fps,
@@ -781,10 +847,10 @@ impl FfmpegH264Encoder {
             .copy_to_d3d11_texture(dst_texture, dst_subresource)?;
         Self::encode_avframe_inner(
             &mut self.codec_ctx,
-            self.backend_name,
+            self.kind.name(),
             self.width,
             self.height,
-            self.codec,
+            self.kind.codec(),
             self.chroma,
             &mut self.next_pts,
             &mut hw_frame,
@@ -811,10 +877,10 @@ impl FfmpegH264Encoder {
         let mut input = shared_bgra_frame(frame)?;
         Self::encode_avframe_inner(
             &mut self.codec_ctx,
-            self.backend_name,
+            self.kind.name(),
             self.width,
             self.height,
-            self.codec,
+            self.kind.codec(),
             self.chroma,
             &mut self.next_pts,
             &mut input,
@@ -954,7 +1020,7 @@ impl FfmpegH264Encoder {
 
 impl VideoEncoder for FfmpegH264Encoder {
     fn name(&self) -> &'static str {
-        self.backend_name
+        self.kind.name()
     }
 
     fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
@@ -965,10 +1031,10 @@ impl VideoEncoder for FfmpegH264Encoder {
         self.prepare_input_frame(frame)?;
         Self::encode_avframe_inner(
             &mut self.codec_ctx,
-            self.backend_name,
+            self.kind.name(),
             self.width,
             self.height,
-            self.codec,
+            self.kind.codec(),
             self.chroma,
             &mut self.next_pts,
             &mut self.input_frame,
@@ -995,7 +1061,7 @@ impl VideoEncoder for FfmpegH264Encoder {
             }
             CapturedFrame::Gpu(gpu) => {
                 if !self.d3d11_disabled
-                    && self.is_nvenc_backend()
+                    && self.kind.is_nvenc()
                     && gpu.format == PixelFormat::Bgra
                     && gpu.width == self.width
                     && gpu.height == self.height
@@ -1006,7 +1072,7 @@ impl VideoEncoder for FfmpegH264Encoder {
                         Err(err) if fallback_eligible => {
                             warn!(
                                 error = %err,
-                                encoder = self.backend_name,
+                                encoder = self.kind.name(),
                                 zero_copy = "cpu_fallback",
                                 "D3D11 zero-copy encoder path failed; falling back to CPU upload"
                             );
@@ -1053,7 +1119,11 @@ fn periodic_gop_frames(fps: u32) -> i32 {
         .min(i32::MAX as u32) as i32
 }
 
-fn build_nvenc_opts(name: &str, chroma: ChromaFormat, enable_intra_refresh: bool) -> AVDictionary {
+fn build_nvenc_opts(
+    codec: VideoCodec,
+    chroma: ChromaFormat,
+    enable_intra_refresh: bool,
+) -> AVDictionary {
     let mut base = AVDictionary::new(c"preset", c"p1", 0)
         .set(c"tune", c"ull", 0)
         .set(c"zerolatency", c"1", 0)
@@ -1069,7 +1139,7 @@ fn build_nvenc_opts(name: &str, chroma: ChromaFormat, enable_intra_refresh: bool
     match chroma {
         ChromaFormat::Yuv420 => base.set(c"rgb_mode", c"yuv420", 0),
         ChromaFormat::Yuv444 => {
-            let profile = if name == "hevc_nvenc" {
+            let profile = if codec == VideoCodec::Hevc {
                 c"rext"
             } else {
                 c"high444p"
@@ -1089,9 +1159,9 @@ struct EncoderDevice {
 }
 
 impl EncoderDevice {
-    fn open(&self, spec: EncoderOpenSpec<'_>) -> Result<(AVCodecContext, Self)> {
+    fn open(&self, spec: EncoderOpenSpec) -> Result<(AVCodecContext, Self)> {
         #[cfg(target_os = "linux")]
-        if spec.is_nvenc() {
+        if spec.kind.is_nvenc() {
             let device = match &self.cuda {
                 Some(device) => Ok(device.clone()),
                 None => AVHWDeviceContext::create(ffi::AV_HWDEVICE_TYPE_CUDA, None, None, 0),
@@ -1100,7 +1170,7 @@ impl EncoderDevice {
                 match spec.open(Some(&device)) {
                     Ok(ctx) => return Ok((ctx, Self { cuda: Some(device) })),
                     Err(err) => debug!(
-                        encoder = spec.name,
+                        encoder = spec.kind.name(),
                         error = %err,
                         "retrying NVENC with FFmpeg device selection"
                     ),
@@ -1114,7 +1184,7 @@ impl EncoderDevice {
 
 #[cfg(target_os = "windows")]
 fn try_open_encoder_with_hw(
-    name: &str,
+    kind: FfmpegEncoderKind,
     width: u32,
     height: u32,
     fps: u32,
@@ -1123,7 +1193,7 @@ fn try_open_encoder_with_hw(
     hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
 ) -> Result<AVCodecContext> {
     EncoderOpenSpec {
-        name,
+        kind,
         width,
         height,
         fps,
@@ -1135,8 +1205,8 @@ fn try_open_encoder_with_hw(
 }
 
 #[derive(Clone, Copy)]
-struct EncoderOpenSpec<'a> {
-    name: &'a str,
+struct EncoderOpenSpec {
+    kind: FfmpegEncoderKind,
     width: u32,
     height: u32,
     fps: u32,
@@ -1145,18 +1215,14 @@ struct EncoderOpenSpec<'a> {
     hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
 }
 
-impl EncoderOpenSpec<'_> {
-    fn is_nvenc(&self) -> bool {
-        matches!(self.name, "hevc_nvenc" | "h264_nvenc")
-    }
-
+impl EncoderOpenSpec {
     fn open(self, device: Option<&AVHWDeviceContext>) -> Result<AVCodecContext> {
-        if self.is_nvenc() {
+        if self.kind.is_nvenc() {
             match try_open_encoder_with_hw_opts(self, device, true) {
                 Ok(ctx) => return Ok(ctx),
                 Err(err) => {
                     warn!(
-                        encoder = self.name,
+                        encoder = self.kind.name(),
                         error = %err,
                         "NVENC open with intra-refresh failed; retrying on a fresh context without intra-refresh"
                     );
@@ -1168,12 +1234,12 @@ impl EncoderOpenSpec<'_> {
 }
 
 fn try_open_encoder_with_hw_opts(
-    spec: EncoderOpenSpec<'_>,
+    spec: EncoderOpenSpec,
     device: Option<&AVHWDeviceContext>,
     enable_nvenc_intra_refresh: bool,
 ) -> Result<AVCodecContext> {
     let EncoderOpenSpec {
-        name,
+        kind,
         width,
         height,
         fps,
@@ -1181,6 +1247,7 @@ fn try_open_encoder_with_hw_opts(
         chroma,
         hw_frames_ctx,
     } = spec;
+    let name = kind.name();
     let cname = CString::new(name)?;
     let codec = AVCodec::find_encoder_by_name(&cname)
         .ok_or_else(|| anyhow!("FFmpeg encoder '{name}' not found"))?;
@@ -1203,14 +1270,7 @@ fn try_open_encoder_with_hw_opts(
             ctx.deref_mut().hw_frames_ctx = cloned;
         }
     } else {
-        ctx.set_pix_fmt(if name == "h264_nvenc" || name == "hevc_nvenc" {
-            ffi::AV_PIX_FMT_BGRA
-        } else {
-            match chroma {
-                ChromaFormat::Yuv420 => ffi::AV_PIX_FMT_YUV420P,
-                ChromaFormat::Yuv444 => ffi::AV_PIX_FMT_YUV444P,
-            }
-        });
+        ctx.set_pix_fmt(kind.input_format(chroma));
     }
     if let Some(device) = device {
         ctx.set_hw_device_ctx(device.clone());
@@ -1235,8 +1295,8 @@ fn try_open_encoder_with_hw_opts(
             .clamp(100_000, i64::from(i32::MAX)) as i32;
     }
 
-    let opts = if name == "hevc_nvenc" || name == "h264_nvenc" {
-        build_nvenc_opts(name, chroma, enable_nvenc_intra_refresh)
+    let opts = if let FfmpegEncoderKind::Nvenc(codec) = kind {
+        build_nvenc_opts(codec, chroma, enable_nvenc_intra_refresh)
     } else {
         let base = AVDictionary::new(c"preset", c"ultrafast", 0)
             .set(c"tune", c"zerolatency", 0)
@@ -3457,6 +3517,43 @@ mod tests {
     }
 
     #[test]
+    fn backend_names_match_runtime_capabilities() {
+        use FfmpegEncoderKind::{Nvenc, X264};
+        for kind in [Nvenc(VideoCodec::H264), Nvenc(VideoCodec::Hevc), X264] {
+            assert_eq!(kind.backend(), CodecBackend::from_encoder_name(kind.name()));
+        }
+        for codec in ["h264", "hevc"] {
+            let native = CodecBackend::from_encoder_name(&format!("native_{codec}_nvenc"));
+            assert!(native.is_native() && native.is_hardware());
+            for api in ["nvenc", "vaapi", "amf", "qsv", "videotoolbox"] {
+                let enc = CodecBackend::from_encoder_name(&format!("{codec}_{api}"));
+                assert!(enc.is_hardware() && !enc.is_native());
+            }
+            for api in ["cuda", "d3d11va", "vaapi", "videotoolbox", "qsv"] {
+                let dec = CodecBackend::from_decoder_name(&format!("{codec}-{api}"));
+                assert!(dec.is_hardware() && !dec.is_native());
+            }
+            assert_eq!(
+                CodecBackend::from_decoder_name(&format!("{codec}-sw")),
+                CodecBackend::Software
+            );
+        }
+        for sw in ["libx264", "libx265"] {
+            assert_eq!(CodecBackend::from_encoder_name(sw), CodecBackend::Software);
+        }
+        for name in ["unknown", "", "not_nvenc", "libx265-cuda"] {
+            assert_eq!(
+                CodecBackend::from_encoder_name(name),
+                CodecBackend::Unavailable
+            );
+            assert_eq!(
+                CodecBackend::from_decoder_name(name),
+                CodecBackend::Unavailable
+            );
+        }
+    }
+
+    #[test]
     fn nvenc_backend_choices() {
         for (input, expected) in [
             ("", BackendChoice::Auto),
@@ -3980,7 +4077,7 @@ mod tests {
     fn encoder_open_returns_ffmpeg_error_when_options_were_consumed() {
         // Odd width in 4:2:0 reaches libx264's validation after FFmpeg parses options.
         let spec = EncoderOpenSpec {
-            name: "libx264",
+            kind: FfmpegEncoderKind::X264,
             width: 641,
             height: 360,
             fps: 60,
@@ -4908,7 +5005,7 @@ mod tests {
             seq: frame.seq,
             width: enc.width,
             height: enc.height,
-            codec: enc.codec,
+            codec: enc.codec(),
             chroma: enc.chroma,
             is_keyframe,
             timestamps: FrameTimestamps {

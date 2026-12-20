@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -489,6 +489,9 @@ enum CertVerifyMode {
 /// Custom TLS verifier supporting both pinned SHA-256 fingerprints and Trust-On-First-Use.
 #[derive(Debug)]
 struct LocalDeskCertVerifier {
+    // Quinn flattens verifier errors into transport errors. Preserve the
+    // verification outcome on this connection without parsing TLS diagnostics.
+    certificate_failed: AtomicBool,
     mode: CertVerifyMode,
     supported_algs: WebPkiSupportedAlgorithms,
 }
@@ -499,6 +502,7 @@ impl LocalDeskCertVerifier {
     fn new(mode: CertVerifyMode) -> Self {
         Self {
             mode,
+            certificate_failed: AtomicBool::new(false),
             supported_algs: rustls::crypto::ring::default_provider()
                 .signature_verification_algorithms,
         }
@@ -537,6 +541,7 @@ impl ServerCertVerifier for LocalDeskCertVerifier {
                 if actual.as_slice() == expected {
                     Ok(ServerCertVerified::assertion())
                 } else {
+                    self.certificate_failed.store(true, Ordering::Release);
                     Err(TlsError::General(
                         "host certificate SHA-256 fingerprint mismatch".to_string(),
                     ))
@@ -558,6 +563,7 @@ impl ServerCertVerifier for LocalDeskCertVerifier {
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
         verify_tls12_signature(message, cert, dss, &self.supported_algs)
+            .inspect_err(|_| self.certificate_failed.store(true, Ordering::Release))
     }
 
     fn verify_tls13_signature(
@@ -567,6 +573,7 @@ impl ServerCertVerifier for LocalDeskCertVerifier {
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
         verify_tls13_signature(message, cert, dss, &self.supported_algs)
+            .inspect_err(|_| self.certificate_failed.store(true, Ordering::Release))
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -1558,6 +1565,28 @@ pub struct PairingRejectedError {
     pub reason: String,
 }
 
+/// Failure during connection establishment. An explicit Reject retains
+/// its own PairingRejectedError so callers can inspect the peer's reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectFailure {
+    #[error("invalid host fingerprint")]
+    Fingerprint,
+    #[error("host certificate verification failed")]
+    Certificate,
+    #[error("invalid pairing handshake response")]
+    Protocol,
+    #[error("QUIC pairing handshake timed out")]
+    Timeout,
+    #[error("QUIC transport failure")]
+    Transport,
+}
+
+impl ConnectFailure {
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Self::Timeout | Self::Transport)
+    }
+}
+
 /// QUIC client connector for the Viewer.
 pub struct QuicClient;
 
@@ -1571,7 +1600,10 @@ impl QuicClient {
         client_name: &str,
     ) -> Result<(ClientSession, ControlMsg)> {
         ensure_crypto_provider();
-        let verifier = Arc::new(LocalDeskCertVerifier::pinned(expected_fingerprint)?);
+        let verifier = Arc::new(
+            LocalDeskCertVerifier::pinned(expected_fingerprint)
+                .context(ConnectFailure::Fingerprint)?,
+        );
         Self::connect_with_verifier(
             addr,
             verifier,
@@ -1594,7 +1626,7 @@ impl QuicClient {
         let verifier = Arc::new(LocalDeskCertVerifier::tofu());
         let (session, welcome) = Self::connect_with_verifier(
             addr,
-            Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>,
+            Arc::clone(&verifier),
             pairing_token,
             client_name,
             EndpointSettings::default(),
@@ -1602,18 +1634,20 @@ impl QuicClient {
         .await?;
         let fp = verifier
             .observed_fingerprint()
-            .ok_or_else(|| anyhow!("TOFU verifier did not observe a host certificate"))?;
+            .context("TOFU verifier did not observe a host certificate")
+            .context(ConnectFailure::Certificate)?;
         Ok((session, welcome, fp))
     }
 
     async fn connect_with_verifier(
         addr: SocketAddr,
-        verifier: Arc<dyn ServerCertVerifier>,
+        verifier: Arc<LocalDeskCertVerifier>,
         pairing_token: &str,
         client_name: &str,
         settings: EndpointSettings,
     ) -> Result<(ClientSession, ControlMsg)> {
-        tokio::time::timeout(settings.handshake_timeout, async move {
+        let cert_status = Arc::clone(&verifier);
+        let outcome = tokio::time::timeout(settings.handshake_timeout, async move {
             let mut client_crypto = rustls::ClientConfig::builder()
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
@@ -1685,12 +1719,23 @@ impl QuicClient {
                 }
                 other => {
                     conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"unexpected handshake reply");
-                    bail!("unexpected handshake response: {other:?}");
+                    Err(anyhow!("unexpected handshake response: {other:?}").context(ConnectFailure::Protocol))
                 }
             }
         })
         .await
-        .context("QUIC pairing handshake timed out")?
+        .context(ConnectFailure::Timeout)?;
+        outcome.map_err(|err| {
+            if err.is::<PairingRejectedError>() || err.is::<ConnectFailure>() {
+                err
+            } else if cert_status.certificate_failed.load(Ordering::Acquire) {
+                err.context(ConnectFailure::Certificate)
+            } else if err.is::<localdesk_proto::ProtoError>() {
+                err.context(ConnectFailure::Protocol)
+            } else {
+                err.context(ConnectFailure::Transport)
+            }
+        })
     }
 }
 
@@ -1907,6 +1952,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_fingerprint_has_a_permanent_error_type() {
+        let err = QuicClient::connect("127.0.0.1:0".parse().unwrap(), "bad", "123456", "viewer")
+            .await
+            .err()
+            .expect("invalid fingerprint");
+        assert_eq!(
+            err.downcast_ref::<ConnectFailure>(),
+            Some(&ConnectFailure::Fingerprint)
+        );
+    }
+
+    #[tokio::test]
     async fn client_connect_times_out_on_stalled_peer() {
         ensure_crypto_provider();
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1928,6 +1985,10 @@ mod tests {
         .expect("stalled UDP blackhole must time out");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(err.to_string().contains("timed out"));
+        assert_eq!(
+            err.downcast_ref::<ConnectFailure>(),
+            Some(&ConnectFailure::Timeout)
+        );
     }
 
     #[test]

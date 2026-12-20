@@ -820,20 +820,12 @@ pub fn chroma_tag(chroma: ChromaFormat) -> &'static str {
 
 /// Returns `true` if `name` identifies a hardware-accelerated video encoder backend.
 pub fn is_hardware_encoder(name: &str) -> bool {
-    name.ends_with("_nvenc")
-        || name.ends_with("_vaapi")
-        || name.ends_with("_amf")
-        || name.ends_with("_qsv")
-        || name.ends_with("_videotoolbox")
+    localdesk_media::CodecBackend::from_encoder_name(name).is_hardware()
 }
 
 /// Returns `true` if `name` identifies a hardware-accelerated video decoder backend.
 pub fn is_hardware_decoder(name: &str) -> bool {
-    name.ends_with("-cuda")
-        || name.ends_with("-d3d11va")
-        || name.ends_with("-vaapi")
-        || name.ends_with("-videotoolbox")
-        || name.ends_with("-qsv")
+    localdesk_media::CodecBackend::from_decoder_name(name).is_hardware()
 }
 
 pub fn unix_now_secs() -> u64 {

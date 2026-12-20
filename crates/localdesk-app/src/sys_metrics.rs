@@ -24,7 +24,7 @@ pub(crate) struct HostEnvInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct ResourceSampleSummary {
     pub sample_count: usize,
-    pub elapsed_secs: f64,
+    pub elapsed_secs: Option<f64>,
     pub cpu_avg_pct: Option<f64>,
     pub cpu_peak_pct: Option<f64>,
     pub rss_avg_mib: Option<f64>,
@@ -106,14 +106,14 @@ impl ResourceAccumulator {
             (None, Some(h)) => Some(h),
             (None, None) => None,
         };
-        let (gpu_util_avg_pct, gpu_util_peak_pct) = avg_peak(&self.gpu_util_samples);
-        let (gpu_enc_avg_pct, gpu_enc_peak_pct) = avg_peak(&self.gpu_enc_samples);
-        let (gpu_dec_avg_pct, gpu_dec_peak_pct) = avg_peak(&self.gpu_dec_samples);
-        let (vram_avg_mib, vram_peak_mib) = avg_peak(&self.pid_vram_samples);
+        let (gpu_util_avg_pct, gpu_util_peak_pct) = gpu_avg_peak(&self.gpu_util_samples);
+        let (gpu_enc_avg_pct, gpu_enc_peak_pct) = gpu_avg_peak(&self.gpu_enc_samples);
+        let (gpu_dec_avg_pct, gpu_dec_peak_pct) = gpu_avg_peak(&self.gpu_dec_samples);
+        let (vram_avg_mib, vram_peak_mib) = gpu_avg_peak(&self.pid_vram_samples);
         let (_, gpu_vram_total_used_peak_mib) = avg_peak(&self.total_vram_samples);
         ResourceSampleSummary {
             sample_count: self.ticks,
-            elapsed_secs,
+            elapsed_secs: Some(elapsed_secs),
             cpu_avg_pct,
             cpu_peak_pct,
             rss_avg_mib,
@@ -129,6 +129,11 @@ impl ResourceAccumulator {
             gpu_vram_total_used_peak_mib,
         }
     }
+}
+
+fn gpu_avg_peak(samples: &[f64]) -> (Option<f64>, Option<f64>) {
+    let (avg, peak) = avg_peak(samples);
+    (avg.filter(|_| samples.len() >= 2), peak)
 }
 
 fn avg_peak(vals: &[f64]) -> (Option<f64>, Option<f64>) {
@@ -518,7 +523,7 @@ impl ProcessResourceMonitor {
             }
         }
         ResourceSampleSummary {
-            elapsed_secs: self.started_at.elapsed().as_secs_f64(),
+            elapsed_secs: Some(self.started_at.elapsed().as_secs_f64()),
             ..Default::default()
         }
     }
@@ -534,75 +539,108 @@ impl Drop for ProcessResourceMonitor {
 }
 
 fn parse_kv_summary(stdout: &str) -> Option<ResourceSampleSummary> {
-    let mut map = std::collections::HashMap::<&str, f64>::new();
-    for line in stdout.lines() {
-        let Some((k, v)) = line.trim().split_once('=') else {
-            continue;
-        };
-        if let Ok(num) = v.trim().parse::<f64>() {
-            if num.is_finite() && num >= 0.0 {
-                map.insert(k.trim(), num);
-            }
-        }
-    }
-    if map.is_empty() {
-        return None;
-    }
-    let elapsed_secs = map.get("ELAPSED_SECS").copied().unwrap_or(0.0);
-    let cpu_avg_pct = map.get("CPU_AVG_PCT").copied();
-    let rss_peak_mib = map.get("RSS_PEAK_MIB").copied();
-    let rss_avg_mib = map.get("RSS_AVG_MIB").copied().or(rss_peak_mib);
-    let gpu_util_peak_pct = map.get("GPU_UTIL_PEAK_PCT").copied();
-    let gpu_enc_peak_pct = map.get("GPU_ENC_PEAK_PCT").copied();
-    let gpu_dec_peak_pct = map.get("GPU_DEC_PEAK_PCT").copied();
-    let vram_peak_mib = map.get("VRAM_PEAK_MIB").copied();
-    let gpu_vram_total_used_peak_mib = map.get("GPU_VRAM_TOTAL_MIB").copied();
-    Some(ResourceSampleSummary {
-        sample_count: map.get("SAMPLES").map(|v| *v as usize).unwrap_or(2),
-        elapsed_secs,
-        cpu_avg_pct,
-        cpu_peak_pct: map.get("CPU_PEAK_PCT").copied().or(cpu_avg_pct),
-        rss_avg_mib,
-        rss_peak_mib,
-        gpu_util_avg_pct: gpu_util_peak_pct,
-        gpu_util_peak_pct,
-        gpu_enc_avg_pct: gpu_enc_peak_pct,
-        gpu_enc_peak_pct,
-        gpu_dec_avg_pct: gpu_dec_peak_pct,
-        gpu_dec_peak_pct,
-        vram_avg_mib: vram_peak_mib,
-        vram_peak_mib,
-        gpu_vram_total_used_peak_mib,
-    })
+    let fields: std::collections::HashMap<_, _> = stdout
+        .lines()
+        .filter_map(|line| line.trim().split_once('='))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    let value = |key: &str| fields.get(key).and_then(|v| parse_nvidia_metric(v));
+    let summary = ResourceSampleSummary {
+        sample_count: fields
+            .get("SAMPLES")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        elapsed_secs: value("ELAPSED_SECS"),
+        cpu_avg_pct: value("CPU_AVG_PCT"),
+        cpu_peak_pct: value("CPU_PEAK_PCT"),
+        rss_avg_mib: value("RSS_AVG_MIB"),
+        rss_peak_mib: value("RSS_PEAK_MIB"),
+        gpu_util_avg_pct: value("GPU_UTIL_AVG_PCT"),
+        gpu_util_peak_pct: value("GPU_UTIL_PEAK_PCT"),
+        gpu_enc_avg_pct: value("GPU_ENC_AVG_PCT"),
+        gpu_enc_peak_pct: value("GPU_ENC_PEAK_PCT"),
+        gpu_dec_avg_pct: value("GPU_DEC_AVG_PCT"),
+        gpu_dec_peak_pct: value("GPU_DEC_PEAK_PCT"),
+        vram_avg_mib: value("VRAM_AVG_MIB"),
+        vram_peak_mib: value("VRAM_PEAK_MIB"),
+        gpu_vram_total_used_peak_mib: value("GPU_VRAM_TOTAL_MIB"),
+    };
+    (summary != ResourceSampleSummary::default()).then_some(summary)
 }
 
-/// Best-effort probes remote `localdesk` Host CPU%, RSS, and GPU/NVENC over SSH (`BatchMode=yes`).
-/// Returns `None` gracefully if SSH or remote querying is unavailable.
-pub(crate) fn sample_remote_host_resources_ssh(
-    ssh_target: &str,
-    duration: Duration,
-) -> Option<ResourceSampleSummary> {
+// Both remote shells feed this selector tab-separated PID + argv records.
+// Parse the first subcommand only. Arguments, including tokens, stay on the remote machine.
+const HOST_SELECTOR: &str = r#"
+BEGIN { FS = "\t" }
+{
+    sub(/\r$/, "")
+    exe = tolower($2)
+    sub(/^.*[\\\/]/, "", exe)
+    if ($1 !~ /^[0-9]+$/ || (exe != "localdesk" && exe != "localdesk.exe")) next
+    for (i = 3; i <= NF; i++) {
+        if ($i == "--log-dir" || $i == "--log-level") { i++; continue }
+        if ($i ~ /^--log-(dir|level)=/) continue
+        if ($i == "host") { count++; pid = $1 }
+        break
+    }
+}
+END { if (count == 1) print pid }
+"#;
+
+fn remote_probe_script(duration: Duration) -> String {
     let dur_secs = duration.as_secs().clamp(1, 30);
-    let probe_script = format!(
-        r#"if [ -x /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe ]; then
-  /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command '
-    $p0 = Get-Process -Name localdesk -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
-    if (-not $p0) {{ exit 0 }}
-    $c0 = [double]$p0.CPU
-    $t0 = Get-Date
+    format!(
+        r#"export LC_ALL=C
+ps=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
+candidates() {{
+  if [ -x "$ps" ]; then
+    "$ps" -NoProfile -NonInteractive -Command '
+      $ErrorActionPreference = "Stop"
+      $rows = @(Get-CimInstance Win32_Process -Filter "Name = `"localdesk.exe`"")
+      if ($rows | Where-Object {{ -not $_.CommandLine }}) {{ exit 1 }}
+      foreach ($p in $rows) {{
+        $tokens = [regex]::Matches($p.CommandLine, "(?:[^`"\s]+|`"[^`"]*`")+")
+        $argv = foreach ($t in $tokens) {{ $t.Value.Replace("`"", "").Replace("`t"," ") }}
+        "$($p.ProcessId)`t$($argv -join "`t")"
+      }}'
+  else
+    for proc in /proc/[0-9]*; do
+      IFS= read -r comm 2>/dev/null < "$proc/comm" || continue
+      [ "$comm" = localdesk ] || continue
+      args=$(tr "\t\n" "  " < "$proc/cmdline" | tr "\000" "\t")
+      [ -n "$args" ] || return 1
+      printf '%s\t%s\n' "${{proc##*/}}" "$args"
+    done
+  fi
+}}
+select_host() {{
+  rows=$(candidates) || return 1
+  printf '%s\n' "$rows" | awk '{HOST_SELECTOR}'
+}}
+pid=$(select_host) || exit 1
+[ -n "$pid" ] || exit 1
+if [ -x "$ps" ]; then
+  "$ps" -NoProfile -NonInteractive -Command '
+    $ErrorActionPreference = "Stop"
+    [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
+    $p0 = Get-Process -Id '"$pid"'
+    $start = $p0.StartTime
+    $c0 = $p0.CPU
+    $rss0 = $p0.WorkingSet64 / 1048576.0
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     Start-Sleep -Seconds {dur_secs}
-    $p1 = Get-Process -Id $p0.Id -ErrorAction SilentlyContinue
-    if (-not $p1) {{ exit 0 }}
-    $c1 = [double]$p1.CPU
-    $dt = ((Get-Date) - $t0).TotalSeconds
-    $cpuPct = if ($dt -gt 0.1 -and $c1 -ge $c0) {{ (($c1 - $c0) / $dt) * 100.0 }} else {{ 0.0 }}
-    $rss0 = [double]$p0.WorkingSet64 / 1048576.0
-    $rss1 = [double]$p1.WorkingSet64 / 1048576.0
+    $p1 = Get-Process -Id $p0.Id
+    if ($p1.StartTime -ne $start) {{ exit 1 }}
+    $c1 = $p1.CPU
+    $dt = $timer.Elapsed.TotalSeconds
+    $rss1 = $p1.WorkingSet64 / 1048576.0
     "SAMPLES=2"
-    "ELAPSED_SECS=$([math]::Round($dt, 3))"
-    "CPU_AVG_PCT=$([math]::Round($cpuPct, 2))"
-    "RSS_AVG_MIB=$([math]::Round(($rss0 + $rss1) / 2.0, 2))"
-    "RSS_PEAK_MIB=$([math]::Round([math]::Max($rss0, $rss1), 2))"
+    "ELAPSED_SECS=$dt"
+    if ($null -ne $c0 -and $null -ne $c1 -and $dt -gt 0.1 -and $c1 -ge $c0) {{
+      "CPU_AVG_PCT=$((($c1 - $c0) / $dt) * 100.0)"
+    }}
+    "RSS_AVG_MIB=$(($rss0 + $rss1) / 2.0)"
+    "RSS_PEAK_MIB=$([math]::Max($rss0, $rss1))"
     if (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue) {{
       $g = (& nvidia-smi.exe --query-gpu=utilization.gpu,utilization.encoder,utilization.decoder,memory.used --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
       if ($g) {{
@@ -615,37 +653,37 @@ pub(crate) fn sample_remote_host_resources_ssh(
         }}
       }}
     }}
-  '
+  ' || exit 1
 else
-  pid="$(pgrep -n -x localdesk || true)"
-  [ -n "$pid" ] || exit 0
-  clk="$(getconf CLK_TCK 2>/dev/null || echo 100)"
-  read_cpu() {{ awk -F')' '{{print $NF}}' "/proc/$1/stat" 2>/dev/null | awk '{{print $12+$13}}'; }}
-  read_rss() {{ awk '/^VmRSS:/ {{printf "%.2f", $2/1024.0}}' "/proc/$1/status" 2>/dev/null; }}
-  c0="$(read_cpu "$pid")"; r0="$(read_rss "$pid")"; t0="$(date +%s%N)"
+  clk="$(getconf CLK_TCK)" || exit 1
+  read_cpu() {{ awk -F')' '{{print $NF}}' "/proc/$pid/stat" | awk 'NF>=20 {{print $12+$13, $20}}'; }}
+  read_rss() {{ awk '/^VmRSS:/ {{printf "%.2f", $2/1024.0}}' "/proc/$pid/status"; }}
+  set -- $(read_cpu); [ "$#" = 2 ] || exit 1
+  c0=$1; start=$2; r0=$(read_rss); t0=$(date +%s%N)
   sleep {dur_secs}
-  c1="$(read_cpu "$pid")"; r1="$(read_rss "$pid")"; t1="$(date +%s%N)"
-  [ -n "$c0" ] && [ -n "$c1" ] || exit 0
+  set -- $(read_cpu); [ "$#" = 2 ] && [ "$start" = "$2" ] || exit 1
+  c1=$1; r1=$(read_rss); t1=$(date +%s%N)
   awk -v c0="$c0" -v c1="$c1" -v r0="$r0" -v r1="$r1" -v t0="$t0" -v t1="$t1" -v clk="$clk" 'BEGIN {{
     dt = (t1 - t0) / 1e9;
-    cpu = (dt > 0.1 && c1 >= c0) ? (((c1 - c0) / clk) / dt) * 100.0 : 0.0;
-    printf "SAMPLES=2\nELAPSED_SECS=%.3f\nCPU_AVG_PCT=%.2f\nRSS_AVG_MIB=%.2f\nRSS_PEAK_MIB=%.2f\n", dt, cpu, (r0+r1)/2.0, (r0>r1?r0:r1);
-  }}'
+    if (dt <= 0.1 || c1 < c0 || clk <= 0) exit 1;
+    printf "SAMPLES=2\nELAPSED_SECS=%.3f\nCPU_AVG_PCT=%.2f\n", dt, ((c1-c0)/clk)/dt*100.0;
+    if (r0 != "" && r1 != "") printf "RSS_AVG_MIB=%.2f\nRSS_PEAK_MIB=%.2f\n", (r0+r1)/2.0, (r0>r1?r0:r1);
+  }}' || exit 1
   if command -v nvidia-smi >/dev/null 2>&1; then
-    g="$(nvidia-smi --query-gpu=utilization.gpu,utilization.encoder,utilization.decoder,memory.used --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)"
-    if [ -n "$g" ]; then
-      IFS=',' read -r gu ge gd gm <<EOF
-$g
-EOF
-      echo "GPU_UTIL_PEAK_PCT=$(echo "$gu" | xargs)"
-      echo "GPU_ENC_PEAK_PCT=$(echo "$ge" | xargs)"
-      echo "GPU_DEC_PEAK_PCT=$(echo "$gd" | xargs)"
-      echo "GPU_VRAM_TOTAL_MIB=$(echo "$gm" | xargs)"
-    fi
+    nvidia-smi --query-gpu=utilization.gpu,utilization.encoder,utilization.decoder,memory.used --format=csv,noheader,nounits 2>/dev/null |
+      awk -F, 'NR==1 && NF>=4 {{print "GPU_UTIL_PEAK_PCT=" $1; print "GPU_ENC_PEAK_PCT=" $2; print "GPU_DEC_PEAK_PCT=" $3; print "GPU_VRAM_TOTAL_MIB=" $4}}'
   fi
-fi"#
-    );
+fi
+[ "$(select_host)" = "$pid" ]"#
+    )
+}
 
+/// An ambiguous or changed Host has no attributable sample.
+pub(crate) fn sample_remote_host_resources_ssh(
+    ssh_target: &str,
+    duration: Duration,
+) -> Option<ResourceSampleSummary> {
+    let probe_script = remote_probe_script(duration);
     let out = Command::new("ssh")
         .args([
             "-o",
@@ -700,11 +738,97 @@ mod tests {
     }
 
     #[test]
+    fn remote_missing_metrics_stay_missing() {
+        assert_eq!(gpu_avg_peak(&[25.0]), (None, Some(25.0)));
+        assert_eq!(gpu_avg_peak(&[0.0, 30.0]), (Some(15.0), Some(30.0)));
+        let s = parse_kv_summary("CPU_AVG_PCT=1\nRSS_PEAK_MIB=10\nGPU_UTIL_PEAK_PCT=7\nGPU_ENC_PEAK_PCT=4\nGPU_DEC_PEAK_PCT=3\nVRAM_PEAK_MIB=9").unwrap();
+        assert_eq!(s.sample_count, 0);
+        assert_eq!(s.elapsed_secs, None);
+        assert_eq!(
+            (s.cpu_peak_pct, s.rss_avg_mib, s.vram_avg_mib),
+            (None, None, None)
+        );
+        assert_eq!(
+            (s.gpu_util_avg_pct, s.gpu_enc_avg_pct, s.gpu_dec_avg_pct),
+            (None, None, None)
+        );
+        let avg = parse_kv_summary(
+            "SAMPLES=1.5\nCPU_PEAK_PCT=3\nRSS_AVG_MIB=0\nGPU_UTIL_AVG_PCT=0\nVRAM_AVG_MIB=4",
+        )
+        .unwrap();
+        assert_eq!(avg.sample_count, 0);
+        assert_eq!(avg.gpu_util_avg_pct, Some(0.0));
+        assert_eq!(avg.rss_avg_mib, Some(0.0));
+        assert_eq!(
+            (
+                avg.cpu_avg_pct,
+                avg.rss_peak_mib,
+                avg.gpu_util_peak_pct,
+                avg.vram_peak_mib
+            ),
+            (None, None, None, None)
+        );
+        assert!(parse_kv_summary("UNKNOWN=99\nSAMPLES=garbage").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_selector_requires_one_host_subcommand() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let select = |input: &str| {
+            let mut child = Command::new("awk")
+                .arg(HOST_SELECTOR)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .ok()
+        };
+        let viewer = "30\tlocaldesk\tviewer\t--addr\thost\n";
+        let host = "11\t/usr/bin/localdesk\t--log-dir\tmy logs\thost\t--unattended\n";
+        let win = "22\tC:\\Program Files\\LocalDesk.exe\t--log-level=info\thost\r\n";
+        assert_eq!(select(&format!("{viewer}{host}")), Some(11));
+        assert_eq!(select(&format!("{win}{viewer}")), Some(22));
+        assert_eq!(select(&format!("{host}{win}")), None);
+        assert_eq!(select(viewer), None);
+        assert_eq!(
+            select("1\tlocaldesk\thosts\n2\tother\thost\n3\tlocaldesk\t--log-dir\thost\tviewer\n"),
+            None
+        );
+        assert_eq!(select(""), None);
+        let mut shell = Command::new("sh")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        shell
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(remote_probe_script(Duration::from_secs(1)).as_bytes())
+            .unwrap();
+        assert!(shell.wait().unwrap().success());
+    }
+
+    #[test]
     fn parses_remote_ssh_kv_summary_and_ignores_errors() {
         let raw = "SAMPLES=2\nELAPSED_SECS=5.012\nCPU_AVG_PCT=14.25\nRSS_AVG_MIB=120.5\nRSS_PEAK_MIB=128.0\nGPU_UTIL_PEAK_PCT=22\nGPU_ENC_PEAK_PCT=31\nGPU_DEC_PEAK_PCT=[N/A]\nGPU_VRAM_TOTAL_MIB=750\n";
         let rep = parse_kv_summary(raw).unwrap();
         assert_eq!(rep.sample_count, 2);
-        assert!((rep.elapsed_secs - 5.012).abs() < 1e-6);
+        assert!((rep.elapsed_secs.unwrap() - 5.012).abs() < 1e-6);
         assert_eq!(rep.cpu_avg_pct, Some(14.25));
         assert_eq!(rep.rss_peak_mib, Some(128.0));
         assert_eq!(rep.gpu_enc_peak_pct, Some(31.0));
@@ -718,7 +842,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         let summary = mon.finish();
         assert!(summary.sample_count >= 1);
-        assert!(summary.elapsed_secs >= 0.05);
+        assert!(summary.elapsed_secs.unwrap() >= 0.05);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         assert!(summary.rss_peak_mib.unwrap_or(0.0) > 1.0);
     }

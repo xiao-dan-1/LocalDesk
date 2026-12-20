@@ -42,6 +42,7 @@ use crate::observability::{
     BackpressureSummary, TelemetrySummary, TransportSummary, SESSION_STATS_CAPACITY,
     TELEMETRY_INTERVAL,
 };
+use crate::pli::PliOrigin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureSource {
@@ -446,8 +447,8 @@ impl PliThrottle {
         }
     }
 
-    fn allow(&mut self, reason: &str, now: Instant) -> bool {
-        if reason.starts_with("user ")
+    fn allow(&mut self, origin: PliOrigin, now: Instant) -> bool {
+        if origin == PliOrigin::User
             || self
                 .last_accepted
                 .is_none_or(|prev| now.duration_since(prev) >= self.min_interval)
@@ -2227,7 +2228,7 @@ fn spawn_session_task(
             }
             match control_rx.recv_control().await {
                 Ok(ControlMsg::RequestKeyframe { reason }) => {
-                    if pli_throttle.allow(&reason, Instant::now()) {
+                    if pli_throttle.allow(PliOrigin::from_wire(&reason), Instant::now()) {
                         debug!(%reason, "viewer requested keyframe");
                         counters_ctrl.pli_requests.fetch_add(1, Ordering::Relaxed);
                         fk_ctrl.store(true, Ordering::Release);
@@ -2722,14 +2723,14 @@ mod tests {
     fn pli_throttle_limits_bursts_and_allows_user_override() {
         let mut throttle = PliThrottle::new(Duration::from_millis(250));
         let t0 = Instant::now();
-        assert!(throttle.allow("decode error", t0));
-        assert!(!throttle.allow("decode error", t0 + Duration::from_millis(50)));
-        assert!(!throttle.allow("decode error", t0 + Duration::from_millis(200)));
+        assert!(throttle.allow(PliOrigin::Recovery, t0));
+        assert!(!throttle.allow(PliOrigin::Recovery, t0 + Duration::from_millis(50)));
+        assert!(!throttle.allow(PliOrigin::Recovery, t0 + Duration::from_millis(200)));
         // Manual user request (`user ...`) always bypasses throttle.
-        assert!(throttle.allow("user key K", t0 + Duration::from_millis(210)));
+        assert!(throttle.allow(PliOrigin::User, t0 + Duration::from_millis(210)));
         // Cooldown window restarts from the accepted user request.
-        assert!(!throttle.allow("decode error", t0 + Duration::from_millis(300)));
-        assert!(throttle.allow("decode error", t0 + Duration::from_millis(470)));
+        assert!(!throttle.allow(PliOrigin::Recovery, t0 + Duration::from_millis(300)));
+        assert!(throttle.allow(PliOrigin::Recovery, t0 + Duration::from_millis(470)));
     }
 
     #[tokio::test]

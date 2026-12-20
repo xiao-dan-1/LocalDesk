@@ -31,10 +31,34 @@ pub struct CheckTelemetryOptions {
     pub max_loss_rate_pct: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowKind {
+    Interval,
+    SessionEnd,
+    Other,
+}
+
+impl From<&str> for WindowKind {
+    fn from(event: &str) -> Self {
+        match event {
+            "interval" => Self::Interval,
+            "session_end" => Self::SessionEnd,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JitterMetric {
+    Raw,
+    Active,
+    Transit,
+}
+
 #[derive(Debug, Clone)]
 struct TelemetryRecord {
     ts_utc: String,
-    event: String,
+    event: WindowKind,
     session_id: u64,
     version: String,
     role: String,
@@ -57,6 +81,7 @@ struct TelemetryRecord {
     stats_truncated: Option<bool>,
     jitter: StageSummaryJson,
     active_jitter: Option<StageSummaryJson>,
+    transit_jitter: Option<StageSummaryJson>,
     active_jitter_samples: Option<u64>,
     frames_dropped: u64,
     codec_errors: u64,
@@ -67,8 +92,22 @@ struct TelemetryRecord {
 }
 
 impl TelemetryRecord {
-    fn reports_active_jitter(&self) -> bool {
-        self.active_jitter_samples.is_some() || self.active_jitter.is_some()
+    // Transit is diagnostic. Its presence must never bypass the existing
+    // active gate or the raw gate on older records.
+    fn gated_jitter(&self) -> JitterMetric {
+        if self.active_jitter_samples.is_some() || self.active_jitter.is_some() {
+            JitterMetric::Active
+        } else {
+            JitterMetric::Raw
+        }
+    }
+
+    fn jitter_p95(&self, metric: JitterMetric) -> Option<f64> {
+        match metric {
+            JitterMetric::Raw => self.jitter.p95,
+            JitterMetric::Active => self.active_jitter?.p95,
+            JitterMetric::Transit => self.transit_jitter?.p95,
+        }
     }
 
     fn validate_active_samples(&self) -> Result<()> {
@@ -87,9 +126,11 @@ impl TelemetryRecord {
             }
         }
         if self.active_jitter_samples.is_some_and(|n| n > 0) || self.active_jitter.is_some() {
-            self.active_jitter.and_then(|s| s.p95).context("missing active jitter P95")?;
-        } else if !self.reports_active_jitter() && self.frames > 1 {
-            self.jitter.p95.context("missing inter-frame jitter P95")?;
+            self.jitter_p95(JitterMetric::Active)
+                .context("missing active jitter P95")?;
+        } else if self.gated_jitter() == JitterMetric::Raw && self.frames > 1 {
+            self.jitter_p95(JitterMetric::Raw)
+                .context("missing inter-frame jitter P95")?;
         }
         Ok(())
     }
@@ -100,7 +141,7 @@ impl TelemetryRecord {
         let latency = raw.latency_ms.unwrap_or_default();
         Ok(Self {
             ts_utc: raw.ts_utc,
-            event: raw.event,
+            event: raw.event.as_str().into(),
             session_id: raw.session_id,
             version: raw.version,
             role: raw.role,
@@ -123,6 +164,7 @@ impl TelemetryRecord {
             stats_truncated: raw.stats_truncated,
             jitter: raw.inter_frame_jitter_ms.unwrap_or_default(),
             active_jitter: raw.active_jitter_ms,
+            transit_jitter: raw.transit_jitter_ms,
             active_jitter_samples: raw.active_jitter_samples,
             frames_dropped: raw.backpressure.frames_dropped,
             codec_errors: raw.backpressure.codec_errors,
@@ -152,7 +194,7 @@ fn group_sessions(records: Vec<TelemetryRecord>) -> Vec<SessionGroup> {
             rec.peer.clone(),
             rec.mode.clone(),
         );
-        let is_end = rec.event == "session_end";
+        let is_end = rec.event == WindowKind::SessionEnd;
         let elapsed = rec.elapsed_ms;
 
         if let Some(&idx) = active_by_key.get(&key) {
@@ -222,7 +264,10 @@ impl WindowCoverage {
         let mut decoders = BTreeSet::new();
         for rec in records.filter(|r| r.frames > 0) {
             rec.validate_active_samples().with_context(|| {
-                format!("incomplete {} at {} (elapsed {} ms)", rec.event, rec.ts_utc, rec.elapsed_ms)
+                format!(
+                    "incomplete {:?} at {} (elapsed {} ms)",
+                    rec.event, rec.ts_utc, rec.elapsed_ms
+                )
             })?;
             encoders.insert(rec.encoder.as_deref().unwrap_or("unknown"));
             if rec.role == "viewer" {
@@ -245,6 +290,7 @@ struct MotionJitter {
 #[derive(Debug, Clone)]
 struct JitterStats {
     legacy_p95: Option<StageAggregate>,
+    transit_p95: Option<StageAggregate>,
     motion: Option<MotionJitter>,
 }
 
@@ -254,18 +300,25 @@ impl JitterStats {
             .iter()
             .copied()
             .filter(|r| r.frames > 0)
-            .partition(|r| r.reports_active_jitter());
+            .partition(|r| r.gated_jitter() == JitterMetric::Active);
         let raw_p95 = |windows: &[&TelemetryRecord]| {
             aggregate_stage(&windows.iter()
                 .filter(|r| r.frames > 1)
-                .filter_map(|r| r.jitter.p95)
+                .filter_map(|r| r.jitter_p95(JitterMetric::Raw))
                 .collect::<Vec<_>>())
         };
         Self {
             legacy_p95: raw_p95(&legacy),
+            transit_p95: aggregate_stage(
+                &records
+                    .iter()
+                    .filter(|r| r.frames > 0)
+                    .filter_map(|r| r.jitter_p95(JitterMetric::Transit))
+                    .collect::<Vec<_>>(),
+            ),
             motion: (!modern.is_empty()).then(|| MotionJitter {
                 active_p95: aggregate_stage(&modern.iter()
-                    .filter_map(|r| r.active_jitter.and_then(|j| j.p95))
+                    .filter_map(|r| r.jitter_p95(JitterMetric::Active))
                     .collect::<Vec<_>>()),
                 raw_p95: raw_p95(&modern),
             }),
@@ -275,6 +328,7 @@ impl JitterStats {
 
 #[derive(Debug, Clone)]
 struct EvaluatedSession {
+    source: WindowKind,
     source_label: String,
     role: String,
     mode: String,
@@ -310,9 +364,12 @@ fn evaluate_session_group(
     let intervals: Vec<&TelemetryRecord> = group
         .records
         .iter()
-        .filter(|r| r.event == "interval")
+        .filter(|r| r.event == WindowKind::Interval)
         .collect();
-    let session_end = group.records.iter().rfind(|r| r.event == "session_end");
+    let session_end = group
+        .records
+        .iter()
+        .rfind(|r| r.event == WindowKind::SessionEnd);
 
     if let Some(end) = session_end.filter(|_| last_intervals.is_none() || intervals.is_empty()) {
         let mut notes = Vec::new();
@@ -362,6 +419,7 @@ fn evaluate_session_group(
             notes.push("NOTE: viewer QUIC loss reflects viewer->host control packets; check host telemetry for host->viewer video packet loss".to_string());
         }
         return Ok(EvaluatedSession {
+            source: end.event,
             source_label: format!("session_end ({})", end.ts_utc),
             role: end.role.clone(),
             mode: end.mode.clone(),
@@ -462,6 +520,7 @@ fn evaluate_session_group(
     }
 
     Ok(EvaluatedSession {
+        source: last.event,
         source_label: format!(
             "interval({}/{}, end={})",
             active.len(),
@@ -496,9 +555,11 @@ fn evaluate_session_group(
     })
 }
 
-fn format_stage_measured(agg: Option<&StageAggregate>, is_interval: bool) -> String {
+fn format_stage_measured(agg: Option<&StageAggregate>, source: WindowKind) -> String {
     match agg {
-        Some(a) if is_interval => format!("max={:.2} ms (med {:.2} ms)", a.worst, a.median),
+        Some(a) if source == WindowKind::Interval => {
+            format!("max={:.2} ms (med {:.2} ms)", a.worst, a.median)
+        }
         Some(a) => format!("{:.2} ms", a.worst),
         None => "N/A".to_string(),
     }
@@ -507,7 +568,6 @@ fn format_stage_measured(agg: Option<&StageAggregate>, is_interval: bool) -> Str
 fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<GateRow> {
     let mut rows = Vec::new();
     let is_viewer = eval.role == "viewer";
-    let is_interval = eval.source_label.starts_with("interval(");
 
     rows.push(GateRow {
         metric: "Active Frames",
@@ -565,7 +625,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
         .is_some_and(|a| a.worst <= opts.max_encode_p95_ms);
     rows.push(GateRow {
         metric: "Encode Latency P95",
-        measured: format_stage_measured(eval.encode_p95.as_ref(), is_interval),
+        measured: format_stage_measured(eval.encode_p95.as_ref(), eval.source),
         threshold: format!("<= {:.2} ms", opts.max_encode_p95_ms),
         status: if enc_ok { "PASS" } else { "FAIL" },
         passed: enc_ok,
@@ -578,7 +638,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
             .is_some_and(|a| a.worst <= opts.max_total_p95_ms);
         rows.push(GateRow {
             metric: "Total Latency P95",
-            measured: format_stage_measured(eval.total_p95.as_ref(), is_interval),
+            measured: format_stage_measured(eval.total_p95.as_ref(), eval.source),
             threshold: format!("<= {:.2} ms", opts.max_total_p95_ms),
             status: if tot95_ok { "PASS" } else { "FAIL" },
             passed: tot95_ok,
@@ -590,7 +650,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
             .is_some_and(|a| a.worst <= opts.max_total_p99_ms);
         rows.push(GateRow {
             metric: "Total Latency P99",
-            measured: format_stage_measured(eval.total_p99.as_ref(), is_interval),
+            measured: format_stage_measured(eval.total_p99.as_ref(), eval.source),
             threshold: format!("<= {:.2} ms", opts.max_total_p99_ms),
             status: if tot99_ok { "PASS" } else { "FAIL" },
             passed: tot99_ok,
@@ -603,7 +663,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
                 .is_some_and(|a| a.worst <= opts.max_present_p95_ms);
             rows.push(GateRow {
                 metric: "Present Latency P95",
-                measured: format_stage_measured(eval.present_p95.as_ref(), is_interval),
+                measured: format_stage_measured(eval.present_p95.as_ref(), eval.source),
                 threshold: format!("<= {:.2} ms", opts.max_present_p95_ms),
                 status: if pres_ok { "PASS" } else { "FAIL" },
                 passed: pres_ok,
@@ -613,7 +673,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
                 metric: "Present Latency P95",
                 measured: format!(
                     "{} (mode={})",
-                    format_stage_measured(eval.present_p95.as_ref(), is_interval),
+                    format_stage_measured(eval.present_p95.as_ref(), eval.source),
                     eval.mode
                 ),
                 threshold: "sdl only".to_string(),
@@ -625,7 +685,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
         if let Some(ref dq) = eval.decode_queue_p95 {
             rows.push(GateRow {
                 metric: "Decode Queue P95",
-                measured: format_stage_measured(Some(dq), is_interval),
+                measured: format_stage_measured(Some(dq), eval.source),
                 threshold: "diagnostic".to_string(),
                 status: "INFO",
                 passed: true,
@@ -634,7 +694,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
         if let Some(ref dx) = eval.decode_exec_p95 {
             rows.push(GateRow {
                 metric: "Decode Exec P95",
-                measured: format_stage_measured(Some(dx), is_interval),
+                measured: format_stage_measured(Some(dx), eval.source),
                 threshold: "diagnostic".to_string(),
                 status: "INFO",
                 passed: true,
@@ -647,7 +707,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
             let jitter_ok = aj.worst <= opts.max_jitter_p95_ms;
             rows.push(GateRow {
                 metric: "Active Jitter P95",
-                measured: format_stage_measured(Some(aj), is_interval),
+                measured: format_stage_measured(Some(aj), eval.source),
                 threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
                 status: if jitter_ok { "PASS" } else { "FAIL" },
                 passed: jitter_ok,
@@ -664,7 +724,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
         if let Some(raw) = &motion.raw_p95 {
             rows.push(GateRow {
                 metric: "Raw Frame Jitter P95",
-                measured: format_stage_measured(Some(raw), is_interval),
+                measured: format_stage_measured(Some(raw), eval.source),
                 threshold: "raw (incl idle)".to_string(),
                 status: "INFO",
                 passed: true,
@@ -676,7 +736,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
         let jitter_ok = legacy.is_some_and(|a| a.worst <= opts.max_jitter_p95_ms);
         rows.push(GateRow {
             metric: "Inter-Frame Jitter P95",
-            measured: format_stage_measured(legacy, is_interval),
+            measured: format_stage_measured(legacy, eval.source),
             threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
             status: if jitter_ok { "PASS" } else { "FAIL" },
             passed: jitter_ok,
@@ -858,6 +918,12 @@ pub fn run_check_telemetry(opts: CheckTelemetryOptions) -> Result<()> {
     );
     if malformed > 0 {
         println!("NOTE: skipped {malformed} malformed line(s)");
+    }
+    if let Some(transit) = &eval.jitter.transit_p95 {
+        println!(
+            "NOTE: Transit Jitter P95={} (diagnostic only)",
+            format_stage_measured(Some(transit), eval.source)
+        );
     }
     for note in &eval.notes {
         println!("{note}");
@@ -1069,6 +1135,46 @@ mod tests {
             total_p95: Some(18.0), total_p99: Some(22.0), present_p95: Some(1.5),
             jitter_p95: 2.5, dropped: 0, lost: 0, sent: 500,
         })).unwrap()
+    }
+
+    #[test]
+    fn legacy_and_transit_jsonl_keep_original_jitter_gates() {
+        let mut line = serde_json::json!({
+            "event":"interval", "role":"host", "version":"1.9.0", "frames":60,
+            "encoder":"hevc_nvenc", "latency_ms":{"encode":{"p95":3.0}},
+            "inter_frame_jitter_ms":{"p95":25.0}, "backpressure":{}, "transport":{}
+        });
+        let evaluate = |line: &serde_json::Value| {
+            let r = TelemetryRecord::from_json_line(&line.to_string()).unwrap();
+            let eval = evaluate_session_group(&group_sessions(vec![r])[0], None).unwrap();
+            let rows = evaluate_gates(&eval, &default_opts());
+            (
+                eval,
+                rows.into_iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| r.metric)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (old, failures) = evaluate(&line);
+        assert_eq!(old.source, WindowKind::Interval);
+        assert_eq!(failures, ["Inter-Frame Jitter P95"]);
+        line["transit_jitter_ms"] = serde_json::json!({"p95":0.1});
+        assert_eq!(evaluate(&line).1, failures);
+        for version in ["1.12.0", "1.13.0"] {
+            line["version"] = version.into();
+            line["event"] = "session_end".into();
+            line["active_jitter_samples"] = 58.into();
+            line["active_jitter_ms"] = serde_json::json!({"p95":15.01});
+            assert_eq!(evaluate(&line).1, ["Active Jitter P95"]);
+            line["active_jitter_ms"]["p95"] = 15.0.into();
+            line["transit_jitter_ms"]["p95"] = 90.0.into();
+            let (current, failures) = evaluate(&line);
+            assert_eq!(current.source, WindowKind::SessionEnd);
+            assert!(failures.is_empty());
+            assert_eq!(current.jitter.transit_p95.unwrap().worst, 90.0);
+            line["transit_jitter_ms"]["p95"] = 0.1.into();
+        }
     }
 
     #[test]

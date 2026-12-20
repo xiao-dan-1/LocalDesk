@@ -9,7 +9,7 @@ use localdesk_proto::{
     VideoFrameHeader,
 };
 use localdesk_transport::{
-    DisconnectKind, HostIdentity, HostInfo, PairingRejectedError, QuicClient, QuicHost,
+    ConnectFailure, DisconnectKind, HostIdentity, HostInfo, PairingRejectedError, QuicClient, QuicHost,
     CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL,
 };
 
@@ -243,6 +243,10 @@ async fn rejects_wrong_cert_fingerprint() {
     let client_res = QuicClient::connect(addr, &wrong_fingerprint, &token, "viewer").await;
     let error = client_res.err().expect("client should fail TLS verification on mismatched fingerprint");
     assert!(error.downcast_ref::<PairingRejectedError>().is_none());
+    assert_eq!(
+        error.downcast_ref::<ConnectFailure>(),
+        Some(&ConnectFailure::Certificate)
+    );
 
     let _ = host_task.await;
 }

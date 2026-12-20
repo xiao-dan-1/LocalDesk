@@ -51,11 +51,66 @@ pub(crate) struct BenchCompareOptions {
     pub json: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "GitFields", into = "GitFields")]
+enum GitWorktreeState {
+    Clean,
+    Dirty,
+    Unknown,
+}
+
+// Old schema-1 reports only carry git_dirty. Never let a legacy false
+// override an explicit unknown state, or a clean label override a dirty flag.
+#[derive(Serialize, Deserialize)]
+struct GitFields {
+    git_worktree_state: Option<String>,
+    git_dirty: Option<bool>,
+}
+
+impl GitWorktreeState {
+    fn parse(value: &str) -> Self {
+        match value {
+            "clean" => Self::Clean,
+            "dirty" => Self::Dirty,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Dirty => "dirty",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl From<GitFields> for GitWorktreeState {
+    fn from(fields: GitFields) -> Self {
+        match (fields.git_worktree_state.as_deref(), fields.git_dirty) {
+            (None, Some(false)) => Self::Clean,
+            (None, Some(true)) | (Some("clean"), Some(true)) => Self::Dirty,
+            (Some(state), _) => Self::parse(state),
+            (None, None) => Self::Unknown,
+        }
+    }
+}
+
+impl From<GitWorktreeState> for GitFields {
+    fn from(state: GitWorktreeState) -> Self {
+        Self {
+            git_worktree_state: Some(state.label().to_string()),
+            git_dirty: Some(state != GitWorktreeState::Clean),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct BenchEnvironment {
     pub version: String,
     pub git_commit: String,
-    pub git_dirty: bool,
+    #[serde(flatten)]
+    worktree: GitWorktreeState,
     pub build_profile: String,
     pub local_host: HostEnvInfo,
     pub remote_target: Option<String>,
@@ -380,11 +435,25 @@ fn current_utc_ms() -> u64 {
         .unwrap_or(0)
 }
 
+impl BenchEnvironment {
+    fn identity_gate(&self) -> BenchGateRow {
+        let commit = self.git_commit.trim();
+        BenchGateRow {
+            name: "build.identity".to_string(),
+            measured: format!("{} ({})", commit, self.worktree.label()),
+            threshold: "known commit and clean worktree".to_string(),
+            passed: self.worktree == GitWorktreeState::Clean
+                && !commit.is_empty()
+                && !commit.eq_ignore_ascii_case("unknown"),
+        }
+    }
+}
+
 fn build_environment(remote_target: Option<String>) -> BenchEnvironment {
     BenchEnvironment {
         version: env!("CARGO_PKG_VERSION").to_string(),
         git_commit: env!("LOCALDESK_GIT_COMMIT").to_string(),
-        git_dirty: env!("LOCALDESK_GIT_DIRTY") == "true",
+        worktree: GitWorktreeState::parse(env!("LOCALDESK_GIT_WORKTREE_STATE")),
         build_profile: if cfg!(debug_assertions) {
             "debug".to_string()
         } else {
@@ -691,7 +760,11 @@ fn output_report(report: &UnifiedBenchReport, out: Option<&Path>, json: bool) ->
 
 fn print_unified_report(report: &UnifiedBenchReport) {
     let env = &report.environment;
-    let dirty_mark = if env.git_dirty { "-dirty" } else { "" };
+    let dirty_mark = match env.worktree {
+        GitWorktreeState::Clean => "",
+        GitWorktreeState::Dirty => "-dirty",
+        GitWorktreeState::Unknown => "-unknown",
+    };
     println!(
         "\n=== LocalDesk Unified Benchmark [{}] ({} rounds) ===",
         report.rounds.suite(),
@@ -802,6 +875,8 @@ pub(crate) async fn run_bench_local(opts: BenchLocalOptions) -> Result<()> {
             passed: hw_all,
         });
     }
+    let environment = build_environment(None);
+    gates.push(environment.identity_gate());
     let all_gates_passed = gates.iter().all(|g| g.passed);
 
     let res_refs: Vec<&ResourceSampleSummary> =
@@ -810,7 +885,7 @@ pub(crate) async fn run_bench_local(opts: BenchLocalOptions) -> Result<()> {
     let report = UnifiedBenchReport {
         schema_version: SCHEMA_VERSION,
         timestamp_utc_ms: current_utc_ms(),
-        environment: build_environment(None),
+        environment,
         config: BenchRunConfig {
             rounds: total_rounds,
             width: Some(opts.width),
@@ -1032,6 +1107,7 @@ fn remote_report(
             .into_iter()
             .map(|(_, gate)| gate),
     );
+    gates.push(environment.identity_gate());
     let all_gates_passed = gates.iter().all(|gate| gate.passed);
 
     Ok(UnifiedBenchReport {
@@ -1148,11 +1224,11 @@ pub(crate) fn compare_reports(
             be.local_host.gpu, ce.local_host.gpu
         ));
     }
-    if be.git_dirty || ce.git_dirty {
-        warnings.push(format!(
-            "dirty git working tree detected (baseline_dirty={}, candidate_dirty={})",
-            be.git_dirty, ce.git_dirty
-        ));
+    for (side, env) in [("baseline", be), ("candidate", ce)] {
+        let gate = env.identity_gate();
+        if !gate.passed {
+            bail!("{side}: {}", gate.failure());
+        }
     }
     let bp = &baseline.path_check;
     let cp = &candidate.path_check;
@@ -1418,7 +1494,7 @@ mod tests {
         let environment = BenchEnvironment {
             version: "1.9.0".to_string(),
             git_commit: commit.to_string(),
-            git_dirty: false,
+            worktree: GitWorktreeState::Clean,
             build_profile: "release".to_string(),
             local_host: HostEnvInfo {
                 os: "linux".to_string(),
@@ -1598,6 +1674,56 @@ mod tests {
             .unwrap();
         assert_eq!(even.median, 5.0);
         assert!((even.mean - 5.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn worktree_states_and_legacy_reports_fail_closed() {
+        let report = sample_report("abcdef123456", 28.0, 12.0, 3.0);
+        for (label, state) in [
+            ("clean", GitWorktreeState::Clean),
+            ("dirty", GitWorktreeState::Dirty),
+            ("unknown", GitWorktreeState::Unknown),
+            ("invalid", GitWorktreeState::Unknown),
+        ] {
+            assert_eq!(GitWorktreeState::parse(label), state);
+            let mut current = report.clone();
+            current.environment.worktree = state;
+            let mut json = serde_json::to_value(&current).unwrap();
+            let back: UnifiedBenchReport = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(back.environment.worktree, state);
+            let env = json["environment"].as_object_mut().unwrap();
+            assert_eq!(env["git_dirty"], state != GitWorktreeState::Clean);
+            env.remove("git_worktree_state");
+            let old: UnifiedBenchReport = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(
+                old.environment.identity_gate().passed,
+                state == GitWorktreeState::Clean
+            );
+            json["environment"]
+                .as_object_mut()
+                .unwrap()
+                .remove("git_dirty");
+            let missing: UnifiedBenchReport = serde_json::from_value(json).unwrap();
+            assert!(!missing.environment.identity_gate().passed);
+        }
+    }
+
+    #[test]
+    fn compare_rejects_dirty_or_unknown_on_either_side() {
+        let clean = sample_report("abcdef123456", 28.0, 12.0, 3.0);
+        for (state, commit) in [
+            (GitWorktreeState::Dirty, "abcdef123456"),
+            (GitWorktreeState::Unknown, "abcdef123456"),
+            (GitWorktreeState::Clean, "unknown"),
+        ] {
+            let (opts, mut env, rounds) = sample_run(commit, 28.0, 12.0, 3.0);
+            env.worktree = state;
+            let mut invalid = remote_report(&opts, env, rounds).unwrap();
+            assert!(!invalid.all_gates_passed);
+            invalid.all_gates_passed = true;
+            assert!(compare_reports(&invalid, &clean).is_err());
+            assert!(compare_reports(&clean, &invalid).is_err());
+        }
     }
 
     #[test]

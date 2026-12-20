@@ -10,6 +10,7 @@ mod linux_clipboard;
 mod observability;
 mod osd;
 mod osd_font;
+mod pli;
 mod sys_metrics;
 mod telemetry_check;
 mod verify;
@@ -877,12 +878,13 @@ pub(crate) fn resolve_host_target(
     let a = addr.map(str::trim).filter(|s| !s.is_empty());
     let raw = match (t, a) {
         (Some(tv), Some(av)) if !tv.eq_ignore_ascii_case(av) => {
-            anyhow::bail!("conflicting target '{tv}' and --addr '{av}'; pass only one")
+            return Err(viewer::ViewerConfigError::InvalidTarget)
+                .with_context(|| format!("conflicting target '{tv}' and --addr '{av}'; pass only one"))
         }
         (Some(tv), _) => tv,
         (None, Some(av)) => av,
         (None, None) => {
-            anyhow::bail!(
+            return Err(viewer::ViewerConfigError::InvalidTarget).context(
                 "missing host target: pass `<ALIAS|IP:PORT>` or `--addr <IP:PORT>` (see `localdesk hosts`)"
             )
         }
@@ -893,9 +895,9 @@ pub(crate) fn resolve_host_target(
     if let Some((sock, _)) = kh.and_then(|k| k.find_by_alias(raw)) {
         return Ok(sock);
     }
-    anyhow::bail!(
+    Err(viewer::ViewerConfigError::UnknownHost(raw.to_owned())).with_context(|| format!(
         "unknown host alias or invalid socket address '{raw}'; pass `<IP:PORT>` or check `localdesk hosts`"
-    )
+    ))
 }
 
 fn format_hosts_table(kh: &KnownHosts) -> String {
@@ -1308,7 +1310,8 @@ mod tests {
 
         assert!(resolve_host_target(None, None, Some(&kh)).is_err());
         assert!(resolve_host_target(Some("msi"), Some("127.0.0.1:9443"), Some(&kh)).is_err());
-        assert!(resolve_host_target(Some("unknown"), None, Some(&kh)).is_err());
+        let unknown = resolve_host_target(Some("unknown"), None, Some(&kh)).unwrap_err();
+        assert!(viewer::is_non_retryable_connect_error(&unknown));
 
         let table = format_hosts_table(&kh);
         assert!(table.contains("msi"));

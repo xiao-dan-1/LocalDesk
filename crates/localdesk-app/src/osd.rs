@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use localdesk_core::{LatencyReport, LatencyStats};
+use localdesk_media::CodecBackend;
 use localdesk_proto::FrameTimestamps;
 use localdesk_transport::QuicStatsSnapshot;
 
@@ -260,6 +261,30 @@ pub struct OsdSourceSnapshot {
 }
 
 #[derive(Debug, Clone)]
+pub enum OsdRenderer {
+    Sdl(String),
+    CudaGlCpu,
+    CudaGlZeroCopy,
+}
+
+impl OsdRenderer {
+    fn label(&self) -> &str {
+        match self {
+            Self::Sdl(label) => label,
+            Self::CudaGlCpu => "CUDA-GL (CPU)",
+            Self::CudaGlZeroCopy => "CUDA-GL (0-copy)",
+        }
+    }
+
+    fn color(&self) -> OsdColor {
+        match self {
+            Self::CudaGlZeroCopy => OsdColor::Good,
+            Self::CudaGlCpu | Self::Sdl(_) => OsdColor::Normal,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct OsdSnapshot {
     pub width: u32,
     pub height: u32,
@@ -280,7 +305,7 @@ pub struct OsdSnapshot {
     pub recent_codec_errors: u64,
     pub encoder: String,
     pub decoder: String,
-    pub renderer: String,
+    pub renderer: OsdRenderer,
     pub host_name: String,
     pub fullscreen: bool,
     pub grabbed: bool,
@@ -370,10 +395,9 @@ fn classify_drops(total_dropped: u64, recent_dropped: u64) -> OsdColor {
 }
 
 fn classify_codec(encoder: &str, decoder: &str) -> OsdColor {
-    let enc = encoder.to_ascii_lowercase();
-    let dec = decoder.to_ascii_lowercase();
-    if enc.contains("x264") || enc.contains("sw") || dec.contains("sw") || dec.contains("software")
-    {
+    let enc = CodecBackend::from_encoder_name(encoder);
+    let dec = CodecBackend::from_decoder_name(decoder);
+    if enc == CodecBackend::Software || dec == CodecBackend::Software {
         OsdColor::Warn
     } else {
         OsdColor::Normal
@@ -703,12 +727,8 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
         OsdSpan::new(truncate_ascii(&codec_str, 41), codec_col),
     ]));
 
-    let render_col = if s.renderer.contains("0-copy") {
-        OsdColor::Good
-    } else {
-        OsdColor::Normal
-    };
-    let render_part = truncate_ascii(&s.renderer, 16);
+    let render_col = s.renderer.color();
+    let render_part = truncate_ascii(s.renderer.label(), 16);
     let host_part = truncate_ascii(&s.host_name, 18);
     rows.push(OsdRow::Text(vec![
         OsdSpan::new("Link   ", OsdColor::Muted),
@@ -994,6 +1014,30 @@ mod tests {
     use super::*;
     use crate::observability::TransportSummary;
 
+    #[test]
+    fn codec_and_renderer_colors_follow_typed_capabilities() {
+        for sw in ["libx264", "libx265"] {
+            assert_eq!(classify_codec(sw, "hevc-cuda"), OsdColor::Warn);
+        }
+        for hw in [
+            "native_hevc_nvenc",
+            "h264_nvenc",
+            "hevc_vaapi",
+            "h264_qsv",
+            "h264_amf",
+        ] {
+            assert_eq!(classify_codec(hw, "hevc-sw"), OsdColor::Warn);
+            assert_eq!(classify_codec(hw, "h264-d3d11va"), OsdColor::Normal);
+        }
+        assert_eq!(classify_codec("unknown", "unknown"), OsdColor::Normal);
+        assert_eq!(
+            OsdRenderer::Sdl("misleading 0-copy".into()).color(),
+            OsdColor::Normal
+        );
+        assert_eq!(OsdRenderer::CudaGlCpu.color(), OsdColor::Normal);
+        assert_eq!(OsdRenderer::CudaGlZeroCopy.color(), OsdColor::Good);
+    }
+
     fn sample_snapshot() -> OsdSnapshot {
         let mut st = LatencyStats::new(16);
         st.push_timestamps(FrameTimestamps {
@@ -1032,7 +1076,7 @@ mod tests {
             recent_codec_errors: 0,
             encoder: "hevc_nvenc".to_string(),
             decoder: "hevc-cuda".to_string(),
-            renderer: "CUDA-GL (0-copy)".to_string(),
+            renderer: OsdRenderer::CudaGlZeroCopy,
             host_name: "msi".to_string(),
             fullscreen: true,
             grabbed: false,
@@ -1122,7 +1166,7 @@ mod tests {
             recent_codec_errors: 0,
             encoder: "x264".to_string(),
             decoder: "sw".to_string(),
-            renderer: "SDL".to_string(),
+            renderer: OsdRenderer::Sdl("SDL".into()),
             host_name: "a".to_string(),
             fullscreen: false,
             grabbed: false,
@@ -1171,7 +1215,7 @@ mod tests {
             recent_codec_errors: 1,
             encoder: "very_long_encoder_name_v2".to_string(),
             decoder: "very_long_decoder_name_v2".to_string(),
-            renderer: "CUDA-GL (0-copy)".to_string(),
+            renderer: OsdRenderer::CudaGlZeroCopy,
             host_name: "LONG-WORKSTATION-HOSTNAME-01".to_string(),
             fullscreen: true,
             grabbed: true,

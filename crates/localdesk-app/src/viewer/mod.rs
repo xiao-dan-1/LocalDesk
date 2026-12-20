@@ -14,9 +14,10 @@ use crate::linux_clipboard::{LinuxClipboard, LinuxClipboardEvent};
 use crate::decode_profile::{FrameProfile, Profile, RenderTimes};
 use crate::osd::{
     choose_osd_scale, compute_osd_rect, format_input_block_banner_rows, format_osd_lines,
-    OsdCounterSample, OsdRasterCache, OsdSampler, OsdSnapshot, OsdSourceSnapshot,
+    OsdCounterSample, OsdRasterCache, OsdRenderer, OsdSampler, OsdSnapshot, OsdSourceSnapshot,
     OSD_REFRESH_INTERVAL,
 };
+use crate::pli::PliRequest;
 use localdesk_core::{
     push_recycled_frame_buffer, ClockOffsetEstimator, CursorBitmap, EncodedPacket,
     LatencyReport, LatencyStats, RawFrame, StageSummary, VideoDecoder,
@@ -30,8 +31,8 @@ use localdesk_proto::{
 };
 use localdesk_transport::{
     default_config_dir, sanitize_host_alias, validate_host_alias, BulkMessage, ClientSession,
-    DisconnectKind, KnownHostEntry, KnownHosts, QuicClient, QuicStatsSnapshot, SessionHandle,
-    CLOSE_CODE_NORMAL,
+    ConnectFailure, DisconnectKind, KnownHostEntry, KnownHosts, PairingRejectedError, QuicClient,
+    QuicStatsSnapshot, SessionHandle, CLOSE_CODE_NORMAL,
 };
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
@@ -137,15 +138,35 @@ impl Default for ReconnectPolicy {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum ViewerConfigError {
+    MissingToken(SocketAddr),
+    UnknownHost(String),
+    FingerprintConflict(SocketAddr),
+    InvalidAlias,
+    InvalidTarget,
+}
+
+impl std::fmt::Display for ViewerConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingToken(addr) => write!(f, "missing --token for {addr}"),
+            Self::UnknownHost(name) => write!(f, "unknown host {name}"),
+            Self::FingerprintConflict(addr) => write!(f, "fingerprint mismatch for {addr}"),
+            Self::InvalidAlias => f.write_str("invalid host alias"),
+            Self::InvalidTarget => f.write_str("invalid host target"),
+        }
+    }
+}
+
+impl std::error::Error for ViewerConfigError {}
+
 pub(crate) fn is_non_retryable_connect_error(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}").to_ascii_lowercase();
-    msg.contains("invalid pairing token")
-        || msg.contains("host rejected pairing")
-        || msg.contains("certificate")
-        || msg.contains("fingerprint")
-        || msg.contains("unexpected handshake response")
-        || msg.contains("missing --token")
-        || msg.contains("unknown host")
+    err.is::<ViewerConfigError>()
+        || err.is::<PairingRejectedError>()
+        || err
+            .downcast_ref::<ConnectFailure>()
+            .is_some_and(|kind| !kind.is_retryable())
 }
 
 #[derive(Clone)]
@@ -541,7 +562,7 @@ fn resolve_entry_alias(
 ) -> Result<Option<String>> {
     if let Some(explicit) = alias_override {
         let trimmed = explicit.trim().to_string();
-        validate_host_alias(&trimmed)?;
+        validate_host_alias(&trimmed).context(ViewerConfigError::InvalidAlias)?;
         return Ok(Some(trimmed));
     }
     if existing_alias.is_some() {
@@ -570,7 +591,7 @@ pub(super) async fn connect_client_session(
     client_name: &str,
 ) -> Result<(ClientSession, ControlMsg)> {
     if let Some(explicit) = alias_override {
-        validate_host_alias(explicit.trim())?;
+        validate_host_alias(explicit.trim()).context(ViewerConfigError::InvalidAlias)?;
     }
 
     let mut known_hosts = if persist_known_host {
@@ -594,19 +615,16 @@ pub(super) async fn connect_client_session(
                     .as_ref()
                     .map(|kh| kh.path().display().to_string())
                     .unwrap_or_else(|| "known_hosts".to_string());
-                bail!(
-                    "fingerprint mismatch for {} (saved {}, provided {}); remove stale entry from {} if the host identity intentionally changed",
-                    addr,
-                    saved.fingerprint,
-                    normalized_fp,
-                    kh_path
-                );
+                return Err(ViewerConfigError::FingerprintConflict(addr)).with_context(|| format!(
+                    "fingerprint mismatch for {addr} (saved {}, provided {normalized_fp}); remove stale entry from {kh_path} if the host identity intentionally changed",
+                    saved.fingerprint
+                ));
             }
         }
         let token = token_opt
             .map(ToString::to_string)
             .or_else(|| saved_entry.as_ref().map(|e| e.token.clone()))
-            .ok_or_else(|| anyhow!("missing --token for {}", addr))?;
+            .ok_or(ViewerConfigError::MissingToken(addr))?;
         let res = QuicClient::connect(addr, &normalized_fp, &token, client_name)
             .await
             .context("connect to LocalDesk host")?;
@@ -662,7 +680,8 @@ pub(super) async fn connect_client_session(
     } else if tofu {
         let token = token_opt
             .map(ToString::to_string)
-            .ok_or_else(|| anyhow!("--tofu requires --token <PAIRING_TOKEN> on first connect"))?;
+            .ok_or(ViewerConfigError::MissingToken(addr))
+            .context("--tofu requires --token <PAIRING_TOKEN> on first connect")?;
         let (sess, welcome, pinned_fp) = QuicClient::connect_tofu(addr, &token, client_name)
             .await
             .context("TOFU connect to LocalDesk host")?;
@@ -682,10 +701,9 @@ pub(super) async fn connect_client_session(
         }
         Ok((sess, welcome))
     } else {
-        bail!(
-            "unknown host {}: pass --tofu --token <TOKEN> for first connect, or --fingerprint <SHA256> --token <TOKEN>",
-            addr
-        );
+        Err(ViewerConfigError::UnknownHost(addr.to_string())).with_context(|| format!(
+            "unknown host {addr}: pass --tofu --token <TOKEN> for first connect, or --fingerprint <SHA256> --token <TOKEN>"
+        ))
     }
 }
 
@@ -1537,9 +1555,7 @@ pub(super) fn spawn_session_workers(
                     }
                     if action.request_keyframe {
                         warn!("video stream reorder stall; requesting keyframe");
-                        let _ = ctrl_pli_recv.send(ControlMsg::RequestKeyframe {
-                            reason: "video reorder stall".to_string(),
-                        });
+                        let _ = ctrl_pli_recv.send(PliRequest::ReorderStall.message());
                     }
                 }
                 accepted = video_rx.accept_video_stream(), if !accept_closed && allow_accept => {
@@ -1663,9 +1679,7 @@ pub(super) fn spawn_session_workers(
                         error = %err,
                         "video decode failed; requesting keyframe"
                     );
-                    let _ = ctrl_pli.send(ControlMsg::RequestKeyframe {
-                        reason: "decoder error".to_string(),
-                    });
+                    let _ = ctrl_pli.send(PliRequest::DecoderError.message());
                 }
             }
         }
@@ -2743,17 +2757,13 @@ pub(crate) fn is_osd_toggle_shortcut(
 }
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_variables))]
-fn format_renderer_label(display: &ViewerDisplay, rname: &str, zero_copy: bool) -> String {
+fn osd_renderer(display: &ViewerDisplay, rname: &str, zero_copy: bool) -> OsdRenderer {
     match display {
-        ViewerDisplay::Sdl(_) => format!("SDL ({rname})"),
+        ViewerDisplay::Sdl(_) => OsdRenderer::Sdl(format!("SDL ({rname})")),
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        ViewerDisplay::CudaGl(_) => {
-            if zero_copy {
-                "CUDA-GL (0-copy)".to_string()
-            } else {
-                "CUDA-GL (CPU)".to_string()
-            }
-        }
+        ViewerDisplay::CudaGl(_) if zero_copy => OsdRenderer::CudaGlZeroCopy,
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        ViewerDisplay::CudaGl(_) => OsdRenderer::CudaGlCpu,
     }
 }
 
@@ -2772,7 +2782,7 @@ fn collect_osd_snapshot(
     now: Instant,
     shared: &ViewerUiShared,
     osd_sampler: &mut OsdSampler,
-    renderer: String,
+    renderer: OsdRenderer,
     view: OsdViewState,
 ) -> OsdSnapshot {
     let OsdViewState {
@@ -3239,12 +3249,7 @@ fn run_sdl_inner(
                         match keycode {
                             Some(Keycode::Escape) => break 'main,
                             Some(Keycode::K) if !repeat => {
-                                send_control_msg(
-                                    ctrl_tx,
-                                    ControlMsg::RequestKeyframe {
-                                        reason: "user key K".to_string(),
-                                    },
-                                );
+                                send_control_msg(ctrl_tx, PliRequest::UserKey.message());
                             }
                             Some(Keycode::Num1) if !repeat => {
                                 toggle_one_to_one(
@@ -3291,12 +3296,7 @@ fn run_sdl_inner(
                         match keycode {
                             Some(Keycode::K) => {
                                 coalescer.emit_release_all(ctrl_tx, &mut tracker);
-                                send_control_msg(
-                                    ctrl_tx,
-                                    ControlMsg::RequestKeyframe {
-                                        reason: "user Ctrl+Shift+K".to_string(),
-                                    },
-                                );
+                                send_control_msg(ctrl_tx, PliRequest::UserShortcut.message());
                                 continue;
                             }
                             Some(Keycode::Num1) => {
@@ -3603,7 +3603,7 @@ fn run_sdl_inner(
             };
             let scale = choose_osd_scale(dw, dh, lw, lh);
             let rows = if osd_enabled {
-                let renderer = format_renderer_label(&display, &rname, last_frame_zero_copy);
+                let renderer = osd_renderer(&display, &rname, last_frame_zero_copy);
                 let snap = collect_osd_snapshot(
                     last_osd_refresh,
                     shared,
@@ -5215,22 +5215,45 @@ mod tests {
         assert_eq!(policy.next_delay(), (1, Duration::from_millis(500)));
     }
 
+    #[tokio::test]
+    async fn local_configuration_errors_are_terminal_before_connecting() {
+        let addr = "127.0.0.1:0".parse().unwrap();
+        for (fp, tofu) in [(None, false), (None, true), (Some("invalid"), false)] {
+            let err = connect_client_session(addr, fp, None, None, tofu, false, "test")
+                .await
+                .err()
+                .expect("missing local pairing data");
+            assert!(err.is::<ViewerConfigError>());
+            assert!(is_non_retryable_connect_error(&err));
+        }
+    }
+
     #[test]
     fn non_retryable_connect_errors_detected() {
-        assert!(is_non_retryable_connect_error(&anyhow!(
-            "host rejected pairing: invalid pairing token"
-        )));
-        assert!(is_non_retryable_connect_error(&anyhow!(
-            "fingerprint mismatch for 127.0.0.1:9443"
-        )));
-        assert!(is_non_retryable_connect_error(&anyhow!(
-            "invalid peer certificate"
-        )));
+        let addr = "127.0.0.1:0".parse().unwrap();
+        for err in [
+            anyhow::Error::new(PairingRejectedError {
+                reason: "changed message".into(),
+            }),
+            ConnectFailure::Certificate.into(),
+            ConnectFailure::Fingerprint.into(),
+            ConnectFailure::Protocol.into(),
+            ViewerConfigError::MissingToken(addr).into(),
+            ViewerConfigError::UnknownHost("alias".into()).into(),
+            ViewerConfigError::FingerprintConflict(addr).into(),
+            ViewerConfigError::InvalidAlias.into(),
+            ViewerConfigError::InvalidTarget.into(),
+        ] {
+            assert!(is_non_retryable_connect_error(
+                &err.context("viewer reconnect")
+            ));
+        }
+        for kind in [ConnectFailure::Timeout, ConnectFailure::Transport] {
+            let err = anyhow!("certificate: unknown host, fingerprint").context(kind);
+            assert!(!is_non_retryable_connect_error(&err));
+        }
         assert!(!is_non_retryable_connect_error(&anyhow!(
-            "QUIC pairing handshake timed out"
-        )));
-        assert!(!is_non_retryable_connect_error(&anyhow!(
-            "connection refused"
+            "connection refused: certificate, unknown host"
         )));
     }
 
@@ -6571,11 +6594,7 @@ mod tests {
             preference: EncoderPreference::Auto,
         })
         .expect("video encoder");
-        let codec = if enc.name().contains("hevc") {
-            VideoCodec::Hevc
-        } else {
-            VideoCodec::H264
-        };
+        let codec = enc.codec();
         let mut packets = Vec::with_capacity(total_frames);
         for i in 0..total_frames {
             let split = ((i * 12) % (h as usize)) * stride;
@@ -6616,7 +6635,7 @@ mod tests {
             recent_codec_errors: 0,
             encoder: enc.name().to_string(),
             decoder: "hw".to_string(),
-            renderer: "bench".to_string(),
+            renderer: OsdRenderer::Sdl("bench".into()),
             host_name: "bench-host".to_string(),
             fullscreen: false,
             grabbed: false,
