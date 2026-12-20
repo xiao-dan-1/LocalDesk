@@ -4,6 +4,24 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-20
+
+### Added
+- The Host now prefers a clean-room native NVENC backend on compatible NVIDIA drivers. Windows registers DXGI D3D11 textures directly for zero-copy encoding. Linux reuses a CUDA device and registered input buffers across encoder rebuilds. The Wayland capture path still copies pixels through host memory.
+- Set `LOCALDESK_NVENC_BACKEND=ffmpeg` to use the previous backend. The default `auto` path falls back to FFmpeg when native initialization fails. Dynamic driver loading adds no bundled DLLs.
+
+### Changed
+- Native NVENC changes bitrate in place with both reset and force-IDR disabled. Explicit keyframe requests and resolution changes still produce IDRs. The Host uses encoder capabilities to skip the two-second bitrate-cut cooldown on the native path and retains it for FFmpeg HEVC NVENC.
+- The Host checks send pressure, recent frame size and RTT growth before encoding delta frames. Keyframes bypass this check and the Host retries a deferred final desktop update after congestion clears.
+
+### Fixed
+- Improve conversion precision for dark, limited-range BT.601 NV12 pixels.
+- Use capped CQ18 with driver-selected VBV settings at the top rate and a short, bitrate-targeted VBV after a cut. Bound intra-frame QP on recovery independently of resolution.
+
+### Validation and known issues
+- Pre-release hardware checks passed 35/35 at 1080p and 1440p on both the Linux RTX 2070 and Windows RTX 4070 Ti SUPER. The first Linux 1440p run exceeded the 10 ms jitter limit at 10.64 ms. Two repeats passed. Two Windows 1440p runs each measured a 37.2% reduction, 0.9992 recovery SSIM and zero extra IDRs.
+- The reduction measures relative frame size. High-entropy 1440p content still averaged 34,477 bytes per frame on Windows at the 1.5 Mbps setting. The opening IDR grew from about 230 KB to 485 KB. The H.264 recovery step also undershot its initial average on Linux.
+
 ## [1.12.0] - 2026-12-20
 
 ### Added
