@@ -49,15 +49,70 @@ impl ControlTx {
     }
 }
 
+enum Echo {
+    Arm,
+    Clear,
+    Preserve,
+}
+
+trait ControlSink {
+    async fn write(&mut self, item: QueuedControl) -> anyhow::Result<Echo>;
+    fn echo(&mut self);
+}
+
+impl ControlSink for localdesk_transport::ClientControlSender {
+    async fn write(&mut self, item: QueuedControl) -> anyhow::Result<Echo> {
+        match item {
+            QueuedControl::Motion { x, y } => {
+                let sent = self.send_mouse_move(x, y).await?;
+                Ok(if sent.is_some() {
+                    Echo::Arm
+                } else {
+                    Echo::Clear
+                })
+            }
+            QueuedControl::Action {
+                action,
+                position,
+                pending_drag,
+            } => {
+                self.send_pointer_action(action, position, pending_drag)
+                    .await?;
+                Ok(Echo::Clear)
+            }
+            QueuedControl::ReleaseAll => {
+                self.send_pointer(PointerCommand::ReleaseAll).await?;
+                Ok(Echo::Clear)
+            }
+            QueuedControl::Single(msg) => {
+                self.send_control(&msg).await?;
+                Ok(Echo::Preserve)
+            }
+        }
+    }
+
+    fn echo(&mut self) {
+        let _ = self.resend_mouse_move();
+    }
+}
+
 pub(super) async fn run_control_writer(
-    mut sender: localdesk_transport::ClientControlSender,
+    sender: localdesk_transport::ClientControlSender,
+    rx: mpsc::UnboundedReceiver<QueuedControl>,
+    stop: Arc<AtomicBool>,
+    counters: Arc<super::ViewerTelemetryCounters>,
+) {
+    write_controls(sender, rx, stop, counters).await;
+}
+
+async fn write_controls(
+    mut sender: impl ControlSink,
     mut rx: mpsc::UnboundedReceiver<QueuedControl>,
     stop: Arc<AtomicBool>,
     counters: Arc<super::ViewerTelemetryCounters>,
 ) {
     let mut settle = None;
     while !stop.load(Ordering::Acquire) {
-        // Never cancel a partially written control frame when the echo becomes due.
         let item = tokio::select! {
             biased;
             item = rx.recv() => match item {
@@ -66,39 +121,27 @@ pub(super) async fn run_control_writer(
             },
             _ = crate::deadline::wait_until(settle) => {
                 settle = None;
-                let _ = sender.resend_mouse_move();
+                sender.echo();
                 continue;
             }
         };
-        let result = match item {
-            QueuedControl::Motion { x, y } => sender.send_mouse_move(x, y).await.map(|sent| {
-                settle =
-                    sent.map(|_| tokio::time::Instant::now() + crate::deadline::SETTLE_ECHO_DELAY);
-            }),
-            QueuedControl::Action {
-                action,
-                position,
-                pending_drag,
-            } => {
-                settle = None;
-                sender
-                    .send_pointer_action(action, position, pending_drag)
-                    .await
+        if matches!(
+            item,
+            QueuedControl::Single(ControlMsg::RequestKeyframe { .. })
+        ) {
+            counters.pli_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        // The timer only races dequeue, never a partially written reliable frame.
+        match sender.write(item).await {
+            Ok(Echo::Arm) => {
+                settle = Some(tokio::time::Instant::now() + crate::deadline::SETTLE_ECHO_DELAY)
             }
-            QueuedControl::ReleaseAll => {
-                settle = None;
-                sender.send_pointer(PointerCommand::ReleaseAll).await
+            Ok(Echo::Clear) => settle = None,
+            Ok(Echo::Preserve) => {}
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                break;
             }
-            QueuedControl::Single(msg) => {
-                if matches!(msg, ControlMsg::RequestKeyframe { .. }) {
-                    counters.pli_requests.fetch_add(1, Ordering::Relaxed);
-                }
-                sender.send_control(&msg).await
-            }
-        };
-        if result.is_err() {
-            stop.store(true, Ordering::Release);
-            break;
         }
     }
 }
@@ -285,6 +328,75 @@ mod tests {
     use super::*;
     use localdesk_proto::{ChromaFormat, DatagramMsg, PointerMove, VideoCodec};
     use localdesk_transport::QuicClient;
+
+    #[tokio::test]
+    async fn settle_deadline_cannot_cancel_a_partial_control_write() {
+        use localdesk_proto::{encode_framed, MAX_CONTROL_MSG_LEN};
+        use tokio::sync::oneshot;
+
+        enum Event {
+            Bytes(Vec<u8>),
+            Echo,
+        }
+        struct BlockedSink {
+            events: mpsc::UnboundedSender<Event>,
+            resume: Option<oneshot::Receiver<()>>,
+        }
+        impl ControlSink for BlockedSink {
+            async fn write(&mut self, item: QueuedControl) -> anyhow::Result<Echo> {
+                match item {
+                    QueuedControl::Motion { .. } => Ok(Echo::Arm),
+                    QueuedControl::Single(msg) => {
+                        let bytes = encode_framed(&msg, MAX_CONTROL_MSG_LEN)?;
+                        self.events.send(Event::Bytes(bytes[..2].to_vec())).unwrap();
+                        self.resume.take().unwrap().await?;
+                        self.events.send(Event::Bytes(bytes[2..].to_vec())).unwrap();
+                        Ok(Echo::Preserve)
+                    }
+                    _ => panic!("unexpected command"),
+                }
+            }
+            fn echo(&mut self) {
+                self.events.send(Event::Echo).unwrap();
+            }
+        }
+
+        let (tx, rx) = ControlTx::channel();
+        let (events, mut output) = mpsc::unbounded_channel();
+        let (resume, blocked) = oneshot::channel();
+        let sink = BlockedSink {
+            events,
+            resume: Some(blocked),
+        };
+        let msg = ControlMsg::Ping { client_us: 42 };
+        let expected = encode_framed(&msg, MAX_CONTROL_MSG_LEN).unwrap();
+        tx.send_motion(0.2, 0.3).unwrap();
+        tx.send(msg).unwrap();
+        let writer = tokio::spawn(write_controls(sink, rx, Arc::default(), Arc::default()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let Some(Event::Bytes(mut sent)) = output.recv().await else {
+                panic!("missing prefix")
+            };
+            assert_eq!(sent, expected[..2]);
+            tokio::time::sleep(crate::deadline::SETTLE_ECHO_DELAY).await;
+            assert!(matches!(
+                output.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            resume.send(()).expect("partial write was cancelled");
+            let Some(Event::Bytes(tail)) = output.recv().await else {
+                panic!("echo overtook tail")
+            };
+            sent.extend(tail);
+            assert_eq!(sent, expected);
+            assert!(matches!(output.recv().await, Some(Event::Echo)));
+            drop(tx);
+            writer.await.unwrap();
+            assert!(output.recv().await.is_none());
+        })
+        .await
+        .expect("single writer stalled");
+    }
 
     #[test]
     fn pointer_action_queues_one_item_and_releases_outside_the_viewport() {

@@ -45,6 +45,8 @@ use tracing::{debug, info, warn};
 
 mod bench;
 mod input;
+mod publication;
+mod reads;
 mod reorder;
 
 pub use bench::{run_bench_remote, BenchRemoteOptions};
@@ -58,8 +60,10 @@ use input::{
     emit_ephemeral_mouse_move, emit_key, run_control_writer, sdl_mouse_button, send_control_msg,
     ControlTx, MOUSE_COALESCE_INTERVAL,
 };
+use publication::{FrameSlot, SessionFramePublisher};
+use reads::InFlightVideoReads;
 pub(crate) use reorder::VideoReorderBuffer;
-use reorder::{MAX_CONCURRENT_VIDEO_RECV, VIDEO_STALL_TIMEOUT};
+use reorder::VIDEO_STALL_TIMEOUT;
 
 use crate::observability::{
     chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
@@ -880,7 +884,7 @@ struct ViewerWakeEvent;
 type ViewerFrame = (DecodedFrame, FrameTimestamps, u64, Option<Box<FrameProfile>>);
 
 pub(super) struct ViewerLatest {
-    slot: Mutex<Option<ViewerFrame>>,
+    slot: Mutex<FrameSlot>,
     cvar: Condvar,
     dirty: AtomicBool,
     sdl_wake_pending: AtomicBool,
@@ -903,7 +907,7 @@ impl Drop for SdlWakeGuard<'_> {
 impl ViewerLatest {
     fn new() -> Self {
         Self {
-            slot: Mutex::new(None),
+            slot: Mutex::default(),
             cvar: Condvar::new(),
             dirty: AtomicBool::new(false),
             sdl_wake_pending: AtomicBool::new(false),
@@ -938,9 +942,10 @@ impl ViewerLatest {
         self.notify_sdl_only();
     }
 
+    #[cfg(test)]
     fn push(&self, item: ViewerFrame) -> Option<ViewerFrame> {
         let mut prev = if let Ok(mut guard) = self.slot.lock() {
-            let prev = guard.replace(item);
+            let prev = guard.frame.replace(item);
             self.cvar.notify_one();
             prev
         } else {
@@ -958,31 +963,42 @@ impl ViewerLatest {
     }
 
     fn has_frame(&self) -> bool {
-        self.slot.lock().map(|g| g.is_some()).unwrap_or(false)
+        self.slot.lock().map(|g| g.frame.is_some()).unwrap_or(false)
     }
 
     // Requeue only if the decoder has not already supplied something newer.
     // Leave the newest frame pending even on a completely static desktop.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    fn defer_if_latest(&self, mut frame: ViewerFrame) -> Result<bool> {
+    fn defer_if_latest(&self, generation: u64, mut frame: ViewerFrame) -> Result<bool> {
         let mut guard = self.slot.lock().map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-        if guard.is_some() {
+        if guard.generation != generation || guard.frame.is_some() {
             drop(guard);
             if let Some(p) = &mut frame.3 {
                 p.overwritten();
             }
             return Ok(false);
         }
-        *guard = Some(frame);
+        guard.frame = Some(frame);
         Ok(true)
     }
 
-    fn take_frame(&self) -> Result<Option<ViewerFrame>> {
-        let mut guard = self
+    fn take_for_ui(&self) -> Result<(u64, Option<ViewerFrame>)> {
+        let mut slot = self
             .slot
             .lock()
             .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-        Ok(guard.take())
+        Ok((slot.generation, slot.frame.take()))
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.slot
+            .lock()
+            .is_ok_and(|slot| slot.generation == generation)
+    }
+
+    #[cfg(test)]
+    fn take_frame(&self) -> Result<Option<ViewerFrame>> {
+        self.take_for_ui().map(|(_, frame)| frame)
     }
 
     pub(super) fn wait_and_take_frame(
@@ -994,14 +1010,14 @@ impl ViewerLatest {
             .slot
             .lock()
             .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
-        if guard.is_none() && !closed.load(Ordering::Acquire) && !wait.is_zero() {
+        if guard.frame.is_none() && !closed.load(Ordering::Acquire) && !wait.is_zero() {
             let (next_guard, _) = self
                 .cvar
                 .wait_timeout(guard, wait)
                 .map_err(|_| anyhow!("viewer frame mutex poisoned"))?;
             guard = next_guard;
         }
-        Ok(guard.take())
+        Ok(guard.frame.take())
     }
 
     fn prepare_sdl_wait(&self, closed: &AtomicBool, redraw_needed: bool) -> bool {
@@ -1099,6 +1115,7 @@ impl ViewerUiShared {
 }
 
 pub(super) struct SessionWorkers {
+    publisher: Arc<SessionFramePublisher>,
     pub(super) conn_handle: SessionHandle,
     pub(super) ctrl_out_tx: ControlTx,
     pub(super) datagrams_enabled: bool,
@@ -1116,7 +1133,8 @@ pub(super) struct SessionWorkers {
 }
 
 impl SessionWorkers {
-    pub(super) fn abort_and_close(self, close_reason: &[u8]) {
+    fn retire(&self, close_reason: &[u8]) {
+        self.publisher.invalidate();
         self.session_stop.store(true, Ordering::Release);
         self.conn_handle.close(CLOSE_CODE_NORMAL, close_reason);
         self.video_recv_task.abort();
@@ -1129,6 +1147,37 @@ impl SessionWorkers {
         self.bulk_recv_task.abort();
         self.ctrl_send_task.abort();
         self.ctrl_recv_task.abort();
+    }
+
+    pub(super) async fn abort_and_close(mut self, close_reason: &[u8]) {
+        self.retire(close_reason);
+
+        // A handle selected by the supervisor has already yielded its output.
+        // Join any still-running workers before reusing the shared UI state.
+        for task in [
+            &mut self.video_recv_task,
+            &mut self.ping_task,
+            &mut self.bulk_send_task,
+            &mut self.bulk_recv_task,
+            &mut self.ctrl_send_task,
+            &mut self.ctrl_recv_task,
+            &mut self.decode_task,
+        ]
+        .into_iter()
+        .chain(self.dgram_recv_task.iter_mut())
+        {
+            if !task.is_finished() {
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+impl Drop for SessionWorkers {
+    fn drop(&mut self) {
+        if self.publisher.is_current() {
+            self.retire(b"viewer workers dropped");
+        }
     }
 }
 
@@ -1165,13 +1214,13 @@ pub(super) fn spawn_session_workers(
     shared: &ViewerUiShared,
     wake_ui_on_stop: bool,
 ) -> SessionWorkers {
-    let mut decoder_name = decoder.name().to_string();
+    let decoder_name = decoder.name().to_string();
     let conn_handle = session.handle();
     let dgram_rx = session.datagram_receiver();
     let datagrams_enabled = session.datagrams_enabled();
     let bulk_tx = session.bulk_sender();
     let bulk_rx = session.bulk_receiver();
-    let decoder_slot = Arc::new(Mutex::new(decoder_name.clone()));
+    let decoder_slot = Arc::new(Mutex::new(decoder_name));
     let telemetry_meta = ViewerTelemetryMeta {
         peer: peer_addr.to_string(),
         width: info.stream_w,
@@ -1181,6 +1230,11 @@ pub(super) fn spawn_session_workers(
         decoder: Arc::clone(&decoder_slot),
     };
     let telemetry_counters = Arc::new(ViewerTelemetryCounters::default());
+    let publisher = Arc::new(SessionFramePublisher::start(
+        shared,
+        decoder_slot,
+        Arc::clone(&telemetry_counters),
+    ));
     let session_stop = Arc::new(AtomicBool::new(false));
 
     let control_tx = session.control_tx;
@@ -1477,9 +1531,7 @@ pub(super) fn spawn_session_workers(
     let ctrl_pli_recv = ctrl_out_tx.clone();
     let video_recv_task = tokio::spawn(async move {
         let mut reorder = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
-        let mut in_flight = tokio::task::JoinSet::<(u64, u64, Result<EncodedPacket>)>::new();
-        let mut in_flight_cancels: Vec<(u64, tokio::sync::oneshot::Sender<()>)> =
-            Vec::with_capacity(MAX_CONCURRENT_VIDEO_RECV);
+        let mut in_flight = InFlightVideoReads::new();
         let mut min_idr_stream_id: Option<u64> = None;
         let mut accept_closed = false;
 
@@ -1500,7 +1552,6 @@ pub(super) fn spawn_session_workers(
                             continue;
                         }
                     };
-                    in_flight_cancels.retain(|(id, _)| *id != sid);
                     // The IDR already accounted for these streams, even if read won the cancel race.
                     if min_idr_stream_id.is_some_and(|idr_sid| sid < idr_sid) {
                         continue;
@@ -1517,15 +1568,7 @@ pub(super) fn spawn_session_workers(
                                 min_idr_stream_id = Some(
                                     min_idr_stream_id.map_or(idr_sid, |prev| prev.max(idr_sid)),
                                 );
-                                let mut kept = Vec::with_capacity(in_flight_cancels.len());
-                                for (id, tx) in in_flight_cancels.drain(..) {
-                                    if id < idr_sid {
-                                        let _ = tx.send(());
-                                    } else {
-                                        kept.push((id, tx));
-                                    }
-                                }
-                                in_flight_cancels = kept;
+                                in_flight.cancel_below(idr_sid);
                             }
                             for ready_pkt in out.ready {
                                 counters_recv
@@ -1547,11 +1590,10 @@ pub(super) fn spawn_session_workers(
                 }
                 _ = crate::deadline::wait_until(wakeup.map(tokio::time::Instant::from_std)) => {
                     let action = reorder.poll_stall(Instant::now());
-                    if action.cancel_oldest && !in_flight_cancels.is_empty() {
-                        // QUIC accepts in stream order. Free one slot, not the entire window.
-                        let (sid, cancel) = in_flight_cancels.remove(0);
-                        debug!(stream_id = sid, "releasing stalled video reader");
-                        let _ = cancel.send(());
+                    if action.cancel_oldest {
+                        if let Some(sid) = in_flight.cancel_oldest() {
+                            debug!(stream_id = sid, "releasing stalled video reader");
+                        }
                     }
                     if action.request_keyframe {
                         warn!("video stream reorder stall; requesting keyframe");
@@ -1567,14 +1609,12 @@ pub(super) fn spawn_session_workers(
                                 incoming.stop(0);
                                 continue;
                             }
-                            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-                            in_flight_cancels.push((sid, cancel_tx));
-                            in_flight.spawn(async move {
+                            in_flight.spawn(sid, sidx, |cancel| async move {
                                 tokio::select! {
-                                    res = incoming.read_frame() => (sid, sidx, res),
-                                    _ = &mut cancel_rx => {
+                                    res = incoming.read_frame() => res,
+                                    _ = cancel => {
                                         incoming.stop(0);
-                                        (sid, sidx, Err(anyhow!("video stream cancelled")))
+                                        Err(anyhow!("video stream cancelled"))
                                     }
                                 }
                             });
@@ -1589,11 +1629,10 @@ pub(super) fn spawn_session_workers(
         }
     });
 
-    let latest_rx = Arc::clone(&shared.latest);
+    let frames = Arc::clone(&publisher);
     let stop_rx = Arc::clone(&session_stop);
     let ui_closed_rx = Arc::clone(&shared.ui_closed);
     let ctrl_pli = ctrl_out_tx.clone();
-    let counters_rx = Arc::clone(&telemetry_counters);
     let recycle_rx = Arc::clone(&shared.recycle_pool);
     let profile = shared.profile.clone();
     let prefer_cuda_rx = Arc::clone(&shared.prefer_cuda_zero_copy);
@@ -1618,10 +1657,6 @@ pub(super) fn spawn_session_workers(
                             "rebuilt video decoder for packet codec change"
                         );
                         decoder = new_dec;
-                        decoder_name = decoder.name().to_string();
-                        if let Ok(mut slot) = decoder_slot.lock() {
-                            *slot = decoder_name.clone();
-                        }
                     }
                     Err(err) => {
                         warn!(
@@ -1649,31 +1684,24 @@ pub(super) fn spawn_session_workers(
                 sample.as_mut().map(|p| p.decode()),
             ) {
                 Ok((frame, ts)) => {
-                    // Only disable interop if a requested surface was unavailable.
-                    #[cfg(target_os = "windows")]
-                    if requested_cuda && matches!(frame, DecodedFrame::Cpu(_)) {
-                        prefer_cuda_rx.store(false, Ordering::Release);
-                    }
                     if let Some(p) = &mut sample {
                         p.decoded(decode_start_us, frame.width(), frame.height());
                     }
-                    let cur_name = decoder.name();
-                    if cur_name != decoder_name {
-                        decoder_name = cur_name.to_string();
-                        if let Ok(mut slot) = decoder_slot.lock() {
-                            *slot = decoder_name.clone();
-                        }
-                    }
-                    let overwritten = latest_rx.push((frame, ts, decode_start_us, sample));
-                    if let Some((old_frame, _, _, _)) = overwritten {
-                        counters_rx.present_overwritten.fetch_add(1, Ordering::Relaxed);
-                        if let Some(buf) = old_frame.into_recyclable_buffer() {
-                            push_recycled_frame_buf(&recycle_rx, buf);
-                        }
+                    let disable_cuda = cfg!(target_os = "windows")
+                        && requested_cuda
+                        && matches!(frame, DecodedFrame::Cpu(_));
+                    if !frames.publish(
+                        (frame, ts, decode_start_us, sample),
+                        decoder.name(),
+                        disable_cuda,
+                    ) {
+                        break;
                     }
                 }
                 Err(err) => {
-                    counters_rx.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    if !frames.record_error() {
+                        break;
+                    }
                     warn!(
                         seq = pkt.header.seq,
                         error = %err,
@@ -1685,13 +1713,11 @@ pub(super) fn spawn_session_workers(
         }
 
         stop_rx.store(true, Ordering::Release);
-        if wake_ui_on_stop {
-            ui_closed_rx.store(true, Ordering::Release);
-        }
-        wake_viewer_latest(&latest_rx, true);
+        frames.finish(wake_ui_on_stop.then_some(ui_closed_rx.as_ref()));
     });
 
     SessionWorkers {
+        publisher,
         conn_handle,
         ctrl_out_tx,
         datagrams_enabled,
@@ -1804,7 +1830,7 @@ async fn supervise_session_lifecycle(
         }
 
         let kind = workers.conn_handle.disconnect_kind();
-        workers.abort_and_close(b"viewer session ended");
+        workers.abort_and_close(b"viewer session ended").await;
         if let Ok(mut slot) = shared.ctrl_slot.lock() {
             *slot = None;
         }
@@ -2003,7 +2029,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             counters: Arc::clone(&workers.telemetry_counters),
         })
         .await;
-        workers.abort_and_close(b"viewer closed");
+        workers.abort_and_close(b"viewer closed").await;
         return ui_result;
     }
 
@@ -3664,7 +3690,7 @@ fn run_sdl_inner(
             redraw_state.request_redraw();
         }
 
-        let mut maybe_frame = latest.take_frame()?;
+        let (frame_generation, mut maybe_frame) = latest.take_for_ui()?;
         if let Some((_, _, _, Some(p))) = &mut maybe_frame {
             p.take_for_ui();
         }
@@ -3744,7 +3770,7 @@ fn run_sdl_inner(
             if changed_started.is_some() {
                 resolution_changed = true;
                 if let Ok(mut rec) = shared.recorder_slot.lock() {
-                    if let Some(r) = rec.as_mut() {
+                    if let Some(r) = rec.as_mut().filter(|_| latest.is_current(frame_generation)) {
                         r.update_resolution(stream_w, stream_h);
                     }
                 }
@@ -3791,9 +3817,11 @@ fn run_sdl_inner(
             }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             if busy {
-                if !latest.defer_if_latest((frame, ts, decode_start_us, sample))? {
+                if !latest
+                    .defer_if_latest(frame_generation, (frame, ts, decode_start_us, sample))?
+                {
                     if let Ok(guard) = shared.recorder_slot.lock() {
-                        if let Some(rec) = guard.as_ref() {
+                        if let Some(rec) = guard.as_ref().filter(|_| latest.is_current(frame_generation)) {
                             rec.counters.present_overwritten.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -3873,7 +3901,7 @@ fn run_sdl_inner(
                     osd_sampler.record_presented(Instant::now(), ts, offset, decode_start_us);
                 }
                 if let Ok(mut rec) = shared.recorder_slot.lock() {
-                    if let Some(r) = rec.as_mut() {
+                    if let Some(r) = rec.as_mut().filter(|_| latest.is_current(frame_generation)) {
                         r.record_presented(ts, offset, decode_start_us);
                     }
                 }
@@ -4819,12 +4847,12 @@ mod tests {
             Ok((DecodedFrame::Cpu(cap.next_frame()?.unwrap()), FrameTimestamps::default(), 0, None))
         };
         let first = next()?;
-        assert!(latest.defer_if_latest(first)?);
+        assert!(latest.defer_if_latest(0, first)?);
         let pending = latest.take_frame()?.unwrap();
         let newer = next()?;
         let seq = newer.0.seq();
         assert!(latest.push(newer).is_none());
-        assert!(!latest.defer_if_latest(pending)?);
+        assert!(!latest.defer_if_latest(0, pending)?);
         assert_eq!(latest.take_frame()?.unwrap().0.seq(), seq);
         Ok(())
     }
@@ -5378,7 +5406,7 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await;
-        workers.abort_and_close(b"reorder test done");
+        workers.abort_and_close(b"reorder test done").await;
         result.context("recovery IDR never reached the viewer")?
     }
 

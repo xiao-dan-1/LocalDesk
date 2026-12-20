@@ -378,6 +378,11 @@ impl DesktopEncoder {
             }
         }
     }
+    /// Last target accepted by this encoder, after clamping. Not measured throughput.
+    pub fn accepted_bitrate_kbps(&self) -> u32 {
+        self.bitrate
+    }
+
     pub fn update_rate(&mut self, k: u32) -> Result<()> {
         let k = k.clamp(250, self.config.bitrate_kbps.max(250));
         if k == self.bitrate {

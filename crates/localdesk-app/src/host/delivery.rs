@@ -1,0 +1,285 @@
+use super::{build_monitor_list_msg, HostSessionCounters};
+use anyhow::Result;
+use localdesk_core::{CapturedFrame, EncodedPacket, ScreenCapturer};
+use localdesk_proto::ControlMsg;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+pub(super) enum FrameDeliveryCache {
+    #[default]
+    Empty,
+    Cached(Arc<CapturedFrame>),
+    Pending {
+        frame: Arc<CapturedFrame>,
+        sid: u64,
+    },
+}
+
+impl FrameDeliveryCache {
+    pub(super) fn quarantine(&mut self) -> Option<Arc<CapturedFrame>> {
+        match std::mem::take(self) {
+            Self::Empty => None,
+            Self::Cached(frame) | Self::Pending { frame, .. } => Some(frame),
+        }
+    }
+
+    pub(super) fn replace(&mut self, frame: CapturedFrame) -> Option<Arc<CapturedFrame>> {
+        let old = self.quarantine();
+        *self = Self::Cached(Arc::new(frame));
+        old
+    }
+
+    pub(super) fn frame(&self) -> Option<&Arc<CapturedFrame>> {
+        match self {
+            Self::Empty => None,
+            Self::Cached(frame) | Self::Pending { frame, .. } => Some(frame),
+        }
+    }
+
+    pub(super) fn defer(&mut self, sid: u64) {
+        if let Some(frame) = self.quarantine() {
+            *self = Self::Pending { frame, sid };
+        }
+    }
+
+    pub(super) fn encoded(&mut self, sid: u64, success: bool) {
+        if !success {
+            self.defer(sid);
+        } else {
+            self.clear_pending();
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        if let Self::Pending { frame, .. } = self {
+            *self = Self::Cached(frame.clone());
+        }
+    }
+
+    pub(super) fn idle_retry(
+        &mut self,
+        sid: u64,
+        key: bool,
+        capacity: usize,
+        active: bool,
+    ) -> bool {
+        if matches!(self, Self::Pending { sid: owner, .. } if *owner != sid) {
+            // The new viewer can request a cached IDR but never inherits a delta retry.
+            self.clear_pending();
+        }
+        active
+            && (key || (capacity > 0 && matches!(self, Self::Pending { .. })))
+            && self.frame().is_some()
+    }
+}
+
+pub(super) struct ActiveSessionSnapshot {
+    pub sid: u64,
+    pub video: mpsc::Sender<EncodedPacket>,
+    pub control: mpsc::UnboundedSender<ControlMsg>,
+    pub counters: Arc<HostSessionCounters>,
+    pub keyframe: AtomicBool,
+    pub paused: AtomicBool,
+    pub initial_cursor: AtomicBool,
+    pub monitor_switch: Mutex<Option<usize>>,
+    initial_monitors: AtomicBool,
+}
+
+impl ActiveSessionSnapshot {
+    pub(super) fn new(
+        sid: u64,
+        video: mpsc::Sender<EncodedPacket>,
+        control: mpsc::UnboundedSender<ControlMsg>,
+        counters: Arc<HostSessionCounters>,
+    ) -> Self {
+        Self {
+            sid,
+            video,
+            control,
+            counters,
+            keyframe: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            initial_cursor: AtomicBool::new(true),
+            monitor_switch: Mutex::default(),
+            initial_monitors: AtomicBool::new(true),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ActiveSessions(Mutex<Option<Arc<ActiveSessionSnapshot>>>);
+
+impl ActiveSessions {
+    pub(super) fn install(&self, session: Arc<ActiveSessionSnapshot>) {
+        *self.0.lock().unwrap() = Some(session);
+    }
+
+    pub(super) fn retire(&self, sid: u64) {
+        self.0.lock().unwrap().take_if(|s| s.sid == sid);
+    }
+
+    pub(super) fn request_keyframe(&self) {
+        if let Some(s) = self.0.lock().unwrap().as_ref() {
+            s.keyframe.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn monitor_changed(&self) {
+        if let Some(s) = self.0.lock().unwrap().as_ref() {
+            s.initial_cursor.store(true, Ordering::Release);
+            s.keyframe.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn notify_monitors(&self, capturer: &dyn ScreenCapturer, requested: bool) {
+        let control = self.0.lock().unwrap().as_ref().and_then(|s| {
+            (s.initial_monitors.swap(false, Ordering::AcqRel) || requested)
+                .then(|| s.control.clone())
+        });
+        if let Some(tx) = control {
+            let _ = tx.send(build_monitor_list_msg(capturer));
+        }
+    }
+
+    pub(super) fn activity(&self) -> Option<bool> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| !s.paused.load(Ordering::Acquire))
+    }
+
+    pub(super) fn take_monitor_switch(&self) -> Option<usize> {
+        let slot = self.0.lock().unwrap();
+        let request = slot.as_ref()?.monitor_switch.lock().unwrap().take();
+        request
+    }
+
+    pub(super) fn keyframe_requested(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.keyframe.load(Ordering::Acquire))
+    }
+
+    // This is the sole source of a dispatch snapshot. A takeover may happen
+    // while capture blocks, so no channel or keyframe flag escapes beforehand.
+    pub(super) fn capture(
+        &self,
+        capturer: &mut dyn ScreenCapturer,
+    ) -> (
+        Result<Option<CapturedFrame>>,
+        Option<Arc<ActiveSessionSnapshot>>,
+    ) {
+        let result = capturer.next_captured_frame();
+        let session = self.0.lock().unwrap().clone();
+        (result, session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localdesk_core::{RawFrame, SyntheticCapturer};
+
+    fn frame(seq: u64) -> CapturedFrame {
+        let mut frame = SyntheticCapturer::new(16, 16)
+            .next_frame()
+            .unwrap()
+            .unwrap();
+        frame.seq = seq;
+        CapturedFrame::Cpu(frame)
+    }
+
+    #[test]
+    fn idle_delivery_retries_only_the_latest_pending_frame_until_success() {
+        let mut cache = FrameDeliveryCache::default();
+        assert!(!cache.idle_retry(1, true, 1, true));
+        assert!(cache.replace(frame(7)).is_none());
+        assert!(!cache.idle_retry(1, false, 1, true));
+        cache.defer(1);
+        assert!(!cache.idle_retry(1, false, 0, true));
+        assert!(!cache.idle_retry(1, false, 1, false));
+        assert!(cache.idle_retry(1, true, 0, true));
+        assert_eq!(cache.replace(frame(8)).unwrap().seq(), 7);
+        assert!(!cache.idle_retry(1, false, 1, true));
+        cache.encoded(1, false);
+        assert!(cache.idle_retry(1, false, 1, true));
+        cache.encoded(1, false);
+        assert!(cache.idle_retry(1, false, 1, true));
+        assert_eq!(cache.frame().unwrap().seq(), 8);
+        cache.encoded(1, true);
+        assert!(!cache.idle_retry(1, false, 1, true));
+        assert!(cache.idle_retry(1, true, 0, true));
+    }
+
+    #[test]
+    fn quarantine_and_takeover_clear_pending_without_replaying_old_deltas() {
+        let mut cache = FrameDeliveryCache::default();
+        cache.replace(frame(4));
+        cache.defer(1);
+        assert!(!cache.idle_retry(2, false, 2, true));
+        assert!(!cache.idle_retry(1, false, 2, true));
+        assert!(cache.idle_retry(2, true, 0, true));
+        cache.defer(2);
+        assert_eq!(cache.quarantine().unwrap().seq(), 4);
+        assert!(matches!(cache, FrameDeliveryCache::Empty));
+        assert!(!cache.idle_retry(2, true, 2, true));
+        assert!(cache.quarantine().is_none());
+        cache.replace(frame(5));
+        assert!(!cache.idle_retry(2, false, 2, true));
+    }
+
+    #[test]
+    fn takeover_during_capture_returns_one_coherent_dispatch_snapshot() {
+        struct Handoff {
+            sessions: Arc<ActiveSessions>,
+            next: Arc<ActiveSessionSnapshot>,
+        }
+        impl ScreenCapturer for Handoff {
+            fn resolution(&self) -> (u32, u32) {
+                (16, 16)
+            }
+            fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+                self.sessions.install(self.next.clone());
+                self.sessions.retire(1);
+                Ok(None)
+            }
+        }
+
+        let sessions = Arc::new(ActiveSessions::default());
+        let make = |sid| {
+            let (video, _rx) = mpsc::channel(2);
+            let (control, _ctrl_rx) = mpsc::unbounded_channel();
+            Arc::new(ActiveSessionSnapshot::new(
+                sid,
+                video,
+                control,
+                Arc::default(),
+            ))
+        };
+        let first = make(1);
+        sessions.install(first.clone());
+        let next = make(2);
+        let mut cap = Handoff {
+            sessions: sessions.clone(),
+            next: next.clone(),
+        };
+        let (result, session) = sessions.capture(&mut cap);
+        assert!(result.unwrap().is_none());
+        let current = session.unwrap();
+        assert!(Arc::ptr_eq(&current, &next));
+        assert!(current.video.same_channel(&next.video));
+        assert!(current.control.same_channel(&next.control));
+        assert!(Arc::ptr_eq(&current.counters, &next.counters));
+        first.keyframe.store(false, Ordering::Release);
+        assert!(current.keyframe.load(Ordering::Acquire));
+        sessions.retire(2);
+        assert_eq!(sessions.activity(), None);
+    }
+}

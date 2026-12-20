@@ -935,7 +935,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
     .await
     .context("join bench-remote task")?;
 
-    workers.abort_and_close(b"bench-remote complete");
+    workers.abort_and_close(b"bench-remote complete").await;
     report
 }
 
