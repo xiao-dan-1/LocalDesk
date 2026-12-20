@@ -5,7 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SDK_DIR="$ROOT/.win-sdk"
 FFMPEG_DIR="$SDK_DIR/ffmpeg"
 SDL2_DIR="$SDK_DIR/sdl2/x86_64-w64-mingw32"
-OUT_DIR="$ROOT/dist/localdesk-win64"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+OUT_DIR="${LOCALDESK_WIN64_OUT_DIR:-$ROOT/dist/localdesk-win64}"
+TARGET=x86_64-pc-windows-gnu
 
 if [[ ! -d "$FFMPEG_DIR/include" || ! -d "$SDL2_DIR/lib" ]]; then
   echo "ERROR: Missing .win-sdk/ffmpeg or .win-sdk/sdl2. Run SDK setup first." >&2
@@ -19,16 +21,26 @@ export FFMPEG_LINK_MODE="dynamic"
 export BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="--target=x86_64-pc-windows-gnu -isystem /usr/x86_64-w64-mingw32/include"
 export RUSTFLAGS="-L $SDL2_DIR/lib ${RUSTFLAGS:-}"
 
+# Use the same Windows SDK and linker settings for tests and the release binary.
+if [[ ${1:-} == --check-tests ]]; then
+  cargo check --target "$TARGET" --locked --offline --workspace --tests \
+    --manifest-path "$ROOT/Cargo.toml"
+fi
+
 cargo build \
   --locked \
   --offline \
   --release \
   --manifest-path "$ROOT/Cargo.toml" \
-  --target x86_64-pc-windows-gnu \
+  --target "$TARGET" \
   --bin localdesk
 
-EXE="$ROOT/target/x86_64-pc-windows-gnu/release/localdesk.exe"
-rm -rf "$OUT_DIR"
+EXE="$CARGO_TARGET_DIR/$TARGET/release/localdesk.exe"
+# Only the original bundle directory is disposable. Never recursively clear
+# an arbitrary path supplied by the caller.
+if [[ "$OUT_DIR" == "$ROOT/dist/localdesk-win64" ]]; then
+  rm -rf -- "$OUT_DIR"
+fi
 mkdir -p "$OUT_DIR"
 cp "$EXE" "$OUT_DIR/localdesk.exe"
 cp "$SDL2_DIR/bin/SDL2.dll" "$OUT_DIR/SDL2.dll"
