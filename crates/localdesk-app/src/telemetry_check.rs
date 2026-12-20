@@ -929,8 +929,8 @@ pub fn run_check_telemetry(opts: CheckTelemetryOptions) -> Result<()> {
         println!("{note}");
     }
     println!(
-        "{:<24} | {:<32} | {:<14} | {}",
-        "Metric", "Measured", "Threshold", "Status"
+        "{:<24} | {:<32} | {:<14} | Status",
+        "Metric", "Measured", "Threshold"
     );
     println!("{}", "-".repeat(86));
     for r in &rows {
@@ -1091,7 +1091,7 @@ mod tests {
 
     #[test]
     fn groups_interleaved_host_and_viewer_sessions_and_passes_clean_viewer() {
-        let lines = vec![
+        let lines = [
             sample_line(SampleLineOpts {
                 event: "interval", role: "host", mode: "loopback", sid: 1, elapsed_ms: 5000, window_ms: 5000,
                 encoder: "hevc_nvenc", decoder: None, frames: 300, encode_p95: 7.5,
@@ -1319,7 +1319,7 @@ mod tests {
 
     #[test]
     fn aggregates_live_host_intervals_with_idle_windows_honestly() {
-        let lines = vec![
+        let lines = [
             sample_line(SampleLineOpts {
                 event: "interval", role: "host", mode: "persistent", sid: 1, elapsed_ms: 5000, window_ms: 5000,
                 encoder: "hevc_nvenc", decoder: None, frames: 0, encode_p95: 0.0,
@@ -1355,7 +1355,7 @@ mod tests {
 
     #[test]
     fn selects_most_recently_active_session_even_when_short_session_started_later() {
-        let lines = vec![
+        let lines = [
             sample_line(SampleLineOpts {
                 event: "interval", role: "host", mode: "persistent", sid: 1, elapsed_ms: 5000, window_ms: 5000,
                 encoder: "hevc_nvenc", decoder: None, frames: 200, encode_p95: 8.0,

@@ -805,8 +805,8 @@ fn print_unified_report(report: &UnifiedBenchReport) {
     );
     println!("--------------------------------------------------------------------------------------");
     println!(
-        "{:<34} | {:>10} | {:>10} | {:>10} | {}",
-        "Metric", "Min", "Median", "Max", "Unit"
+        "{:<34} | {:>10} | {:>10} | {:>10} | Unit",
+        "Metric", "Min", "Median", "Max"
     );
     println!("--------------------------------------------------------------------------------------");
     for (name, dist) in &report.metrics {
@@ -1395,8 +1395,8 @@ pub(crate) fn run_bench_compare(opts: BenchCompareOptions) -> Result<()> {
         }
         println!("----------------------------------------------------------------------------------------------");
         println!(
-            "{:<34} | {:>10} | {:>10} | {:>10} | {:>8} | {}",
-            "Metric", "BaseMed", "CandMed", "Delta", "Delta%", "Verdict"
+            "{:<34} | {:>10} | {:>10} | {:>10} | {:>8} | Verdict",
+            "Metric", "BaseMed", "CandMed", "Delta", "Delta%"
         );
         println!("----------------------------------------------------------------------------------------------");
         for r in &summary.rows {

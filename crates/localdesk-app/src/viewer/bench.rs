@@ -1148,7 +1148,7 @@ mod tests {
     fn classify_center_patch_detects_bgra_and_i420_colors() {
         let mk_bgra = |b: u8, g: u8, r: u8| -> RawFrame {
             let mut data = vec![0u8; 128 * 128 * 4];
-            for px in data.chunks_exact_mut(4) {
+            for px in data.as_chunks_mut::<4>().0 {
                 px[0] = b;
                 px[1] = g;
                 px[2] = r;

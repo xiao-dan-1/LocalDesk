@@ -734,9 +734,8 @@ impl CudaGlPresenter {
         );
 
         let video_prog = link_program(&gl, VIDEO_VERT_SRC, VIDEO_FRAG_SRC)?;
-        let cursor_prog = link_program(&gl, CURSOR_VERT_SRC, CURSOR_FRAG_SRC).map_err(|err| {
+        let cursor_prog = link_program(&gl, CURSOR_VERT_SRC, CURSOR_FRAG_SRC).inspect_err(|_| {
             unsafe { (gl.delete_program)(video_prog) };
-            err
         })?;
         let mut vao = 0u32;
         let ring = Ring::new();
@@ -1738,7 +1737,7 @@ mod tests {
                 // Cycle four distinct patches so a stale slot has a different color.
                 let color = [[20, 20, 220, 255], [20, 220, 20, 255], [220, 20, 20, 255], [170; 4]][i % 4];
                 for row in raw.data.chunks_exact_mut(width as usize * 4).skip(height as usize / 2 - 32).take(64) {
-                    for pixel in row[width as usize * 2 - 128..][..256].chunks_exact_mut(4) {
+                    for pixel in row[width as usize * 2 - 128..][..256].as_chunks_mut::<4>().0 {
                         pixel.copy_from_slice(&color);
                     }
                 }
@@ -1834,7 +1833,7 @@ mod tests {
         assert_eq!(DRAINED.load(Ordering::Relaxed), 0);
         unsafe extern "system" fn no_fence(_: u32, _: u32) -> *mut c_void { ptr::null_mut() }
         gl.gl.fence_sync = no_fence;
-        let mut display = crate::viewer::ViewerDisplay::CudaGl(gl);
+        let mut display = crate::viewer::ViewerDisplay::CudaGl(Box::new(gl));
         let seq = source.seq;
         let mut frame = DecodedFrame::Cuda(source);
         let prefer = std::sync::atomic::AtomicBool::new(true);

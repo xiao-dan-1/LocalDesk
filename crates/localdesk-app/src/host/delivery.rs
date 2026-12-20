@@ -114,29 +114,33 @@ impl ActiveSessionSnapshot {
 pub(super) struct ActiveSessions(Mutex<Option<Arc<ActiveSessionSnapshot>>>);
 
 impl ActiveSessions {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<ActiveSessionSnapshot>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(super) fn install(&self, session: Arc<ActiveSessionSnapshot>) {
-        *self.0.lock().unwrap() = Some(session);
+        *self.slot() = Some(session);
     }
 
     pub(super) fn retire(&self, sid: u64) {
-        self.0.lock().unwrap().take_if(|s| s.sid == sid);
+        self.slot().take_if(|s| s.sid == sid);
     }
 
     pub(super) fn request_keyframe(&self) {
-        if let Some(s) = self.0.lock().unwrap().as_ref() {
+        if let Some(s) = self.slot().as_ref() {
             s.keyframe.store(true, Ordering::Release);
         }
     }
 
     pub(super) fn monitor_changed(&self) {
-        if let Some(s) = self.0.lock().unwrap().as_ref() {
+        if let Some(s) = self.slot().as_ref() {
             s.initial_cursor.store(true, Ordering::Release);
             s.keyframe.store(true, Ordering::Release);
         }
     }
 
     pub(super) fn notify_monitors(&self, capturer: &dyn ScreenCapturer, requested: bool) {
-        let control = self.0.lock().unwrap().as_ref().and_then(|s| {
+        let control = self.slot().as_ref().and_then(|s| {
             (s.initial_monitors.swap(false, Ordering::AcqRel) || requested)
                 .then(|| s.control.clone())
         });
@@ -146,23 +150,24 @@ impl ActiveSessions {
     }
 
     pub(super) fn activity(&self) -> Option<bool> {
-        self.0
-            .lock()
-            .unwrap()
+        self.slot()
             .as_ref()
             .map(|s| !s.paused.load(Ordering::Acquire))
     }
 
     pub(super) fn take_monitor_switch(&self) -> Option<usize> {
-        let slot = self.0.lock().unwrap();
-        let request = slot.as_ref()?.monitor_switch.lock().unwrap().take();
+        let slot = self.slot();
+        let request = slot
+            .as_ref()?
+            .monitor_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         request
     }
 
     pub(super) fn keyframe_requested(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap()
+        self.slot()
             .as_ref()
             .is_some_and(|s| s.keyframe.load(Ordering::Acquire))
     }
@@ -177,7 +182,7 @@ impl ActiveSessions {
         Option<Arc<ActiveSessionSnapshot>>,
     ) {
         let result = capturer.next_captured_frame();
-        let session = self.0.lock().unwrap().clone();
+        let session = self.slot().clone();
         (result, session)
     }
 }

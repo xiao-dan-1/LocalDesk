@@ -1791,7 +1791,7 @@ fn hex_decode_32(hex: &str) -> Result<[u8; 32]> {
         );
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in clean.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in clean.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).context("non-UTF-8 fingerprint")?;
         out[i] = u8::from_str_radix(s, 16).context("invalid hex in SHA-256 fingerprint")?;
     }

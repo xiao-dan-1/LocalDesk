@@ -230,7 +230,9 @@ fn parse_nvidia_metric(raw: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-fn parse_nvidia_gpu_sample_csv(stdout: &str) -> Option<(Option<f64>, Option<f64>, Option<f64>, Option<f64>)> {
+type NvidiaGpuSample = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+
+fn parse_nvidia_gpu_sample_csv(stdout: &str) -> Option<NvidiaGpuSample> {
     let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
     let parts: Vec<&str> = line.split(',').collect();
     if parts.len() < 4 {

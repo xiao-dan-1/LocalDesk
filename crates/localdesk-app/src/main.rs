@@ -985,8 +985,8 @@ async fn run_monitors() -> Result<()> {
             return Ok(());
         }
         println!(
-            "{:<5} {:<12} {:<24} {:<18} {:<12} {:<6} {}",
-            "INDEX", "CONNECTOR", "MODEL", "MODE", "POSITION", "SCALE", "PRIMARY"
+            "{:<5} {:<12} {:<24} {:<18} {:<12} {:<6} PRIMARY",
+            "INDEX", "CONNECTOR", "MODEL", "MODE", "POSITION", "SCALE"
         );
         for m in &monitors {
             let model = format!("{} {}", m.vendor, m.product);
@@ -1006,7 +1006,7 @@ async fn run_monitors() -> Result<()> {
         println!(
             "Note: GNOME Wayland ScreenCast selects monitors via the portal dialog; run `localdesk authorize-monitors` to update saved monitors cleanly, or `localdesk host --monitor reselect`."
         );
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -1017,8 +1017,8 @@ async fn run_monitors() -> Result<()> {
             return Ok(());
         }
         println!(
-            "{:<5} {:<16} {:<32} {:<12} {:<12} {}",
-            "INDEX", "NAME", "ADAPTER", "RESOLUTION", "POSITION", "PRIMARY"
+            "{:<5} {:<16} {:<32} {:<12} {:<12} PRIMARY",
+            "INDEX", "NAME", "ADAPTER", "RESOLUTION", "POSITION"
         );
         for m in &monitors {
             let res = format!("{}x{}", m.bounds.width, m.bounds.height);
@@ -1036,7 +1036,7 @@ async fn run_monitors() -> Result<()> {
         println!(
             "Hint: pass `localdesk host --monitor <INDEX|NAME|primary>` (default selects primary)."
         );
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -1063,7 +1063,7 @@ async fn run_authorize_monitors(view_only: bool) -> Result<()> {
         }
         println!("Restart the background host service to apply the updated monitor token:");
         println!("  systemctl --user restart localdesk-host.service");
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1208,7 +1208,7 @@ async fn run_doctor() -> Result<()> {
         if fail_count > 0 {
             anyhow::bail!("doctor found {fail_count} blocking issue(s)");
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -1268,7 +1268,7 @@ async fn run_doctor() -> Result<()> {
         );
         println!("-----------------------------");
         println!("Summary: {warn_count} warning(s)");
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]

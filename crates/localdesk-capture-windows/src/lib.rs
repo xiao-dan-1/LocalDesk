@@ -433,7 +433,7 @@ pub fn cf_dib_to_bgra(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
                 } else {
                     dst_row.copy_from_slice(&src_row[..dst_row_bytes]);
                     if !saw_nonzero_alpha {
-                        for px in dst_row.chunks_exact(4) {
+                        for px in dst_row.as_chunks::<4>().0 {
                             if px[3] != 0 {
                                 saw_nonzero_alpha = true;
                                 break;
@@ -447,7 +447,7 @@ pub fn cf_dib_to_bgra(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     }
 
     if bpp == 32 && !saw_nonzero_alpha {
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
@@ -855,25 +855,13 @@ pub enum HookKeyAction {
 
 /// Zero-allocation state machine deciding which keys a foreground-scoped Windows
 /// `WH_KEYBOARD_LL` hook intercepts vs passes through while Keyboard Grab is active.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct WinKeyGrabState {
     held_gui: u8,
     held_alt: u8,
     held_ctrl: u8,
     swallowed_non_gui: [u32; 32],
     swallowed_len: usize,
-}
-
-impl Default for WinKeyGrabState {
-    fn default() -> Self {
-        Self {
-            held_gui: 0,
-            held_alt: 0,
-            held_ctrl: 0,
-            swallowed_non_gui: [0; 32],
-            swallowed_len: 0,
-        }
-    }
 }
 
 impl WinKeyGrabState {
@@ -2207,14 +2195,16 @@ mod win_impl {
                 SRCCOPY,
             );
             let mut out = vec![0u8; (bounds.width as usize) * (bounds.height as usize) * 4];
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let dib_rows = if blt_res.is_ok() {
@@ -3571,7 +3561,7 @@ mod tests {
                 );
                 match action {
                     HookKeyAction::PassThrough => {
-                        assert_ne!(vk == WIN_VK_LWIN && fg && pressed, true);
+                        assert!(!(vk == WIN_VK_LWIN && fg && pressed));
                     }
                     HookKeyAction::PassThroughAndRelease => {
                         assert!(!fg, "PassThroughAndRelease only on focus loss");
@@ -4156,18 +4146,18 @@ mod tests {
                 let h = ((next_u64() % 96) + 1) as u32;
                 let zero_alpha = seed % 3 == 0;
                 let mut bgra = vec![0u8; (w * h * 4) as usize];
-                for chunk in bgra.chunks_exact_mut(4) {
+                for chunk in bgra.as_chunks_mut::<4>().0 {
                     let px = next_u64();
                     chunk[0] = (px & 0xFF) as u8;
                     chunk[1] = ((px >> 8) & 0xFF) as u8;
                     chunk[2] = ((px >> 16) & 0xFF) as u8;
                     chunk[3] = if zero_alpha { 0 } else { ((px >> 24) & 0xFF) as u8 };
                 }
-                let any_nonzero_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+                let any_nonzero_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
                 let dib = bgra_to_cf_dib(w, h, &bgra).expect("valid bgra_to_cf_dib");
                 let (rw, rh, dec) = cf_dib_to_bgra(&dib).expect("roundtrip cf_dib_to_bgra");
                 assert_eq!((rw, rh), (w, h));
-                for (src, dst) in bgra.chunks_exact(4).zip(dec.chunks_exact(4)) {
+                for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(dec.as_chunks::<4>().0) {
                     assert_eq!(dst[0], src[0]);
                     assert_eq!(dst[1], src[1]);
                     assert_eq!(dst[2], src[2]);

@@ -21,7 +21,12 @@ export FFMPEG_LINK_MODE="dynamic"
 export BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="--target=x86_64-pc-windows-gnu -isystem /usr/x86_64-w64-mingw32/include"
 export RUSTFLAGS="-L $SDL2_DIR/lib ${RUSTFLAGS:-}"
 
-# Use the same Windows SDK and linker settings for tests and the release binary.
+# Keep Clippy, tests and the release build on the same Windows SDK and linker settings.
+if [[ ${1:-} == --clippy-only ]]; then
+  exec cargo clippy --target "$TARGET" --workspace --all-targets --locked --offline \
+    --manifest-path "$ROOT/Cargo.toml" -- -D warnings
+fi
+
 if [[ ${1:-} == --check-tests ]]; then
   cargo check --target "$TARGET" --locked --offline --workspace --tests \
     --manifest-path "$ROOT/Cargo.toml"

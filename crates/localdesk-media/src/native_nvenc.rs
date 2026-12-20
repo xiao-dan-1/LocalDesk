@@ -199,8 +199,8 @@ impl Native {
                 && cfg.height >= 144
                 && cfg.width <= 8192
                 && cfg.height <= 8192
-                && cfg.width % 2 == 0
-                && cfg.height % 2 == 0
+                && cfg.width.is_multiple_of(2)
+                && cfg.height.is_multiple_of(2)
                 && cfg.fps > 0,
             "invalid NVENC dimensions or fps"
         );

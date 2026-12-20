@@ -19,7 +19,7 @@ case "${1:-}" in
   *) usage >&2; exit 2 ;;
 esac
 
-echo "[check 1/7] git diff --check"
+echo "[check 1/8] git diff --check"
 git diff --check
 git diff --cached --check
 
@@ -38,16 +38,22 @@ echo "Isolated check directory: $work"
 unset CARGO_ENCODED_RUSTFLAGS RUST_TEST_THREADS
 export RUSTFLAGS="${RUSTFLAGS:-} -D warnings"
 
-echo "[check 2/7] cargo test --locked --offline --workspace"
+# Fail before compiling the workspace if the mandatory lint gate is unavailable.
+if ! cargo clippy --version; then
+  echo "ERROR: cargo clippy is required. Run rustup component add clippy." >&2
+  exit 1
+fi
+
+echo "[check 2/8] cargo test --locked --offline --workspace"
 run_checked_tests workspace --locked --offline --workspace
 
-echo "[check 3/7] Linux release"
+echo "[check 3/8] Linux release"
 cargo build --release --locked --offline
 
-echo "[check 4/7] Windows x64 workspace --tests and release bundle"
+echo "[check 4/8] Windows x64 workspace --tests and release bundle"
 ./scripts/build-win64.sh --check-tests
 
-echo "[check 5/7] Windows driver imports and bundled DLLs"
+echo "[check 5/8] Windows driver imports and bundled DLLs"
 bundle="$LOCALDESK_WIN64_OUT_DIR"
 LC_ALL=C x86_64-w64-mingw32-objdump -p "$bundle/localdesk.exe" > "$work/pe.txt"
 awk '/DLL Name:/ { print tolower($3) }' "$work/pe.txt" > "$work/imports"
@@ -67,14 +73,14 @@ find "$bundle" -iname '*.dll' -printf '%P\n' | LC_ALL=C sort > "$work/actual"
 diff -u "$work/expected" "$work/actual"
 echo "PASS: $(sort -u "$work/imports" | wc -l) distinct imports, no static NVIDIA drivers, 8/8 bundled DLLs"
 
-echo "[check 6/7] cargo clippy (if installed)"
-if cargo clippy --version >/dev/null 2>&1; then
-  cargo clippy --workspace --all-targets --locked --offline -- -D warnings
-else
-  echo "SKIP: cargo-clippy is not installed in the active Rust toolchain"
-fi
+echo "[check 6/8] cargo clippy (Linux and Windows x64)"
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+./scripts/build-win64.sh --clippy-only
 
-echo "[check 7/7] hardware verification ($hw)"
+echo "[check 7/8] isolated script gates"
+./scripts/tests/isolated-gates.sh
+
+echo "[check 8/8] hardware verification ($hw)"
 if [[ $hw == skip ]]; then
   echo "SKIP: hardware gates disabled by --no-hw"
 else

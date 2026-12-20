@@ -69,6 +69,12 @@ chmod +x "$MOCK/bin/"*
 touch "$MOCK/tasks/LocalDeskBenchStimulus-unrelated"
 mkdir "$MOCK/temp/unrelated"
 
+passed=0
+pass_case() {
+  ((passed += 1))
+  echo "PASS: $1"
+}
+
 run_bench_case() {
   local script=$1 scenario=$2 expected=$3 order=$4 rc=0
   : > "$MOCK/events"
@@ -86,7 +92,7 @@ run_bench_case() {
   [[ $(find "$MOCK/tasks" "$MOCK/temp" -mindepth 1 | wc -l) == 2 ]]
   [[ -e "$MOCK/tasks/LocalDeskBenchStimulus-unrelated" && -d "$MOCK/temp/unrelated" ]]
   head -1 "$MOCK/events" >> "$MOCK/runs"
-  echo "PASS: $scenario rc=$rc [$actions]"
+  pass_case "$scenario rc=$rc [$actions]"
 }
 
 run_bench_case bench-remote-g16.sh ready 0 'start status bench bench cleanup'
@@ -106,25 +112,45 @@ grep -Fq 'Get-Process -Id ([int]$Matches[1])' "$MOCK/commands"
 grep -Fq 'Stop-Process -InputObject $owner' "$MOCK/commands"
 grep -Fq 'StartTime.ToUniversalTime().Ticks' "$MOCK/commands"
 grep -Fq -- '-ReadyFile "{2}"' "$MOCK/commands"
-echo 'PASS: distinct run IDs, tasks and directories; no production path or broad process lookup'
+pass_case 'distinct run IDs, tasks and directories; no production path or broad process lookup'
+
+# Model a missing subcommand. Any attempt to start a build must fail this case.
+cat > "$MOCK/bin/cargo" <<'CARGO'
+#!/usr/bin/env bash
+[[ $* == 'clippy --version' ]] || exit 23
+exit 101
+CARGO
+chmod +x "$MOCK/bin/cargo"
+rc=0
+"$ROOT/scripts/check.sh" --no-hw > "$work/no-clippy.log" 2>&1 || rc=$?
+[[ $rc == 1 ]]
+grep -Fq 'ERROR: cargo clippy is required' "$work/no-clippy.log"
+if grep -q 'SKIP:' "$work/no-clippy.log"; then exit 1; fi
+pass_case 'missing cargo-clippy stops check.sh before builds (rc=1)'
 
 source "$ROOT/scripts/lib/check-gates.sh"
 for scope in workspace native_hardware; do
   rc=0
-  assert_tests_ran "$scope" <<< 'test result: ok. 0 passed; 0 failed;' || rc=$?
+  assert_tests_ran "$scope" <<< 'test result: ok. 0 passed; 0 failed;' 2> "$work/zero.log" || rc=$?
   [[ $rc == 1 ]]
-  assert_tests_ran "$scope" <<< 'test result: ok. 1 passed; 0 failed;'
-  echo "PASS: $scope zero rc=$rc positive rc=0"
+  grep -Fq "ERROR: $scope passed=0" "$work/zero.log"
+  assert_tests_ran "$scope" <<< 'test result: ok. 1 passed; 0 failed;' > "$work/positive.log"
+  grep -Fxq "PASS: $scope passed=1" "$work/positive.log"
+  pass_case "$scope zero rc=$rc positive rc=0"
 done
 filtered='test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out;'
-assert_tests_ran native_hardware <<< "$filtered"
-if assert_tests_ran workspace <<< "$filtered"; then exit 1; fi
-if assert_tests_ran workspace </dev/null; then exit 1; fi
+assert_tests_ran native_hardware <<< "$filtered" > /dev/null
+if assert_tests_ran workspace <<< "$filtered" 2> "$work/filtered.log"; then exit 1; fi
+grep -Fq 'ERROR: workspace passed=0' "$work/filtered.log"
+pass_case 'filtered tests count only for native hardware'
+if assert_tests_ran workspace </dev/null 2> "$work/empty.log"; then exit 1; fi
+grep -Fq 'ERROR: workspace passed=0' "$work/empty.log"
+pass_case 'empty workspace output rejected'
 cargo() { echo 'test result: ok. 1 passed; 0 failed;'; return 23; }
 rc=0
-run_checked_tests workspace --workspace || rc=$?
+run_checked_tests workspace --workspace > /dev/null || rc=$?
 [[ $rc == 23 ]]
-echo 'PASS: cargo failure preserved'
+pass_case 'cargo failure preserved'
 
 cat > "$CARGO_TARGET_DIR/release/localdesk" <<'BIN'
 #!/usr/bin/env bash
@@ -138,4 +164,5 @@ verify_hw 1920 1080 > "$work/failed-verify" || rc=$?
 [[ $rc == 19 ]]
 grep -Fq '[cpu before] package_temp=n/a' "$work/failed-verify"
 grep -Fq 'package_throttle_count_delta=n/a' "$work/failed-verify"
-echo 'PASS: missing sensors and failed verification preserve rc=19'
+pass_case 'missing sensors and failed verification preserve rc=19'
+echo "PASS: isolated-gates passed=$passed"

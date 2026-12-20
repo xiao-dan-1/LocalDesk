@@ -506,6 +506,13 @@ impl VideoEncoder for DesktopEncoder {
     }
 }
 
+struct EncoderOutput {
+    kind: FfmpegEncoderKind,
+    width: u32,
+    height: u32,
+    chroma: ChromaFormat,
+}
+
 /// Low-latency FFmpeg video encoder (`hevc_nvenc` / `h264_nvenc` / `libx264`).
 pub struct FfmpegH264Encoder {
     kind: FfmpegEncoderKind,
@@ -666,13 +673,18 @@ impl FfmpegH264Encoder {
         self.bitrate_kbps = clamped;
     }
 
+    fn output_format(&self) -> EncoderOutput {
+        EncoderOutput {
+            kind: self.kind,
+            width: self.width,
+            height: self.height,
+            chroma: self.chroma,
+        }
+    }
+
     fn encode_avframe_inner(
+        output: EncoderOutput,
         codec_ctx: &mut AVCodecContext,
-        backend_name: &'static str,
-        width: u32,
-        height: u32,
-        codec: VideoCodec,
-        chroma: ChromaFormat,
         next_pts: &mut i64,
         av_frame: &mut AVFrame,
         seq: u64,
@@ -715,16 +727,16 @@ impl FfmpegH264Encoder {
         }
 
         if out.is_empty() {
-            bail!("encoder {backend_name} produced no packet for seq {seq}");
+            bail!("encoder {} produced no packet for seq {seq}", output.kind.name());
         }
 
         let payload: Bytes = out.freeze();
         let header = VideoFrameHeader {
             seq,
-            width,
-            height,
-            codec,
-            chroma,
+            width: output.width,
+            height: output.height,
+            codec: output.kind.codec(),
+            chroma: output.chroma,
             is_keyframe,
             timestamps: FrameTimestamps {
                 capture_us,
@@ -869,12 +881,8 @@ impl FfmpegH264Encoder {
         let dst = state.destination(&mut hw_frame)?;
         gpu.surface.copy_to_d3d11_texture(dst)?;
         Self::encode_avframe_inner(
+            self.output_format(),
             &mut self.codec_ctx,
-            self.kind.name(),
-            self.width,
-            self.height,
-            self.kind.codec(),
-            self.chroma,
             &mut self.next_pts,
             &mut hw_frame,
             gpu.seq,
@@ -899,12 +907,8 @@ impl FfmpegH264Encoder {
         }
         let mut input = shared_bgra_frame(frame)?;
         Self::encode_avframe_inner(
+            self.output_format(),
             &mut self.codec_ctx,
-            self.kind.name(),
-            self.width,
-            self.height,
-            self.kind.codec(),
-            self.chroma,
             &mut self.next_pts,
             &mut input,
             frame.seq(),
@@ -970,7 +974,7 @@ impl FfmpegH264Encoder {
             self.sws_src_fmt = src_fmt;
         }
 
-        let sws = self.sws.as_mut().unwrap();
+        let sws = self.sws.as_mut().context("encoder SwsContext missing after initialization")?;
         match src_fmt {
             ffi::AV_PIX_FMT_BGRA => {
                 let row_bytes = (frame.width as usize)
@@ -1053,12 +1057,8 @@ impl VideoEncoder for FfmpegH264Encoder {
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedPacket> {
         self.prepare_input_frame(frame)?;
         Self::encode_avframe_inner(
+            self.output_format(),
             &mut self.codec_ctx,
-            self.kind.name(),
-            self.width,
-            self.height,
-            self.kind.codec(),
-            self.chroma,
             &mut self.next_pts,
             &mut self.input_frame,
             frame.seq,
@@ -1747,8 +1747,7 @@ impl DecoderSwsCache {
 
     fn get_or_init(
         &mut self,
-        w: i32,
-        h: i32,
+        (w, h): (i32, i32),
         src_fmt: ffi::AVPixelFormat,
         dst_fmt: ffi::AVPixelFormat,
         is_full_range: bool,
@@ -1877,8 +1876,8 @@ fn shared_hw_device_ctx(
     hw_name: &'static str,
     hw_type: AVHWDeviceType,
 ) -> Result<AVHWDeviceContext> {
-    static CACHE: OnceLock<Mutex<Vec<(&'static str, std::result::Result<SharedHwDevice, String>)>>> =
-        OnceLock::new();
+    type DeviceEntry = (&'static str, std::result::Result<SharedHwDevice, String>);
+    static CACHE: OnceLock<Mutex<Vec<DeviceEntry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = cache
         .lock()
@@ -2556,8 +2555,7 @@ impl CpuFrameConverter {
         }
 
         let sws = sws_cache.get_or_init(
-            src.width,
-            src.height,
+            (src.width, src.height),
             norm_fmt,
             ffi::AV_PIX_FMT_BGRA,
             is_full_range,
@@ -2674,8 +2672,7 @@ impl CpuFrameConverter {
             *i420_frame = converted;
         }
         let sws = sws_cache.get_or_init(
-            src.width,
-            src.height,
+            (src.width, src.height),
             src.format,
             ffi::AV_PIX_FMT_YUV420P,
             false,
@@ -3636,7 +3633,7 @@ mod tests {
                             for j in y..y + 8 {
                                 let start = (j * 1920 + bx) * 4;
                                 for (col, pix) in
-                                    x.data[start..start + 32].chunks_exact_mut(4).enumerate()
+                                    x.data[start..start + 32].as_chunks_mut::<4>().0.iter_mut().enumerate()
                                 {
                                     let g = if (col + j) % 8 < 4 { a } else { b };
                                     pix.copy_from_slice(&[g, g, g, 255])
@@ -3755,7 +3752,7 @@ mod tests {
         };
         // Limited-range BT.601, rounded independently of the scaler.
         let pixel = [29u8, 24, 20, 255];
-        for p in raw_frame_to_bgra(&raw)?.chunks_exact(4) {
+        for p in raw_frame_to_bgra(&raw)?.as_chunks::<4>().0 {
             assert!(p.iter().zip(pixel).all(|(&a, b)| a.abs_diff(b) <= 1));
         }
         Ok(())
@@ -4915,7 +4912,7 @@ mod tests {
         ];
         for &(cname, bgra_px) in &primaries {
             let mut buf = vec![0u8; (w * h * 4) as usize];
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&bgra_px);
             }
             let raw = RawFrame {

@@ -155,11 +155,12 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         other => other,
     };
 
-    let (capturer, injector, clipboard): (
+    type CaptureBackends = (
         Box<dyn ScreenCapturer>,
         Option<Box<dyn InputInjector>>,
         Option<Box<dyn ClipboardBackend>>,
-    ) = match resolved {
+    );
+    let (capturer, injector, clipboard): CaptureBackends = match resolved {
         CaptureSource::Wayland => {
             #[cfg(target_os = "linux")]
             {
@@ -592,7 +593,7 @@ impl HostAbrLoop {
             .map_or(ABR_TICK_INTERVAL, |prev| now.duration_since(prev));
         let measured_kbps = (u128::from(qd.udp_tx_bytes) * 8_000 / interval.as_micros().max(1))
             .min(u128::from(u32::MAX)) as u32;
-        let mut rates = counters.rates.lock().unwrap();
+        let mut rates = counters.lock_rates();
         let published_kbps = rates.published_kbps;
         let space_drops = rates.encoder.is_some_and(|e| e.needs_drop_spacing);
         let sample = AbrSample {
@@ -681,13 +682,15 @@ async fn send_video_tracked(
     res
 }
 
+type SentFrame = (VideoFrameHeader, usize, u64, Instant);
+
 fn spawn_video_send_task(
     video_tx: localdesk_transport::VideoSender,
     mut pkt_rx: mpsc::Receiver<EncodedPacket>,
     counters: Arc<HostSessionCounters>,
     stop_flag: Arc<AtomicBool>,
 ) -> (
-    mpsc::UnboundedReceiver<(VideoFrameHeader, usize, u64, Instant)>,
+    mpsc::UnboundedReceiver<SentFrame>,
     tokio::task::JoinHandle<()>,
 ) {
     let (sent_tx, sent_rx) = mpsc::unbounded_channel();
@@ -768,7 +771,7 @@ struct PendingWrite<'a>(&'a HostSessionCounters);
 
 impl Drop for PendingWrite<'_> {
     fn drop(&mut self) {
-        self.0.pressure.lock().unwrap().pending = None;
+        self.0.lock_pressure().pending = None;
     }
 }
 
@@ -780,20 +783,26 @@ impl HostSessionCounters {
         }
     }
 
+    fn lock_rates(&self) -> std::sync::MutexGuard<'_, RateSnapshot> {
+        self.rates.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_pressure(&self) -> std::sync::MutexGuard<'_, SendPressure> {
+        self.pressure.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn rates(&self) -> RateSnapshot {
-        *self.rates.lock().unwrap()
+        *self.lock_rates()
     }
 
     fn begin_write(&self, now: Instant, bytes: usize) -> PendingWrite<'_> {
-        self.pressure.lock().unwrap().pending = Some((now, bytes));
+        self.lock_pressure().pending = Some((now, bytes));
         PendingWrite(self)
     }
 
     fn should_defer(&self, key: bool, capacity: usize, max_capacity: usize, kbps: u32) -> bool {
         !key && self
-            .pressure
-            .lock()
-            .unwrap()
+            .lock_pressure()
             .sample(Instant::now(), max_capacity.saturating_sub(capacity), kbps)
             .is_some_and(|p| p.defer(key, capacity))
     }
@@ -827,6 +836,13 @@ impl HostSessionCounters {
             pli_requests: self.pli_requests.load(Ordering::Relaxed),
         }
     }
+}
+
+struct SentVideoStats<'a> {
+    frames: u64,
+    bytes: u64,
+    idr: u64,
+    stats: &'a LatencyStats,
 }
 
 struct HostTelemetryRecorder {
@@ -906,13 +922,11 @@ impl HostTelemetryRecorder {
         event: &'static str,
         window_ms: u64,
         elapsed_ms: u64,
-        frames: u64,
-        bytes: u64,
-        idr: u64,
+        sent: SentVideoStats<'_>,
         counters: HostCounterSnapshot,
         quic_delta: QuicStatsSnapshot,
-        stats: &LatencyStats,
     ) -> TelemetrySummary {
+        let SentVideoStats { frames, bytes, idr, stats } = sent;
         let rep = stats.report();
         let encode_ms: StageSummary = rep.as_ref().map(|r| r.encode).unwrap_or_default();
         let jitter_ms: StageSummary = rep.as_ref().map(|r| r.jitter).unwrap_or_default();
@@ -999,12 +1013,14 @@ impl HostTelemetryRecorder {
             "interval",
             window_ms,
             elapsed_ms,
-            self.win_frames,
-            self.win_bytes,
-            self.win_idr,
+            SentVideoStats {
+                frames: self.win_frames,
+                bytes: self.win_bytes,
+                idr: self.win_idr,
+                stats: &self.window_stats,
+            },
             delta_counters,
             quic_delta,
-            &self.window_stats,
         );
         emit_telemetry(&summary);
 
@@ -1025,12 +1041,14 @@ impl HostTelemetryRecorder {
             "session_end",
             elapsed_ms,
             elapsed_ms,
-            self.tot_frames,
-            self.tot_bytes,
-            self.tot_idr,
+            SentVideoStats {
+                frames: self.tot_frames,
+                bytes: self.tot_bytes,
+                idr: self.tot_idr,
+                stats: &self.session_stats,
+            },
             cur_counters,
             quic_tot,
-            &self.session_stats,
         );
         emit_telemetry(&summary);
     }
@@ -1510,7 +1528,7 @@ async fn serve_sessions_inner(
                     observe(encoder);
                 }
                 let profile = EncoderProfile::current(encoder);
-                if counters.rates.lock().unwrap().observe(profile, accepted) {
+                if counters.lock_rates().observe(profile, accepted) {
                     let (w, h) = encoder.output_resolution();
                     quic_host_cap.update_stream_info(w, h, encoder.codec(), profile.name);
                 }
@@ -1638,7 +1656,7 @@ async fn serve_sessions_inner(
                             if let Ok(mut guard) = input_guard_cap.lock() {
                                 guard.release_all();
                             }
-                            let mut next_cfg = encoder_cfg.clone();
+                            let mut next_cfg = encoder_cfg;
                             next_cfg.width = target_w;
                             next_cfg.height = target_h;
                             next_cfg.bitrate_kbps = max_bitrate_kbps;
@@ -2285,7 +2303,7 @@ fn spawn_session_task(
                     }
                     if recent_rtt.due(completed) {
                         let rise = recent_rtt.sample(completed, conn_video.stats().rtt_us);
-                        counters.pressure.lock().unwrap().rtt = Some((completed, rise));
+                        counters.lock_pressure().rtt = Some((completed, rise));
                     }
                     telemetry.record_sent_header(&header, payload_len, sent_done_us);
                 }
@@ -3327,12 +3345,14 @@ mod tests {
             "interval",
             5000,
             5000,
-            rec.win_frames,
-            rec.win_bytes,
-            rec.win_idr,
+            SentVideoStats {
+                frames: rec.win_frames,
+                bytes: rec.win_bytes,
+                idr: rec.win_idr,
+                stats: &rec.window_stats,
+            },
             HostCounterSnapshot::default(),
             QuicStatsSnapshot::default(),
-            &rec.window_stats,
         );
         assert_eq!(win_sum.stats_samples, 600);
         assert!(win_sum.stats_truncated);
@@ -3341,12 +3361,14 @@ mod tests {
             "session_end",
             5000,
             5000,
-            rec.tot_frames,
-            rec.tot_bytes,
-            rec.tot_idr,
+            SentVideoStats {
+                frames: rec.tot_frames,
+                bytes: rec.tot_bytes,
+                idr: rec.tot_idr,
+                stats: &rec.session_stats,
+            },
             HostCounterSnapshot::default(),
             QuicStatsSnapshot::default(),
-            &rec.session_stats,
         );
         assert_eq!(ses_sum.stats_samples, 650);
         assert!(!ses_sum.stats_truncated);

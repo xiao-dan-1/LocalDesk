@@ -313,9 +313,7 @@ impl MouseCoalescer {
     }
 
     pub(crate) fn next_due_in(&self, now: Instant) -> Option<Duration> {
-        if self.pending.is_none() {
-            return None;
-        }
+        self.pending?;
         match self.last_sent {
             Some(last) => Some(self.min_interval.saturating_sub(now.duration_since(last))),
             None => Some(Duration::ZERO),

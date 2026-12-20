@@ -1742,9 +1742,7 @@ async fn wait_ui_abort_or_sleep(
 
 async fn supervise_session_lifecycle(
     opts: ViewerOptions,
-    initial_session: ClientSession,
-    initial_info: WelcomeInfo,
-    initial_decoder: FfmpegH264Decoder,
+    initial: (ClientSession, WelcomeInfo, FfmpegH264Decoder),
     shared: Arc<ViewerUiShared>,
     mut ui_closed_rx: tokio::sync::watch::Receiver<bool>,
     telemetry_mode: &'static str,
@@ -1753,9 +1751,7 @@ async fn supervise_session_lifecycle(
 ) {
     let mut policy = policy;
     let mut session_id: u64 = 1;
-    let mut cur_session = initial_session;
-    let mut cur_info = initial_info;
-    let mut cur_decoder = initial_decoder;
+    let (mut cur_session, mut cur_info, mut cur_decoder) = initial;
 
     'supervisor: loop {
         shared.host_locked.store(false, Ordering::Release);
@@ -2043,9 +2039,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
 
     let mut sup_handle = tokio::spawn(supervise_session_lifecycle(
         opts,
-        session,
-        info,
-        decoder,
+        (session, info, decoder),
         Arc::clone(&shared),
         ui_closed_rx,
         "sdl",
@@ -2250,7 +2244,7 @@ type SdlCreator = OnceCell<sdl2::render::TextureCreator<sdl2::video::WindowConte
 pub(super) enum ViewerDisplay {
     Sdl(sdl2::render::Canvas<sdl2::video::Window>),
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    CudaGl(CudaGlPresenter),
+    CudaGl(Box<CudaGlPresenter>),
 }
 
 impl ViewerDisplay {
@@ -2278,7 +2272,7 @@ impl ViewerDisplay {
         if let Some(gl) = try_cuda_gl(pref, || {
             CudaGlPresenter::new(video, title, win_w, win_h, fullscreen)
         }) {
-            return Ok((Self::CudaGl(gl), video.current_video_driver().into(), "cuda-gl".into()));
+            return Ok((Self::CudaGl(Box::new(gl)), video.current_video_driver().into(), "cuda-gl".into()));
         }
         Self::open_sdl(video, title, win_w, win_h, fullscreen)
     }
@@ -2454,9 +2448,7 @@ pub(crate) fn should_stop_text_input(enable_input: bool) -> bool {
     enable_input
 }
 
-fn refresh_viewer_title(
-    window: &mut sdl2::video::Window,
-    display_meta: &Mutex<ViewerDisplayMeta>,
+struct ViewerTitleState<'a> {
     stream_w: u32,
     stream_h: u32,
     one_to_one: bool,
@@ -2465,7 +2457,13 @@ fn refresh_viewer_title(
     grabbed: bool,
     host_locked: bool,
     input_blocked: bool,
-    reconnect_banner: Option<&str>,
+    reconnect_banner: Option<&'a str>,
+}
+
+fn refresh_viewer_title(
+    window: &mut sdl2::video::Window,
+    display_meta: &Mutex<ViewerDisplayMeta>,
+    state: ViewerTitleState<'_>,
     stats: &LatencyStats,
     last_hud: &mut Instant,
 ) {
@@ -2482,16 +2480,16 @@ fn refresh_viewer_title(
         .unwrap_or_else(|_| ("host".to_string(), "video".to_string(), None));
     let title = format_viewer_title(&ViewerTitleParams {
         host_name: &host_name,
-        stream_w,
-        stream_h,
+        stream_w: state.stream_w,
+        stream_h: state.stream_h,
         encoder_label: &encoder_label,
-        one_to_one,
-        fullscreen,
-        enable_input,
-        grabbed,
-        host_locked,
-        input_blocked,
-        reconnect_banner,
+        one_to_one: state.one_to_one,
+        fullscreen: state.fullscreen,
+        enable_input: state.enable_input,
+        grabbed: state.grabbed,
+        host_locked: state.host_locked,
+        input_blocked: state.input_blocked,
+        reconnect_banner: state.reconnect_banner,
         monitor_badge: monitor_badge.as_deref(),
         report: report.as_ref(),
     });
@@ -2595,7 +2593,7 @@ pub(crate) fn viewer_event_wait_ms(
     if min_dur.is_zero() {
         return 0;
     }
-    let millis = (min_dur.as_micros() + 999) / 1000;
+    let millis = min_dur.as_micros().div_ceil(1000);
     (millis as u32).clamp(1, 100)
 }
 
@@ -3048,15 +3046,17 @@ fn run_sdl_inner(
             refresh_viewer_title(
                 display.window_mut(),
                 &shared.display_meta,
-                stream_w,
-                stream_h,
-                one_to_one,
-                fullscreen,
-                enable_input,
-                grabbed,
-                last_host_locked,
-                last_input_block.is_some(),
-                $banner,
+                ViewerTitleState {
+                    stream_w,
+                    stream_h,
+                    one_to_one,
+                    fullscreen,
+                    enable_input,
+                    grabbed,
+                    host_locked: last_host_locked,
+                    input_blocked: last_input_block.is_some(),
+                    reconnect_banner: $banner,
+                },
                 &stats,
                 &mut last_hud,
             )
@@ -3563,7 +3563,7 @@ fn run_sdl_inner(
             && cursor_snap.visible
             && !cur_host_locked_for_cursor;
         if show_overlay_cursor {
-            if let (Some(tc), Some(ref bmp)) =
+            if let (Some(tc), Some(bmp)) =
                 (texture_creator.get(), cursor_snap.shape.as_ref())
             {
                 let needs_tex = overlay_cursor
@@ -3896,7 +3896,7 @@ fn run_sdl_inner(
                     gl.redraw_current_surface(gl_hud_overlay.as_ref(), gl_overlay.as_ref());
                 }
                 ViewerDisplay::Sdl(canvas) => {
-                    if let (Some(ref frame), Some(tc), Some(tex)) =
+                    if let (Some(frame), Some(tc), Some(tex)) =
                         (last_frame.as_ref(), texture_creator.get(), texture.as_mut())
                     {
                         if frame.width == tex_w
@@ -5570,9 +5570,7 @@ mod tests {
         };
         let sup_a = tokio::spawn(supervise_session_lifecycle(
             opts_a,
-            sess_a,
-            parsed_a,
-            dec_a,
+            (sess_a, parsed_a, dec_a),
             Arc::clone(&shared_a),
             ui_rx_a,
             "test",
@@ -5670,9 +5668,7 @@ mod tests {
                 fullscreen: false,
                 osd: false,
             },
-            sess_b,
-            parsed_b,
-            dec_b,
+            (sess_b, parsed_b, dec_b),
             shared_b,
             ui_rx_b,
             "test",
@@ -5770,9 +5766,7 @@ mod tests {
                 fullscreen: false,
                 osd: false,
             },
-            sess_c,
-            parsed_c,
-            dec_c,
+            (sess_c, parsed_c, dec_c),
             shared_c,
             ui_rx_c,
             "test",
@@ -6401,14 +6395,14 @@ mod tests {
         );
 
         let mut cursor_rgba = vec![0u8; 32 * 32 * 4];
-        for px in cursor_rgba.chunks_exact_mut(4) {
+        for px in cursor_rgba.as_chunks_mut::<4>().0 {
             px[0] = 255;
             px[1] = 255;
             px[2] = 255;
             px[3] = 220;
         }
         let mut cursor_bgra = cursor_rgba.clone();
-        for px in cursor_bgra.chunks_exact_mut(4) {
+        for px in cursor_bgra.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
 

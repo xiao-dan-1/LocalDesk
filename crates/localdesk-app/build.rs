@@ -19,9 +19,12 @@ fn watch(path: &Path) {
     }
 }
 
-fn main() {
+fn main() -> Result<(), &'static str> {
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
-    let root = Path::new(&manifest).parent().unwrap().parent().unwrap();
+    let root = Path::new(&manifest)
+        .ancestors()
+        .nth(2)
+        .ok_or("expected the app manifest directory under <workspace>/crates")?;
     // Watch inputs, not the repository root (which also contains target and dist).
     for name in [
         "crates",
@@ -77,4 +80,5 @@ fn main() {
     println!("cargo:rustc-env=LOCALDESK_GIT_COMMIT={commit}");
     println!("cargo:rustc-env=LOCALDESK_GIT_WORKTREE_STATE={state}");
     println!("cargo:rustc-env=LOCALDESK_GIT_DIRTY={}", state != "clean");
+    Ok(())
 }

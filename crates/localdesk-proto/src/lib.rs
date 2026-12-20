@@ -60,10 +60,7 @@ pub fn should_prefer_clipboard_image_over_text(text: Option<&str>) -> bool {
     let has_img_ext = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"]
         .iter()
         .any(|ext| path_part.ends_with(ext));
-    if has_img_ext && (!s.chars().any(char::is_whitespace) || s.contains('/') || s.contains('\\')) {
-        return true;
-    }
-    false
+    has_img_ext && (!s.chars().any(char::is_whitespace) || s.contains('/') || s.contains('\\'))
 }
 
 /// Maximum cursor bitmap width or height in pixels.
@@ -709,7 +706,13 @@ pub fn encode_video_header_fixed(header: &VideoFrameHeader) -> [u8; VIDEO_FRAME_
 /// Zero-allocation decoder for the 77-byte body of [`VideoFrameHeader`] (after 4-byte length prefix).
 #[inline]
 pub fn decode_video_header_body(body: &[u8; 77]) -> Result<VideoFrameHeader, ProtoError> {
-    let codec = match u32::from_le_bytes([body[16], body[17], body[18], body[19]]) {
+    fn field<const N: usize>(body: &[u8; 77], offset: usize) -> [u8; N] {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(&body[offset..offset + N]);
+        bytes
+    }
+
+    let codec = match u32::from_le_bytes(field(body, 16)) {
         0 => VideoCodec::H264,
         1 => VideoCodec::Hevc,
         other => {
@@ -718,7 +721,7 @@ pub fn decode_video_header_body(body: &[u8; 77]) -> Result<VideoFrameHeader, Pro
             ))));
         }
     };
-    let chroma = match u32::from_le_bytes([body[20], body[21], body[22], body[23]]) {
+    let chroma = match u32::from_le_bytes(field(body, 20)) {
         0 => ChromaFormat::Yuv420,
         1 => ChromaFormat::Yuv444,
         other => {
@@ -737,21 +740,21 @@ pub fn decode_video_header_body(body: &[u8; 77]) -> Result<VideoFrameHeader, Pro
         }
     };
     Ok(VideoFrameHeader {
-        seq: u64::from_le_bytes(body[0..8].try_into().unwrap()),
-        width: u32::from_le_bytes(body[8..12].try_into().unwrap()),
-        height: u32::from_le_bytes(body[12..16].try_into().unwrap()),
+        seq: u64::from_le_bytes(field(body, 0)),
+        width: u32::from_le_bytes(field(body, 8)),
+        height: u32::from_le_bytes(field(body, 12)),
         codec,
         chroma,
         is_keyframe,
         timestamps: FrameTimestamps {
-            capture_us: u64::from_le_bytes(body[25..33].try_into().unwrap()),
-            encode_done_us: u64::from_le_bytes(body[33..41].try_into().unwrap()),
-            send_us: u64::from_le_bytes(body[41..49].try_into().unwrap()),
-            recv_us: u64::from_le_bytes(body[49..57].try_into().unwrap()),
-            decode_done_us: u64::from_le_bytes(body[57..65].try_into().unwrap()),
-            present_us: u64::from_le_bytes(body[65..73].try_into().unwrap()),
+            capture_us: u64::from_le_bytes(field(body, 25)),
+            encode_done_us: u64::from_le_bytes(field(body, 33)),
+            send_us: u64::from_le_bytes(field(body, 41)),
+            recv_us: u64::from_le_bytes(field(body, 49)),
+            decode_done_us: u64::from_le_bytes(field(body, 57)),
+            present_us: u64::from_le_bytes(field(body, 65)),
         },
-        payload_len: u32::from_le_bytes(body[73..77].try_into().unwrap()),
+        payload_len: u32::from_le_bytes(field(body, 73)),
     })
 }
 

@@ -68,23 +68,22 @@ pub fn evaluate_bgra_quality(
     } else {
         std::thread::scope(|s| {
             let mut handles = Vec::new();
-            let mut ref_chunks = ref_luma.chunks_mut(stripe_rows * w);
-            let mut cand_chunks = cand_luma.chunks_mut(stripe_rows * w);
-            for tid in 0..threads {
+            let stripes = ref_luma
+                .chunks_mut(stripe_rows * w)
+                .zip(cand_luma.chunks_mut(stripe_rows * w));
+            for (tid, (r_luma, c_luma)) in stripes.enumerate() {
                 let y0 = tid * stripe_rows;
-                if y0 >= h {
-                    break;
-                }
                 let y1 = (y0 + stripe_rows).min(h);
-                let r_luma = ref_chunks.next().unwrap();
-                let c_luma = cand_chunks.next().unwrap();
                 let r_pix = &reference[y0 * w * 4..y1 * w * 4];
                 let c_pix = &candidate[y0 * w * 4..y1 * w * 4];
                 handles.push(s.spawn(move || {
                     eval_stripe(r_pix, c_pix, r_luma, c_luma, w, y1 - y0)
                 }));
             }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect()
         })
     };
 
@@ -146,7 +145,7 @@ fn eval_stripe(
     let mut chr_sq = 0.0_f64;
     let mut cchr_sq = 0.0_f64;
     let mut c_cnt = 0usize;
-    for (i, (rp, cp)) in r_pix.chunks_exact(4).zip(c_pix.chunks_exact(4)).enumerate() {
+    for (i, (rp, cp)) in r_pix.as_chunks::<4>().0.iter().zip(c_pix.as_chunks::<4>().0).enumerate() {
         let (rb, rg, rr) = (rp[0] as i32, rp[1] as i32, rp[2] as i32);
         let (cb_b, cg, cr_r) = (cp[0] as i32, cp[1] as i32, cp[2] as i32);
         let (db, dg, dr) = ((rb - cb_b) as i64, (rg - cg) as i64, (rr - cr_r) as i64);
@@ -322,8 +321,7 @@ impl ScreenCapturer for FineTextCapturer {
         let bar_x1 = (bar_x0 + bar_w).min(self.width);
         fill_rect_bgra(
             &mut data,
-            self.width,
-            self.height,
+            (self.width, self.height),
             bar_x0,
             bar_y0,
             bar_x1.saturating_sub(bar_x0),
@@ -356,12 +354,11 @@ fn build_fine_text_canvas(width: u32, height: u32) -> Vec<u8> {
     let mut buf = vec![0u8; (width * height * 4) as usize];
 
     // Light document background on the left half
-    fill_rect_bgra(&mut buf, width, height, 0, 0, width / 2, height, [250, 248, 245, 255]);
+    fill_rect_bgra(&mut buf, (width, height), 0, 0, width / 2, height, [250, 248, 245, 255]);
     // Dark IDE background on the right half
     fill_rect_bgra(
         &mut buf,
-        width,
-        height,
+        (width, height),
         width / 2,
         0,
         width - width / 2,
@@ -372,12 +369,11 @@ fn build_fine_text_canvas(width: u32, height: u32) -> Vec<u8> {
     // 1px horizontal and vertical thin-stroke grids (mimic CJK horizontal strokes and UI hairlines)
     for step in 0..16 {
         let y = 40 + step * 10;
-        fill_rect_bgra(&mut buf, width, height, 40, y, 220, 1, [20, 20, 20, 255]);
+        fill_rect_bgra(&mut buf, (width, height), 40, y, 220, 1, [20, 20, 20, 255]);
         let y_dark = 40 + step * 10;
         fill_rect_bgra(
             &mut buf,
-            width,
-            height,
+            (width, height),
             width / 2 + 40,
             y_dark,
             220,
@@ -387,7 +383,7 @@ fn build_fine_text_canvas(width: u32, height: u32) -> Vec<u8> {
     }
     for step in 0..16 {
         let x = 280 + step * 10;
-        fill_rect_bgra(&mut buf, width, height, x, 40, 1, 160, [20, 20, 20, 255]);
+        fill_rect_bgra(&mut buf, (width, height), x, 40, 1, 160, [20, 20, 20, 255]);
     }
 
     // Crisp 1x scale (5x7 bitmap, 1px strokes) colored text on light background
@@ -402,8 +398,7 @@ fn build_fine_text_canvas(width: u32, height: u32) -> Vec<u8> {
     for (idx, (line, color)) in light_lines.iter().enumerate() {
         draw_text_5x7(
             &mut buf,
-            width,
-            height,
+            (width, height),
             40,
             240 + (idx as u32) * 28,
             1,
@@ -412,8 +407,7 @@ fn build_fine_text_canvas(width: u32, height: u32) -> Vec<u8> {
         );
         draw_text_5x7(
             &mut buf,
-            width,
-            height,
+            (width, height),
             40,
             440 + (idx as u32) * 36,
             2,
@@ -435,8 +429,7 @@ fn build_fine_text_canvas(width: u32, height: u32) -> Vec<u8> {
     for (idx, (line, color)) in dark_lines.iter().enumerate() {
         draw_text_5x7(
             &mut buf,
-            width,
-            height,
+            (width, height),
             dark_x,
             240 + (idx as u32) * 28,
             1,
@@ -445,8 +438,7 @@ fn build_fine_text_canvas(width: u32, height: u32) -> Vec<u8> {
         );
         draw_text_5x7(
             &mut buf,
-            width,
-            height,
+            (width, height),
             dark_x,
             440 + (idx as u32) * 36,
             2,
@@ -460,8 +452,7 @@ fn build_fine_text_canvas(width: u32, height: u32) -> Vec<u8> {
 
 fn fill_rect_bgra(
     buf: &mut [u8],
-    img_w: u32,
-    img_h: u32,
+    (img_w, img_h): (u32, u32),
     x: u32,
     y: u32,
     w: u32,
@@ -481,8 +472,7 @@ fn fill_rect_bgra(
 
 fn draw_text_5x7(
     buf: &mut [u8],
-    img_w: u32,
-    img_h: u32,
+    (img_w, img_h): (u32, u32),
     start_x: u32,
     start_y: u32,
     scale: u32,
@@ -497,8 +487,7 @@ fn draw_text_5x7(
                 if (row_bits >> (4 - col)) & 1 == 1 {
                     fill_rect_bgra(
                         buf,
-                        img_w,
-                        img_h,
+                        (img_w, img_h),
                         cursor_x + col * scale,
                         start_y + (row_idx as u32) * scale,
                         scale,
@@ -612,7 +601,7 @@ mod tests {
         for y in 0..sh {
             let dy = (y * dh) / sh;
             for x in 0..sw {
-                let dx = (x * dw) / dw.max(1) * 0 + (x * dw) / sw;
+                let dx = (x * dw) / sw;
                 let didx = (dy * dw + dx) * 4;
                 let uidx = (y * sw + x) * 4;
                 up[uidx..uidx + 4].copy_from_slice(&down[didx..didx + 4]);

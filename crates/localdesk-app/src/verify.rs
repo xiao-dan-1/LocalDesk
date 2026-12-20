@@ -1095,9 +1095,13 @@ fn idle_exempts_only_outstanding_warmup_frames_once() -> Result<()> {
     let mut source = IdleCapturer::new(320, 192);
     let mut frames = Vec::new();
     for _ in 0..4 {
-        frames.push(source.next_frame()?.unwrap().seq);
+        frames.push(source.next_frame()?.context("missing idle warmup frame")?.seq);
     }
-    let mut idle = source.scene.lock().unwrap().freeze(&frames[..3])?;
+    let mut idle = source
+        .scene
+        .lock()
+        .map_err(|_| anyhow!("idle scene poisoned"))?
+        .freeze(&frames[..3])?;
     assert!(source.next_frame()?.is_none());
     idle.observe(frames[3]);
     assert_eq!(idle.unexpected, 0);
@@ -1105,7 +1109,7 @@ fn idle_exempts_only_outstanding_warmup_frames_once() -> Result<()> {
     idle.observe(frames[0]);
     assert_eq!(idle.unexpected, 2);
     source.inner.set_static_mode(false);
-    let late = source.next_frame()?.unwrap().seq;
+    let late = source.next_frame()?.context("missing frame after unfreeze")?.seq;
     idle.observe(late);
     assert_eq!(idle.unexpected, 3);
     Ok(())
@@ -1482,12 +1486,18 @@ async fn late_mouse_datagram_cannot_retarget_reliable_pointer_actions() -> Resul
     let recorded = &state;
     let wait_for = |x| async move {
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !recorded.lock().unwrap().events.contains(&pos(x)) {
+            while !recorded
+                .lock()
+                .map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?
+                .events
+                .contains(&pos(x))
+            {
                 tokio::task::yield_now().await;
             }
+            anyhow::Ok(())
         })
         .await
-        .context("motion did not reach the injector")
+        .context("motion did not reach the injector")?
     };
     let button = |pressed| PointerAction::Button {
         button: MouseButton::Left,
@@ -1538,7 +1548,7 @@ async fn late_mouse_datagram_cannot_retarget_reliable_pointer_actions() -> Resul
     host.shutdown_checked("pointer-order").await?;
 
     assert_eq!(
-        state.lock().unwrap().events,
+        state.lock().map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?.events,
         [
             pos(0.125),
             pos(0.75),
@@ -2371,7 +2381,7 @@ impl ScreenCapturer for MultiMonitorCapturer {
             let banner_bytes = (frame.stride as usize)
                 .saturating_mul((frame.height as usize).min(180))
                 .min(frame.data.len());
-            for px in frame.data[..banner_bytes].chunks_exact_mut(4) {
+            for px in frame.data[..banner_bytes].as_chunks_mut::<4>().0 {
                 px[0] ^= 0xff;
                 px[1] ^= 0x55;
                 px[2] ^= 0xff;
@@ -2395,11 +2405,9 @@ async fn await_monitor_switch_result(
     video: &localdesk_transport::VideoReceiver,
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ControlMsg>,
     decoder: &mut FfmpegH264Decoder,
-    recorded: &Mutex<HashMap<u64, (usize, u32, u32, Vec<u8>)>>,
+    recorded: &RecordedMonitorMap,
     last_seq: &mut Option<u64>,
-    target_idx: usize,
-    expected_w: u32,
-    expected_h: u32,
+    (target_idx, expected_w, expected_h): (usize, u32, u32),
     label: &str,
 ) -> Result<(f64, f64, bool)> {
     let started = Instant::now();
@@ -2576,9 +2584,7 @@ async fn measure_multi_monitor_switch(
         &mut decoder,
         &recorded,
         &mut last_seq,
-        1,
-        width,
-        height,
+        (1, width, height),
         "0->1",
     )
     .await?;
@@ -2600,9 +2606,7 @@ async fn measure_multi_monitor_switch(
         &mut decoder,
         &recorded,
         &mut last_seq,
-        2,
-        alt_w,
-        alt_h,
+        (2, alt_w, alt_h),
         "1->2",
     )
     .await?;
@@ -2617,9 +2621,7 @@ async fn measure_multi_monitor_switch(
         &mut decoder,
         &recorded,
         &mut last_seq,
-        0,
-        width,
-        height,
+        (0, width, height),
         "2->0",
     )
     .await?;
@@ -2788,7 +2790,7 @@ async fn measure_idle_suspend_and_image_clipboard(
         .ok_or_else(|| anyhow!("FineTextCapturer 1080p returned None"))?
         .data;
     // Ensure non-empty alternating alpha variation doesn't affect 24/32-bit exactness check.
-    for px in ref_a.chunks_exact_mut(4) {
+    for px in ref_a.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     let png_v2h = encode_bgra_to_png(1920, 1080, &ref_a)?;
@@ -2950,8 +2952,8 @@ fn print_summary_table(width: u32, height: u32, rows: &[VerifyCheckItem], codec_
         println!("{note}");
     }
     println!(
-        "{:<24} | {:<24} | {:<36} | {:<12} | {}",
-        "Suite", "Metric", "Measured", "Threshold", "Status"
+        "{:<24} | {:<24} | {:<36} | {:<12} | Status",
+        "Suite", "Metric", "Measured", "Threshold"
     );
     println!("{}", "-".repeat(113));
     for r in rows {

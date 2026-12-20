@@ -1471,10 +1471,9 @@ fn handle_portal_token_after_start(
     allow_clear_token: bool,
     unattended: bool,
     failure_kind: Option<PortalStartFailureKind>,
-    start_failed: bool,
     label: &str,
 ) {
-    if start_failed {
+    if failure_kind.is_some() {
         if !unattended
             && allow_clear_token
             && saved_token_present
@@ -1527,10 +1526,12 @@ where
     }
 }
 
+type PortalStream = (u32, Option<(u32, u32)>, Option<(i32, i32)>);
+
 fn extract_portal_streams(
     streams: &[ashpd::desktop::screencast::Stream],
     label: &str,
-) -> Result<Vec<(u32, Option<(u32, u32)>, Option<(i32, i32)>)>> {
+) -> Result<Vec<PortalStream>> {
     if streams.is_empty() {
         bail!("{label} portal returned no streams");
     }
@@ -1547,7 +1548,7 @@ fn extract_portal_streams(
 }
 
 fn match_portal_streams_to_monitors(
-    streams: &[(u32, Option<(u32, u32)>, Option<(i32, i32)>)],
+    streams: &[PortalStream],
     mutter: &[WaylandMonitorInfo],
 ) -> Vec<PortalStreamMeta> {
     let mut used_mutter = vec![false; mutter.len()];
@@ -1687,7 +1688,6 @@ async fn connect_portal_bundle(
                     allow_clear_token,
                     runtime.unattended,
                     Some(kind),
-                    true,
                     "ScreenCast",
                 );
                 return Err(err);
@@ -1700,7 +1700,6 @@ async fn connect_portal_bundle(
             allow_clear_token,
             runtime.unattended,
             None,
-            false,
             "ScreenCast",
         );
 
@@ -1816,7 +1815,6 @@ async fn connect_portal_bundle(
                 allow_clear_token,
                 runtime.unattended,
                 Some(kind),
-                true,
                 "RemoteDesktop",
             );
             return Err(err);
@@ -1829,7 +1827,6 @@ async fn connect_portal_bundle(
         allow_clear_token,
         runtime.unattended,
         None,
-        false,
         "RemoteDesktop",
     );
 
@@ -3769,7 +3766,7 @@ fn connect_active_stream(
             if pw_fmt == VideoFormat::RGBA || pw_fmt == VideoFormat::RGBx {
                 // Convert RGBA/RGBx -> BGRA in place by swapping R and B channels.
                 for row in pixels.chunks_exact_mut(stride as usize) {
-                    for px in row[..(width as usize * 4)].chunks_exact_mut(4) {
+                    for px in row[..(width as usize * 4)].as_chunks_mut::<4>().0 {
                         px.swap(0, 2);
                     }
                 }
@@ -3784,7 +3781,7 @@ fn connect_active_stream(
                 let mut non_zero_px = 0usize;
                 let (mut sum_b, mut sum_g, mut sum_r) = (0u64, 0u64, 0u64);
                 let mut samples = 0u64;
-                for px in pixels.chunks_exact(4).step_by((step / 4).max(1)).take(64) {
+                for px in pixels.as_chunks::<4>().0.iter().step_by((step / 4).max(1)).take(64) {
                     sum_b += u64::from(px[0]);
                     sum_g += u64::from(px[1]);
                     sum_r += u64::from(px[2]);
@@ -4654,7 +4651,7 @@ fn build_meta_header_param_pod() -> Result<Vec<u8>> {
 }
 
 fn unpremultiply_rgba(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
             let au = u16::from(a);
@@ -5531,7 +5528,6 @@ mod tests {
             true,
             true,
             Some(PortalStartFailureKind::ConsentRequired),
-            true,
             "RemoteDesktop",
         );
         assert_eq!(load_restore_token(&path).as_deref(), Some("tok_keep_me"));
@@ -5544,7 +5540,6 @@ mod tests {
             true,
             false,
             Some(PortalStartFailureKind::Transient),
-            true,
             "RemoteDesktop",
         );
         assert_eq!(load_restore_token(&path).as_deref(), Some("tok_keep_me"));
@@ -5556,7 +5551,6 @@ mod tests {
             true,
             false,
             Some(PortalStartFailureKind::Locked),
-            true,
             "RemoteDesktop",
         );
         assert_eq!(load_restore_token(&path).as_deref(), Some("tok_keep_me"));
@@ -5569,7 +5563,6 @@ mod tests {
             true,
             false,
             Some(PortalStartFailureKind::ConsentRequired),
-            true,
             "RemoteDesktop",
         );
         assert_eq!(load_restore_token(&path), None);
@@ -5686,7 +5679,7 @@ AutomaticLoginEnable=false
         let fd_ok = make_pipe_with(&png);
         assert_eq!(read_fd_bytes_limited(fd_ok, 1024).unwrap(), Some(png));
 
-        let fd_over = make_pipe_with(&vec![0x42u8; 64]);
+        let fd_over = make_pipe_with(&[0x42u8; 64]);
         assert_eq!(read_fd_bytes_limited(fd_over, 32).unwrap(), None);
 
         let fd_empty = make_pipe_with(&[]);

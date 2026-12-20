@@ -611,7 +611,7 @@ impl AbrController {
             self.clean_ticks = self.clean_ticks.saturating_add(1);
             self.recovery_ready |= self.clean_ticks >= 4;
             if self.clean_ticks >= 4
-                && (self.clean_ticks - 4) % 2 == 0
+                && (self.clean_ticks - 4).is_multiple_of(2)
                 && current < self.max_bitrate_kbps
             {
                 let step = 1000u32
@@ -933,7 +933,7 @@ impl LatencyStats {
             // (whether smaller or larger than the window span) never inflates or zeroes FPS.
             let mut sum_dt = 0u64;
             let mut valid_steps = 0usize;
-            let mut prev = self.samples.front().unwrap().present_us;
+            let mut prev = self.samples.front()?.present_us;
             for s in self.samples.iter().skip(1) {
                 if s.present_us > prev {
                     let dt = s.present_us - prev;
@@ -1006,10 +1006,9 @@ impl LatencyStats {
 
         let jitter = if self.samples.len() >= 3 {
             let mut jitters = Vec::with_capacity(self.samples.len() - 2);
-            let mut iter = self.samples.iter();
-            let mut prev_ts = iter.next().unwrap().present_us;
             let mut prev_dt: Option<u64> = None;
-            for s in iter {
+            for (prev, s) in self.samples.iter().zip(self.samples.iter().skip(1)) {
+                let prev_ts = prev.present_us;
                 if s.present_us > prev_ts {
                     let dt = s.present_us - prev_ts;
                     if let Some(pdt) = prev_dt {
@@ -1020,7 +1019,6 @@ impl LatencyStats {
                     // Reset interval tracking across non-monotonic wall-clock jumps.
                     prev_dt = None;
                 }
-                prev_ts = s.present_us;
             }
             summarize_stage(jitters.into_iter())
         } else {
@@ -1029,12 +1027,10 @@ impl LatencyStats {
 
         let (active_jitter, active_jitter_samples) = if self.samples.len() >= 3 {
             let mut active_jitters = Vec::with_capacity(self.samples.len() - 2);
-            let mut iter = self.samples.iter();
-            let first = iter.next().unwrap();
-            let mut prev_present_us = first.present_us;
-            let mut prev_capture_us = first.capture_us;
             let mut prev_active_present_dt: Option<u64> = None;
-            for cur in iter {
+            for (prev, cur) in self.samples.iter().zip(self.samples.iter().skip(1)) {
+                let prev_present_us = prev.present_us;
+                let prev_capture_us = prev.capture_us;
                 if cur.present_us <= prev_present_us {
                     prev_active_present_dt = None;
                 } else {
@@ -1057,8 +1053,6 @@ impl LatencyStats {
                         prev_active_present_dt = None;
                     }
                 }
-                prev_present_us = cur.present_us;
-                prev_capture_us = cur.capture_us;
             }
             let n = active_jitters.len();
             let summary = (!active_jitters.is_empty()).then(|| summarize_stage(active_jitters.into_iter()));
@@ -1288,7 +1282,7 @@ mod tests {
                 assert_eq!(frame.dirty_rects, [Rect { x: start, y: 0, w: end - start, h }]);
                 for (y, row) in frame.data.chunks_exact(w as usize * 4).enumerate() {
                     let bg = [(y * 255 / h as usize) as u8, 24, 32, 255];
-                    for (x, pixel) in row.chunks_exact(4).enumerate() {
+                    for (x, &pixel) in row.as_chunks::<4>().0.iter().enumerate() {
                         let expected = if (start..end).contains(&(x as u32)) {
                             [40, 240, 40, 255]
                         } else {
@@ -2287,7 +2281,7 @@ mod tests {
         let cap = FineTextCapturer::new(1920, 1080);
         let ref_bgra = cap.base_bgra().to_vec();
         let mut cand_bgra = ref_bgra.clone();
-        for (i, px) in cand_bgra.chunks_exact_mut(4).enumerate() {
+        for (i, px) in cand_bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let d = ((i % 7) as i16) - 3;
             px[0] = (px[0] as i16 + d).clamp(0, 255) as u8;
             px[1] = (px[1] as i16 - d / 2).clamp(0, 255) as u8;

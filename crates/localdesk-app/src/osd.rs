@@ -835,7 +835,7 @@ impl OsdRasterCache {
         const BORDER: [u8; 4] = [105, 130, 162, 220];
         const DIVIDER: [u8; 4] = [72, 92, 118, 190];
 
-        for px in self.rgba.chunks_exact_mut(4) {
+        for px in self.rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&BG);
         }
 
