@@ -4,6 +4,22 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-20
+
+### Fixed
+- The Host finishes the QUIC `Reject` stream and waits for acknowledgement or peer closure within the handshake deadline. This reduces the risk of losing a pairing rejection when the connection closes.
+- The Viewer isolates decoder output by session generation so a late frame from a previous connection cannot replace a newer frame.
+- Windows verifies D3D11 multithread protection before sharing capture surfaces and uses CPU staging if the check fails. Borrowed texture handles carry the device generation, and DXGI releases acquired frames on early returns.
+- Linux marks a PipeWire stream inactive before dropping its listener and then the stream. GDM verification now requires a subscribed message stream so immediate responses are captured.
+
+### Changed
+- Resource owners enforce FFmpeg and GPU teardown order. Typed NVENC ABI checks and dynamic driver loading guard the native encoder. If CUDA-GL cleanup fails twice, the Viewer logs the failure and retains in-flight storage to prevent premature reuse.
+- Verification now rejects missing samples and empty test runs. Hardware checks report CPU temperature, throttling and load when available. Each Windows benchmark uses a separate temporary directory, task and readiness signal.
+
+### Validation and known limits
+- The final M4 regression passed 384 Linux tests with 14 ignored, Windows x64 cross-checks and 35/35 hardware checks at 1080p. Windows desktop tests at 2560×1440 delivered 150 native and 90 FFmpeg D3D11 frames with no codec errors.
+- The Linux 1440p jitter check can still exceed 10 ms immediately after a heavy build. Thermal readings are diagnostic only. Quality and performance thresholds, the wire protocol and the default telemetry schema are unchanged.
+
 ## [1.13.0] - 2026-12-20
 
 ### Added
