@@ -52,23 +52,24 @@ const LIMIT_QP: u32 = 1 << 1;
 
 fn rates(rc: &mut Rate, k: u32, ceiling: u32) {
     let at_ceiling = k >= ceiling;
-    // Zero selects the driver default initial fullness, in bits.
+    let cq = rc.cq != 0;
     rc.initial = 0;
-    if at_ceiling && rc.cq != 0 {
-        // Capped CQ: let targetQuality drive VBR without a competing average.
-        // Use the driver VBV default. A short explicit VBV can push P frames
-        // to the QP ceiling immediately after the first intra picture.
-        rc.average = 0;
-        rc.vbv = 0;
+    // Keep plain VBR (no IR) on its original average and buffer policy.
+    let (peak, buffer_ms) = if at_ceiling && cq {
+        (1250, 0) // Driver default VBV keeps recovery pictures legible.
+    } else if at_ceiling {
+        (1350, 200)
+    } else if cq && u64::from(k) >= u64::from(ceiling) * 70 / 100 {
+        (1150, 250)
     } else {
-        // An ABR cut needs a bitrate target and a short VBV. Plain VBR
-        // (no IR/CQ support) also needs an average at the ceiling.
-        rc.average = k.saturating_mul(1000);
-        rc.vbv = k
-            .saturating_mul(if at_ceiling { 200 } else { 125 })
-            .max(100_000);
-    }
-    rc.peak = k.saturating_mul(if at_ceiling { 1350 } else { 1050 });
+        (1050, 125)
+    };
+    rc.peak = k.saturating_mul(peak);
+    (rc.average, rc.vbv) = if buffer_ms == 0 {
+        (0, 0)
+    } else {
+        (k.saturating_mul(1000), k.saturating_mul(buffer_ms).max(100_000))
+    };
     // Keep recovery IDRs legible after high-entropy content. ABR cuts
     // release the intra bound, leaving the full QP range for every picture.
     if rc.flags & LIMIT_QP != 0 {
@@ -78,10 +79,11 @@ fn rates(rc: &mut Rate, k: u32, ceiling: u32) {
 
 // Only the caller-owned candidate is updated. The live configuration is
 // replaced after the synchronous reconfigure call succeeds.
-fn reconfigure_params(init: Init, next: &mut Config, kbps: u32, ceiling: u32) -> Reconfigure {
+fn reconfigure_params(init: Init, next: &mut Config, kbps: u32, ceiling: u32, fps: u32) -> Reconfigure {
     rates(&mut next.rc, kbps, ceiling);
     let mut request = Reconfigure::new();
     request.params = init;
+    request.params.fps = fps;
     request.params.cfg = from_mut(next);
     request.flags = RECONFIG_PRESERVE_REF_AND_RC;
     request
@@ -733,16 +735,20 @@ impl Native {
         );
         Ok(s)
     }
-    pub fn reconfigure(&mut self, k: u32) -> Result<()> {
+    pub fn fps(&self) -> u32 {
+        self.init.fps
+    }
+    pub fn reconfigure(&mut self, k: u32, fps: u32) -> Result<()> {
         let _bound = self.ready.cuda().map(|cu| cu.enter()).transpose()?;
         let mut next = self.config.clone();
-        let mut r = reconfigure_params(self.init, &mut next, k, self.stream.spec.bitrate_kbps);
+        let mut r = reconfigure_params(self.init, &mut next, k, self.stream.spec.bitrate_kbps, fps);
         let ops = self.ready.ops();
         ops.call(
             ops.driver.table.reconfigure,
             from_mut(&mut r).cast(),
             "reconfigureEncoder",
         )?;
+        self.init.fps = fps;
         self.config = next;
         self.init.cfg = from_mut(&mut *self.config);
         Ok(())
@@ -761,8 +767,8 @@ impl Native {
         #[cfg(windows)]
         if matches!(&*self.ready, Resources::Direct(_)) {
             let mut cpu = Self::cuda(self.stream.spec, None)?;
-            if k != self.stream.spec.bitrate_kbps {
-                cpu.reconfigure(k)?
+            if k != self.stream.spec.bitrate_kbps || self.init.fps != self.stream.spec.fps {
+                cpu.reconfigure(k, self.init.fps)?
             }
             *self = cpu;
         }
@@ -817,8 +823,8 @@ impl Native {
                 && current.backing.device() == lease.device())
         {
             let mut next = Self::direct(self.stream.spec, &lease)?;
-            if k != self.stream.spec.bitrate_kbps {
-                next.reconfigure(k)?
+            if k != self.stream.spec.bitrate_kbps || self.init.fps != self.stream.spec.fps {
+                next.reconfigure(k, self.init.fps)?
             }
             *self = next;
         }
@@ -980,9 +986,12 @@ mod tests {
                 let mut init = Init::new();
                 init.cfg = from_mut(&mut live);
                 init.width = spec.width;
+                init.fps = 60;
                 let mut candidate = live;
-                for rate in [12_000, 8400, 5880, 4116, 2000, 250, 12_000, 12_000] {
-                    let r = reconfigure_params(init, &mut candidate, rate, spec.bitrate_kbps);
+                for rate in [12_000, 10200, 8400, 8399, 5880, 4116, 2000, 250, 12_000, 12_000] {
+                    let r = reconfigure_params(init, &mut candidate, rate, spec.bitrate_kbps, 30);
+                    assert_eq!(r.params.fps, 30);
+                    assert_eq!(init.fps, 60);
                     assert_eq!(r.version, 0xf001000c);
                     assert_eq!(r.params.version, 0xf005000c);
                     assert_eq!(r.flags, 0);
@@ -992,17 +1001,23 @@ mod tests {
                     let rc = &candidate.rc;
                     let top = rate == spec.bitrate_kbps;
                     assert_eq!(rc.average, if ir && top { 0 } else { rate * 1000 });
-                    assert_eq!(rc.peak, rate * if top { 1350 } else { 1050 });
+                    let (peak, ms) = match (ir, rate) {
+                        (true, 12000) => (1250, 0),
+                        (false, 12000) => (1350, 200),
+                        (true, 8400..=11999) => (1150, 250),
+                        _ => (1050, 125),
+                    };
+                    assert_eq!(rc.peak, rate * peak);
                     assert_eq!(
                         rc.vbv,
                         if ir && top {
                             0
                         } else {
-                            (rate * if top { 200 } else { 125 }).max(100_000)
+                            (rate * ms).max(100_000)
                         }
                     );
                     assert_eq!(rc.cq, if ir { 18 } else { 0 });
-                    assert_eq!(live.rc.peak, 16_200_000);
+                    assert_eq!(live.rc.peak, if ir { 15_000_000 } else { 16_200_000 });
                 }
             }
         }
@@ -1056,9 +1071,13 @@ fn capped_cq_round_trip_preserves_policy_across_frame_sizes() {
         let mut c = Config::new();
         configure(&mut c, spec, true, true);
         let snapshot = |r: &Rate| (r.average, r.peak, r.vbv, r.initial, r.max_qp);
-        let top = (0, 16_200_000, 0, 0, [51, 51, 32]);
+        let top = (0, 15_000_000, 0, 0, [51, 51, 32]);
         assert_eq!(snapshot(&c.rc), top);
-        for k in [8400, 5880, 4116, 2000, 1500, 250] {
+        for k in [10200, 8400] {
+            rates(&mut c.rc, k, spec.bitrate_kbps);
+            assert_eq!(snapshot(&c.rc), (k * 1000, k * 1150, k * 250, 0, [51; 3]));
+        }
+        for k in [8399, 5880, 4116, 2000, 1500, 250] {
             rates(&mut c.rc, k, spec.bitrate_kbps);
             assert_eq!(
                 snapshot(&c.rc),

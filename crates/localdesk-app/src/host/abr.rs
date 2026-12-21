@@ -75,6 +75,45 @@ pub(super) fn after_rate_update<T>(
     }
 }
 
+/// A half-weight exponential average plus three consecutive votes. A single
+/// spike must not earn further votes while its tail is still in the average.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FpsFilter {
+    average: Option<f64>,
+    candidate: u32,
+    votes: u8,
+}
+
+impl FpsFilter {
+    pub(super) fn sample(&mut self, frames: u64, interval: Duration, max: u32) -> Option<u32> {
+        if frames < 3 || interval.is_zero() {
+            *self = Self::default();
+            return None;
+        }
+        let raw = (frames as f64 / interval.as_secs_f64()).min(f64::from(max));
+        let avg = self.average.map_or(raw, |prev| (prev + raw) * 0.5);
+        self.average = Some(avg);
+        let bucket = |fps: f64| {
+            [15, 20, 30, 45, 60, max]
+                .into_iter()
+                .filter(|&v| v <= max)
+                .min_by_key(|&v| v.abs_diff(fps.round() as u32))
+                .unwrap_or(max)
+        };
+        let next = bucket(avg);
+        if next != self.candidate {
+            self.candidate = next;
+            self.votes = 0;
+        }
+        if next != bucket(raw) {
+            self.votes = 0;
+            return None;
+        }
+        self.votes = self.votes.saturating_add(1);
+        (self.votes == 3).then_some(next)
+    }
+}
+
 pub(super) struct HostAbrLoop {
     pub(super) abr: AbrController,
     max_bitrate_kbps: u32,
@@ -127,6 +166,9 @@ impl HostAbrLoop {
         let measured_kbps = (u128::from(qd.udp_tx_bytes) * 8_000 / interval.as_micros().max(1))
             .min(u128::from(u32::MAX)) as u32;
         let mut rates = counters.lock_rates();
+        // Publish under the same lock as bitrate, including ticks on which
+        // the bitrate gate defers an adjustment.
+        rates.sample_fps(d_frames, interval);
         let published_kbps = rates.published_kbps;
         let space_drops = rates.encoder.is_some_and(|e| e.needs_drop_spacing);
         let sample = AbrSample {

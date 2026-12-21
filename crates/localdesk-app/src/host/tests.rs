@@ -1834,10 +1834,58 @@ fn test_encoder_profile(spaced: bool) -> EncoderProfile {
     }
 }
 
+#[test]
+fn abr_native_fps_converges_freezes_and_resets() {
+    let counters = HostSessionCounters::new(12_000, 60);
+    let mut host = HostAbrLoop::new(12_000, QuicStatsSnapshot::default());
+    let mut now = Instant::now();
+    counters.lock_rates().observe(test_encoder_profile(false), Some(12_000));
+    let mut tick = |frames| {
+        counters.frames_sent.fetch_add(frames, Ordering::Relaxed);
+        now += ABR_TICK_INTERVAL;
+        host.step_at(QuicStatsSnapshot::default(), &counters, now);
+        counters.rates().published_fps
+    };
+    assert_eq!([tick(15), tick(15), tick(15)], [60, 60, 30]);
+    for n in [30, 15, 15, 15, 15, 0, 0, 1, 2, 30, 30] {
+        assert_eq!(tick(n), 30);
+    }
+    assert_eq!(tick(30), 60);
+    for _ in 0..8 {
+        tick(15);
+    }
+    assert_eq!(counters.rates().published_fps, 30);
+    counters.lock_rates().reset_fps();
+    assert_eq!(tick(15), 60);
+    assert_eq!(tick(15), 60);
+    assert_eq!(tick(15), 30);
+    counters.lock_rates().observe(test_encoder_profile(true), Some(12_000));
+    assert_eq!(counters.rates().published_fps, 60);
+}
+
+#[test]
+fn abr_fps_respects_custom_cap_and_ignores_ffmpeg() {
+    let counters = HostSessionCounters::new(12_000, 48);
+    let mut rates = counters.lock_rates();
+    rates.observe(test_encoder_profile(true), None);
+    for _ in 0..8 {
+        rates.sample_fps(15, ABR_TICK_INTERVAL);
+        assert_eq!(rates.published_fps, 48);
+    }
+    rates.observe(test_encoder_profile(false), None);
+    for (frames, expected) in [(15, 30), (8, 15), (10, 20), (30, 48)] {
+        for _ in 0..10 {
+            rates.sample_fps(frames, ABR_TICK_INTERVAL);
+            assert!(rates.published_fps <= 48);
+        }
+        assert_eq!(rates.published_fps, expected);
+    }
+}
+
 fn abr_trace_for_encoder(ticks: &[AbrSample], space_drops: bool) -> Vec<(u32, u32)> {
     let mut stats = QuicStatsSnapshot::default();
     let mut host = HostAbrLoop::new(12_000, stats);
-    let counters = HostSessionCounters::new(12_000);
+    let counters = HostSessionCounters::new(12_000, 60);
     counters.rates.lock().unwrap().encoder = Some(test_encoder_profile(space_drops));
     let start = Instant::now();
     let mut targets = Vec::new();
@@ -1879,7 +1927,7 @@ fn clean_abr_tick() -> AbrSample {
 fn abr_deferred_recovery_can_escape_a_low_encoder_cap() {
     let mut stats = QuicStatsSnapshot::default();
     let mut host = HostAbrLoop::new(12_000, stats);
-    let counters = HostSessionCounters::new(12_000);
+    let counters = HostSessionCounters::new(12_000, 60);
     counters.rates.lock().unwrap().encoder = Some(test_encoder_profile(true));
     let start = Instant::now();
     for i in 0..=15 {
@@ -1916,7 +1964,7 @@ fn abr_app_limited_tick_blocks_deferred_recovery_at_cap() {
 
 #[test]
 fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
-    let counters = HostSessionCounters::new(12_000);
+    let counters = HostSessionCounters::new(12_000, 60);
     let mut stats = QuicStatsSnapshot::default();
     let mut abr = HostAbrLoop::new(12_000, stats);
     let now = Instant::now();
@@ -1971,7 +2019,7 @@ fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
 
 #[test]
 fn monotonic_send_pressure_distinguishes_idle_zero_and_expiry() {
-    let counters = HostSessionCounters::new(12_000);
+    let counters = HostSessionCounters::new(12_000, 60);
     let origin = Instant::now();
     let sample = |at| counters.pressure.lock().unwrap().sample(at, 1, 12_000);
     assert!(sample(origin).is_none());

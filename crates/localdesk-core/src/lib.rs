@@ -439,6 +439,7 @@ pub struct AbrController {
     congested_at_floor: bool,
     rtt_streak: u32,
     bp_streak: u8,
+    cong_streak: u8,
     win_cur_min_rtt_us: Option<u64>,
     win_prev_min_rtt_us: Option<u64>,
     win_ticks: u32,
@@ -462,6 +463,7 @@ impl AbrController {
             congested_at_floor: false,
             rtt_streak: 0,
             bp_streak: 0,
+            cong_streak: 0,
             win_cur_min_rtt_us: None,
             win_prev_min_rtt_us: None,
             win_ticks: 0,
@@ -500,6 +502,10 @@ impl AbrController {
             0.0
         };
 
+        // Only adjacent, otherwise benign single events corroborate each other.
+        // Consume the previous tick even when this one is an idle keepalive.
+        let previous_cong = std::mem::take(&mut self.cong_streak);
+
         // Ignore idle keepalive RTT noise (e.g. Wi-Fi 802.11 power-save wakeups).
         if sample.active_frames == 0
             && sample.lost_packets == 0
@@ -535,6 +541,20 @@ impl AbrController {
         } else {
             0
         };
+
+        if sample.congestion_events == 1
+            && loss_rate < 0.005
+            && sample.queue_backpressure == 0
+            && sample.send_dropped == 0
+            && rtt_inflation_us < 20_000
+            && previous_cong == 0
+        {
+            self.cong_streak = 1;
+            self.clean_ticks = 0;
+            self.rtt_streak = 0;
+            self.bp_streak = 0;
+            return None;
+        }
 
         let current = self.current_bitrate_kbps;
         let applied = sample.applied_kbps.unwrap_or(current);
@@ -1546,7 +1566,12 @@ mod tests {
         assert_eq!(d1.new_bitrate_kbps, 8_400);
         assert_eq!(d1.reason, "severe_congestion");
 
-        // Mild congestion event triggers 0.85 drop.
+        // A second adjacent mild congestion event triggers the 0.85 drop.
+        assert_eq!(abr.update(AbrSample {
+            congestion_events: 1,
+            active_frames: 25,
+            ..Default::default()
+        }), None);
         let d2 = abr
             .update(AbrSample {
                 rtt_us: 8_000,
@@ -1608,6 +1633,90 @@ mod tests {
             .expect("backpressure severe drop");
         assert_eq!(d_qbp.reason, "severe_congestion");
         assert_eq!(d_qbp.new_bitrate_kbps, 8_400);
+    }
+
+    fn active_30fps() -> AbrSample {
+        AbrSample {
+            active_frames: 15,
+            measured_kbps: 10_800,
+            sent_packets: 770,
+            rtt_us: 4_000,
+            min_rtt_us: 4_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn abr_isolated_single_loss_never_ping_pongs() {
+        let mut abr = AbrController::new(12_000);
+        let clean = active_30fps();
+        let single = AbrSample { lost_packets: 1, congestion_events: 1, ..clean };
+        for gap in [clean, AbrSample::default(), clean] {
+            for _ in 0..12 {
+                assert_eq!(abr.update(single), None);
+                assert_eq!(abr.clean_ticks, 0);
+                assert!(!abr.recovery_ready());
+                assert_eq!(abr.update(gap), None);
+            }
+        }
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
+    }
+
+    #[test]
+    fn abr_adjacent_single_loss_drops_on_second_tick() {
+        let mut abr = AbrController::new(12_000);
+        let single = AbrSample { lost_packets: 1, congestion_events: 1, ..active_30fps() };
+        assert_eq!(abr.update(single), None);
+        let d = abr.update(single).unwrap();
+        assert_eq!((d.reason, d.new_bitrate_kbps), ("mild_congestion", 10_200));
+    }
+
+    #[test]
+    fn abr_real_bursts_bypass_single_event_guard() {
+        let clean = active_30fps();
+        let single = AbrSample { congestion_events: 1, ..clean };
+        for (sample, target) in [
+            (AbrSample { lost_packets: 1, sent_packets: 200, ..single }, 10_200),
+            (AbrSample { congestion_events: 2, ..clean }, 8_400),
+            (AbrSample { send_dropped: 1, ..single }, 8_400),
+            (AbrSample { queue_backpressure: 4, ..clean }, 10_200),
+            (AbrSample { queue_backpressure: 5, ..clean }, 8_400),
+            (AbrSample { rtt_us: 49_000, ..clean }, 8_400),
+            (AbrSample { rtt_us: 24_000, ..single }, 10_200),
+        ] {
+            let mut abr = AbrController::new(12_000);
+            abr.update(clean);
+            assert_eq!(abr.update(sample).unwrap().new_bitrate_kbps, target);
+        }
+        for sample in [
+            AbrSample { queue_backpressure: 2, ..clean },
+            AbrSample { rtt_us: 24_000, ..clean },
+        ] {
+            let mut abr = AbrController::new(12_000);
+            abr.update(clean);
+            assert_eq!(abr.update(sample), None);
+            assert_eq!(abr.update(sample).unwrap().new_bitrate_kbps, 10_200);
+        }
+    }
+
+    #[test]
+    fn abr_30fps_recovers_when_per_frame_budget_is_restored() {
+        let mut abr = AbrController::new(12_000);
+        let clean = active_30fps();
+        abr.update(AbrSample { congestion_events: 2, ..clean });
+        for _ in 0..10 {
+            assert_eq!(abr.update(AbrSample { measured_kbps: 4_368, ..clean }), None);
+        }
+        assert_eq!(abr.current_bitrate_kbps(), 8_400);
+        let mut steps = Vec::new();
+        for _ in 0..12 {
+            let measured_kbps = abr.current_bitrate_kbps() * 90 / 100;
+            if let Some(d) = abr.update(AbrSample { measured_kbps, ..clean }) {
+                assert_eq!(d.reason, "recovery");
+                steps.push(d.new_bitrate_kbps);
+            }
+        }
+        assert_eq!(steps, [10_080, 12_000]);
     }
 
     #[test]

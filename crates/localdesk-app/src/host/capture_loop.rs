@@ -223,8 +223,10 @@ pub(super) async fn serve_sessions_inner(
             let mut capture_active = true;
             let mut redraw_pacer = ContinuousRedrawPacer::new(frame_interval);
             let mut encode = |encoder: &mut DesktopEncoder, frame: &Arc<CapturedFrame>,
-                              key: bool, counters: &HostSessionCounters, published: u32| {
-                let update = encoder.update_rate(published).map(|()| encoder.accepted_bitrate_kbps());
+                              key: bool, counters: &HostSessionCounters, published: (u32, u32)| {
+                let (kbps, fps) = published;
+                let update = encoder.update_rate_and_fps(kbps, fps)
+                    .map(|()| encoder.accepted_bitrate_kbps());
                 let (accepted, packet) = after_rate_update(update, || encoder.encode_shared(frame, key));
                 if let Some(observe) = &mut encoder_observer {
                     observe(encoder);
@@ -365,6 +367,9 @@ pub(super) async fn serve_sessions_inner(
                             match encoder.rebuild(next_cfg) {
                                 Ok(()) => {
                                     encoder_cfg = next_cfg;
+                                    if let Some(s) = &session {
+                                        s.counters.lock_rates().reset_fps();
+                                    }
                                     let (enc_w, enc_h) = encoder.output_resolution();
                                     quic_host_cap.update_stream_info(
                                         enc_w,
@@ -415,10 +420,11 @@ pub(super) async fn serve_sessions_inner(
                     let tx = &session.video;
                     let counters = &session.counters;
                     let key = session.keyframe.swap(false, Ordering::AcqRel);
-                    let published = counters.rates().published_kbps;
+                    let rates = counters.rates();
+                    let published = (rates.published_kbps, rates.published_fps);
                     let active = capturer.is_available() && !session.paused.load(Ordering::Acquire);
                     let send = if fresh {
-                        if counters.should_defer(key, tx.capacity(), tx.max_capacity(), published) {
+                        if counters.should_defer(key, tx.capacity(), tx.max_capacity(), rates.published_kbps) {
                             cache.defer(session.sid);
                             counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
                             false
@@ -517,6 +523,7 @@ pub(super) async fn serve_sessions_inner(
                     live_meta,
                     HostSessionShared {
                         max_bitrate_kbps,
+                        max_fps: fps,
                         sessions: &sessions,
                         input_guard: &input_guard,
                         clipboard_backend: &clipboard_backend,

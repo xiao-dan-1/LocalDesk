@@ -41,6 +41,7 @@ fn log_host_control_close(err: &anyhow::Error) {
 
 pub(super) struct HostSessionShared<'a> {
     pub(super) max_bitrate_kbps: u32,
+    pub(super) max_fps: u32,
     pub(super) sessions: &'a Arc<ActiveSessions>,
     pub(super) input_guard: &'a Arc<std::sync::Mutex<InputGuard>>,
     pub(super) clipboard_backend: &'a Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
@@ -59,6 +60,7 @@ pub(super) fn spawn_session_task(
 ) -> ActiveSession {
     let HostSessionShared {
         max_bitrate_kbps,
+        max_fps,
         sessions,
         input_guard,
         clipboard_backend,
@@ -77,7 +79,7 @@ pub(super) fn spawn_session_task(
     let bulk_tx = session.bulk_sender();
     let bulk_rx = session.bulk_receiver();
     let peer = conn.remote_address().to_string();
-    let counters = Arc::new(HostSessionCounters::new(max_bitrate_kbps));
+    let counters = Arc::new(HostSessionCounters::new(max_bitrate_kbps, max_fps));
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
     let video_tx = session.video;

@@ -101,6 +101,74 @@ fn nvenc_backend_choices() {
 
 #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
 #[test]
+#[ignore = "requires HEVC 4:4:4 NVENC/NVDEC, paced at 60/30/60 fps"]
+fn native_dynamic_fps() -> Result<()> {
+    use std::time::Duration;
+    let fixture = HardwareDecoders::acquire();
+    let cfg = EncoderConfig {
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        bitrate_kbps: 12_000,
+        preference: EncoderPreference::HevcNvenc,
+        chroma: ChromaFormat::Yuv444,
+    };
+    let mut enc = DesktopEncoder::open(cfg, BackendChoice::Native, None)?;
+    assert_eq!(enc.codec(), VideoCodec::Hevc);
+    let mut src = localdesk_core::FineTextCapturer::new(cfg.width, cfg.height);
+    let mut frame = src.next_frame()?.context("missing FineText frame")?;
+    let mut packets = Vec::new();
+    for (k, fps) in [(12000, 60), (10200, 30), (8400, 30), (5880, 30),
+                     (3500, 30), (1500, 30), (12000, 60)] {
+        enc.update_rate_and_fps(k, fps)?;
+        let start = Instant::now();
+        let mut bytes = 0usize;
+        for i in 0..60 {
+            let seq = packets.len();
+            // Animate the top 1/16 with the moving tile pattern from verify Suite 8.
+            for (y, row) in frame.data.chunks_exact_mut(frame.stride as usize).take(90).enumerate() {
+                let sy = y + seq * 7;
+                let by = sy >> 4;
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let sx = x + seq * 11;
+                    let bx = sx >> 4;
+                    let tile = ((bx * 37) ^ (by * 73)) + seq * 3;
+                    pixel[0] = ((bx + by) * 29 + ((sx ^ sy) & 31)) as u8;
+                    pixel[1] = ((tile ^ 0x5a) + (sy & 15) * 6) as u8;
+                    pixel[2] = (tile + (sx & 15) * 6) as u8;
+                }
+            }
+            let due = Duration::from_secs_f64(f64::from(i) / f64::from(fps));
+            std::thread::sleep(due.saturating_sub(start.elapsed()));
+            frame.seq = seq as u64;
+            frame.capture_us = unix_now_us();
+            let pkt = enc.encode(&frame, false)?;
+            assert_eq!(enc.backend(), CodecBackend::NativeNvenc);
+            assert_eq!(annex_b_has_idr(&pkt), seq == 0, "IDR mismatch at {seq}");
+            assert_eq!(pkt.header.is_keyframe, seq == 0);
+            bytes += pkt.payload.len();
+            packets.push(pkt);
+        }
+        let actual = bytes as f64 * 8.0 * f64::from(fps) / 60000.0;
+        let pct = actual * 100.0 / f64::from(k);
+        eprintln!("fps={fps} target={k} kbps={actual:.1} utilization={pct:.2}%");
+        if matches!(k, 10200 | 8400 | 5880) {
+            assert!(pct >= 75.0, "underused {k} at {fps} fps");
+        }
+    }
+    let mut dec = fixture.open(enc.codec())?;
+    for pkt in packets {
+        let raw = dec.decode(&pkt)?;
+        assert_eq!(dec.name(), "hevc-cuda");
+        assert_eq!(raw.seq, pkt.header.seq);
+        dec.recycle_buffer(raw.data);
+    }
+    eprintln!("decoded=420 extra_idr=0");
+    Ok(())
+}
+
+#[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
+#[test]
 #[ignore = "requires NVENC/NVDEC, measures both codecs on 1080p BGRA"]
 fn native_hardware() -> Result<()> {
     use localdesk_core::{evaluate_bgra_quality, FineTextCapturer, ScreenCapturer};
