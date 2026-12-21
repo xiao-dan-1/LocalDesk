@@ -113,6 +113,35 @@ impl<F: FnOnce()> Drop for AcquiredFrameGuard<F> {
     }
 }
 
+// A successful GDI change can precede DXGI's mode transition. Re-enumerate
+// on every attempt and discard stale pipelines before waiting for the next.
+pub(super) fn acquire_after_mode_change<T>(
+    expected: (u32, u32),
+    mut acquire: impl FnMut() -> Result<(T, (u32, u32))>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<T> {
+    let mut delays = [40, 80, 160, 240, 320, 400].into_iter();
+    loop {
+        let result = acquire().and_then(|(pipe, actual)| {
+            ensure!(
+                actual == expected,
+                "DXGI mode {actual:?}, expected {expected:?}"
+            );
+            Ok(pipe)
+        });
+        match result {
+            Ok(pipe) => return Ok(pipe),
+            Err(err) => {
+                let Some(delay_ms) = delays.next() else {
+                    return Err(err.context("DXGI failed to settle after mode change"));
+                };
+                tracing::debug!(delay_ms, error = ?err, "waiting for DXGI mode transition");
+                wait(std::time::Duration::from_millis(delay_ms));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +247,52 @@ mod tests {
         frame.release();
         drop(frame);
         assert_eq!(count.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_output_transient_and_stale_bounds_recover() -> Result<()> {
+        for (old, new) in [((2560, 1440), (1920, 1080)), ((1920, 1080), (2560, 1440))] {
+            let mut attempts = 0;
+            let mut waits = Vec::new();
+            let pipe = acquire_after_mode_change(
+                new,
+                || {
+                    attempts += 1;
+                    match attempts {
+                        1 => anyhow::bail!("IDXGIOutput1::DuplicateOutput failed"),
+                        2 => Ok((2, old)),
+                        _ => Ok((3, new)),
+                    }
+                },
+                |delay| waits.push(delay.as_millis()),
+            )?;
+            assert_eq!(pipe, 3);
+            assert_eq!(waits, [40, 80]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_failure_is_bounded_and_ready_output_never_sleeps() -> Result<()> {
+        let size = (1920, 1080);
+        let mut waits = 0;
+        let mut attempts = 0;
+        let result = acquire_after_mode_change::<()>(
+            size,
+            || {
+                attempts += 1;
+                anyhow::bail!("unavailable")
+            },
+            |d| waits += d.as_millis(),
+        );
+        assert!(result.is_err());
+        assert_eq!((attempts, waits), (7, 1240));
+        acquire_after_mode_change(size, || Ok(((), size)), |_| panic!("unexpected wait"))?;
+        Ok(())
     }
 }

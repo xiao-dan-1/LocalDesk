@@ -150,19 +150,36 @@ impl DxgiCapturer {
     }
 
     fn recreate_duplication(&mut self, reason: &str) -> Result<()> {
-        self.recreate_duplication_inner(reason, true)
+        self.recreate_duplication_inner(reason, true, None)
     }
 
     fn recreate_duplication_inner(
         &mut self,
         reason: &str,
         fallback_to_primary: bool,
+        transition: Option<(&str, (u32, u32))>,
     ) -> Result<()> {
         let started = Instant::now();
         let old_bounds = self.bounds;
         self.duplication = None;
 
-        match acquire_dxgi_pipeline(self.monitor_selector.as_deref(), fallback_to_primary) {
+        let pipeline = if let Some((device, expected)) = transition {
+            crate::dxgi::acquire_after_mode_change(
+                expected,
+                || {
+                    let pipe = acquire_dxgi_pipeline(Some(device), false)?;
+                    if pipe.monitors.get(pipe.active_monitor_index).is_none_or(|m| m.name != device) {
+                        bail!("DXGI returned a different display during mode transition");
+                    }
+                    let size = (pipe.bounds.width, pipe.bounds.height);
+                    Ok((pipe, size))
+                },
+                std::thread::sleep,
+            )
+        } else {
+            acquire_dxgi_pipeline(self.monitor_selector.as_deref(), fallback_to_primary)
+        };
+        match pipeline {
             Ok(pipe) => {
                 self.context = pipe.context;
                 self.output1 = pipe.output1;
@@ -549,13 +566,11 @@ impl ScreenCapturer for DxgiCapturer {
         }
         let applied = result?;
         if applied {
-            let previous = self.monitor_selector.replace(device);
-            let rebuild = self.recreate_duplication("resolution_matched");
-            self.monitor_selector = previous;
-            if rebuild.is_err() || self.resolution() != (w, h) {
+            if let Err(err) = self.recreate_duplication_inner(
+                "resolution_matched", false, Some((&device, (w, h))),
+            ) {
                 self.restore_resolution()?;
-                rebuild?;
-                bail!("DXGI dimensions differ from requested mode");
+                return Err(err);
             }
         }
         let (width, height) = self.resolution();
@@ -576,9 +591,13 @@ impl ScreenCapturer for DxgiCapturer {
         let Some(mut controller) = self.override_mode.take() else {
             return Ok(false);
         };
+        let (device, mode) = controller.original_display().context("missing display snapshot")?;
+        let device = device.to_owned();
         let changed = controller.restore_resolution()?;
         if changed {
-            self.recreate_duplication("resolution_restored")?;
+            self.recreate_duplication_inner(
+                "resolution_restored", false, Some((&device, (mode.width, mode.height))),
+            )?;
         }
         Ok(changed)
     }
@@ -617,13 +636,14 @@ impl ScreenCapturer for DxgiCapturer {
         self.restore_resolution()?;
         let prev_selector = self.monitor_selector.clone();
         self.monitor_selector = Some(index.to_string());
-        match self.recreate_duplication_inner("viewer switch_monitor", false) {
+        match self.recreate_duplication_inner("viewer switch_monitor", false, None) {
             Ok(()) => Ok(true),
             Err(err) => {
                 self.monitor_selector = prev_selector;
                 let _ = self.recreate_duplication_inner(
                     "rollback after failed switch_monitor",
                     true,
+                    None,
                 );
                 Err(err)
             }

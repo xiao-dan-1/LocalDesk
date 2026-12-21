@@ -136,6 +136,11 @@ impl<A: DisplayModeApi, W: Watchdog> ResolutionMatchController<A, W> {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn original_display(&self) -> Option<(&str, DisplayMode)> {
+        self.active.map(|(mode, _)| (self.device.as_str(), mode))
+    }
+
     pub fn is_active(&self) -> bool {
         self.active.is_some()
     }
@@ -159,12 +164,14 @@ impl<A: DisplayModeApi, W: Watchdog> ResolutionMatchController<A, W> {
             Err(err) => bail!("cannot match {w}x{h}: {err:?}"),
         };
         self.api.test_mode(target)?;
+        tracing::debug!(?target, "display mode preflight passed");
         let updating = self.active.is_some();
         let original = if let Some((original, _)) = self.active {
             self.watchdog.update(target, true)?;
             original
         } else {
             self.watchdog.arm(&self.device, current, target)?;
+            tracing::debug!("display watchdog ARMED");
             current
         };
         let applied = (|| {
@@ -182,6 +189,7 @@ impl<A: DisplayModeApi, W: Watchdog> ResolutionMatchController<A, W> {
             return Err(err);
         }
         self.active = Some((original, target));
+        tracing::debug!(?target, "temporary display mode applied");
         // Confirm a second transition so a crash during apply also covers the prior mode.
         if updating {
             if let Err(err) = self.watchdog.update(target, false) {
@@ -198,6 +206,7 @@ impl<A: DisplayModeApi, W: Watchdog> ResolutionMatchController<A, W> {
         };
         let result = restore(&mut self.api, original, applied);
         self.watchdog.disarm()?;
+        tracing::debug!("display watchdog DISARMED");
         result
     }
 }
