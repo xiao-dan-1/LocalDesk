@@ -783,6 +783,8 @@ dependencies = [
  "anyhow",
  "localdesk-core",
  "localdesk-proto",
+ "serde",
+ "serde_json",
  "tracing",
  "windows",
 ]

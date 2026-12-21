@@ -111,6 +111,11 @@ enum Commands {
     Viewer(ViewerArgs),
     /// Unlock a locked Linux GNOME Wayland host via GDM out-of-band reauthentication.
     Unlock(UnlockArgs),
+    #[command(name = "__display-restore-watchdog", hide = true)]
+    DisplayRestoreWatchdog {
+        #[arg(long)]
+        mock_state_file: Option<PathBuf>,
+    },
     /// Internal helper invoked via `systemd-run --user` for GDM reauthentication.
     #[command(name = "__gdm-unlock-helper", hide = true)]
     GdmUnlockHelper,
@@ -262,6 +267,9 @@ struct HostArgs {
 
 #[derive(Args)]
 struct ViewerArgs {
+    /// Temporarily match a compatible Windows host to this display's physical mode.
+    #[arg(long, default_value_t = false)]
+    match_resolution: bool,
     /// Host IP:port or saved alias from known_hosts (alternative to --addr).
     #[arg(value_name = "TARGET")]
     target: Option<String>,
@@ -466,6 +474,7 @@ enum ImmediateCommand {
     BenchCompare(BenchCompareArgs),
     CheckTelemetry(CheckTelemetryArgs),
     GdmUnlockHelper,
+    DisplayRestoreWatchdog(Option<PathBuf>),
     Monitors,
     AuthorizeMonitors(AuthorizeMonitorsArgs),
     Doctor,
@@ -499,6 +508,9 @@ impl Commands {
                 BenchAction::Compare(args) => Immediate(ImmediateCommand::BenchCompare(args)),
             },
             Self::CheckTelemetry(args) => Immediate(ImmediateCommand::CheckTelemetry(args)),
+            Self::DisplayRestoreWatchdog { mock_state_file } => {
+                Immediate(ImmediateCommand::DisplayRestoreWatchdog(mock_state_file))
+            }
             Self::GdmUnlockHelper => Immediate(ImmediateCommand::GdmUnlockHelper),
             Self::Monitors => Immediate(ImmediateCommand::Monitors),
             Self::AuthorizeMonitors(args) => Immediate(ImmediateCommand::AuthorizeMonitors(args)),
@@ -680,6 +692,9 @@ async fn run_immediate(command: ImmediateCommand, log_dir: Option<PathBuf>) -> R
                 max_loss_rate_pct: args.max_loss_rate_pct,
             })
         }
+        ImmediateCommand::DisplayRestoreWatchdog(path) => {
+            localdesk_capture_windows::display_mode::watchdog::run(path.as_deref())
+        }
         ImmediateCommand::GdmUnlockHelper => run_gdm_unlock_helper().await,
         ImmediateCommand::Monitors => run_monitors().await,
         ImmediateCommand::AuthorizeMonitors(args) => run_authorize_monitors(args.view_only).await,
@@ -757,6 +772,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
                 encoder_label: "h264".to_string(),
                 enable_input: !args.no_input,
                 auto_reconnect: !args.no_reconnect && args.headless_frames.is_none(),
+                match_resolution: args.match_resolution,
                 fullscreen: args.fullscreen,
                 osd: args.osd,
             })
@@ -823,6 +839,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
                 encoder_label,
                 enable_input: args.enable_input,
                 auto_reconnect: false,
+                match_resolution: false,
                 fullscreen: false,
                 osd: false,
             })
@@ -1284,6 +1301,29 @@ mod tests {
     use localdesk_transport::KnownHostEntry;
 
     #[test]
+    fn resolution_cli_opt_in_and_watchdog() -> Result<()> {
+        for (flag, expected) in [(None, false), (Some("--match-resolution"), true)] {
+            let parsed =
+                Cli::try_parse_from(["localdesk", "viewer", "localhost"].into_iter().chain(flag))?;
+            let Commands::Viewer(args) = parsed.command else {
+                anyhow::bail!("expected viewer")
+            };
+            assert_eq!(args.match_resolution, expected);
+        }
+        let parsed = Cli::try_parse_from([
+            "localdesk",
+            "__display-restore-watchdog",
+            "--mock-state-file",
+            "state",
+        ])?;
+        assert!(matches!(
+            parsed.command.classify(),
+            Dispatch::Immediate(ImmediateCommand::DisplayRestoreWatchdog(Some(_)))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn command_dispatch_classifies_every_cli_path() {
         let classify = |args: &str| {
             Cli::try_parse_from(std::iter::once("localdesk").chain(args.split_whitespace()))
@@ -1294,6 +1334,7 @@ mod tests {
         for args in [
             "bench compare a.json b.json",
             "check-telemetry",
+            "__display-restore-watchdog",
             "__gdm-unlock-helper",
             "monitors",
             "authorize-monitors",

@@ -133,6 +133,18 @@ pub(super) fn run_sdl_inner(
         initial_fullscreen,
         pref,
     )?;
+    match display
+        .window()
+        .display_index()
+        .and_then(|i| video.current_display_mode(i))
+    {
+        Ok(mode) if mode.w > 0 && mode.h > 0 => {
+            if let Ok(mut request) = shared.resolution.lock() {
+                request.display_ready((mode.w as u32, mode.h as u32));
+            }
+        }
+        _ => tracing::warn!("physical display mode unavailable, skipping resolution matching"),
+    }
     shared.display_opened(display.is_cuda_gl());
     let mut fullscreen =
         display.window().fullscreen_state() != sdl2::video::FullscreenType::Off;

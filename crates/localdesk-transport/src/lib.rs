@@ -27,13 +27,49 @@ use sha2::{Digest, Sha256};
 const ALPN_LOCALDESK_V1: &[u8] = b"localdesk-v1";
 const ALPN_LOCALDESK_V3: &[u8] = b"localdesk-v3";
 
+const ALPN_LOCALDESK_V4: &[u8] = b"localdesk-v4";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NegotiatedProtocol {
+    V1,
+    V3,
+    V4,
+}
+
+impl NegotiatedProtocol {
+    fn from_connection(conn: &quinn::Connection) -> Self {
+        match conn
+            .handshake_data()
+            .and_then(|hs| hs.downcast::<HandshakeData>().ok())
+            .and_then(|hs| hs.protocol)
+            .as_deref()
+        {
+            Some(ALPN_LOCALDESK_V4) => Self::V4,
+            Some(ALPN_LOCALDESK_V3) => Self::V3,
+            _ => Self::V1,
+        }
+    }
+
+    fn check(self, msg: &ControlMsg) -> Result<()> {
+        if self != Self::V4 && msg.is_v4_only() {
+            bail!("resolution matching requires localdesk-v4");
+        }
+        Ok(())
+    }
+}
+
 // v2 motion cannot be ordered against a click. Mixed peers use reliable v1.
 fn supported_protocols() -> Vec<Vec<u8>> {
-    vec![ALPN_LOCALDESK_V3.to_vec(), ALPN_LOCALDESK_V1.to_vec()]
+    vec![
+        ALPN_LOCALDESK_V4.to_vec(),
+        ALPN_LOCALDESK_V3.to_vec(),
+        ALPN_LOCALDESK_V1.to_vec(),
+    ]
 }
 
 #[derive(Clone, Copy)]
 struct EndpointSettings {
+    protocols: fn() -> Vec<Vec<u8>>,
     handshake_timeout: Duration,
     datagrams: bool,
 }
@@ -41,6 +77,7 @@ struct EndpointSettings {
 impl Default for EndpointSettings {
     fn default() -> Self {
         Self {
+            protocols: supported_protocols,
             handshake_timeout: Duration::from_secs(5),
             datagrams: true,
         }
@@ -750,11 +787,13 @@ impl VideoReceiver {
 
 /// Reliable control message writer backed by the session's control stream.
 pub struct ControlSender {
+    protocol: NegotiatedProtocol,
     send: quinn::SendStream,
 }
 
 impl ControlSender {
     pub async fn send_control(&mut self, msg: &ControlMsg) -> Result<()> {
+        self.protocol.check(msg)?;
         let framed = encode_framed(msg, MAX_CONTROL_MSG_LEN).context("encode control message")?;
         self.send
             .write_all(&framed)
@@ -959,11 +998,7 @@ enum PointerProtocol {
 
 impl EndpointSettings {
     fn pointer_protocol(self, conn: &quinn::Connection) -> PointerProtocol {
-        let alpn = conn
-            .handshake_data()
-            .and_then(|hs| hs.downcast::<HandshakeData>().ok())
-            .and_then(|hs| hs.protocol);
-        if alpn.as_deref() != Some(ALPN_LOCALDESK_V3) {
+        if NegotiatedProtocol::from_connection(conn) == NegotiatedProtocol::V1 {
             return PointerProtocol::V1;
         }
         // Quinn can report the peer's maximum even when the local endpoint disabled datagrams.
@@ -1038,6 +1073,7 @@ impl ClientControlSender {
     }
 
     pub async fn send_control(&mut self, msg: &ControlMsg) -> Result<()> {
+        self.reliable.protocol.check(msg)?;
         match msg {
             ControlMsg::Pointer { .. } => bail!("use send_pointer to assign the session epoch"),
             ControlMsg::Input(event) => {
@@ -1295,6 +1331,10 @@ pub struct HostSession {
 }
 
 impl HostSession {
+    pub fn resolution_match_enabled(&self) -> bool {
+        self.control_tx.protocol == NegotiatedProtocol::V4
+    }
+
     pub fn handle(&self) -> SessionHandle {
         SessionHandle {
             conn: self.conn.clone(),
@@ -1355,6 +1395,14 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
+    pub fn ordered_pointer_enabled(&self) -> bool {
+        self.control_tx.pointer.is_some()
+    }
+
+    pub fn resolution_match_enabled(&self) -> bool {
+        self.control_tx.reliable.protocol == NegotiatedProtocol::V4
+    }
+
     pub fn handle(&self) -> SessionHandle {
         SessionHandle {
             conn: self.conn.clone(),
@@ -1421,7 +1469,7 @@ impl QuicHost {
             .with_no_client_auth()
             .with_single_cert(vec![identity.cert_der.clone()], key_der)
             .context("build rustls server config")?;
-        server_crypto.alpn_protocols = supported_protocols();
+        server_crypto.alpn_protocols = (settings.protocols)();
 
         let quic_crypto = QuicServerConfig::try_from(server_crypto)
             .context("build quinn server crypto config")?;
@@ -1492,7 +1540,10 @@ impl QuicHost {
                 .await
                 .context("accept control bidirectional stream")?;
             let _ = send.set_priority(10);
-            let mut control_tx = ControlSender { send };
+            let mut control_tx = ControlSender {
+                send,
+                protocol: NegotiatedProtocol::from_connection(&conn),
+            };
             let mut control_rx = ControlReceiver { recv };
 
             match control_rx.recv_control().await? {
@@ -1652,7 +1703,7 @@ impl QuicClient {
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth();
-            client_crypto.alpn_protocols = supported_protocols();
+            client_crypto.alpn_protocols = (settings.protocols)();
 
             let quic_crypto = QuicClientConfig::try_from(client_crypto)
                 .context("build quinn client crypto config")?;
@@ -1681,7 +1732,10 @@ impl QuicClient {
                 }
             };
             let _ = send.set_priority(10);
-            let mut control_tx = ControlSender { send };
+            let mut control_tx = ControlSender {
+                send,
+                protocol: NegotiatedProtocol::from_connection(&conn),
+            };
             let mut control_rx = ControlReceiver { recv };
 
             if let Err(err) = control_tx
@@ -2242,6 +2296,101 @@ mod tests {
         Ok((host, identity, addr))
     }
 
+    async fn resolution_pair(client: u8, server: u8, expected: NegotiatedProtocol) -> Result<()> {
+        let settings = |version| EndpointSettings {
+            protocols: match version {
+                1 => || vec![ALPN_LOCALDESK_V1.to_vec()],
+                3 => || vec![ALPN_LOCALDESK_V3.to_vec()],
+                _ => supported_protocols,
+            },
+            ..EndpointSettings::default()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (server, identity, addr) = pointer_test_host(settings(server))?;
+            let verifier = Arc::new(LocalDeskCertVerifier::pinned(&identity.fingerprint_sha256)?);
+            let ((mut c, _), mut h) = tokio::try_join!(
+                QuicClient::connect_with_verifier(
+                    addr,
+                    verifier,
+                    "246810",
+                    "viewer",
+                    settings(client)
+                ),
+                server.accept()
+            )?;
+            assert_eq!(c.control_tx.reliable.protocol, expected);
+            assert_eq!(h.control_tx.protocol, expected);
+            for enabled in [
+                c.ordered_pointer_enabled(),
+                h.ordered_pointer_enabled(),
+                c.datagrams_enabled(),
+                h.datagrams_enabled(),
+            ] {
+                assert_eq!(enabled, expected != NegotiatedProtocol::V1);
+            }
+            let v4 = expected == NegotiatedProtocol::V4;
+            assert_eq!(c.resolution_match_enabled(), v4);
+            assert_eq!(h.resolution_match_enabled(), v4);
+            let request = ControlMsg::MatchResolution {
+                width: 1920,
+                height: 1080,
+            };
+            let reply = ControlMsg::ResolutionMatchResult {
+                applied: true,
+                width: 1920,
+                height: 1080,
+                reason: "ok".into(),
+            };
+            assert_eq!(c.control_tx.send_control(&request).await.is_ok(), v4);
+            assert_eq!(h.control_tx.send_control(&reply).await.is_ok(), v4);
+            if v4 {
+                assert_eq!(h.control_rx.recv_control().await?, request);
+                assert_eq!(c.control_rx.recv_control().await?, reply);
+            }
+            let ping = ControlMsg::Ping { client_us: 1 };
+            let pong = ControlMsg::Pong {
+                client_us: 1,
+                host_us: 2,
+            };
+            c.control_tx.send_control(&ping).await?;
+            assert_eq!(h.control_rx.recv_control().await?, ping);
+            h.control_tx.send_control(&pong).await?;
+            assert_eq!(c.control_rx.recv_control().await?, pong);
+            eprintln!(
+                "ALPN={expected:?} ordered={} datagrams={} resolution={v4} ping/pong ok",
+                c.ordered_pointer_enabled(),
+                c.datagrams_enabled()
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn alpn_client_v4_host_v4() -> Result<()> {
+        resolution_pair(4, 4, NegotiatedProtocol::V4).await
+    }
+
+    #[tokio::test]
+    async fn alpn_client_v4_host_v3() -> Result<()> {
+        resolution_pair(4, 3, NegotiatedProtocol::V3).await
+    }
+
+    #[tokio::test]
+    async fn alpn_client_v3_host_v4() -> Result<()> {
+        resolution_pair(3, 4, NegotiatedProtocol::V3).await
+    }
+
+    #[tokio::test]
+    async fn alpn_client_v4_host_v1() -> Result<()> {
+        resolution_pair(4, 1, NegotiatedProtocol::V1).await
+    }
+
+    #[tokio::test]
+    async fn alpn_client_v1_host_v4() -> Result<()> {
+        resolution_pair(1, 4, NegotiatedProtocol::V1).await
+    }
+
     #[tokio::test]
     async fn v3_uses_reliable_motion_when_either_endpoint_disables_datagrams() -> Result<()> {
         let enabled = EndpointSettings::default();
@@ -2482,7 +2631,14 @@ mod tests {
         let connect = async {
             let conn = ep.connect_with(cfg, addr, "localdesk.local")?.await?;
             let (send, recv) = conn.open_bi().await?;
-            let mut tx = ClientControlSender::new(ControlSender { send }, &conn, settings);
+            let mut tx = ClientControlSender::new(
+                ControlSender {
+                    send,
+                    protocol: NegotiatedProtocol::from_connection(&conn),
+                },
+                &conn,
+                settings,
+            );
             tx.send_control(&ControlMsg::Hello {
                 pairing_token: "246810".to_string(),
                 client_name: "viewer-legacy".to_string(),

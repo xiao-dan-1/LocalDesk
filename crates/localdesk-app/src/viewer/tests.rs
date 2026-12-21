@@ -822,6 +822,7 @@ async fn supervise_viewer_reconnects_on_host_restart_and_stops_on_takeover_or_au
     let (ui_tx_a, ui_rx_a) = tokio::sync::watch::channel(false);
     let (ev_tx_a, mut ev_rx_a) = mpsc::unbounded_channel();
     let opts_a = ViewerOptions {
+        match_resolution: false,
         addr: addr_a,
         fingerprint: Some(fp_a.clone()),
         token: Some(tok_a.clone()),
@@ -922,6 +923,7 @@ async fn supervise_viewer_reconnects_on_host_restart_and_stops_on_takeover_or_au
     let (ev_tx_b, mut ev_rx_b) = mpsc::unbounded_channel();
     let sup_b = tokio::spawn(supervise_session_lifecycle(
         ViewerOptions {
+            match_resolution: false,
             addr: addr_b,
             fingerprint: Some(fp_b),
             token: Some(tok_b),
@@ -1020,6 +1022,7 @@ async fn supervise_viewer_reconnects_on_host_restart_and_stops_on_takeover_or_au
     let (ev_tx_c, mut ev_rx_c) = mpsc::unbounded_channel();
     let sup_c = tokio::spawn(supervise_session_lifecycle(
         ViewerOptions {
+            match_resolution: false,
             addr: addr_c,
             fingerprint: Some(fp_c1),
             token: Some(tok_c),

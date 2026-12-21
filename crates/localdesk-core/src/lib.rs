@@ -220,8 +220,34 @@ pub struct CaptureMonitor {
     pub is_primary: bool,
 }
 
+#[derive(Debug)]
+pub struct ResolutionMatchOutcome {
+    pub applied: bool,
+    pub width: u32,
+    pub height: u32,
+    pub reason: String,
+}
+
 /// Platform screen capturer abstraction (PipeWire/X11 on Linux, DXGI on Windows).
 pub trait ScreenCapturer: Send {
+    fn supports_resolution_match(&self) -> bool {
+        false
+    }
+
+    fn match_resolution(&mut self, _width: u32, _height: u32) -> Result<ResolutionMatchOutcome> {
+        let (width, height) = self.resolution();
+        Ok(ResolutionMatchOutcome {
+            applied: false,
+            width,
+            height,
+            reason: "unsupported on this platform".into(),
+        })
+    }
+
+    fn restore_resolution(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     fn resolution(&self) -> (u32, u32);
     fn next_frame(&mut self) -> Result<Option<RawFrame>>;
 

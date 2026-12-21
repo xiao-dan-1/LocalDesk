@@ -238,7 +238,25 @@ pub(super) async fn serve_sessions_inner(
                 }
                 packet
             };
+            let mut resolution_owner = None;
             while !stop_cap.load(Ordering::Acquire) && !capture_stop_thread.load(Ordering::Acquire) {
+                // Restore even when idle, paused, or temporarily unable to acquire frames.
+                let active = sessions_cap.current();
+                if resolution_owner.is_some() && resolution_owner != active.as_ref().map(|s| s.sid) {
+                    resolution_owner = None;
+                    if let Ok(mut guard) = input_guard_cap.lock() { guard.release_all(); }
+                    if let Err(err) = capturer.restore_resolution() {
+                        warn!(%err, "session display restore failed");
+                    }
+                    if let Some(prev) = cache.quarantine() {
+                        recycle_capture(capturer.as_mut(), prev);
+                    }
+                    redraw_pacer.reset();
+                    sessions_cap.monitor_changed();
+                    sessions_cap.notify_monitors(&*capturer, true);
+                    let (w, h) = capturer.resolution();
+                    quic_host_cap.update_stream_info(w, h, encoder.codec(), encoder.name());
+                }
                 let avail = capturer.is_available();
                 let cur_state = capturer.availability_state();
                 state_cap.store(cur_state as u8, Ordering::Release);
@@ -298,10 +316,58 @@ pub(super) async fn serve_sessions_inner(
                     continue;
                 }
 
+                if let Some(owner) = active {
+                    let pending = owner.resolution_request.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some((width, height)) = pending {
+                        if sessions_cap.current().is_none_or(|s| s.sid != owner.sid) {
+                            continue;
+                        }
+                        if let Ok(mut guard) = input_guard_cap.lock() { guard.release_all(); }
+                        let outcome = match capturer.match_resolution(width, height) {
+                            Ok(outcome) => outcome,
+                            Err(err) => {
+                                let (width, height) = capturer.resolution();
+                                localdesk_core::ResolutionMatchOutcome {
+                                    applied: false, width, height, reason: err.to_string(),
+                                }
+                            }
+                        };
+                        if outcome.applied {
+                            resolution_owner = Some(owner.sid);
+                            if let Some(prev) = cache.quarantine() {
+                                recycle_capture(capturer.as_mut(), prev);
+                            }
+                            redraw_pacer.reset();
+                            sessions_cap.monitor_changed();
+                            sessions_cap.notify_monitors(&*capturer, true);
+                        }
+                        let _ = owner.control.send(ControlMsg::ResolutionMatchResult {
+                            applied: outcome.applied, width: outcome.width, height: outcome.height,
+                            reason: outcome.reason,
+                        });
+                        continue;
+                    }
+                }
+
                 if let Some(target_idx) = sessions_cap.take_monitor_switch() {
                     let switch_started = Instant::now();
                     if let Ok(mut guard) = input_guard_cap.lock() {
                         guard.release_all();
+                    }
+                    if resolution_owner.is_some() && {
+                        let (monitors, current) = capturer.monitors();
+                        target_idx != current && monitors.iter().any(|m| m.index == target_idx)
+                    } {
+                        if let Err(err) = capturer.restore_resolution() {
+                            warn!(%err, "display restore before monitor switch failed");
+                            continue;
+                        }
+                        resolution_owner = None;
+                        if let Some(prev) = cache.quarantine() {
+                            recycle_capture(capturer.as_mut(), prev);
+                        }
+                        redraw_pacer.reset();
+                        sessions_cap.monitor_changed();
                     }
                     match capturer.switch_monitor(target_idx) {
                         Ok(true) => {
@@ -457,6 +523,9 @@ pub(super) async fn serve_sessions_inner(
                         thread::sleep(frame_interval - elapsed);
                     }
                 }
+            }
+            if let Err(err) = capturer.restore_resolution() {
+                warn!(%err, "shutdown display restore failed");
             }
         })
         .context("spawn persistent host capture/encode thread")?;

@@ -4,6 +4,7 @@ use super::pipeline::{acquire_dxgi_pipeline, list_dxgi_monitors};
 use super::surface::{
     enable_dpi_awareness, read_texture_via_staging, D3D11CapturedSurface, GpuRing,
 };
+use crate::display_mode::{gdi::Gdi, watchdog::ProcessWatchdog, ResolutionMatchController};
 use crate::dxgi::AcquiredFrameGuard;
 use crate::monitor::parse_d3d11_zerocopy_env;
 use crate::{
@@ -41,6 +42,7 @@ extern "system" {
 
 /// DXGI Desktop Duplication screen capturer for Windows 8+/10/11.
 pub struct DxgiCapturer {
+    override_mode: Option<ResolutionMatchController<Gdi, ProcessWatchdog>>,
     context: ID3D11DeviceContext,
     output1: IDXGIOutput1,
     duplication: Option<IDXGIOutputDuplication>,
@@ -72,6 +74,7 @@ unsafe impl Send for DxgiCapturer {}
 
 impl Drop for DxgiCapturer {
     fn drop(&mut self) {
+        let _ = self.restore_resolution();
         unsafe {
             let _ = SetThreadExecutionState(ES_CONTINUOUS);
             if self.timer_period_1ms {
@@ -115,6 +118,7 @@ impl DxgiCapturer {
 
         let shared_bounds = Arc::new(Mutex::new(pipe.bounds));
         Ok(Self {
+            override_mode: None,
             context: pipe.context,
             output1: pipe.output1,
             duplication: Some(pipe.duplication),
@@ -510,6 +514,75 @@ impl DxgiCapturer {
 }
 
 impl ScreenCapturer for DxgiCapturer {
+    fn supports_resolution_match(&self) -> bool {
+        true
+    }
+
+    fn match_resolution(
+        &mut self,
+        w: u32,
+        h: u32,
+    ) -> Result<localdesk_core::ResolutionMatchOutcome> {
+        let device = self
+            .monitors
+            .get(self.active_monitor_index)
+            .context("missing active DXGI monitor")?
+            .name
+            .clone();
+        if !list_dxgi_monitors()?
+            .iter()
+            .any(|m| m.name == device && m.bounds == self.bounds)
+        {
+            bail!("active DXGI display changed before resolution request");
+        }
+        let mut controller = match self.override_mode.take() {
+            Some(controller) => controller,
+            None => ResolutionMatchController::new(
+                device.clone(),
+                Gdi::new(&device)?,
+                ProcessWatchdog::default(),
+            ),
+        };
+        let result = controller.match_on_device(&device, w, h);
+        if controller.is_active() {
+            self.override_mode = Some(controller);
+        }
+        let applied = result?;
+        if applied {
+            let previous = self.monitor_selector.replace(device);
+            let rebuild = self.recreate_duplication("resolution_matched");
+            self.monitor_selector = previous;
+            if rebuild.is_err() || self.resolution() != (w, h) {
+                self.restore_resolution()?;
+                rebuild?;
+                bail!("DXGI dimensions differ from requested mode");
+            }
+        }
+        let (width, height) = self.resolution();
+        Ok(localdesk_core::ResolutionMatchOutcome {
+            applied,
+            width,
+            height,
+            reason: if applied {
+                "matched"
+            } else {
+                "already matched"
+            }
+            .into(),
+        })
+    }
+
+    fn restore_resolution(&mut self) -> Result<bool> {
+        let Some(mut controller) = self.override_mode.take() else {
+            return Ok(false);
+        };
+        let changed = controller.restore_resolution()?;
+        if changed {
+            self.recreate_duplication("resolution_restored")?;
+        }
+        Ok(changed)
+    }
+
     fn resolution(&self) -> (u32, u32) {
         (self.bounds.width, self.bounds.height)
     }
@@ -541,6 +614,7 @@ impl ScreenCapturer for DxgiCapturer {
             self.monitors = refreshed;
             return Ok(false);
         }
+        self.restore_resolution()?;
         let prev_selector = self.monitor_selector.clone();
         self.monitor_selector = Some(index.to_string());
         match self.recreate_duplication_inner("viewer switch_monitor", false) {

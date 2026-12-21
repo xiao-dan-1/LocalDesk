@@ -23,6 +23,8 @@ mod unlock;
 mod window;
 
 #[cfg(test)]
+mod resolution_tests;
+#[cfg(test)]
 mod tests;
 
 pub use bench::{run_bench_remote, BenchRemoteOptions};
@@ -84,6 +86,7 @@ pub(crate) fn is_non_retryable_connect_error(err: &anyhow::Error) -> bool {
 
 #[derive(Clone)]
 pub struct ViewerOptions {
+    pub match_resolution: bool,
     pub addr: SocketAddr,
     pub fingerprint: Option<String>,
     pub token: Option<String>,
@@ -111,6 +114,7 @@ impl std::fmt::Debug for ViewerOptions {
             .field("encoder_label", &self.encoder_label)
             .field("enable_input", &self.enable_input)
             .field("auto_reconnect", &self.auto_reconnect)
+            .field("match_resolution", &self.match_resolution)
             .field("fullscreen", &self.fullscreen)
             .field("osd", &self.osd)
             .finish()

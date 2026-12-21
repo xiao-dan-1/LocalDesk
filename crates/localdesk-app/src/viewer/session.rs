@@ -290,6 +290,7 @@ pub(crate) fn spawn_session_workers(
     let input_block_ctrl_rx = Arc::clone(&shared.input_block_reason);
     let latest_ctrl_rx = Arc::clone(&shared.latest);
     let cursor_ctrl_rx = Arc::clone(&shared.remote_cursor);
+    let resolution = Arc::clone(&shared.resolution);
     let display_meta_ctrl_rx = Arc::clone(&shared.display_meta);
     let monitor_dirty_ctrl_rx = Arc::clone(&shared.monitor_meta_dirty);
     let ui_closed_ctrl_rx = Arc::clone(&shared.ui_closed);
@@ -423,10 +424,27 @@ pub(crate) fn spawn_session_workers(
                         wake_viewer_latest(&latest_ctrl_rx, false);
                     }
                 }
+                ControlMsg::ResolutionMatchResult {
+                    applied,
+                    width,
+                    height,
+                    reason,
+                } => {
+                    if applied {
+                        info!(target: super::LOG_TARGET, applied, width, height, %reason, "host resolution matched");
+                    } else {
+                        warn!(target: super::LOG_TARGET, applied, width, height, %reason, "host resolution unchanged");
+                    }
+                }
                 ControlMsg::MonitorList {
                     monitors,
                     active_index,
                 } => {
+                    if let Some(active) = monitors.iter().find(|m| m.index == active_index) {
+                        if let Ok(mut request) = resolution.lock() {
+                            request.initial_monitor((active.width, active.height));
+                        }
+                    }
                     let count = monitors.len();
                     if let Ok(mut meta) = display_meta_ctrl_rx.lock() {
                         meta.monitors = monitors;
@@ -748,6 +766,7 @@ pub(super) async fn supervise_session_lifecycle(
             *b = None;
         }
 
+        let v4 = cur_session.resolution_match_enabled();
         let mut workers = spawn_session_workers(
             cur_session,
             &cur_info,
@@ -758,6 +777,14 @@ pub(super) async fn supervise_session_lifecycle(
         );
         if let Ok(mut slot) = shared.ctrl_slot.lock() {
             *slot = Some(workers.ctrl_out_tx.clone());
+        }
+        if let Ok(mut request) = shared.resolution.lock() {
+            request.connected(
+                opts.match_resolution,
+                v4,
+                (cur_info.stream_w, cur_info.stream_h),
+                &workers.ctrl_out_tx,
+            );
         }
         if shared.stream_paused.load(Ordering::Acquire) {
             let _ = workers
@@ -789,6 +816,9 @@ pub(super) async fn supervise_session_lifecycle(
 
         let kind = workers.conn_handle.disconnect_kind();
         workers.abort_and_close(b"viewer session ended").await;
+        if let Ok(mut request) = shared.resolution.lock() {
+            request.disconnected();
+        }
         if let Ok(mut slot) = shared.ctrl_slot.lock() {
             *slot = None;
         }

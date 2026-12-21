@@ -1,6 +1,7 @@
 //! Windows desktop capture (DXGI Desktop Duplication) and input injection (`SendInput`).
 
 mod dib;
+pub mod display_mode;
 #[cfg(any(windows, test))]
 mod dxgi;
 mod key_grab_state;

@@ -85,12 +85,15 @@ pub(super) struct ActiveSessionSnapshot {
     pub keyframe: AtomicBool,
     pub paused: AtomicBool,
     pub initial_cursor: AtomicBool,
+    pub resolution_request: Mutex<Option<(u32, u32)>>,
+    pub v4_resolution_enabled: bool,
     pub monitor_switch: Mutex<Option<usize>>,
     initial_monitors: AtomicBool,
 }
 
 impl ActiveSessionSnapshot {
     pub(super) fn new(
+        v4_resolution_enabled: bool,
         sid: u64,
         video: mpsc::Sender<EncodedPacket>,
         control: mpsc::UnboundedSender<ControlMsg>,
@@ -104,6 +107,8 @@ impl ActiveSessionSnapshot {
             keyframe: AtomicBool::new(true),
             paused: AtomicBool::new(false),
             initial_cursor: AtomicBool::new(true),
+            resolution_request: Mutex::default(),
+            v4_resolution_enabled,
             monitor_switch: Mutex::default(),
             initial_monitors: AtomicBool::new(true),
         }
@@ -153,6 +158,10 @@ impl ActiveSessions {
         self.slot()
             .as_ref()
             .map(|s| !s.paused.load(Ordering::Acquire))
+    }
+
+    pub(super) fn current(&self) -> Option<Arc<ActiveSessionSnapshot>> {
+        self.slot().clone()
     }
 
     pub(super) fn take_monitor_switch(&self) -> Option<usize> {
@@ -262,6 +271,7 @@ mod tests {
             let (video, _rx) = mpsc::channel(2);
             let (control, _ctrl_rx) = mpsc::unbounded_channel();
             Arc::new(ActiveSessionSnapshot::new(
+                false,
                 sid,
                 video,
                 control,

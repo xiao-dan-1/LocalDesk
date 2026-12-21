@@ -323,11 +323,47 @@ pub enum ControlMsg {
         command: PointerCommand,
         previous: Option<PointerMove>,
     },
+    MatchResolution {
+        width: u32,
+        height: u32,
+    },
+    ResolutionMatchResult {
+        applied: bool,
+        width: u32,
+        height: u32,
+        reason: String,
+    },
+}
+
+impl ControlMsg {
+    pub fn is_v4_only(&self) -> bool {
+        matches!(
+            self,
+            Self::MatchResolution { .. } | Self::ResolutionMatchResult { .. }
+        )
+    }
 }
 
 impl std::fmt::Debug for ControlMsg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::MatchResolution { width, height } => f
+                .debug_struct("MatchResolution")
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::ResolutionMatchResult {
+                applied,
+                width,
+                height,
+                reason,
+            } => f
+                .debug_struct("ResolutionMatchResult")
+                .field("applied", applied)
+                .field("width", width)
+                .field("height", height)
+                .field("reason", reason)
+                .finish(),
             Self::Hello { client_name, .. } => f
                 .debug_struct("Hello")
                 .field("pairing_token", &"<redacted>")
@@ -1221,6 +1257,27 @@ mod tests {
             },
         ];
 
+        // Framed bytes captured from 46ac9ac before appending v4 messages.
+        let golden: [&[u8]; 18] = [
+            b"\x1b\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00\x31\x32\x33\x34\x35\x36\x01\x00\x00\x00\x00\x00\x00\x00\x63",
+            b"\x2f\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x68\x80\x07\x00\x00\x38\x04\x00\x00\x01\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x68\x65\x76\x63\x5f\x6e\x76\x65\x6e\x63\x01\x00\x00\x00",
+            b"\x0d\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x72",
+            b"\x0d\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x6b",
+            b"\x08\x00\x00\x00\x04\x00\x00\x00\x04\x00\x00\x00",
+            b"\x0d\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x3f\x00\x00\x00\x3f\x01",
+            b"\x10\x00\x00\x00\x06\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x63\x6c\x69\x70",
+            b"\x0c\x00\x00\x00\x07\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00",
+            b"\x14\x00\x00\x00\x08\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00",
+            b"\x06\x00\x00\x00\x09\x00\x00\x00\x00\x01",
+            b"\x0e\x00\x00\x00\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x70\x77",
+            b"\x0f\x00\x00\x00\x0b\x00\x00\x00\x01\x02\x00\x00\x00\x00\x00\x00\x00\x6f\x6b",
+            b"\x29\x00\x00\x00\x0c\x00\x00\x00\x2a\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x01",
+            b"\x2a\x00\x00\x00\x0d\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x65\x44\x50\x2d\x31\x80\x07\x00\x00\x38\x04\x00\x00\x01\x00\x00\x00\x00",
+            b"\x08\x00\x00\x00\x0e\x00\x00\x00\x01\x00\x00\x00",
+            b"\x05\x00\x00\x00\x0f\x00\x00\x00\x01",
+            b"\x3a\x00\x00\x00\x10\x00\x00\x00\x01\x2d\x00\x00\x00\x00\x00\x00\x00\x55\x49\x50\x49\x3a\x20\x76\x32\x72\x61\x79\x4e\x2e\x65\x78\x65\x20\x28\x48\x69\x67\x68\x20\x49\x4c\x29\x20\x3e\x20\x48\x6f\x73\x74\x20\x28\x4d\x65\x64\x69\x75\x6d\x20\x49\x4c\x29",
+            b"\x0d\x00\x00\x00\x11\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00",
+        ];
         for (expected_idx, msg) in variants.iter().enumerate() {
             let canonical_idx = match msg {
                 ControlMsg::Hello { .. } => 0,
@@ -1240,10 +1297,48 @@ mod tests {
                 ControlMsg::SwitchMonitor { .. } => 14,
                 ControlMsg::SetStreaming { .. } => 15,
                 ControlMsg::InputBlockStatus { .. } => 16,
+                ControlMsg::MatchResolution { .. } | ControlMsg::ResolutionMatchResult { .. } => {
+                    panic!("v4 variant in legacy fixtures")
+                }
                 ControlMsg::Pointer { .. } => 17,
             };
+            assert!(!msg.is_v4_only());
+            assert_eq!(
+                encode_framed(msg, MAX_CONTROL_MSG_LEN).expect("encode"),
+                golden[expected_idx]
+            );
             assert_eq!(canonical_idx, expected_idx);
             assert_wire_tag(msg, 4, expected_idx as u32);
+        }
+    }
+
+    #[test]
+    fn resolution_v4_roundtrip() {
+        for (tag, msg) in [
+            (
+                18,
+                ControlMsg::MatchResolution {
+                    width: 1920,
+                    height: 1080,
+                },
+            ),
+            (
+                19,
+                ControlMsg::ResolutionMatchResult {
+                    applied: true,
+                    width: 1920,
+                    height: 1080,
+                    reason: "matched".into(),
+                },
+            ),
+        ] {
+            assert!(msg.is_v4_only());
+            assert_wire_tag(&msg, 4, tag);
+            let bytes = encode_framed(&msg, MAX_CONTROL_MSG_LEN).expect("encode");
+            assert_eq!(
+                decode_framed::<ControlMsg>(&bytes, MAX_CONTROL_MSG_LEN).expect("decode"),
+                msg
+            );
         }
     }
 

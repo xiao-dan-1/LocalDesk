@@ -12,6 +12,7 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 clap = { workspace = true }
 localdesk-core = { path = "../localdesk-core" }
+localdesk-capture-windows = { path = "../localdesk-capture-windows" }
 localdesk-media = { path = "../localdesk-media" }
 localdesk-proto = { path = "../localdesk-proto" }
 localdesk-transport = { path = "../localdesk-transport" }
@@ -24,9 +25,6 @@ tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 localdesk-capture-linux = { path = "../localdesk-capture-linux" }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-localdesk-capture-windows = { path = "../localdesk-capture-windows" }
 
 [lints]
 workspace = true

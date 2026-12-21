@@ -80,6 +80,7 @@ pub(super) fn spawn_session_task(
     let bulk_rx = session.bulk_receiver();
     let peer = conn.remote_address().to_string();
     let counters = Arc::new(HostSessionCounters::new(max_bitrate_kbps, max_fps));
+    let v4 = session.resolution_match_enabled();
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
     let video_tx = session.video;
@@ -109,6 +110,7 @@ pub(super) fn spawn_session_task(
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
     let active = Arc::new(ActiveSessionSnapshot::new(
+        v4,
         sid,
         pkt_tx,
         ctrl_out_tx.clone(),
@@ -378,6 +380,13 @@ pub(super) fn spawn_session_task(
                         let reply = uc.unlock(password).await;
                         let _ = tx.send(reply);
                     });
+                }
+                Ok(ControlMsg::MatchResolution { width, height }) => {
+                    if !active.v4_resolution_enabled {
+                        warn!(sid, "ignoring resolution request without localdesk-v4");
+                    } else if let Ok(mut pending) = active.resolution_request.lock() {
+                        *pending = Some((width, height));
+                    }
                 }
                 Ok(ControlMsg::SwitchMonitor { index }) => {
                     info!(target: super::LOG_TARGET, target_index = index, "viewer requested monitor switch");

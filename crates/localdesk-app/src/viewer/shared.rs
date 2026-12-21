@@ -278,7 +278,66 @@ impl OverlayPosition {
     }
 }
 
+// Either the SDL window or the authenticated session can become ready first.
+// A pending sender belongs to exactly one connection and is consumed once.
+#[derive(Default)]
+pub(super) struct ResolutionRequest {
+    // During takeover Welcome can still describe the departing session's override.
+    initial_mode: Option<(u32, u32)>,
+    target: Option<(u32, u32)>,
+    pending: Option<((u32, u32), super::input::ControlTx)>,
+}
+
+impl ResolutionRequest {
+    pub(super) fn display_ready(&mut self, target: (u32, u32)) {
+        self.target = Some(target);
+        self.try_send();
+    }
+
+    pub(super) fn connected(
+        &mut self,
+        enabled: bool,
+        v4: bool,
+        stream: (u32, u32),
+        tx: &super::input::ControlTx,
+    ) {
+        self.pending = None;
+        if enabled && !v4 {
+            tracing::warn!("host lacks localdesk-v4, keeping current resolution");
+        } else if enabled {
+            self.pending = Some((stream, tx.clone()));
+            self.try_send();
+        }
+    }
+
+    pub(super) fn initial_monitor(&mut self, mode: (u32, u32)) {
+        if self.initial_mode.is_none() {
+            self.initial_mode = Some(mode);
+            self.try_send();
+        }
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        self.initial_mode = None;
+        self.pending = None;
+    }
+
+    fn try_send(&mut self) {
+        let Some((width, height)) = self.target else {
+            return;
+        };
+        if let Some((stream, tx)) = self.pending.take() {
+            if self.initial_mode.unwrap_or(stream) != (width, height) {
+                let _ = tx.send(localdesk_proto::ControlMsg::MatchResolution { width, height });
+            } else if self.initial_mode.is_none() {
+                self.pending = Some((stream, tx));
+            }
+        }
+    }
+}
+
 pub(crate) struct ViewerUiShared {
+    pub(super) resolution: Arc<Mutex<ResolutionRequest>>,
     pub(super) profile: Profile,
     pub(crate) latest: LatestFrameSlot,
     pub(crate) recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -303,6 +362,7 @@ pub(crate) struct ViewerUiShared {
 impl ViewerUiShared {
     pub(crate) fn new(host_name: String, encoder_label: String) -> Self {
         Self {
+            resolution: Arc::default(),
             profile: Profile::default(),
             latest: Arc::new(ViewerLatest::new()),
             recycle_pool: Arc::new(Mutex::new(Vec::with_capacity(2))),
