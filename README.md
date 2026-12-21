@@ -22,7 +22,7 @@ One question guides our architecture, performance optimizations, and feature cho
 
 ## Release status
 
-The current Linux and Windows release is [v1.13.1](CHANGELOG.md#1131---2026-12-20). The Host prefers native NVENC for in-place bitrate changes without extra IDRs. The Viewer uses three asynchronous CUDA-GL slots and reports transit jitter.
+The current Linux and Windows release is [v1.14.0](CHANGELOG.md#1140---2026-12-21). The Host prefers native NVENC for in-place bitrate changes without extra IDRs. The Viewer uses three asynchronous CUDA-GL slots and reports transit jitter.
 
 [v1.11.0](CHANGELOG.md#1110---2026-12-19) enabled CUDA-GL by default on compatible Windows systems and added opt-in per-frame diagnostics on both platforms.
 
@@ -42,7 +42,7 @@ The [1440p frame pacing investigation](docs/archive/FRAME_PACING_1_10.md) covers
 - **Cursor display and zero-copy video**. During active control, the Viewer uses the remote cursor shape as the native pointer when possible. Leaving the viewport or losing focus restores the local pointer. The overlay uses the local position during control and falls back to the Host's reported position. SDL and OpenGL share the same pixel and hotspot rounding. On Linux and Windows with compatible NVIDIA graphics, the desktop Viewer defaults to `auto`. It tries OpenGL presentation of 8-bit YUV444P and NV12 CUDA surfaces without CPU readback and falls back to SDL if interop fails. Set `LOCALDESK_VIEWER_RENDER=sdl` before starting the Viewer to force SDL.
 - **Text quality and codec selection**. The default `--chroma 444` preserves full color resolution for text. With `--encoder auto`, the Host tries HEVC NVENC, H.264 NVENC and then software H.264 (`libx264`). With `--chroma 420`, it starts with H.264 NVENC.
   - **Backend selection**. `LOCALDESK_NVENC_BACKEND=auto` prefers native NVENC on drivers supporting API 12.0 or later. `native` also permits fallback if the driver or device fails. Use `ffmpeg` to bypass native NVENC. Windows can register DXGI textures directly with NVENC. Linux reuses CUDA resources on resize and uploads BGRA from host memory.
-  - **Native rate control**. With intra-refresh, the Host requests CQ18 and a 1.35× peak with driver-selected VBV at the top rate. Congestion cuts use a target average, a 1.05× peak and a 125 ms buffer budget with a 100,000-bit minimum. High-entropy frames can exceed the target. The Host retries plain VBR if intra-refresh initialization fails.
+  - **Native rate control**. Native NVENC adjusts `frameRateNum` to the measured input cadence without requesting an IDR. With intra-refresh and CQ18, the ceiling uses a 1.25× peak and driver-selected VBV. Cuts to at least 70% of the ceiling use a 1.15× peak and 250 ms VBV. Deeper cuts use 1.05× and 125 ms. Both cut tiers set a target average and a 100,000-bit buffer minimum. Short bursts can exceed the target. The Host retries plain VBR if intra-refresh initialization fails.
   - **Viewer**. The Viewer tries hardware decoding for the incoming codec and can fall back to single-threaded software decoding of that same codec. Prewarming the hardware device reduces startup work. The CPU path reuses decoded frame buffers and uses AVX2 for YUV444P to BGRA conversion when available.
 - **Closed-Loop ABR, Event-Driven Viewer & Congestion Resilience**: Uses CUBIC congestion control with a `64 KiB` initial window by default (`LOCALDESK_QUIC_CC=bbr` opt-in), `send_fairness(false)`, fast ACK thresholds (`max_ack_delay = 2 ms`), and decoupled Host QUIC video send (`write_all_chunks`) with bounded concurrent uni streams (`6`) and flow-control windows.
   - **Viewer**: Up to 4 concurrent video reads and 4 frames waiting for reordering, with a combined limit of 7. `VideoReorderBuffer` preserves reference order, requests an IDR on overflow or a `500 ms` stall, and frees the oldest reader if all slots stay blocked. A newer IDR cancels superseded streams with `STOP_SENDING`. SDL wakeups are event-driven (`ViewerLatest` / `ViewerWakeEvent`), with dedicated `spawn_blocking` decoding.
@@ -54,16 +54,17 @@ The [1440p frame pacing investigation](docs/archive/FRAME_PACING_1_10.md) covers
 
 ### Pointer input and compatibility
 
-The Host and Viewer negotiate the pointer protocol during the QUIC handshake. Upgrade both ends to use `localdesk-v3`.
+The Host and Viewer negotiate the pointer protocol during the QUIC handshake. Both ends must support `localdesk-v4` for resolution matching.
 
 | Peers | Negotiated protocol | Pointer behavior |
 | --- | --- | --- |
-| Both support v3 and QUIC datagrams | `localdesk-v3` | Motion and cursor positions can use datagrams. Button and wheel actions travel reliably with their target coordinates when available. |
-| Both support v3 but datagrams are unavailable | `localdesk-v3` | Motion and cursor updates use the reliable control stream. |
+| Both support v4 | `localdesk-v4` | Inherits v3 pointer behavior, including reliable fallback, and adds optional resolution matching. |
+| Highest common version is v3 and QUIC datagrams | `localdesk-v3` | Motion and cursor positions can use datagrams. Button and wheel actions travel reliably with their target coordinates when available. |
+| Highest common version is v3 but datagrams are unavailable | `localdesk-v3` | Motion and cursor updates use the reliable control stream. |
 | A current build and an older peer offering v1, including v1.9.0 | `localdesk-v1` | All pointer updates use the reliable stream. Packet loss can delay later updates. |
-| A current build and a peer offering only `localdesk-v2` | None | The handshake fails. Current builds offer v3 and v1. |
+| A current build and a peer offering only `localdesk-v2` | None | The handshake fails. Current builds offer v4, v3 and v1. |
 
-With v3, the Host discards stale motion and can buffer the latest move for each upcoming command. The Viewer can resend the latest pointer move once after 18 ms. The Host can do the same for a cursor position. If the Viewer cannot send the initial motion datagram, it sends that move reliably.
+With v4 or v3, the Host discards stale motion and can buffer the latest move for each upcoming command. The Viewer can resend the latest pointer move once after 18 ms. The Host can do the same for a cursor position. If the Viewer cannot send the initial motion datagram, it sends that move reliably.
 
 If you drag to one point and release at another, the Viewer sends the last pending move with the release. This also works when you release outside the viewport, where the release has no target. Earlier motion samples can still be combined or lost.
 
@@ -81,7 +82,9 @@ localdesk --version
 
 Global logging/telemetry flags (available on all subcommands): `--log-level <level>` (e.g. `error|warn|info|debug|trace`) and `--log-dir <path>`.
 
-Set `LOCALDESK_DECODE_PROFILE` to a writable JSONL file path before launching `viewer` or `verify` to append per-frame decode timings in microseconds. Viewer also reports texture updates, drawing, receive-to-present time and overwritten frames. Use a separate file per run and exit normally to flush buffered output. Leave the variable unset or empty to disable profiling.
+Set `LOCALDESK_VIEWER_SCALE_FILTER=auto|linear` to choose the CUDA-GL video filter. The default `auto` uses Lanczos2 with anti-ringing for scaled video and passes 1:1 pixels through unchanged. Use `linear` for bilinear filtering.
+
+Set `LOCALDESK_DECODE_PROFILE` to a writable JSONL file path before launching `viewer` or `verify` to append per-frame decode timings in microseconds. Viewer also reports texture updates, drawing (including `draw_surface_us` and `fence_create_us`), receive-to-present time and overwritten frames. Use a separate file per run and exit normally to flush buffered output. Leave the variable unset or empty to disable profiling.
 
 ### 1. Start Host (controlled machine)
 
@@ -94,6 +97,8 @@ Optional flags: `--source auto|wayland|dxgi|synthetic`, `--monitor <index|name|p
 List available monitors (`localdesk monitors`) before selecting `--monitor`, or check Linux Wayland / Windows Host privilege & desktop readiness (`localdesk doctor`).
 
 ### 2. Connect Viewer (controlling machine)
+
+Optional `--match-resolution` is off by default. With v4 it requests the Viewer display’s physical resolution on the Windows Host. The Host restores the previous mode on disconnect unless the display was changed independently. An independent watchdog handles Host crashes.
 
 First connection (Trust-On-First-Use pins Host SHA-256 into `known_hosts`; `--alias` optionally saves a friendly name):
 

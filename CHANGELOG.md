@@ -4,6 +4,25 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-21
+
+### Added
+- The Viewer can request a temporary Windows Host display mode with `--match-resolution`. This option is off by default. Only peers that negotiate `localdesk-v4` exchange the new messages. Older peers retain v3 or v1 controls.
+- CUDA-GL uses Lanczos2 with anti-ringing for scaled video. Set `LOCALDESK_VIEWER_SCALE_FILTER=linear` to select bilinear filtering. Decode profiles now separate `draw_surface_us` and `fence_create_us`.
+
+### Changed
+- Native NVENC updates `frameRateNum` as input cadence changes. Three rate-control tiers ease transitions from the ceiling to deeper congestion cuts.
+- NVENC resources use RAII. The Viewer, Host, media and both capture backends now separate platform and session responsibilities. Workspace Clippy treats warnings as errors. A link checker covers tracked Markdown, including the history moved to `docs/archive/`.
+
+### Fixed
+- Adjusting the frame budget for 30 fps input avoids underusing a 60 fps bitrate allocation. ABR filters isolated low-loss signals to reduce repeated cuts and recoveries.
+- Windows retries DXGI acquisition on the same display while a mode change settles. An independent watchdog restores the previous mode on Host failure if the applied mode still matches.
+
+### Validation and known limits
+- A Windows force-termination test first observed the original 2560×1440 at 200 Hz after 243 ms. The watchdog exited within 290 ms and the registry mode stayed unchanged.
+- The ceiling is a rate-control target. A short window including the first IDR reached 16.71 Mbps. The RTX 2070 recorded a Lanczos2 GPU P95 of 0.487 ms, close to the 0.50 ms limit. Linux 1440p timing can fluctuate under thermal throttling after a rebuild.
+- The v1.13.1 entry and all earlier entries are byte-for-byte unchanged.
+
 ## [1.13.1] - 2026-12-20
 
 ### Fixed
