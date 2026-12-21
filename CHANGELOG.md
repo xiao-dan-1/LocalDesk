@@ -4,6 +4,17 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-21
+
+### Fixed
+- v1.14.0 was held before production because the scaling shader exceeded the 0.50 ms GPU P95 limit at low clocks. It was never deployed.
+- The scalarized 8-tap Lanczos2-Cross shader uses four central `texelFetch` reads for exact 2×2 anti-ringing and four outer `GL_LINEAR` samples per plane. This cuts 4:4:4 sampling from 48 to 24 reads. Standalone RTX 2070 tests at P2, 1215 MHz reduced GPU P95 from 0.614–0.639 ms to 0.348–0.356 ms.
+- At 1440p → 1080p, edge energy rose 25.52% on light backgrounds and 25.63% on dark backgrounds versus bilinear. One-pixel stroke contrast rose 13.74% and 13.88%, respectively. The 1:1 error was zero, with 0/0 ringing excursions.
+
+### Validation and known limits
+- Release checks cover Linux workspace tests, both Clippy targets, Windows imports and DLLs, Markdown links, isolated script tests and 35 hardware checks at 1080p. The six GPU tests cover dynamic FPS, bitrate changes, CUDA reuse and fallback, software selection, asynchronous presentation and standalone scaling. See the release archive for measured pass counts and clocks.
+- GPU timing depends on clock and hardware. Linux 1440p timing remains sensitive to thermal throttling after builds. The bitrate ceiling remains a rate-control target.
+
 ## [1.14.0] - 2026-12-21
 
 ### Added
