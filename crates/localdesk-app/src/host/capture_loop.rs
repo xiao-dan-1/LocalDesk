@@ -1,0 +1,579 @@
+//! Frame pacing, capture and encoding across successive viewer sessions.
+
+use super::abr::after_rate_update;
+use super::delivery::{ActiveSessionSnapshot, ActiveSessions, FrameDeliveryCache};
+use super::input::InputGuard;
+use super::session::{
+    spawn_session_task, teardown_active_session, ActiveSession, HostSessionShared,
+};
+use super::telemetry::{EncoderProfile, HostSessionCounters, HostTelemetryMeta};
+use super::unlock::{compute_can_unlock, handle_unlock_session, UnlockCoordinator};
+use super::PreparedHost;
+use anyhow::{bail, Context, Result};
+use localdesk_core::{CapturedFrame, CursorUpdate, EncodedPacket, ScreenCapturer, VideoEncoder};
+use localdesk_media::DesktopEncoder;
+use localdesk_proto::{ControlMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME};
+use localdesk_transport::{HostSession, CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+fn send_cursor_update(tx: &mpsc::UnboundedSender<ControlMsg>, upd: CursorUpdate) {
+    let mut sent_with_shape = false;
+    if let Some(shape) = upd.shape {
+        if shape.rgba.len() <= MAX_CURSOR_IMAGE_BYTES {
+            let _ = tx.send(ControlMsg::CursorShape {
+                shape_hash: shape.shape_hash,
+                width: shape.width,
+                height: shape.height,
+                hotspot_x: shape.hotspot_x,
+                hotspot_y: shape.hotspot_y,
+                rgba: shape.rgba,
+                visible: upd.visible,
+            });
+            sent_with_shape = true;
+        }
+    }
+    if let Some((x, y)) = upd.pos {
+        let _ = tx.send(ControlMsg::CursorPos {
+            x,
+            y,
+            visible: upd.visible,
+        });
+    } else if !sent_with_shape {
+        let _ = tx.send(ControlMsg::CursorPos {
+            x: 0.0,
+            y: 0.0,
+            visible: upd.visible,
+        });
+    }
+}
+
+fn flush_capturer_cursor(
+    capturer: &mut dyn ScreenCapturer,
+    session: Option<&ActiveSessionSnapshot>,
+) {
+    let Some(session) = session else {
+        let _ = capturer.take_cursor_update();
+        return;
+    };
+    let tx = &session.control;
+    if session.initial_cursor.swap(false, Ordering::AcqRel) {
+        if let Some(cur) = capturer.current_cursor_state() {
+            send_cursor_update(tx, cur);
+        }
+    }
+    if let Some(upd) = capturer.take_cursor_update() {
+        send_cursor_update(tx, upd);
+    }
+}
+
+/// Paces continuous damage-driven redraws (e.g. 144Hz Wayland compositors) by anchoring
+/// each deadline at `encode_start` so capture/encode durations do not compound drift.
+#[derive(Debug)]
+pub(super) struct ContinuousRedrawPacer {
+    frame_interval: Duration,
+    last_encoded_at: Option<Instant>,
+}
+
+impl ContinuousRedrawPacer {
+    pub(super) fn new(frame_interval: Duration) -> Self {
+        Self {
+            frame_interval,
+            last_encoded_at: None,
+        }
+    }
+
+    pub(super) fn sleep_duration(
+        &self,
+        now: Instant,
+        pace_to_fps: bool,
+        force_keyframe: bool,
+    ) -> Option<Duration> {
+        if pace_to_fps || force_keyframe {
+            return None;
+        }
+        let prev = self.last_encoded_at?;
+        self.frame_interval
+            .checked_sub(now.saturating_duration_since(prev))
+            .filter(|d| !d.is_zero())
+    }
+
+    pub(super) fn mark_encoded(&mut self, encode_start: Instant) {
+        self.last_encoded_at = Some(encode_start);
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.last_encoded_at = None;
+    }
+}
+
+/// Include capture/staging in the frame budget, bounded to one interval.
+pub(super) fn frame_pace_anchor(
+    encode_start: Instant,
+    capture_start: Instant,
+    frame_interval: Duration,
+) -> Instant {
+    let elapsed = encode_start
+        .saturating_duration_since(capture_start)
+        .min(frame_interval);
+    encode_start - elapsed
+}
+
+fn dispatch_encoded_frame(
+    tx: &mpsc::Sender<EncodedPacket>,
+    counters: &HostSessionCounters,
+    fk_cap: &AtomicBool,
+    last_emitted_seq: &mut Option<u64>,
+    res: Result<EncodedPacket>,
+    key: bool,
+) {
+    match res {
+        Ok(mut pkt) => {
+            ensure_monotonic_frame_seq(last_emitted_seq, &mut pkt.header);
+            let wait_t0 = (tx.capacity() == 0).then(Instant::now);
+            if tx.blocking_send(pkt).is_err() {
+                counters.send_dropped.fetch_add(1, Ordering::Relaxed);
+                if key {
+                    fk_cap.store(true, Ordering::Release);
+                }
+            } else if wait_t0.is_some_and(|t0| t0.elapsed() >= Duration::from_millis(5)) {
+                counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Err(err) => {
+            counters.encode_errors.fetch_add(1, Ordering::Relaxed);
+            if key {
+                fk_cap.store(true, Ordering::Release);
+            }
+            warn!(target: super::LOG_TARGET, error = %err, "frame encode failed");
+        }
+    }
+}
+
+// Monitor switches can restart capture numbering. A cached keyframe needs a
+// new wire sequence but must retain the original capture time and pixels.
+pub(super) fn ensure_monotonic_frame_seq(last_emitted_seq: &mut Option<u64>, header: &mut VideoFrameHeader) {
+    if let Some(prev) = *last_emitted_seq {
+        header.seq = header.seq.max(prev.saturating_add(1));
+    }
+    *last_emitted_seq = Some(header.seq);
+}
+
+fn recycle_capture(capturer: &mut dyn ScreenCapturer, frame: Arc<CapturedFrame>) {
+    if let Some(buf) = Arc::into_inner(frame).and_then(CapturedFrame::into_recyclable_buffer) {
+        capturer.recycle_frame_buffer(buf);
+    }
+}
+
+pub(super) async fn serve_sessions_inner(
+    prepared: PreparedHost,
+    stop: Arc<AtomicBool>,
+    single_session: bool,
+) -> Result<()> {
+    let PreparedHost {
+        quic_host,
+        mut capturer,
+        mut encoder,
+        mut encoder_cfg,
+        mut encoder_observer,
+        injector,
+        clipboard,
+        fps,
+        pace_to_fps,
+    } = prepared;
+
+    let quic_host = Arc::new(quic_host);
+    let can_unlock_gdm = Arc::new(AtomicBool::new(if single_session {
+        false
+    } else {
+        compute_can_unlock().await
+    }));
+    let session_mode = if single_session { "single" } else { "persistent" };
+    let unlock_coord = Arc::new(UnlockCoordinator::new());
+    let init_available = capturer.is_available();
+    let init_state = capturer.availability_state();
+    let capture_state = Arc::new(AtomicU8::new(init_state as u8));
+    let input_guard = Arc::new(std::sync::Mutex::new(InputGuard::new(injector)));
+    let clipboard_backend = Arc::new(std::sync::Mutex::new(clipboard));
+    let sessions = Arc::new(ActiveSessions::default());
+    let capture_dead = Arc::new(AtomicBool::new(false));
+    let max_bitrate_kbps = encoder_cfg.bitrate_kbps;
+
+    let stop_cap = Arc::clone(&stop);
+    let capture_stop = Arc::new(AtomicBool::new(false));
+    let capture_stop_thread = Arc::clone(&capture_stop);
+    let sessions_cap = Arc::clone(&sessions);
+    let dead_cap = Arc::clone(&capture_dead);
+    let state_cap = Arc::clone(&capture_state);
+    let input_guard_cap = Arc::clone(&input_guard);
+    let quic_host_cap = Arc::clone(&quic_host);
+    let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+
+    let capture_thread = thread::Builder::new()
+        .name("localdesk-host-encode".to_string())
+        .spawn(move || {
+            let mut cache = FrameDeliveryCache::default();
+            let mut last_emitted_seq: Option<u64> = None;
+            let mut was_available = init_available;
+            let mut prev_state = init_state;
+            let mut capture_active = true;
+            let mut redraw_pacer = ContinuousRedrawPacer::new(frame_interval);
+            let mut encode = |encoder: &mut DesktopEncoder, frame: &Arc<CapturedFrame>,
+                              key: bool, counters: &HostSessionCounters, published: u32| {
+                let update = encoder.update_rate(published).map(|()| encoder.accepted_bitrate_kbps());
+                let (accepted, packet) = after_rate_update(update, || encoder.encode_shared(frame, key));
+                if let Some(observe) = &mut encoder_observer {
+                    observe(encoder);
+                }
+                let profile = EncoderProfile::current(encoder);
+                if counters.lock_rates().observe(profile, accepted) {
+                    let (w, h) = encoder.output_resolution();
+                    quic_host_cap.update_stream_info(w, h, encoder.codec(), profile.name);
+                }
+                packet
+            };
+            while !stop_cap.load(Ordering::Acquire) && !capture_stop_thread.load(Ordering::Acquire) {
+                let avail = capturer.is_available();
+                let cur_state = capturer.availability_state();
+                state_cap.store(cur_state as u8, Ordering::Release);
+                if cur_state != prev_state {
+                    info!(target: super::LOG_TARGET,
+                        prev_state = prev_state.as_str(),
+                        cur_state = cur_state.as_str(),
+                        "capture availability state changed"
+                    );
+                    prev_state = cur_state;
+                }
+                sessions_cap.notify_monitors(&*capturer, false);
+                if !avail {
+                    if was_available {
+                        was_available = false;
+                        if let Some(prev) = cache.quarantine() {
+                            recycle_capture(capturer.as_mut(), prev);
+                        }
+                        redraw_pacer.reset();
+                        sessions_cap.request_keyframe();
+                        if let Ok(mut guard) = input_guard_cap.lock() {
+                            guard.release_all();
+                        }
+                        warn!(target: super::LOG_TARGET,
+                            state = cur_state.as_str(),
+                            "capture backend unavailable; quarantined cached frame and released held inputs"
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                } else if !was_available {
+                    was_available = true;
+                    redraw_pacer.reset();
+                    sessions_cap.request_keyframe();
+                    info!(target: super::LOG_TARGET, "capture backend recovered; requesting fresh IDR keyframe");
+                }
+
+                let activity = sessions_cap.activity();
+                let has_active = activity.is_some();
+                let want_capture = activity == Some(true);
+                if want_capture != capture_active {
+                    if let Err(err) = capturer.set_capture_active(want_capture) {
+                        warn!(target: super::LOG_TARGET, want_capture, error = %err, "failed to toggle capture active state");
+                    } else {
+                        info!(target: super::LOG_TARGET, active = want_capture, has_active, "updated screen capture active state");
+                    }
+                    capture_active = want_capture;
+                    redraw_pacer.reset();
+                    if want_capture {
+                        sessions_cap.request_keyframe();
+                    }
+                }
+
+                if !want_capture {
+                    redraw_pacer.reset();
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+
+                if let Some(target_idx) = sessions_cap.take_monitor_switch() {
+                    let switch_started = Instant::now();
+                    if let Ok(mut guard) = input_guard_cap.lock() {
+                        guard.release_all();
+                    }
+                    match capturer.switch_monitor(target_idx) {
+                        Ok(true) => {
+                            if let Some(prev) = cache.quarantine() {
+                                recycle_capture(capturer.as_mut(), prev);
+                            }
+                            redraw_pacer.reset();
+                            sessions_cap.monitor_changed();
+                            info!(target: super::LOG_TARGET,
+                                target_index = target_idx,
+                                switch_ms = switch_started.elapsed().as_secs_f64() * 1000.0,
+                                "switched capture monitor"
+                            );
+                        }
+                        Ok(false) => {
+                            debug!(target: super::LOG_TARGET,
+                                target_index = target_idx,
+                                "monitor switch request matched current active monitor or unsupported"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(target: super::LOG_TARGET,
+                                target_index = target_idx,
+                                error = %err,
+                                "monitor switch failed; staying on current monitor"
+                            );
+                        }
+                    }
+                    sessions_cap.notify_monitors(&*capturer, true);
+                }
+
+                // Cap continuous damage-driven redraws (e.g. 144Hz compositor) to
+                // the configured `--fps` before pulling the freshest captured frame,
+                // while keeping the first frame after an idle period at 0ms delay.
+                if let Some(rem) = redraw_pacer.sleep_duration(
+                    Instant::now(),
+                    pace_to_fps || capturer.is_self_paced(),
+                    sessions_cap.keyframe_requested(),
+                ) {
+                    thread::sleep(rem);
+                }
+
+                let tick_start = Instant::now();
+                let (cap_res, session) = sessions_cap.capture(capturer.as_mut());
+                flush_capturer_cursor(&mut *capturer, session.as_deref());
+                let fresh = match cap_res {
+                    Ok(Some(raw)) => {
+                        let raw_w = raw.width();
+                        let raw_h = raw.height();
+                        let target_w = (raw_w & !1).max(16);
+                        let target_h = (raw_h & !1).max(16);
+                        if target_w != encoder_cfg.width || target_h != encoder_cfg.height {
+                            let old_w = encoder_cfg.width;
+                            let old_h = encoder_cfg.height;
+                            let rebuild_start = Instant::now();
+                            if let Ok(mut guard) = input_guard_cap.lock() {
+                                guard.release_all();
+                            }
+                            let mut next_cfg = encoder_cfg;
+                            next_cfg.width = target_w;
+                            next_cfg.height = target_h;
+                            next_cfg.bitrate_kbps = max_bitrate_kbps;
+                            match encoder.rebuild(next_cfg) {
+                                Ok(()) => {
+                                    encoder_cfg = next_cfg;
+                                    let (enc_w, enc_h) = encoder.output_resolution();
+                                    quic_host_cap.update_stream_info(
+                                        enc_w,
+                                        enc_h,
+                                        encoder.codec(),
+                                        encoder.name(),
+                                    );
+                                    if let Some(s) = &session {
+                                        s.keyframe.store(true, Ordering::Release);
+                                    }
+                                    redraw_pacer.reset();
+                                    info!(target: super::LOG_TARGET,
+                                        old_w,
+                                        old_h,
+                                        new_w = enc_w,
+                                        new_h = enc_h,
+                                        encoder = encoder.name(),
+                                        recovery_ms = rebuild_start.elapsed().as_secs_f64() * 1000.0,
+                                        "rebuilt host encoder after capture resolution change"
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(target: super::LOG_TARGET,
+                                        error = %err,
+                                        old_w,
+                                        old_h,
+                                        new_w = raw_w,
+                                        new_h = raw_h,
+                                        "failed to rebuild encoder for new capture resolution"
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(prev) = cache.replace(raw) {
+                            recycle_capture(capturer.as_mut(), prev);
+                        }
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        warn!(target: super::LOG_TARGET, error = %err, "screen capture failed");
+                        dead_cap.store(true, Ordering::Release);
+                        break;
+                    }
+                };
+
+                if let Some(session) = session {
+                    let tx = &session.video;
+                    let counters = &session.counters;
+                    let key = session.keyframe.swap(false, Ordering::AcqRel);
+                    let published = counters.rates().published_kbps;
+                    let active = capturer.is_available() && !session.paused.load(Ordering::Acquire);
+                    let send = if fresh {
+                        if counters.should_defer(key, tx.capacity(), tx.max_capacity(), published) {
+                            cache.defer(session.sid);
+                            counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
+                            false
+                        } else {
+                            active
+                        }
+                    } else {
+                        // Retry the final desktop update as soon as there is space,
+                        // even if the pressure signal would reject a new delta.
+                        cache.idle_retry(session.sid, key, tx.capacity(), active)
+                    };
+                    if send {
+                        if let Some(frame) = cache.frame() {
+                            let anchor = frame_pace_anchor(Instant::now(), tick_start, frame_interval);
+                            let res = encode(&mut encoder, frame, key, counters, published);
+                            if fresh && res.is_ok() {
+                                redraw_pacer.mark_encoded(anchor);
+                            }
+                            cache.encoded(session.sid, res.is_ok());
+                            dispatch_encoded_frame(tx, counters, &session.keyframe, &mut last_emitted_seq, res, key);
+                        }
+                    } else if key {
+                        session.keyframe.store(true, Ordering::Release);
+                    }
+                }
+
+                if pace_to_fps {
+                    let elapsed = tick_start.elapsed();
+                    if elapsed < frame_interval {
+                        thread::sleep(frame_interval - elapsed);
+                    }
+                }
+            }
+        })
+        .context("spawn persistent host capture/encode thread")?;
+
+    let (session_tx, mut session_rx) = mpsc::channel::<HostSession>(4);
+    let quic_accept = Arc::clone(&quic_host);
+    let unlock_accept = Arc::clone(&unlock_coord);
+    let accept_task = tokio::spawn(async move {
+        while let Some(incoming) = quic_accept.accept_incoming().await {
+            let quic_hs = Arc::clone(&quic_accept);
+            let stx = session_tx.clone();
+            let uc = Arc::clone(&unlock_accept);
+            tokio::spawn(async move {
+                match quic_hs.complete_handshake(incoming).await {
+                    Ok(session) => {
+                        if session.client_name == UNLOCK_CLIENT_NAME {
+                            handle_unlock_session(session, uc).await;
+                        } else {
+                            let _ = stx.send(session).await;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(target: super::LOG_TARGET, error = %err, "rejected or failed viewer handshake");
+                    }
+                }
+            });
+        }
+    });
+
+    info!(target: super::LOG_TARGET, addr = %quic_host.local_addr()?, "waiting for viewer connection");
+
+    let mut active: Option<ActiveSession> = None;
+    let mut next_sid: u64 = 0;
+    let mut stop_tick = tokio::time::interval(Duration::from_millis(50));
+    stop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if stop.load(Ordering::Acquire) || capture_dead.load(Ordering::Acquire) {
+            break;
+        }
+
+        tokio::select! {
+            maybe_new = session_rx.recv(), if !single_session || active.is_none() => {
+                let Some(new_session) = maybe_new else {
+                    break;
+                };
+                if let Some(cur) = active.take() {
+                    info!(target: super::LOG_TARGET, old_id = cur.id, "new viewer authenticated; taking over active session");
+                    teardown_active_session(
+                        cur,
+                        CLOSE_CODE_EVICTED_TAKEOVER,
+                        b"replaced by new viewer session",
+                        &sessions,
+                        &input_guard,
+                    )
+                    .await;
+                }
+                next_sid += 1;
+                let live_meta = HostTelemetryMeta::from_host_info(&quic_host.host_info());
+                active = Some(spawn_session_task(
+                    next_sid,
+                    session_mode,
+                    new_session,
+                    live_meta,
+                    HostSessionShared {
+                        max_bitrate_kbps,
+                        sessions: &sessions,
+                        input_guard: &input_guard,
+                        clipboard_backend: &clipboard_backend,
+                        capture_state: &capture_state,
+                        can_unlock_gdm: &can_unlock_gdm,
+                        single_session,
+                        unlock_coord: &unlock_coord,
+                    },
+                ));
+            }
+            _ = async {
+                if let Some(cur) = active.as_mut() {
+                    let _ = (&mut cur.handle).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if active.is_some() => {
+                if let Some(finished) = active.take() {
+                    // Also retire a task that exited before its own cleanup (e.g. panic).
+                    sessions.retire(finished.id);
+                    if let Ok(mut guard) = input_guard.lock() {
+                        guard.end_session(finished.id);
+                    }
+                }
+                if single_session {
+                    break;
+                }
+                info!(target: super::LOG_TARGET, "viewer session ended; waiting for next connection");
+            }
+            _ = stop_tick.tick() => {}
+        }
+    }
+
+    if let Some(cur) = active.take() {
+        teardown_active_session(
+            cur,
+            CLOSE_CODE_NORMAL,
+            b"host shutting down",
+            &sessions,
+            &input_guard,
+        )
+        .await;
+    }
+    capture_stop.store(true, Ordering::Release);
+    quic_host.close();
+    accept_task.abort();
+    let _ = accept_task.await;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = capture_thread.join();
+    })
+    .await;
+    if let Ok(mut guard) = input_guard.lock() {
+        guard.release_all();
+    }
+
+    if !single_session && capture_dead.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+        bail!("screen capture terminated unexpectedly");
+    }
+    Ok(())
+}
