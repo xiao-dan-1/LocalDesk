@@ -1224,7 +1224,7 @@ fn shared_bgra_keeps_pixels_alive_until_the_last_codec_reference() {
     retained.make_writable().unwrap();
     assert_ne!(retained.data[0].cast_const(), ptr);
     let CapturedFrame::Cpu(raw) = Arc::get_mut(&mut frame).unwrap() else {
-        unreachable!()
+        panic!("expected a CPU frame")
     };
     raw.data.pop();
     assert!(shared_bgra_frame(&frame).is_err());

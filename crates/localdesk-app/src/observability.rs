@@ -518,9 +518,16 @@ pub fn emit_telemetry(summary: &TelemetrySummary) {
     };
     let handle = lock.lock().ok().and_then(|g| g.clone());
     if let Some(h) = handle {
-        let mut line = summary.to_json_line().into_bytes();
-        line.push(b'\n');
-        h.send_line(line);
+        match summary.to_json_line() {
+            Ok(mut line) => {
+                line.push('\n');
+                h.send_line(line.into_bytes());
+            }
+            Err(err) => {
+                h.dropped.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%err, "failed to serialize telemetry record");
+            }
+        }
     }
 }
 
@@ -801,13 +808,11 @@ impl TelemetrySummary {
         }
     }
 
-    pub fn to_json_line(&self) -> String {
+    pub fn to_json_line(&self) -> Result<String> {
         let mut buf = Vec::with_capacity(768);
         let mut ser = serde_json::Serializer::with_formatter(&mut buf, TwoDecimalFormatter);
-        self.to_wire_record()
-            .serialize(&mut ser)
-            .expect("TelemetryJsonRecord serialization is infallible");
-        String::from_utf8(buf).expect("serde_json produces valid UTF-8")
+        self.to_wire_record().serialize(&mut ser)?;
+        String::from_utf8(buf).context("invalid UTF-8 in telemetry JSON")
     }
 }
 
@@ -954,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_json_line_escapes_strings_and_clamps_non_finite_floats() {
+    fn telemetry_json_line_escapes_strings_and_clamps_non_finite_floats() -> Result<()> {
         let summary = TelemetrySummary {
             schema_version: 1,
             ts_utc: "2026-12-12T13:15:00.042Z".to_string(),
@@ -1042,7 +1047,7 @@ mod tests {
             },
             log_dropped_events: 0,
         };
-        let line = summary.to_json_line();
+        let line = summary.to_json_line()?;
         assert!(line.contains("\"peer\":\"host\\\"win\\\\1\\nctrl\\u0007\""));
         assert!(line.contains("\"ping_min_rtt_ms\":0.00"));
         assert!(line.contains("\"bitrate_kbps\":0.00"));
@@ -1054,7 +1059,7 @@ mod tests {
         let parsed: TelemetryJsonRecord =
             serde_json::from_str(&line).expect("serde_json round-trip parses TelemetrySummary");
         assert_eq!(parsed.transit_jitter_ms.unwrap().p95, Some(1.25));
-        let legacy = TelemetrySummary { transit_jitter_ms: None, ..summary }.to_json_line();
+        let legacy = TelemetrySummary { transit_jitter_ms: None, ..summary }.to_json_line()?;
         assert!(!legacy.contains("transit_jitter_ms"));
         assert!(serde_json::from_str::<TelemetryJsonRecord>(&legacy).unwrap().transit_jitter_ms.is_none());
         assert_eq!(parsed.session_id, 7);
@@ -1063,6 +1068,7 @@ mod tests {
         assert_eq!(parsed.stats_samples, Some(300));
         assert_eq!(parsed.stats_truncated, Some(false));
         assert_eq!(parsed.latency_ms.unwrap().encode.unwrap().p95, Some(6.2));
+        Ok(())
     }
 
     #[test]

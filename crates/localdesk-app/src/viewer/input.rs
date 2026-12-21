@@ -743,7 +743,7 @@ mod tests {
                     );
                 }
                 PointerCommand::ReleaseAll => mouse.emit_release_all(&ctrl, &mut tracker),
-                PointerCommand::Move { .. } => unreachable!(),
+                PointerCommand::Move { .. } => panic!("expected a pointer action or release"),
             }
             let movement = PointerMove {
                 epoch: i as u32,

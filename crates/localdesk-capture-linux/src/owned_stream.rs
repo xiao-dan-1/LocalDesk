@@ -8,33 +8,38 @@ use super::StreamState;
 
 pub(super) type ActiveStream = OwnedStream<StreamListener<StreamState>, StreamRc>;
 
+struct MarkSwitchedOut(Rc<Cell<bool>>);
+
+impl Drop for MarkSwitchedOut {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+
+// Fields drop in order: mark callbacks stale, unregister the listener, release the stream.
 pub(super) struct OwnedStream<L, S> {
-    stream: Option<S>,
-    listener: Option<L>,
-    switched_out: Rc<Cell<bool>>,
+    _switched_out: MarkSwitchedOut,
+    _listener: L,
+    stream: S,
 }
 
 impl<L, S> OwnedStream<L, S> {
     pub(super) fn new(listener: L, stream: S, switched_out: Rc<Cell<bool>>) -> Self {
         Self {
-            stream: Some(stream),
-            listener: Some(listener),
-            switched_out,
+            _switched_out: MarkSwitchedOut(switched_out),
+            _listener: listener,
+            stream,
         }
     }
 }
 
 impl ActiveStream {
-    fn stream(&self) -> &StreamRc {
-        self.stream.as_ref().expect("live PipeWire stream")
-    }
-
     pub(super) fn connect(
         &self,
         node_id: u32,
         params: &mut [&Pod],
     ) -> Result<(), pipewire::Error> {
-        self.stream().connect(
+        self.stream.connect(
             Direction::Input,
             Some(node_id),
             StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
@@ -43,15 +48,7 @@ impl ActiveStream {
     }
 
     pub(super) fn set_active(&self, active: bool) -> Result<(), pipewire::Error> {
-        self.stream().set_active(active)
-    }
-}
-
-impl<L, S> Drop for OwnedStream<L, S> {
-    fn drop(&mut self) {
-        self.switched_out.set(true);
-        drop(self.listener.take());
-        drop(self.stream.take());
+        self.stream.set_active(active)
     }
 }
 

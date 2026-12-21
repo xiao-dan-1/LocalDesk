@@ -20,7 +20,7 @@ fn watch(path: &Path) {
 }
 
 fn main() -> Result<(), &'static str> {
-    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").ok_or("missing CARGO_MANIFEST_DIR")?;
     let root = Path::new(&manifest)
         .ancestors()
         .nth(2)

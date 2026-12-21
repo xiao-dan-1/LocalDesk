@@ -128,6 +128,87 @@ grep -Fq 'ERROR: cargo clippy is required' "$work/no-clippy.log"
 if grep -q 'SKIP:' "$work/no-clippy.log"; then exit 1; fi
 pass_case 'missing cargo-clippy stops check.sh before builds (rc=1)'
 
+# Run the real CLI, verification and result parser. Stub only build tools, the
+# release binary and the recursive script-test step in a throwaway repository.
+hw_repo="$work/hardware"
+git init -q "$hw_repo"
+mkdir -p "$hw_repo/scripts/"{lib,tests}
+cp "$ROOT/scripts/check.sh" "$hw_repo/scripts/"
+cp "$ROOT/scripts/lib/check-gates.sh" "$hw_repo/scripts/lib/"
+touch "$hw_repo/scripts/lib/check-markdown.py"
+ln -s /bin/true "$hw_repo/scripts/tests/isolated-gates.sh"
+cat > "$hw_repo/scripts/build-win64.sh" <<'WIN'
+#!/usr/bin/env bash
+set -eu
+mkdir -p "$LOCALDESK_WIN64_OUT_DIR"
+touch "$LOCALDESK_WIN64_OUT_DIR"/{SDL2,avcodec-62,avdevice-62,avfilter-11,avformat-62,avutil-60,swresample-6,swscale-9}.dll
+WIN
+cat > "$MOCK/bin/x86_64-w64-mingw32-objdump" <<'PE'
+#!/usr/bin/env bash
+echo "DLL Name: kernel32.dll"
+PE
+cat > "$MOCK/bin/cargo" <<'CARGO'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+  clippy) exit 0 ;;
+  build)
+    mkdir -p "$CARGO_TARGET_DIR/release"
+    cat > "$CARGO_TARGET_DIR/release/localdesk" <<'VERIFY'
+#!/usr/bin/env bash
+echo "${*:3}" >> "$MOCK/hardware"
+VERIFY
+    chmod +x "$CARGO_TARGET_DIR/release/localdesk"
+    ;;
+  test)
+    if [[ $* == *' --workspace' ]]; then
+      echo 'test result: ok. 1 passed; 0 failed;'
+      exit 0
+    fi
+    [[ $* == 'test --release --locked --offline -p '*" -- --exact --ignored --nocapture" ]]
+    shift 5
+    args="$*"
+    target=${args% -- --exact --ignored --nocapture}
+    echo "$target cuda=${CUDA_VISIBLE_DEVICES-unset}" >> "$MOCK/hardware"
+    passed=1
+    if [[ ${target##*::} == "$ZERO_TEST" ]]; then passed=0; fi
+    echo "test result: ok. $passed passed; 0 failed; 12 filtered out;"
+    ;;
+  *) exit 23 ;;
+esac
+CARGO
+chmod +x "$hw_repo/scripts/build-win64.sh" "$MOCK/bin/x86_64-w64-mingw32-objdump"
+cat > "$work/expected-hardware" <<'EXPECTED'
+localdesk-app --bin localdesk cuda_gl::tests::cuda_gl_scaling_quality_hardware cuda=unset
+verify --width 1920 --height 1080 --require-hw
+verify --width 2560 --height 1440 --require-hw
+localdesk-media --lib tests::native_hardware cuda=unset
+localdesk-media --lib tests::native_dynamic_fps cuda=unset
+localdesk-media --lib native_nvenc::tests::native_resize_reuses_cuda_and_fallback_releases_it cuda=unset
+localdesk-media --lib tests::auto_without_cuda_uses_software cuda=-1
+localdesk-app --bin localdesk cuda_gl::tests::cuda_gl_async_hardware cuda=unset
+EXPECTED
+
+hw_full_case() {
+  local zero=$1 rc=0
+  : > "$MOCK/hardware"
+  env -u CUDA_VISIBLE_DEVICES ZERO_TEST="$zero" "$hw_repo/scripts/check.sh" --hw-full \
+    > "$work/hw.log" 2>&1 || rc=$?
+  if [[ -z $zero ]]; then
+    [[ $rc == 0 ]] || { cat "$work/hw.log" >&2; return 1; }
+    diff -u "$work/expected-hardware" "$MOCK/hardware"
+    pass_case '--hw-full runs both resolutions and all six exact GPU tests'
+  else
+    [[ $rc == 1 ]]
+    grep -Fq "ERROR: $zero passed=0" "$work/hw.log"
+    pass_case "--hw-full rejects $zero passed=0 rc=$rc"
+  fi
+}
+hw_full_case ''
+while read -r scope; do
+  hw_full_case "$scope"
+done < <(sed -n 's/.*::\([^ ]*\) cuda=.*/\1/p' "$work/expected-hardware")
+
 # A new repository keeps the link tests independent of local files and build outputs.
 md_repo="$work/markdown"
 git init -q "$md_repo"

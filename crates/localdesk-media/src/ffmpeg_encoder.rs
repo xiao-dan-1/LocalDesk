@@ -203,7 +203,9 @@ impl FfmpegH264Encoder {
         let (kind, codec_ctx, device) = match opened {
             Some(ok) => ok,
             None => {
-                let (name, err) = last_err.expect("non-empty candidate list");
+                let Some((name, err)) = last_err else {
+                    bail!("no encoder candidates");
+                };
                 return Err(err).with_context(|| format!("open {name} encoder"));
             }
         };

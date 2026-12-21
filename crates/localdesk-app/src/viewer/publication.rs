@@ -14,10 +14,9 @@ pub(super) struct FrameSlot {
 
 impl FrameSlot {
     fn advance(&mut self) -> u64 {
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("session generation overflow");
+        // Reusing a generation would let a stale publisher write into a new session.
+        assert!(self.generation < u64::MAX, "session generation overflow");
+        self.generation += 1;
         self.generation
     }
 }
@@ -139,6 +138,17 @@ mod tests {
     use localdesk_core::{ScreenCapturer, SyntheticCapturer};
     use localdesk_media::DecodedFrame;
     use tokio::sync::oneshot;
+
+    #[test]
+    #[should_panic(expected = "session generation overflow")]
+    fn exhausted_generation_cannot_be_reused() {
+        let mut slot = FrameSlot {
+            generation: u64::MAX - 1,
+            frame: None,
+        };
+        assert_eq!(slot.advance(), u64::MAX);
+        slot.advance();
+    }
 
     fn frame(seq: u64) -> ViewerFrame {
         let mut raw = SyntheticCapturer::new(16, 16)

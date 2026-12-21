@@ -213,7 +213,7 @@ fn watch_encoder(host: &mut PreparedHost) -> Arc<Mutex<BackendTrace>> {
     host.encoder_observer = Some(Box::new(move |enc| {
         writer
             .lock()
-            .expect("encoder trace poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .observe(BackendSample::encoder(enc));
     }));
     trace

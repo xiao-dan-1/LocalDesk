@@ -54,16 +54,18 @@ impl<T: Send + 'static> InFlightVideoReads<T> {
 
     // Keep cancelled tasks charged against the receive budget until they actually exit.
     pub(super) async fn join_next(&mut self) -> Option<Result<(u64, u64, Result<T>), JoinError>> {
-        let joined = self.tasks.join_next_with_id().await?;
-        let id = match &joined {
-            Ok((id, _)) => *id,
-            Err(err) => err.id(),
-        };
-        let read = self
-            .reads
-            .remove(&id)
-            .expect("every video task owns one read");
-        Some(joined.map(|(_, result)| (read.stream_id, read.index, result)))
+        while let Some(joined) = self.tasks.join_next_with_id().await {
+            let id = match &joined {
+                Ok((id, _)) => *id,
+                Err(err) => err.id(),
+            };
+            let Some(read) = self.reads.remove(&id) else {
+                tracing::warn!(%id, "video task completed without a matching read");
+                continue;
+            };
+            return Some(joined.map(|(_, result)| (read.stream_id, read.index, result)));
+        }
+        None
     }
 
     pub(super) fn cancel_oldest(&mut self) -> Option<u64> {
@@ -88,6 +90,17 @@ impl<T: Send + 'static> InFlightVideoReads<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_read_does_not_hide_other_completions() {
+        let mut reads = InFlightVideoReads::new();
+        reads.tasks.spawn(async { Ok(1) });
+        reads.spawn(11, 2, |_| async { Ok(42) });
+        let (sid, idx, value) = reads.join_next().await.unwrap().unwrap();
+        assert_eq!((sid, idx, value.unwrap()), (11, 2, 42));
+        assert!(reads.join_next().await.is_none());
+        assert!(reads.is_empty() && reads.reads.is_empty());
+    }
 
     #[tokio::test]
     async fn normal_error_panic_and_abort_reap_read_handles() {

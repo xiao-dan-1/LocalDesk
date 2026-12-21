@@ -460,7 +460,7 @@ fn evaluate_session_group(
     };
 
     let coverage = WindowCoverage::from_active_windows(selected.iter().copied())?;
-    let last = *selected.last().expect("non-empty selected intervals");
+    let last = *selected.last().context("non-empty selected intervals")?;
     let active: Vec<&TelemetryRecord> = selected.iter().copied().filter(|r| r.frames > 0).collect();
 
     let total_frames: u64 = selected.iter().map(|r| r.frames).sum();
@@ -1039,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn serde_json_handles_escapes_unicode_and_schema_roundtrip() {
+    fn serde_json_handles_escapes_unicode_and_schema_roundtrip() -> Result<()> {
         use crate::observability::{BackpressureSummary, TelemetrySummary, TransportSummary};
         use localdesk_core::StageSummary;
 
@@ -1080,13 +1080,14 @@ mod tests {
             transport: TransportSummary::default(),
             log_dropped_events: 0,
         };
-        let line = summary.to_json_line();
+        let line = summary.to_json_line()?;
         let rec = TelemetryRecord::from_json_line(&line).expect("parse written telemetry JSON");
         assert_eq!(rec.peer, "a\"b\\c\n中");
         assert_eq!(rec.session_id, 9);
         assert_eq!(rec.stats_samples, Some(300));
         assert_eq!(rec.stats_truncated, Some(false));
         assert_eq!(rec.encode.p95, Some(8.25));
+        Ok(())
     }
 
     #[test]
@@ -1423,7 +1424,7 @@ mod tests {
     }
 
     #[test]
-    fn active_jitter_preferred_over_polluted_raw_jitter_on_static_pause_sessions() {
+    fn active_jitter_preferred_over_polluted_raw_jitter_on_static_pause_sessions() -> Result<()> {
         use crate::observability::{BackpressureSummary, TelemetrySummary, TransportSummary};
         use localdesk_core::StageSummary;
 
@@ -1464,7 +1465,7 @@ mod tests {
             transport: TransportSummary::default(),
             log_dropped_events: 0,
         };
-        let line = summary.to_json_line();
+        let line = summary.to_json_line()?;
         let rec = TelemetryRecord::from_json_line(&line).expect("parse P0 telemetry");
         let sessions = group_sessions(vec![rec]);
         let mut opts = default_opts();
@@ -1476,6 +1477,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.metric == "Decode Queue P95" && r.status == "INFO"));
         assert!(rows.iter().any(|r| r.metric == "Decode Exec P95" && r.status == "INFO"));
         assert!(eval.notes.iter().any(|n| n.contains("viewer->host control packets")));
+        Ok(())
     }
 
     #[test]

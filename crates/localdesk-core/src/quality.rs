@@ -28,12 +28,13 @@ pub fn evaluate_bgra_quality(
 ) -> QualityMetrics {
     let w = width as usize;
     let h = height as usize;
-    let px_count = w.checked_mul(h).expect("frame pixel count overflow");
-    let expected_bytes = px_count.checked_mul(4).expect("BGRA byte count overflow");
+    let available_pixels = reference.len().min(candidate.len()) / 4;
     assert!(
-        reference.len() >= expected_bytes && candidate.len() >= expected_bytes,
+        w.checked_mul(h).is_some_and(|n| n <= available_pixels),
         "BGRA buffer smaller than {w}x{h}x4"
     );
+    let px_count = w * h;
+    let expected_bytes = px_count * 4;
     if px_count == 0 {
         return QualityMetrics {
             psnr_rgb_db: 99.0,
@@ -566,6 +567,12 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "BGRA buffer smaller")]
+    fn overflowing_bgra_size_is_rejected_before_allocation() {
+        evaluate_bgra_quality(&[], &[], u32::MAX, u32::MAX);
+    }
 
     #[test]
     fn identical_frames_score_perfect() {

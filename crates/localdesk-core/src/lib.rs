@@ -1191,16 +1191,18 @@ pub struct SyntheticCapturer {
 
 impl SyntheticCapturer {
     pub fn new(width: u32, height: u32) -> Self {
-        let stride = width.checked_mul(4).expect("SyntheticCapturer stride overflow");
-        let len = (stride as usize)
-            .checked_mul(height as usize)
-            .expect("SyntheticCapturer buffer size overflow");
+        assert!(width <= u32::MAX / 4, "SyntheticCapturer stride overflow");
+        let stride = (width * 4) as usize;
+        assert!(
+            stride.checked_mul(height as usize).is_some(),
+            "SyntheticCapturer buffer size overflow"
+        );
         Self {
             width,
             height,
             seq: 0,
             bar_width: (width / 16).max(8),
-            frame_bytes: len,
+            frame_bytes: stride * height as usize,
             recycled_bufs: Vec::with_capacity(2),
         }
     }
@@ -1297,6 +1299,12 @@ mod tests {
         assert_eq!(reused, [1, 2, 3, 0, 0, 0]);
         push_recycled_frame_buffer(&mut pool, reused, 2);
         assert!(pop_recycled_frame_buffer(&mut pool, 8).unwrap().is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "SyntheticCapturer stride overflow")]
+    fn synthetic_capturer_rejects_oversized_stride() {
+        SyntheticCapturer::new(u32::MAX / 4 + 1, 1);
     }
 
     #[test]
@@ -2206,7 +2214,7 @@ mod tests {
         assert_eq!(gpu.capture_us(), 5678);
 
         let CapturedFrame::Gpu(ref g) = gpu else {
-            unreachable!();
+            panic!("expected a GPU frame");
         };
         assert_eq!(g.surface.device_generation(), 5);
         assert!(g.surface.addref_d3d11_device().is_none());

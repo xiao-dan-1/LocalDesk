@@ -123,7 +123,7 @@ fn text(p: &mut CudaGlPresenter, sw: u32, sh: u32) -> Result<()> {
         assert_eq!((w, h), (1854, 1043));
     }
     if (sw, sh) == (w, h) {
-        let diff = max_diff(&auto, &linear);
+        let diff = max_diff(&auto, &linear)?;
         eprintln!("identity {w}x{h} max_abs_diff={diff}");
         assert_eq!(diff, 0);
     } else {
@@ -144,14 +144,14 @@ fn text(p: &mut CudaGlPresenter, sw: u32, sh: u32) -> Result<()> {
     Ok(())
 }
 
-fn max_diff(a: &[Pixel], b: &[Pixel]) -> u8 {
+fn max_diff(a: &[Pixel], b: &[Pixel]) -> Result<u8> {
     assert_eq!(a.len(), b.len());
     a.as_flattened()
         .iter()
         .zip(b.as_flattened())
         .map(|(x, y)| x.abs_diff(*y))
         .max()
-        .expect("nonempty viewport")
+        .context("empty viewport")
 }
 
 fn ringing(p: &mut CudaGlPresenter) -> Result<()> {
@@ -212,7 +212,7 @@ fn formats(p: &mut CudaGlPresenter, w: u32, h: u32) -> Result<()> {
                 }
             }
             let pixels = readback(p, Auto)?;
-            let diff = max_diff(&pixels, &vec![[r, g, b, 255]; pixels.len()]);
+            let diff = max_diff(&pixels, &vec![[r, g, b, 255]; pixels.len()])?;
             eprintln!("solid {w}x{h} {mode:?} full={full} max_abs_diff={diff}");
             assert!(diff <= 1);
             if matches!(mode, GlSurfaceMode::I420 | GlSurfaceMode::Nv12) {
@@ -234,7 +234,7 @@ fn formats(p: &mut CudaGlPresenter, w: u32, h: u32) -> Result<()> {
                     upload(p, 1, GL_RED, &u);
                     upload(p, 2, GL_RED, &v);
                     let planar = readback(p, Auto)?;
-                    let diff = max_diff(&planar, &nv.take().context("missing NV12 reference")?);
+                    let diff = max_diff(&planar, &nv.take().context("missing NV12 reference")?)?;
                     let split = planar[..1920].iter().position(|c| c[2] > c[0]);
                     eprintln!("chroma planar/interleaved diff={diff} split={split:?}");
                     assert!(diff <= 1);

@@ -1602,10 +1602,10 @@ mod tests {
         }
         ring.submitted((9, fences.clone()))?; // overlay redraw replaces just the fence
         let mut polls = 0;
-        assert!(!ring.try_begin(|| unreachable!(), |_| { polls += 1; Ok(false) })?);
+        assert!(!ring.try_begin(|| panic!("unexpected frame acquisition"), |_| { polls += 1; Ok(false) })?);
         assert_eq!(polls, SLOT_COUNT);
         assert_eq!(ring.current, 2);
-        assert!(ring.try_begin(|| unreachable!(), |_| bail!("wait failed")).is_err());
+        assert!(ring.try_begin(|| panic!("unexpected frame acquisition"), |_| bail!("wait failed")).is_err());
         assert_eq!(Rc::strong_count(&frames), 4);
         assert_eq!(Rc::strong_count(&fences), 4);
         // Slot 0 is busy, 1 is ready, 2 has a newer redraw fence.
@@ -1616,11 +1616,11 @@ mod tests {
         ring.slots[ring.current].flight.mapped()?;
         ring.slots[ring.current].flight.unmapped(Ok(()))?;
         ring.submitted((10, fences.clone()))?;
-        assert!(!ring.try_begin(|| unreachable!(), |(id, _)| Ok(*id == 2))?);
+        assert!(!ring.try_begin(|| panic!("unexpected frame acquisition"), |(id, _)| Ok(*id == 2))?);
         ring.release_completed();
         assert_eq!(Rc::strong_count(&frames), 1);
         assert_eq!(Rc::strong_count(&fences), 1);
-        assert!(ring.try_begin(|| frames.clone(), |_| unreachable!())?);
+        assert!(ring.try_begin(|| frames.clone(), |_| panic!("unexpected fence poll"))?);
         assert_eq!(ring.current, 0);
         Ok(())
     }
@@ -1649,12 +1649,12 @@ mod tests {
         use std::rc::Rc;
         let token = Rc::new(());
         let mut ring = Ring::new();
-        assert!(ring.try_begin(|| token.clone(), |_| unreachable!()).unwrap());
-        assert!(ring.try_begin(|| unreachable!(), |_| Ok(true)).is_err());
+        assert!(ring.try_begin(|| token.clone(), |_| panic!("unexpected fence poll")).unwrap());
+        assert!(ring.try_begin(|| panic!("unexpected frame acquisition"), |_| Ok(true)).is_err());
         assert_eq!(Rc::strong_count(&token), 2);
         ring.release_completed();
         assert_eq!(Rc::strong_count(&token), 1);
-        assert!(ring.try_begin(|| token.clone(), |_| unreachable!()).unwrap());
+        assert!(ring.try_begin(|| token.clone(), |_| panic!("unexpected fence poll")).unwrap());
         ring.slots[ring.current].flight.mapped().unwrap();
         ring.slots[ring.current].flight.unmapped(Ok(())).unwrap();
         ring.submitted(token.clone()).unwrap();
@@ -1805,7 +1805,7 @@ mod tests {
         let mut frame = DecodedFrame::Cuda(source);
         let prefer = std::sync::atomic::AtomicBool::new(true);
         let switched = display.present_gl_or_fallback(&mut frame, &prefer, |gl, frame| {
-            let DecodedFrame::Cuda(cu) = frame else { unreachable!() };
+            let DecodedFrame::Cuda(cu) = frame else { panic!("expected a CUDA frame") };
             gl.present_cuda(cu, None, None, None)
         })?;
         assert!(switched.is_some());

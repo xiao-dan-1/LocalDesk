@@ -1,18 +1,15 @@
 use std::ops::{Deref, DerefMut};
 
 /// The dependent resource is always destroyed while its backing state is live.
-/// Only Drop can empty the primary slot. Moving the owner moves both together.
+/// Rust drops fields in declaration order, including on initialization failure.
 pub(super) struct DropOrder<T, U> {
-    primary: Option<T>,
+    primary: T,
     backing: U,
 }
 
 impl<T, U> DropOrder<T, U> {
     pub(super) fn new(primary: T, backing: U) -> Self {
-        Self {
-            primary: Some(primary),
-            backing,
-        }
+        Self { primary, backing }
     }
 
     pub(super) fn try_init<E>(
@@ -21,10 +18,7 @@ impl<T, U> DropOrder<T, U> {
         init: impl FnOnce(&mut T, &mut U) -> Result<(), E>,
     ) -> Result<Self, E> {
         let mut owner = Self::new(primary, backing);
-        init(
-            owner.primary.as_mut().expect("new owner"),
-            &mut owner.backing,
-        )?;
+        init(&mut owner.primary, &mut owner.backing)?;
         Ok(owner)
     }
 
@@ -37,19 +31,13 @@ impl<T, U> Deref for DropOrder<T, U> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.primary.as_ref().expect("live owner")
+        &self.primary
     }
 }
 
 impl<T, U> DerefMut for DropOrder<T, U> {
     fn deref_mut(&mut self) -> &mut T {
-        self.primary.as_mut().expect("live owner")
-    }
-}
-
-impl<T, U> Drop for DropOrder<T, U> {
-    fn drop(&mut self) {
-        drop(self.primary.take());
+        &mut self.primary
     }
 }
 

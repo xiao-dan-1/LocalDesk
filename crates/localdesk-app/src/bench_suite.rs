@@ -1580,7 +1580,7 @@ mod tests {
         let mut legacy = base.clone();
         legacy.gates.retain(|g| !g.name.ends_with(".coverage"));
         let BenchRounds::Remote(rounds) = &mut legacy.rounds else {
-            unreachable!()
+            panic!("expected remote benchmark rounds")
         };
         rounds[1].report.motion_to_photon = None;
         legacy
@@ -1639,7 +1639,7 @@ mod tests {
         assert!(!compare_reports(&base, &base).unwrap().fails_strict_check());
         let mut broken = base.clone();
         let BenchRounds::Remote(rows) = &mut broken.rounds else {
-            unreachable!()
+            panic!("expected remote benchmark rounds")
         };
         rows[1].round = 1;
         for (before, after) in [(&base, &broken), (&broken, &base)] {

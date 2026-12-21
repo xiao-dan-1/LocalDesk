@@ -8,7 +8,8 @@ source "$ROOT/scripts/lib/check-gates.sh"
 usage() {
   echo "Usage: $0 [--no-hw | --hw-full]"
   echo "Default: verify 1080p hardware. --no-hw skips hardware gates."
-  echo "--hw-full adds 1440p verification and native NVENC bitrate tests."
+  echo "--hw-full adds 1440p verification, CUDA-GL scaling quality and async rendering,"
+  echo "  native NVENC bitrate, dynamic FPS, resize/CUDA reuse and software fallback without CUDA."
 }
 if (( $# > 1 )); then usage >&2; exit 2; fi
 case "${1:-}" in
@@ -83,14 +84,35 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 echo "[check 8/9] isolated script gates"
 ./scripts/tests/isolated-gates.sh
 
+run_gpu_test() {
+  local test=$1
+  shift
+  run_checked_tests "${test##*::}" --release --locked --offline "$@" \
+    "$test" -- --exact --ignored --nocapture
+}
+
+run_cuda_gl_test() {
+  # The test binary bypasses main's PRIME selection on hybrid laptops.
+  __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia \
+    run_gpu_test "cuda_gl::tests::$1" -p localdesk-app --bin localdesk
+}
+
 echo "[check 9/9] hardware verification ($hw)"
 if [[ $hw == skip ]]; then
   echo "SKIP: hardware gates disabled by --no-hw"
 else
+  if [[ $hw == full ]]; then
+    # Measure scaling before any other hardware workloads can boost the GPU clock.
+    run_cuda_gl_test cuda_gl_scaling_quality_hardware
+  fi
   verify_hw 1920 1080
   if [[ $hw == full ]]; then
     verify_hw 2560 1440
-    run_checked_tests native_hardware --release --locked --offline -p localdesk-media --lib \
-      tests::native_hardware -- --exact --ignored --nocapture
+    run_gpu_test tests::native_hardware -p localdesk-media --lib
+    run_gpu_test tests::native_dynamic_fps -p localdesk-media --lib
+    run_gpu_test native_nvenc::tests::native_resize_reuses_cuda_and_fallback_releases_it \
+      -p localdesk-media --lib
+    CUDA_VISIBLE_DEVICES=-1 run_gpu_test tests::auto_without_cuda_uses_software -p localdesk-media --lib
+    run_cuda_gl_test cuda_gl_async_hardware
   fi
 fi
