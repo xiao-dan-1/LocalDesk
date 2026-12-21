@@ -136,32 +136,38 @@ impl PreparedHost {
     }
 }
 
-pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
-    let resolved = match opts.source {
-        CaptureSource::Auto => {
-            #[cfg(target_os = "linux")]
-            {
-                CaptureSource::Wayland
-            }
-            #[cfg(target_os = "windows")]
-            {
-                CaptureSource::Dxgi
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            {
-                CaptureSource::Synthetic
-            }
-        }
-        other => other,
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedCaptureSource {
+    Wayland,
+    Dxgi,
+    Synthetic,
+}
 
+impl CaptureSource {
+    fn resolve(self) -> ResolvedCaptureSource {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Auto => ResolvedCaptureSource::Wayland,
+            #[cfg(windows)]
+            Self::Auto => ResolvedCaptureSource::Dxgi,
+            #[cfg(not(any(target_os = "linux", windows)))]
+            Self::Auto => ResolvedCaptureSource::Synthetic,
+            Self::Wayland => ResolvedCaptureSource::Wayland,
+            Self::Dxgi => ResolvedCaptureSource::Dxgi,
+            Self::Synthetic => ResolvedCaptureSource::Synthetic,
+        }
+    }
+}
+
+pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
+    let resolved = opts.source.resolve();
     type CaptureBackends = (
         Box<dyn ScreenCapturer>,
         Option<Box<dyn InputInjector>>,
         Option<Box<dyn ClipboardBackend>>,
     );
     let (capturer, injector, clipboard): CaptureBackends = match resolved {
-        CaptureSource::Wayland => {
+        ResolvedCaptureSource::Wayland => {
             #[cfg(target_os = "linux")]
             {
                 if let Some(sel) = opts
@@ -219,7 +225,7 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
                 bail!("--source wayland is only supported on Linux");
             }
         }
-        CaptureSource::Dxgi => {
+        ResolvedCaptureSource::Dxgi => {
             #[cfg(target_os = "windows")]
             {
                 let cap = DxgiCapturer::new_with_monitor(opts.monitor.as_deref())?;
@@ -241,12 +247,11 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
                 bail!("--source dxgi is only supported on Windows");
             }
         }
-        CaptureSource::Synthetic => (
+        ResolvedCaptureSource::Synthetic => (
             Box::new(SyntheticCapturer::new(opts.width, opts.height)),
             None,
             None,
         ),
-        CaptureSource::Auto => unreachable!(),
     };
 
     let identity = if opts.ephemeral {
@@ -275,7 +280,7 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
         chroma: opts.chroma,
         bitrate_kbps: opts.bitrate_kbps,
         fps: opts.fps,
-        pace_to_fps: resolved == CaptureSource::Synthetic,
+        pace_to_fps: resolved == ResolvedCaptureSource::Synthetic,
         identity,
     })?
     .with_injector(injector)
@@ -2404,6 +2409,20 @@ mod tests {
     use localdesk_transport::QuicClient;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Mutex;
+
+    #[test]
+    fn capture_source_resolves_auto_and_preserves_explicit_choices() {
+        use ResolvedCaptureSource as Resolved;
+        #[cfg(target_os = "linux")]
+        assert_eq!(CaptureSource::Auto.resolve(), Resolved::Wayland);
+        #[cfg(windows)]
+        assert_eq!(CaptureSource::Auto.resolve(), Resolved::Dxgi);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        assert_eq!(CaptureSource::Auto.resolve(), Resolved::Synthetic);
+        assert_eq!(CaptureSource::Wayland.resolve(), Resolved::Wayland);
+        assert_eq!(CaptureSource::Dxgi.resolve(), Resolved::Dxgi);
+        assert_eq!(CaptureSource::Synthetic.resolve(), Resolved::Synthetic);
+    }
 
     struct ToggleCapturer {
         width: u32,

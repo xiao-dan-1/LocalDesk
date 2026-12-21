@@ -282,6 +282,12 @@ fn extract_masked_channel(val: u32, mask: u32) -> u8 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DibBitDepth {
+    Bpp24 = 24,
+    Bpp32 = 32,
+}
+
 /// Decodes a Windows `CF_DIB` (`BITMAPINFOHEADER` / V4 / V5, 24bpp or 32bpp, bottom-up or top-down)
 /// into tightly packed `(width, height, bgra)`.
 pub fn cf_dib_to_bgra(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
@@ -314,13 +320,19 @@ pub fn cf_dib_to_bgra(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     if planes != 1 {
         bail!("unsupported CF_DIB plane count {planes}");
     }
-    let bpp = read_u16_le(dib, 14)?;
-    if bpp != 24 && bpp != 32 {
-        bail!("unsupported CF_DIB bits-per-pixel {bpp}");
-    }
+    let depth = match read_u16_le(dib, 14)? {
+        24 => DibBitDepth::Bpp24,
+        32 => DibBitDepth::Bpp32,
+        bpp => bail!("unsupported CF_DIB bits-per-pixel {bpp}"),
+    };
     let compression = read_u32_le(dib, 16)?;
-    if compression != BI_RGB_COMP && !(compression == BI_BITFIELDS_COMP && bpp == 32) {
-        bail!("unsupported CF_DIB compression {compression} for {bpp}bpp");
+    if compression != BI_RGB_COMP
+        && !(compression == BI_BITFIELDS_COMP && depth == DibBitDepth::Bpp32)
+    {
+        bail!(
+            "unsupported CF_DIB compression {compression} for {}bpp",
+            depth as u16
+        );
     }
 
     let clr_used = read_u32_le(dib, 32)? as usize;
@@ -362,7 +374,7 @@ pub fn cf_dib_to_bgra(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         (off, None)
     };
 
-    let bytes_per_pixel = (bpp as usize) / 8;
+    let bytes_per_pixel = (depth as usize) / 8;
     let unpadded_row = (width as usize)
         .checked_mul(bytes_per_pixel)
         .ok_or_else(|| anyhow!("CF_DIB row bytes overflow"))?;
@@ -391,8 +403,8 @@ pub fn cf_dib_to_bgra(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         let src_y = if top_down { dst_y } else { h - 1 - dst_y };
         let src_row = &dib[pixel_offset + src_y * src_stride..pixel_offset + (src_y + 1) * src_stride];
         let dst_row = &mut out[dst_y * dst_row_bytes..(dst_y + 1) * dst_row_bytes];
-        match bpp {
-            24 => {
+        match depth {
+            DibBitDepth::Bpp24 => {
                 for x in 0..w {
                     let s = x * 3;
                     let d = x * 4;
@@ -402,7 +414,7 @@ pub fn cf_dib_to_bgra(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
                     dst_row[d + 3] = 255;
                 }
             }
-            32 => {
+            DibBitDepth::Bpp32 => {
                 if let Some((rm, gm, bm, am)) = masks {
                     for x in 0..w {
                         let s = x * 4;
@@ -442,11 +454,10 @@ pub fn cf_dib_to_bgra(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
                     }
                 }
             }
-            _ => unreachable!(),
         }
     }
 
-    if bpp == 32 && !saw_nonzero_alpha {
+    if depth == DibBitDepth::Bpp32 && !saw_nonzero_alpha {
         for px in out.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
@@ -4096,6 +4107,16 @@ mod tests {
         assert!(cf_dib_to_bgra(&dib[..dib.len() - 1]).is_err());
         assert!(bgra_to_cf_dib(0, 1, &[]).is_err());
         assert!(bgra_to_cf_dib(2, 2, &[0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn cf_dib_rejects_unsupported_bit_depth_before_decoding() {
+        let mut dib = bgra_to_cf_dib(1, 1, &[0; 4]).unwrap();
+        for depth in [0u16, 1, 8, 16, 48, 64] {
+            dib[14..16].copy_from_slice(&depth.to_le_bytes());
+            let err = cf_dib_to_bgra(&dib).unwrap_err();
+            assert_eq!(err.to_string(), format!("unsupported CF_DIB bits-per-pixel {depth}"));
+        }
     }
 
     #[test]

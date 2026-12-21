@@ -2,6 +2,8 @@
 //! unlock precedes input unmap. A failed submission retires the whole session.
 mod abi;
 mod driver;
+#[cfg(test)]
+mod lifecycle_tests;
 use self::{
     abi::*,
     driver::{check, Cuda, Driver},
@@ -123,68 +125,487 @@ fn configure(c: &mut Config, cfg: EncoderConfig, hevc: bool, ir: bool) {
     }
 }
 
-struct Registration {
-    handle: Ptr,
-    #[cfg(windows)]
-    texture: Option<localdesk_core::D3d11Input>,
+type Handle = std::ptr::NonNull<std::ffi::c_void>;
+
+/// Static dispatch keeps fake operations out of the production driver table.
+///
+/// # Safety
+/// On successful lock, non-null bitstream data must be readable for the
+/// reported byte length until unlock, even if the picture metadata is invalid.
+unsafe trait Operations {
+    fn initialize(&self, init: &mut Init) -> Result<()>;
+    fn create_output(&self) -> Result<Handle>;
+    fn destroy_output(&self, output: Handle) -> Result<()>;
+    fn register(&self, params: &mut Register) -> Result<Handle>;
+    fn unregister(&self, handle: Handle) -> Result<()>;
+    fn map(&self, handle: Handle) -> Result<(Handle, u32)>;
+    fn unmap(&self, input: Handle) -> Result<()>;
+    fn encode(&self, picture: &mut Picture) -> Result<()>;
+    fn lock(&self, output: Handle, lock: &mut Lock) -> Result<()>;
+    fn unlock(&self, output: Handle) -> Result<()>;
+    fn close(&self) -> Result<()>;
 }
-pub(super) struct Native {
+
+struct Nvenc {
     driver: Driver,
-    cu: Option<Arc<Cuda>>,
-    session: Ptr,
+    handle: Handle,
+}
+
+impl Nvenc {
+    fn call(&self, entry: Option<Call>, p: Ptr, op: &str) -> Result<()> {
+        let f = entry.context("missing NVENC entry point")?;
+        // SAFETY: each private wrapper pairs the entry with its SDK parameter type.
+        check(unsafe { f(self.handle.as_ptr(), p) }, op)
+    }
+}
+
+// SAFETY: synchronous NVENC owns the output until unlockBitstream.
+unsafe impl Operations for Nvenc {
+    fn initialize(&self, init: &mut Init) -> Result<()> {
+        self.call(
+            self.driver.table.init,
+            from_mut(init).cast(),
+            "initializeEncoder",
+        )
+    }
+    fn create_output(&self) -> Result<Handle> {
+        let mut out = Output::new();
+        self.call(
+            self.driver.table.create_output,
+            from_mut(&mut out).cast(),
+            "createBitstreamBuffer",
+        )?;
+        Handle::new(out.handle).context("missing NVENC output")
+    }
+    fn destroy_output(&self, output: Handle) -> Result<()> {
+        self.call(
+            self.driver.table.destroy_output,
+            output.as_ptr(),
+            "destroyBitstreamBuffer",
+        )
+    }
+    fn register(&self, params: &mut Register) -> Result<Handle> {
+        self.call(
+            self.driver.table.register,
+            from_mut(params).cast(),
+            "registerResource",
+        )?;
+        Handle::new(params.handle).context("missing registered resource")
+    }
+    fn unregister(&self, handle: Handle) -> Result<()> {
+        self.call(
+            self.driver.table.unregister,
+            handle.as_ptr(),
+            "unregisterResource",
+        )
+    }
+    fn map(&self, handle: Handle) -> Result<(Handle, u32)> {
+        let mut map = Map::new();
+        map.handle = handle.as_ptr();
+        self.call(
+            self.driver.table.map,
+            from_mut(&mut map).cast(),
+            "mapInputResource",
+        )?;
+        Ok((
+            Handle::new(map.mapped).context("missing mapped NVENC input")?,
+            map.format,
+        ))
+    }
+    fn unmap(&self, input: Handle) -> Result<()> {
+        self.call(
+            self.driver.table.unmap,
+            input.as_ptr(),
+            "unmapInputResource",
+        )
+    }
+    fn encode(&self, picture: &mut Picture) -> Result<()> {
+        self.call(
+            self.driver.table.encode,
+            from_mut(picture).cast(),
+            "encodePicture",
+        )
+    }
+    fn lock(&self, output: Handle, lock: &mut Lock) -> Result<()> {
+        lock.output = output.as_ptr();
+        self.call(
+            self.driver.table.lock,
+            from_mut(lock).cast(),
+            "lockBitstream",
+        )
+    }
+    fn unlock(&self, output: Handle) -> Result<()> {
+        self.call(self.driver.table.unlock, output.as_ptr(), "unlockBitstream")
+    }
+    fn close(&self) -> Result<()> {
+        let close = self.driver.table.close.context("missing destroyEncoder")?;
+        // SAFETY: the owning session closes its live handle once, before driver unload.
+        check(unsafe { close(self.handle.as_ptr()) }, "destroyEncoder")
+    }
+}
+
+fn cleanup(result: Result<()>) {
+    if let Err(err) = result {
+        warn!(%err, "NVENC teardown");
+    }
+}
+
+struct OpenedSession<D: Operations>(D);
+
+impl<D: Operations> Drop for OpenedSession<D> {
+    fn drop(&mut self) {
+        cleanup(self.0.close());
+    }
+}
+
+// The three owners share a single opened encoder. Rc never escapes the
+// encoder or crosses threads independently. Frame submission only borrows it.
+type Session<D> = std::rc::Rc<OpenedSession<D>>;
+struct InitializedSession<D: Operations> {
+    session: Session<D>,
+}
+
+impl<D: Operations> OpenedSession<D> {
+    fn initialize(self, init: &mut Init) -> Result<InitializedSession<D>> {
+        self.0.initialize(init)?;
+        Ok(InitializedSession {
+            session: std::rc::Rc::new(self),
+        })
+    }
+}
+
+impl<D: Operations> Drop for InitializedSession<D> {
+    fn drop(&mut self) {
+        let mut p = Picture::new();
+        p.flags = EOS;
+        cleanup(self.session.0.encode(&mut p));
+    }
+}
+
+struct OutputBuffer<D: Operations> {
+    session: Session<D>,
+    handle: Handle,
+}
+
+impl<D: Operations> Drop for OutputBuffer<D> {
+    fn drop(&mut self) {
+        cleanup(self.session.0.destroy_output(self.handle));
+    }
+}
+
+struct Registration<D: Operations> {
+    session: Option<Session<D>>,
+    handle: Handle,
+}
+
+#[cfg(any(windows, test))]
+impl<D: Operations> Registration<D> {
+    fn unregister(&mut self) -> Result<()> {
+        if let Some(session) = &self.session {
+            session.0.unregister(self.handle)?;
+            self.session = None;
+        }
+        Ok(())
+    }
+}
+
+impl<D: Operations> Drop for Registration<D> {
+    fn drop(&mut self) {
+        if let Some(session) = &self.session {
+            cleanup(session.0.unregister(self.handle));
+        }
+    }
+}
+
+enum InputResource {
+    Cuda(std::num::NonZeroU64),
+    #[cfg(any(windows, test))]
+    Direct(Ptr),
+}
+
+impl<D: Operations> InitializedSession<D> {
+    fn output(&self) -> Result<OutputBuffer<D>> {
+        Ok(OutputBuffer {
+            session: self.session.clone(),
+            handle: self.session.0.create_output()?,
+        })
+    }
+
+    fn register(&self, spec: EncoderConfig, resource: InputResource) -> Result<Registration<D>> {
+        let mut r = Register::new();
+        match resource {
+            InputResource::Cuda(address) => {
+                r.kind = 1;
+                r.pitch = spec.width * 4;
+                r.resource = address.get() as Ptr;
+            }
+            #[cfg(any(windows, test))]
+            InputResource::Direct(texture) => {
+                r.kind = 0;
+                r.pitch = 0;
+                r.resource = texture;
+            }
+        }
+        r.width = spec.width;
+        r.height = spec.height;
+        r.format = BGRA;
+        Ok(Registration {
+            session: Some(self.session.clone()),
+            handle: self.session.0.register(&mut r)?,
+        })
+    }
+}
+
+// Rust drops fields in declaration order: EOS, unregister, destroy output,
+// last session reference (destroy encoder), then release backing storage.
+struct Ready<D: Operations, I, B> {
+    encoder: InitializedSession<D>,
+    inputs: I,
+    output: OutputBuffer<D>,
+    backing: B,
+}
+
+impl<D: Operations> InitializedSession<D> {
+    fn prepare<I, B>(
+        self,
+        acquire: impl FnOnce() -> Result<B>,
+        register: impl FnOnce(&Self, &B) -> Result<I>,
+    ) -> Result<Ready<D, I, B>> {
+        // Locals drop in reverse declaration order on error. Even when
+        // registration fails, close NVENC before freeing the CUDA buffer.
+        let backing;
+        let output;
+        let encoder = self;
+        output = encoder.output()?;
+        backing = acquire()?;
+        let inputs = register(&encoder, &backing)?;
+        Ok(Ready {
+            encoder,
+            inputs,
+            output,
+            backing,
+        })
+    }
+
+    fn cuda<C: CudaMemory>(self, spec: EncoderConfig, cu: C) -> Result<CudaSession<D, C>> {
+        self.prepare(
+            || {
+                let bytes = (spec.width * spec.height * 4) as usize;
+                let address = std::num::NonZeroU64::new(cu.allocate(bytes)?)
+                    .context("missing CUDA input allocation")?;
+                Ok(CudaInputBuffer { cu, address })
+            },
+            |encoder, buffer| encoder.register(spec, InputResource::Cuda(buffer.address)),
+        )
+    }
+}
+
+trait CudaMemory {
+    fn allocate(&self, bytes: usize) -> Result<u64>;
+    fn free(&self, address: u64) -> Result<()>;
+}
+
+impl CudaMemory for Arc<Cuda> {
+    fn allocate(&self, bytes: usize) -> Result<u64> {
+        self.as_ref().allocate(bytes)
+    }
+    fn free(&self, address: u64) -> Result<()> {
+        self.as_ref().free(address)
+    }
+}
+
+struct CudaInputBuffer<C: CudaMemory> {
+    cu: C,
+    address: std::num::NonZeroU64,
+}
+
+impl<C: CudaMemory> Drop for CudaInputBuffer<C> {
+    fn drop(&mut self) {
+        cleanup(self.cu.free(self.address.get()));
+    }
+}
+
+type CudaSession<D, C> = Ready<D, Registration<D>, CudaInputBuffer<C>>;
+#[cfg(windows)]
+type TextureCache = Vec<(Registration<Nvenc>, localdesk_core::D3d11Input)>;
+
+#[derive(Clone, Copy)]
+enum Device<'a> {
+    Cuda(&'a Arc<Cuda>),
     #[cfg(windows)]
-    device: Option<localdesk_core::D3d11Input>,
+    Direct(&'a localdesk_core::D3d11Input),
+}
+
+enum Resources {
+    Cuda(CudaSession<Nvenc, Arc<Cuda>>),
+    #[cfg(windows)]
+    Direct(Ready<Nvenc, TextureCache, localdesk_core::D3d11Input>),
+}
+
+impl Resources {
+    fn cuda(&self) -> Option<&Arc<Cuda>> {
+        match self {
+            Self::Cuda(session) => Some(&session.backing.cu),
+            #[cfg(windows)]
+            Self::Direct(_) => None,
+        }
+    }
+
+    fn ops(&self) -> &Nvenc {
+        match self {
+            Self::Cuda(session) => &session.encoder.session.0,
+            #[cfg(windows)]
+            Self::Direct(session) => &session.encoder.session.0,
+        }
+    }
+}
+
+struct MappedInput<'a, D: Operations> {
+    ops: &'a D,
+    input: Handle,
+}
+
+impl<'a, D: Operations> MappedInput<'a, D> {
+    fn map(ops: &'a D, handle: Handle) -> Result<Self> {
+        let (input, format) = ops.map(handle)?;
+        let guard = Self { ops, input };
+        ensure!(format == BGRA, "unexpected mapped NVENC format");
+        Ok(guard)
+    }
+
+    fn lock<'m>(&'m self, output: Handle, data: &'m mut Lock) -> Result<LockedBitstream<'m, D>> {
+        self.ops.lock(output, data)?;
+        Ok(LockedBitstream {
+            ops: self.ops,
+            output,
+            data,
+        })
+    }
+
+    fn unmap(self) -> Result<()> {
+        let result = self.ops.unmap(self.input);
+        // A failed release retires the session. Never retry the same handle.
+        std::mem::forget(self);
+        result
+    }
+}
+
+impl<D: Operations> Drop for MappedInput<'_, D> {
+    fn drop(&mut self) {
+        cleanup(self.ops.unmap(self.input));
+    }
+}
+
+struct LockedBitstream<'a, D: Operations> {
+    ops: &'a D,
+    output: Handle,
+    data: &'a Lock,
+}
+
+impl<D: Operations> LockedBitstream<'_, D> {
+    fn copy(&self, pts: u64) -> Result<(Bytes, bool)> {
+        let lock = self.data;
+        ensure!(
+            lock.pts == pts && !lock.data.is_null() && lock.len > 0,
+            "unexpected NVENC bitstream"
+        );
+        // SAFETY: Operations guarantees this slice until the guard unlocks it.
+        let payload = Bytes::copy_from_slice(unsafe {
+            std::slice::from_raw_parts(lock.data.cast(), lock.len as usize)
+        });
+        Ok((payload, lock.picture_type == PICTURE_TYPE_IDR))
+    }
+
+    fn unlock(self) -> Result<()> {
+        let result = self.ops.unlock(self.output);
+        std::mem::forget(self);
+        result
+    }
+}
+
+impl<D: Operations> Drop for LockedBitstream<'_, D> {
+    fn drop(&mut self) {
+        cleanup(self.ops.unlock(self.output));
+    }
+}
+
+impl<D: Operations, I, B> Ready<D, I, B> {
+    fn submit(&mut self, handle: Handle, p: &mut Picture) -> Result<(Bytes, bool)> {
+        let ops = &self.encoder.session.0;
+        let mapped = MappedInput::map(ops, handle)?;
+        p.input = mapped.input.as_ptr();
+        p.output = self.output.handle.as_ptr();
+        p.format = BGRA;
+        let pts = p.pts;
+        ops.encode(p)?;
+        let mut data = Lock::new();
+        let locked = mapped.lock(self.output.handle, &mut data)?;
+        let packet = locked.copy(pts)?;
+        locked.unlock()?;
+        mapped.unmap()?;
+        Ok(packet)
+    }
+}
+
+struct Stream {
     spec: EncoderConfig,
     codec: VideoCodec,
-    config: Box<Config>,
-    init: Init,
-    initialized: bool,
-    gpu: u64,
-    resources: Vec<Registration>,
-    output: Ptr,
-    mapped: Ptr,
-    locked: bool,
     pts: u64,
 }
-// SAFETY: all driver calls and capture leases are exclusive to &mut Native.
+
+pub(super) struct Native {
+    ready: std::mem::ManuallyDrop<Resources>,
+    stream: Stream,
+    config: Box<Config>,
+    init: Init,
+}
+// SAFETY: the full Rc graph moves together. No reference escapes Native.
 // CUDA bindings are scoped per operation. DXGI devices are multithread protected.
 unsafe impl Send for Native {}
 
+impl Drop for Native {
+    fn drop(&mut self) {
+        // Keep the context current for the entire ordered teardown, including cuMemFree.
+        let cu = self.ready.cuda().cloned();
+        let _bound = cu.as_ref().and_then(|c| c.enter().ok());
+        // SAFETY: ready is always initialized, never moved out, and only dropped here.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.ready) };
+    }
+}
+
 impl Native {
     pub fn name(&self) -> &'static str {
-        if self.codec == VideoCodec::Hevc {
+        if self.stream.codec == VideoCodec::Hevc {
             "native_hevc_nvenc"
         } else {
             "native_h264_nvenc"
         }
     }
     pub fn codec(&self) -> VideoCodec {
-        self.codec
+        self.stream.codec
     }
     pub fn create(cfg: EncoderConfig, previous: Option<&Self>) -> Result<Self> {
         #[cfg(windows)]
         if let Some(old) = previous {
-            if let Some(lease) = &old.device {
-                return Self::direct(cfg, lease);
+            if let Resources::Direct(session) = &*old.ready {
+                return Self::direct(cfg, &session.backing);
             }
         }
         Self::cuda(cfg, previous)
     }
     #[cfg(windows)]
     fn direct(cfg: EncoderConfig, lease: &localdesk_core::D3d11Input) -> Result<Self> {
-        let mut next = Self::open(cfg, None, lease.device())?;
-        next.device = Some(lease.clone());
-        Ok(next)
+        Self::open(cfg, Device::Direct(lease))
     }
     fn cuda(cfg: EncoderConfig, previous: Option<&Self>) -> Result<Self> {
-        let cu = match previous.and_then(|n| n.cu.as_ref()) {
+        let cu = match previous.and_then(|n| n.ready.cuda()) {
             Some(c) => Arc::clone(c),
             None => Cuda::new()?,
         };
         let _bound = cu.enter()?;
-        Self::open(cfg, Some(Arc::clone(&cu)), cu.ctx)
+        Self::open(cfg, Device::Cuda(&cu))
     }
-    fn open(cfg: EncoderConfig, cu: Option<Arc<Cuda>>, device: Ptr) -> Result<Self> {
+    fn open(cfg: EncoderConfig, device: Device<'_>) -> Result<Self> {
         let codec = match (cfg.preference, cfg.chroma) {
             (EncoderPreference::Auto | EncoderPreference::HevcNvenc, ChromaFormat::Yuv444) => {
                 VideoCodec::Hevc
@@ -205,11 +626,11 @@ impl Native {
             "invalid NVENC dimensions or fps"
         );
         let mut retry = false;
-        let first = Self::attempt(cfg, codec, cu.clone(), device, true, &mut retry);
+        let first = Self::attempt(cfg, codec, device, true, &mut retry);
         match first {
             Err(err) if retry => {
                 warn!(%err,"NVENC intra-refresh rejected, retrying VBR on a fresh session");
-                Self::attempt(cfg, codec, cu, device, false, &mut retry)
+                Self::attempt(cfg, codec, device, false, &mut retry)
             }
             r => r,
         }
@@ -217,38 +638,27 @@ impl Native {
     fn attempt(
         spec: EncoderConfig,
         codec: VideoCodec,
-        cu: Option<Arc<Cuda>>,
-        device: Ptr,
+        device: Device<'_>,
         try_ir: bool,
         retry: &mut bool,
     ) -> Result<Self> {
         let driver = Driver::load()?;
         let t = driver.table;
-        let mut s = Self {
-            driver,
-            cu,
-            session: null_mut(),
-            #[cfg(windows)]
-            device: None,
-            spec,
-            codec,
-            config: Box::new(Config::new()),
-            init: Init::new(),
-            initialized: false,
-            gpu: 0,
-            resources: Vec::new(),
-            output: null_mut(),
-            mapped: null_mut(),
-            locked: false,
-            pts: 0,
-        };
         let mut o = OpenParams::new();
-        o.device = device;
-        o.kind = u32::from(s.cu.is_some());
+        o.device = match device {
+            Device::Cuda(cu) => cu.ctx,
+            #[cfg(windows)]
+            Device::Direct(lease) => lease.device(),
+        };
+        o.kind = u32::from(matches!(device, Device::Cuda(_)));
         o.api = API;
         let open = t.open.context("missing openSessionEx")?;
-        check(unsafe { open(&mut o, &mut s.session) }, "openSessionEx")?;
-        ensure!(!s.session.is_null(), "empty NVENC session");
+        let mut raw = null_mut();
+        check(unsafe { open(&mut o, &mut raw) }, "openSessionEx")?;
+        let opened = OpenedSession(Nvenc {
+            driver,
+            handle: Handle::new(raw).context("empty NVENC session")?,
+        });
         let hevc = codec == VideoCodec::Hevc;
         let guid = if hevc { HEVC } else { AVC };
         let cap = |n: EncodeCap| -> Result<bool> {
@@ -256,10 +666,7 @@ impl Native {
             c.query = n as u32;
             let mut v = 0;
             let f = t.caps.context("missing getEncodeCaps")?;
-            check(
-                unsafe { f(s.session, guid, &mut c, &mut v) },
-                "getEncodeCaps",
-            )?;
+            check(unsafe { f(raw, guid, &mut c, &mut v) }, "getEncodeCaps")?;
             Ok(v != 0)
         };
         ensure!(
@@ -271,11 +678,11 @@ impl Native {
         preset.cfg = Config::new();
         let query = t.preset.context("missing getPresetConfigEx")?;
         check(
-            unsafe { query(s.session, guid, P1, TUNING_ULTRA_LOW_LATENCY, &mut preset) },
+            unsafe { query(raw, guid, P1, TUNING_ULTRA_LOW_LATENCY, &mut preset) },
             "getPresetConfigEx",
         )?;
-        *s.config = preset.cfg;
-        configure(&mut s.config, spec, hevc, ir);
+        let mut config = Box::new(preset.cfg);
+        configure(&mut config, spec, hevc, ir);
         let mut init = Init::new();
         init.codec = guid;
         init.preset = P1;
@@ -289,29 +696,27 @@ impl Native {
         init.den = 1;
         init.ptd = ENABLE_PICTURE_TYPE_DECISION;
         init.tuning = TUNING_ULTRA_LOW_LATENCY;
-        init.cfg = from_mut(&mut *s.config);
+        init.cfg = from_mut(&mut *config);
         *retry = ir;
-        s.call(t.init, from_mut(&mut init).cast(), "initializeEncoder")?;
+        let encoder = opened.initialize(&mut init)?;
         *retry = false;
-        s.init = init;
-        s.initialized = true;
-        let mut out = Output::new();
-        s.call(
-            t.create_output,
-            from_mut(&mut out).cast(),
-            "createBitstreamBuffer",
-        )?;
-        s.output = out.handle;
-        ensure!(!s.output.is_null(), "missing NVENC output");
-        if let Some(cu) = &s.cu {
-            s.gpu = cu.allocate((spec.width * spec.height * 4) as usize)?;
-            let handle = s.register(s.gpu as Ptr, spec.width * 4)?;
-            s.resources.push(Registration {
-                handle,
-                #[cfg(windows)]
-                texture: None,
-            });
-        }
+        let ready = match device {
+            Device::Cuda(cu) => Resources::Cuda(encoder.cuda(spec, Arc::clone(cu))?),
+            #[cfg(windows)]
+            Device::Direct(lease) => {
+                Resources::Direct(encoder.prepare(|| Ok(lease.clone()), |_, _| Ok(Vec::new()))?)
+            }
+        };
+        let s = Self {
+            ready: std::mem::ManuallyDrop::new(ready),
+            stream: Stream {
+                spec,
+                codec,
+                pts: 0,
+            },
+            config,
+            init,
+        };
         info!(
             encoder = s.name(),
             abi = API,
@@ -319,38 +724,22 @@ impl Native {
             cq = s.config.rc.cq,
             width = spec.width,
             height = spec.height,
-            input = if s.cu.is_some() { "cuda" } else { "d3d11" },
+            input = if matches!(device, Device::Cuda(_)) {
+                "cuda"
+            } else {
+                "d3d11"
+            },
             "initialized native NVENC"
         );
         Ok(s)
     }
-    // The typed API table and parameter layouts are checked against the SDK ABI.
-    fn call(&self, entry: Option<Call>, p: Ptr, op: &str) -> Result<()> {
-        let f = entry.context("missing NVENC entry point")?;
-        check(unsafe { f(self.session, p) }, op)
-    }
-    fn register(&self, resource: Ptr, pitch: u32) -> Result<Ptr> {
-        let mut r = Register::new();
-        r.kind = u32::from(self.cu.is_some());
-        r.width = self.spec.width;
-        r.height = self.spec.height;
-        r.pitch = pitch;
-        r.resource = resource;
-        r.format = BGRA;
-        self.call(
-            self.driver.table.register,
-            from_mut(&mut r).cast(),
-            "registerResource",
-        )?;
-        ensure!(!r.handle.is_null(), "missing registered resource");
-        Ok(r.handle)
-    }
     pub fn reconfigure(&mut self, k: u32) -> Result<()> {
-        let _bound = self.cu.as_ref().map(|cu| cu.enter()).transpose()?;
+        let _bound = self.ready.cuda().map(|cu| cu.enter()).transpose()?;
         let mut next = self.config.clone();
-        let mut r = reconfigure_params(self.init, &mut next, k, self.spec.bitrate_kbps);
-        self.call(
-            self.driver.table.reconfigure,
+        let mut r = reconfigure_params(self.init, &mut next, k, self.stream.spec.bitrate_kbps);
+        let ops = self.ready.ops();
+        ops.call(
+            ops.driver.table.reconfigure,
             from_mut(&mut r).cast(),
             "reconfigureEncoder",
         )?;
@@ -359,38 +748,53 @@ impl Native {
         Ok(())
     }
     pub fn cpu(&mut self, x: &RawFrame, key: bool, k: u32) -> Result<EncodedPacket> {
-        let stride = self.spec.width * 4;
+        let stride = self.stream.spec.width * 4;
         ensure!(
             x.format == PixelFormat::Bgra
-                && x.width == self.spec.width
-                && x.height == self.spec.height
+                && x.width == self.stream.spec.width
+                && x.height == self.stream.spec.height
                 && x.stride >= stride,
             "native input requires matching BGRA"
         );
         let need = (x.height - 1) as usize * x.stride as usize + stride as usize;
         ensure!(x.data.len() >= need, "short BGRA input");
         #[cfg(windows)]
-        if self.cu.is_none() {
-            let mut cpu = Self::cuda(self.spec, None)?;
-            if k != self.spec.bitrate_kbps {
+        if matches!(&*self.ready, Resources::Direct(_)) {
+            let mut cpu = Self::cuda(self.stream.spec, None)?;
+            if k != self.stream.spec.bitrate_kbps {
                 cpu.reconfigure(k)?
             }
             *self = cpu;
         }
         #[cfg(not(windows))]
         let _ = k;
-        let cu = Arc::clone(self.cu.as_ref().context("no CUDA device")?);
+        #[cfg(not(windows))]
+        let Resources::Cuda(session) = &mut *self.ready;
+        #[cfg(windows)]
+        let Resources::Cuda(session) = &mut *self.ready
+        else {
+            bail!("no registered CUDA input");
+        };
+        let buffer = &session.backing;
+        let cu = Arc::clone(&buffer.cu);
         let _bound = cu.enter()?;
         if x.stride == stride {
-            cu.copy(self.gpu, &x.data[..need])?
+            cu.copy(buffer.address.get(), &x.data[..need])?
         } else {
             let mut packed = Vec::with_capacity((stride * x.height) as usize);
             for row in x.data[..need].chunks(x.stride as usize) {
                 packed.extend_from_slice(&row[..stride as usize]);
             }
-            cu.copy(self.gpu, &packed)?
+            cu.copy(buffer.address.get(), &packed)?
         }
-        self.submit(self.resources[0].handle, stride, x.seq, x.capture_us, key)
+        self.stream.submit(
+            session,
+            session.inputs.handle,
+            stride,
+            x.seq,
+            x.capture_us,
+            key,
+        )
     }
     #[cfg(windows)]
     pub fn surface(
@@ -401,68 +805,58 @@ impl Native {
     ) -> Result<EncodedPacket> {
         ensure!(
             x.format == PixelFormat::Bgra
-                && (x.width, x.height) == (self.spec.width, self.spec.height),
+                && (x.width, x.height) == (self.stream.spec.width, self.stream.spec.height),
             "incompatible D3D11 surface"
         );
         let lease = x
             .surface
             .d3d11_input()
             .context("D3D11 handles unavailable")?;
-        if self.cu.is_some()
-            || self.device.as_ref().is_none_or(|current| {
-                current.device_generation() != lease.device_generation()
-                    || current.device() != lease.device()
-            })
+        if !matches!(&*self.ready, Resources::Direct(current)
+            if current.backing.device_generation() == lease.device_generation()
+                && current.backing.device() == lease.device())
         {
-            let mut next = Self::direct(self.spec, &lease)?;
-            if k != self.spec.bitrate_kbps {
+            let mut next = Self::direct(self.stream.spec, &lease)?;
+            if k != self.stream.spec.bitrate_kbps {
                 next.reconfigure(k)?
             }
             *self = next;
         }
         let texture = lease.texture();
-        let handle = if let Some(r) = self
-            .resources
-            .iter()
-            .find(|r| r.texture.as_ref().is_some_and(|l| l.texture() == texture))
-        {
+        let Resources::Direct(ready) = &mut *self.ready else {
+            bail!("missing D3D11 registration cache");
+        };
+        let resources = &mut ready.inputs;
+        let handle = if let Some((r, _)) = resources.iter().find(|(_, l)| l.texture() == texture) {
             r.handle
         } else {
-            // Bound registrations even if a capturer allocates transient textures.
-            if self.resources.len() >= 8 {
-                self.call(
-                    self.driver.table.unregister,
-                    self.resources[0].handle,
-                    "unregisterResource",
-                )?;
-                self.resources.remove(0);
+            // Keep each texture lease live through unregistration, including eviction.
+            if resources.len() >= 8 {
+                resources[0].0.unregister()?;
+                resources.remove(0);
             }
-            let handle = self.register(texture, 0)?;
-            self.resources.push(Registration {
-                handle,
-                texture: Some(lease),
-            });
+            let registration = ready
+                .encoder
+                .register(self.stream.spec, InputResource::Direct(texture))?;
+            let handle = registration.handle;
+            resources.push((registration, lease));
             handle
         };
-        self.submit(handle, 0, x.seq, x.capture_us, key)
+        self.stream
+            .submit(ready, handle, 0, x.seq, x.capture_us, key)
     }
-    fn submit(
+}
+
+impl Stream {
+    fn submit<I, B>(
         &mut self,
-        handle: Ptr,
+        ready: &mut Ready<Nvenc, I, B>,
+        handle: Handle,
         pitch: u32,
         seq: u64,
         capture_us: u64,
         key: bool,
     ) -> Result<EncodedPacket> {
-        let t = &self.driver.table;
-        let mut map = Map::new();
-        map.handle = handle;
-        self.call(t.map, from_mut(&mut map).cast(), "mapInputResource")?;
-        self.mapped = map.mapped;
-        ensure!(
-            !self.mapped.is_null() && map.format == BGRA,
-            "unexpected mapped NVENC format"
-        );
         let mut p = Picture::new();
         p.width = self.spec.width;
         p.height = self.spec.height;
@@ -470,32 +864,12 @@ impl Native {
         p.index = self.pts as u32;
         p.pts = self.pts;
         p.duration = 1;
-        p.input = self.mapped;
-        p.output = self.output;
-        p.format = map.format;
         p.structure = PICTURE_STRUCT_FRAME;
         if key || self.pts == 0 {
             p.flags = FORCE_IDR | OUTPUT_HEADERS
         }
-        self.call(t.encode, from_mut(&mut p).cast(), "encodePicture")?;
-        let mut lock = Lock::new();
-        lock.output = self.output;
-        self.call(t.lock, from_mut(&mut lock).cast(), "lockBitstream")?;
-        self.locked = true;
-        ensure!(
-            lock.pts == self.pts && !lock.data.is_null() && lock.len > 0,
-            "unexpected NVENC bitstream"
-        );
-        // SAFETY: valid until unlock, copied into packet-owned storage.
-        let payload = Bytes::copy_from_slice(unsafe {
-            std::slice::from_raw_parts(lock.data.cast(), lock.len as usize)
-        });
-        self.call(t.unlock, self.output, "unlockBitstream")?;
-        self.locked = false;
-        self.call(t.unmap, self.mapped, "unmapInputResource")?;
-        self.mapped = null_mut();
+        let (payload, is_keyframe) = ready.submit(handle, &mut p)?;
         self.pts += 1;
-        let is_keyframe = lock.picture_type == PICTURE_TYPE_IDR;
         ensure!(p.flags == 0 || is_keyframe, "NVENC did not honor IDR");
         Ok(EncodedPacket {
             header: VideoFrameHeader {
@@ -510,53 +884,10 @@ impl Native {
                     encode_done_us: unix_now_us(),
                     ..Default::default()
                 },
-                payload_len: lock.len,
+                payload_len: payload.len() as u32,
             },
             payload,
         })
-    }
-}
-impl Drop for Native {
-    fn drop(&mut self) {
-        let _bound = self.cu.as_ref().and_then(|c| c.enter().ok());
-        if self.session.is_null() {
-            return;
-        }
-        let t = &self.driver.table;
-        let release = |f, p, op| {
-            if let Err(err) = self.call(f, p, op) {
-                warn!(%err,"NVENC teardown")
-            }
-        };
-        if self.locked {
-            release(t.unlock, self.output, "unlock")
-        }
-        if self.initialized {
-            let mut p = Picture::new();
-            p.flags = EOS;
-            release(t.encode, from_mut(&mut p).cast(), "EOS")
-        }
-        if !self.mapped.is_null() {
-            release(t.unmap, self.mapped, "unmap")
-        }
-        for r in &self.resources {
-            release(t.unregister, r.handle, "unregister")
-        }
-        if !self.output.is_null() {
-            release(t.destroy_output, self.output, "destroy output")
-        }
-        if let Some(close) = t.close {
-            if let Err(err) = check(unsafe { close(self.session) }, "destroy encoder") {
-                warn!(%err)
-            }
-        }
-        if let Some(c) = &self.cu {
-            if self.gpu != 0 {
-                if let Err(err) = c.free(self.gpu) {
-                    warn!(%err)
-                }
-            }
-        }
     }
 }
 
@@ -564,7 +895,7 @@ impl Drop for Native {
 mod tests {
     use super::*;
     use crate::{BackendChoice, DesktopEncoder, VideoEncoder};
-    fn config() -> EncoderConfig {
+    pub(super) fn config() -> EncoderConfig {
         EncoderConfig {
             width: 1920,
             height: 1080,
@@ -610,7 +941,7 @@ mod tests {
         use crate::ActiveEncoder;
         let mut enc = DesktopEncoder::open(config(), BackendChoice::Auto, None)?;
         let device = |enc: &DesktopEncoder| match &enc.active {
-            ActiveEncoder::Native(n) => Arc::downgrade(n.cu.as_ref().unwrap()),
+            ActiveEncoder::Native(n) => Arc::downgrade(n.ready.cuda().unwrap()),
             _ => panic!("expected native CUDA"),
         };
         let first = device(&enc);
