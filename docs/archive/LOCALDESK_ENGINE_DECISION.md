@@ -20,7 +20,7 @@
 
 ### 2.1 关键帧已到传输层，为什么还要等半秒？
 
-**实验设计。** 在仓库外构建临时驱动，直接引用当前提交的 [Viewer 会话任务](crates/localdesk-app/src/viewer/mod.rs#L1108)，通过 `127.0.0.1` 建立独立、带认证的 QUIC 连接。用合成画面预编码 `K0 → P1 → P2 → P3 → K4`。K 表示编码器标记的关键帧，P 表示依赖前序画面的帧。取到 K0 后，对指定 P 帧暂扣最后一个字节，其他流照常发送，K4 保持生产路径的优先级 2。服务端记录请求，但不补发新帧。每种条件 5 次，奇偶轮反序，每次新建连接，同次运行内复用相同编码包。
+**实验设计。** 在仓库外构建临时驱动，直接引用当前提交的 [Viewer 会话任务](../../crates/localdesk-app/src/viewer/mod.rs#L1108)，通过 `127.0.0.1` 建立独立、带认证的 QUIC 连接。用合成画面预编码 `K0 → P1 → P2 → P3 → K4`。K 表示编码器标记的关键帧，P 表示依赖前序画面的帧。取到 K0 后，对指定 P 帧暂扣最后一个字节，其他流照常发送，K4 保持生产路径的优先级 2。服务端记录请求，但不补发新帧。每种条件 5 次，奇偶轮反序，每次新建连接，同次运行内复用相同编码包。
 
 **先看匀速对照。** 模拟每 16.667 ms 准备一帧，K4 约在 51 ms 开始发送。逐轮相减，再取中位数；终点是消费者从最新帧槽取到序号 4 的解码帧，不是屏幕发光。
 
@@ -44,11 +44,11 @@
 
 **源码能解释为什么只差一帧，结果就变了。**
 
-1. [传输配置](crates/localdesk-transport/src/lib.rs#L1491)允许 6 条并发单向流，但 [Viewer 的接收预算](crates/localdesk-app/src/viewer/mod.rs#L1486)是 3。未发恢复请求时，正在读取的流和已收齐但排队等前帧的流共同占用预算。这里不能用 [README 的 8](README.md#L12) 建模，也不能把 QUIC 并发额度当成应用同时在读的数量。
+1. [传输配置](../../crates/localdesk-transport/src/lib.rs#L1491)允许 6 条并发单向流，但 [Viewer 的接收预算](../../crates/localdesk-app/src/viewer/mod.rs#L1486)是 3。未发恢复请求时，正在读取的流和已收齐但排队等前帧的流共同占用预算。这里不能用 [README 的 8](../../README.md#L12) 建模，也不能把 QUIC 并发额度当成应用同时在读的数量。
 2. P2 不完整时，P1 可以放行，腾出一个位置去读 K4。P1 不完整时，P2、P3 虽已收齐却在等 P1，形成 `1 条在读 + 2 条待重排 = 3`。这时应用不再接纳下一条流，尚不知道它是能替代旧帧的 K4。给发送端再加优先级不能打开这扇门。
-3. 有待重排帧时，[重排器](crates/localdesk-app/src/viewer/reorder.rs#L52)启动等待；约 500 ms 后 [请求关键帧](crates/localdesk-app/src/viewer/mod.rs#L1570)，`pli_sent()` 同时放宽接纳条件。测试端没有补发，取到的是本来就存在的 K4。若三条都没读完，待重排集合为空，计时器反而没有启动；650 ms 是实验主动补齐的时刻，**不是系统超时上限**。
+3. 有待重排帧时，[重排器](../../crates/localdesk-app/src/viewer/reorder.rs#L52)启动等待；约 500 ms 后 [请求关键帧](../../crates/localdesk-app/src/viewer/mod.rs#L1570)，`pli_sent()` 同时放宽接纳条件。测试端没有补发，取到的是本来就存在的 K4。若三条都没读完，待重排集合为空，计时器反而没有启动；650 ms 是实验主动补齐的时刻，**不是系统超时上限**。
 
-这里的关键是**接纳规则和恢复规则必须一起验证**。[重排单元测试](crates/localdesk-app/src/viewer/reorder.rs#L249)直接把关键帧交给重排器；[verify 第 3 组](crates/localdesk-app/src/verify.rs#L809)在应用已收齐帧后跳过几个包，从主动发请求开始测到关键帧解码。它们分别有效，但都绕开了“是否有机会读到下一条流”。所以原有 [200 ms 门槛](crates/localdesk-app/src/verify.rs#L558)通过也不矛盾。
+这里的关键是**接纳规则和恢复规则必须一起验证**。[重排单元测试](../../crates/localdesk-app/src/viewer/reorder.rs#L249)直接把关键帧交给重排器；[verify 第 3 组](../../crates/localdesk-app/src/verify.rs#L809)在应用已收齐帧后跳过几个包，从主动发请求开始测到关键帧解码。它们分别有效，但都绕开了“是否有机会读到下一条流”。所以原有 [200 ms 门槛](../../crates/localdesk-app/src/verify.rs#L558)通过也不矛盾。
 
 **证据边界。** 这是合成的流完成顺序，不是对生产 Host 发包、Wi-Fi 丢包和重传概率的模拟。发送端为了制造缺口，直接使用 Quinn 分段写，不是原 Host 的串行发送任务。Linux、320×192、H.264 4:2:0、libx264、初始解码后端 `h264-cuda`、无 SDL 窗口、未启用 CUDA-GL 呈现。没有测 1440p HEVC、Windows、物理显示或现场发生率。不能把这半秒套在截图或既有无线扫描调查（已归档至 `/var/tmp/localdesk-docs-archive-20261216/FRAME_STALL_ROOT_CAUSE_ANALYSIS.md`，第 5 行）上。现场若要归因，至少要同帧对齐接纳受阻、在读/待重排数量、最老等待年龄、请求原因及下一帧实际放行时刻。
 
@@ -56,7 +56,7 @@
 
 ### 2.2 码率算法恢复了，发布的目标却没恢复
 
-对此前的源码推演（已归档至 `/var/tmp/localdesk-docs-archive-20261216/ARCHITECTURE_STRATEGIC_REVIEW.md`，第 275 行）做了运行验证。直接调用未改动的 [`HostAbrLoop::step`](crates/localdesk-app/src/host.rs#L568)，用真实单调时间每 500 ms 喂合成的累计计数。上限 12,000 kbps，每个活跃周期 30 帧、发 1,000 包、625,000 字节，RTT 与最低 RTT 均为 3 ms。首周期丢 10 包，此后无损失、拥塞事件或背压。对照组仅将随后两个周期改成空闲。
+对此前的源码推演（已归档至 `/var/tmp/localdesk-docs-archive-20261216/ARCHITECTURE_STRATEGIC_REVIEW.md`，第 275 行）做了运行验证。直接调用未改动的 [`HostAbrLoop::step`](../../crates/localdesk-app/src/host.rs#L568)，用真实单调时间每 500 ms 喂合成的累计计数。上限 12,000 kbps，每个活跃周期 30 帧、发 1,000 包、625,000 字节，RTT 与最低 RTT 均为 3 ms。首周期丢 10 包，此后无损失、拥塞事件或背压。对照组仅将随后两个周期改成空闲。
 
 | 距首次降档 | 连续活跃：算法目标 / 已发布目标（kbps） | 插入两个空闲周期：算法目标 / 已发布目标（kbps） |
 | --- | ---: | ---: |
@@ -65,20 +65,20 @@
 | 3.5 s | **12,000 / 10,200** | 12,000 / 12,000 |
 | 5 s，停止观察 | **12,000 / 10,200** | 12,000 / 12,000 |
 
-[算法](crates/localdesk-core/src/lib.rs#L514)先更新内部目标，连续活跃组在 2.5 s 触发回升，但 [Host 的 3 秒防振荡门槛](crates/localdesk-app/src/host.rs#L531)拒绝发布。到期后算法已达上限，不再产生相同的决定，Host 也没有待重试项。空闲把决定推迟到门槛之后，反而成功。各轨迹实跑一次；证据是具体条件下的状态反例，不是统计预测。
+[算法](../../crates/localdesk-core/src/lib.rs#L514)先更新内部目标，连续活跃组在 2.5 s 触发回升，但 [Host 的 3 秒防振荡门槛](../../crates/localdesk-app/src/host.rs#L531)拒绝发布。到期后算法已达上限，不再产生相同的决定，Host 也没有待重试项。空闲把决定推迟到门槛之后，反而成功。各轨迹实跑一次；证据是具体条件下的状态反例，不是统计预测。
 
-**最小边界是“建议、延后、重新判定、发布”这一段。** 先在 Host 内定义拒绝后何时重审，新的拥塞要能取消过期升档；不应删掉防振荡逻辑。[采集线程读目标](crates/localdesk-app/src/host.rs#L1609)、[写 FFmpeg 参数](crates/localdesk-media/src/lib.rs#L252)、硬件采用和实际产出是后续不同阶段。当前实验证明目标失步，不证明码流或画质下降 15%。[verify 第 8 组](crates/localdesk-app/src/verify.rs#L1809)直接调编码器，不能替代这条组合测试。
+**最小边界是“建议、延后、重新判定、发布”这一段。** 先在 Host 内定义拒绝后何时重审，新的拥塞要能取消过期升档；不应删掉防振荡逻辑。[采集线程读目标](../../crates/localdesk-app/src/host.rs#L1609)、[写 FFmpeg 参数](../../crates/localdesk-media/src/lib.rs#L252)、硬件采用和实际产出是后续不同阶段。当前实验证明目标失步，不证明码流或画质下降 15%。[verify 第 8 组](../../crates/localdesk-app/src/verify.rs#L1809)直接调编码器，不能替代这条组合测试。
 
 ## 3. 现在已经独立到了哪一步
 
-`cargo metadata --locked --offline --no-deps --format-version 1` 显示：[workspace](Cargo.toml#L1) 中除 [app](crates/localdesk-app/Cargo.toml#L7) 是二进制目标，另外六个包均有库目标。`core → proto`；`media`、`transport` 和采集后端依赖下层类型，不互相承担对方的实现。`app` 组装各库，并直接依赖 SDL2。**缺的是少数行为的完整归属，不是一个把所有库再导出一次的入口。**
+`cargo metadata --locked --offline --no-deps --format-version 1` 显示：[workspace](../../Cargo.toml#L1) 中除 [app](../../crates/localdesk-app/Cargo.toml#L7) 是二进制目标，另外六个包均有库目标。`core → proto`；`media`、`transport` 和采集后端依赖下层类型，不互相承担对方的实现。`app` 组装各库，并直接依赖 SDL2。**缺的是少数行为的完整归属，不是一个把所有库再导出一次的入口。**
 
 | 使用者 | 实际复用 | 尚未覆盖或仍然绑定的部分 |
 | --- | --- | --- |
-| [桌面 Viewer](crates/localdesk-app/src/viewer/mod.rs#L1713) | 会话任务、重排、解码、最新帧交付 | 监督器还负责连接横幅、显示信息、输入通道换代和遥测记录器 |
-| [无窗口 Viewer](crates/localdesk-app/src/viewer/mod.rs#L1976) 与 [远程 bench](crates/localdesk-app/src/viewer/bench.rs#L404) | 都复用 `spawn_session_workers`，无需再造接收器 | 仍构造 `ViewerUiShared`，不等于独立构建；也没有走完整 GUI 重连生命周期 |
-| [本地 bench](crates/localdesk-app/src/bench_suite.rs#L566) 和 [verify 延迟测试](crates/localdesk-app/src/verify.rs#L701) | 调用原 Host、传输和编解码实现 | 另起接收循环、顺序取流，解码后即打 `present_us`，不覆盖上述并发接纳和显示路径 |
-| [重排测试](crates/localdesk-app/src/viewer/reorder.rs#L249) 与 [Host 属性测试](crates/localdesk-app/src/host.rs#L3821) | 已能传入 `Instant`，不需要窗口或真实网络 | Host 测试反向引用 Viewer 模块；时间可控的是重排器，不是外围 `select!` 的接纳决策 |
+| [桌面 Viewer](../../crates/localdesk-app/src/viewer/mod.rs#L1713) | 会话任务、重排、解码、最新帧交付 | 监督器还负责连接横幅、显示信息、输入通道换代和遥测记录器 |
+| [无窗口 Viewer](../../crates/localdesk-app/src/viewer/mod.rs#L1976) 与 [远程 bench](../../crates/localdesk-app/src/viewer/bench.rs#L404) | 都复用 `spawn_session_workers`，无需再造接收器 | 仍构造 `ViewerUiShared`，不等于独立构建；也没有走完整 GUI 重连生命周期 |
+| [本地 bench](../../crates/localdesk-app/src/bench_suite.rs#L566) 和 [verify 延迟测试](../../crates/localdesk-app/src/verify.rs#L701) | 调用原 Host、传输和编解码实现 | 另起接收循环、顺序取流，解码后即打 `present_us`，不覆盖上述并发接纳和显示路径 |
+| [重排测试](../../crates/localdesk-app/src/viewer/reorder.rs#L249) 与 [Host 属性测试](../../crates/localdesk-app/src/host.rs#L3821) | 已能传入 `Instant`，不需要窗口或真实网络 | Host 测试反向引用 Viewer 模块；时间可控的是重排器，不是外围 `select!` 的接纳决策 |
 
 区分三个层次：**不打开窗口**已做到；**不构造 UI 状态即可测试关键策略**部分做到；**机器不装 SDL 也能单独构建完整接收器**尚未做到。前两项可以在现有工程完成。实验驱动仍要编译 Viewer 关联模块，所以它并不证明第三项免费。若第三项成为真实交付条件，独立库的价值会立刻上升。
 
@@ -128,18 +128,18 @@ core / proto：共享类型、算法和时钟估计 / 线格式与版本协商
 
 **最需要保护的四个运行时事实：**
 
-1. [常驻采集/编码线程](crates/localdesk-app/src/host.rs#L1317)通过[容量 2 的通道](crates/localdesk-app/src/host.rs#L1883)交给[串行发送任务](crates/localdesk-app/src/host.rs#L651)。[编码前跳过旧帧](crates/localdesk-app/src/host.rs#L1599)不等于[编码后永不等待](crates/localdesk-app/src/host.rs#L1279)。最新画面静止后仍应收敛，不能把可舍弃的中间画面和最后一次更新等同处理。
-2. 接收放行后进入[容量 4 的编码包通道](crates/localdesk-app/src/viewer/mod.rs#L1463)，再由阻塞解码任务写入[单个最新帧槽](crates/localdesk-app/src/viewer/mod.rs#L917)。只让解码后的旧画面被替换；未解码帧受参考依赖约束。不要为了事件 API 再串一次通道。拆唤醒时须保持先放帧、后通知、等待者能发现已存在帧、结束时可唤醒。
-3. 保留 [`DecodedFrame::Cpu/Cuda`](crates/localdesk-media/src/lib.rs#L1142) 的所有权传递。[CUDA 帧持有底层 `AVFrame` 引用](crates/localdesk-media/src/lib.rs#L1108)，取走、覆盖、取消都要正确释放；CPU 缓冲只回收一次。直接强套 [core 的 `VideoDecoder::decode → RawFrame`](crates/localdesk-core/src/lib.rs#L527) 会丢掉表达原生输出的能力。Windows 同样要保留 [D3D11 捕获帧路径](crates/localdesk-media/src/lib.rs#L472)，不能无意走[默认 CPU 回读](crates/localdesk-core/src/lib.rs#L300)。
-4. [CUDA-GL 实现](crates/localdesk-app/src/cuda_gl.rs#L802)已有设备内异步复制和流同步。这里的零拷贝是避免整帧往返 CPU，不是没有任何复制。另一个隐患是 [会话关闭](crates/localdesk-app/src/viewer/mod.rs#L1064)调用 `abort()`，但 [Tokio 已启动的阻塞任务不会因此被强制中断](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)。迁移前要测解码中途断连、旧帧迟到、覆盖和重连，不能仅凭调用了 `abort` 就认定旧任务已退出。这是待验证风险，不是本次复现的故障。
+1. [常驻采集/编码线程](../../crates/localdesk-app/src/host.rs#L1317)通过[容量 2 的通道](../../crates/localdesk-app/src/host.rs#L1883)交给[串行发送任务](../../crates/localdesk-app/src/host.rs#L651)。[编码前跳过旧帧](../../crates/localdesk-app/src/host.rs#L1599)不等于[编码后永不等待](../../crates/localdesk-app/src/host.rs#L1279)。最新画面静止后仍应收敛，不能把可舍弃的中间画面和最后一次更新等同处理。
+2. 接收放行后进入[容量 4 的编码包通道](../../crates/localdesk-app/src/viewer/mod.rs#L1463)，再由阻塞解码任务写入[单个最新帧槽](../../crates/localdesk-app/src/viewer/mod.rs#L917)。只让解码后的旧画面被替换；未解码帧受参考依赖约束。不要为了事件 API 再串一次通道。拆唤醒时须保持先放帧、后通知、等待者能发现已存在帧、结束时可唤醒。
+3. 保留 [`DecodedFrame::Cpu/Cuda`](../../crates/localdesk-media/src/lib.rs#L1142) 的所有权传递。[CUDA 帧持有底层 `AVFrame` 引用](../../crates/localdesk-media/src/lib.rs#L1108)，取走、覆盖、取消都要正确释放；CPU 缓冲只回收一次。直接强套 [core 的 `VideoDecoder::decode → RawFrame`](../../crates/localdesk-core/src/lib.rs#L527) 会丢掉表达原生输出的能力。Windows 同样要保留 [D3D11 捕获帧路径](../../crates/localdesk-media/src/lib.rs#L472)，不能无意走[默认 CPU 回读](../../crates/localdesk-core/src/lib.rs#L300)。
+4. [CUDA-GL 实现](../../crates/localdesk-app/src/cuda_gl.rs#L802)已有设备内异步复制和流同步。这里的零拷贝是避免整帧往返 CPU，不是没有任何复制。另一个隐患是 [会话关闭](../../crates/localdesk-app/src/viewer/mod.rs#L1064)调用 `abort()`，但 [Tokio 已启动的阻塞任务不会因此被强制中断](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)。迁移前要测解码中途断连、旧帧迟到、覆盖和重连，不能仅凭调用了 `abort` 就认定旧任务已退出。这是待验证风险，不是本次复现的故障。
 
 如果确需 C，依赖方向为 `app / 独立工具 → engine → transport、media、core、proto`；采集后端仍由应用注入，底层不得反向依赖 engine。先迁收端，独立工具真的构建和运行起来后就可以停。Host 不为对称而迁，禁止把生命周期不同的采集、输入和会话塞进同一个总对象。
 
 ## 6. 为什么继续用 QUIC
 
-**在当前受控局域网内，保留协议和每帧一条可靠单向流的默认方式。** [RFC 9000 §2](https://www.rfc-editor.org/rfc/rfc9000.html#section-2) 不保证不同流之间的到达顺序。LocalDesk [按帧开流](crates/localdesk-transport/src/lib.rs#L566)、[按流序重排](crates/localdesk-app/src/viewer/mod.rs#L1532)合理，代价是应用需要处理解码依赖、迟到和取消。`stream_index` 不是采集 `seq`；如果以后混入其他类型的同向单向流，要重新确认连续编号的假设。
+**在当前受控局域网内，保留协议和每帧一条可靠单向流的默认方式。** [RFC 9000 §2](https://www.rfc-editor.org/rfc/rfc9000.html#section-2) 不保证不同流之间的到达顺序。LocalDesk [按帧开流](../../crates/localdesk-transport/src/lib.rs#L566)、[按流序重排](../../crates/localdesk-app/src/viewer/mod.rs#L1532)合理，代价是应用需要处理解码依赖、迟到和取消。`stream_index` 不是采集 `seq`；如果以后混入其他类型的同向单向流，要重新确认连续编号的假设。
 
-QUIC 控制网络可发送量，媒体 ABR 控制生成多少视频，不要再建一个与 Quinn 竞争的传输拥塞控制器。保留可靠控制、独立大块传输及[鼠标/光标数据报](crates/localdesk-transport/src/lib.rs#L917)。[RFC 9221 §5.4](https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4) 明确数据报仍受连接拥塞控制；它不保证立即到达，也不能为跨通道动作提供顺序。换成视频数据报还要自负分片、丢失判定、参考依赖和恢复成本。
+QUIC 控制网络可发送量，媒体 ABR 控制生成多少视频，不要再建一个与 Quinn 竞争的传输拥塞控制器。保留可靠控制、独立大块传输及[鼠标/光标数据报](../../crates/localdesk-transport/src/lib.rs#L917)。[RFC 9221 §5.4](https://www.rfc-editor.org/rfc/rfc9221.html#section-5.4) 明确数据报仍受连接拥塞控制；它不保证立即到达，也不能为跨通道动作提供顺序。换成视频数据报还要自负分片、丢失判定、参考依赖和恢复成本。
 
 **重开传输选型的条件：** 在目标机器和实际可复现的网络条件下，分离发端开流/写入等待、传输恢复、收端接纳和解码后，仍能证明过期可靠数据持续挤占新画面或输入；同画质、同资源约束的替代试验反复改善交互尾延迟与恢复，才值得动。第 2.1 节反而证明应用可能在传输确认后继续等待，不能据此怪罪 QUIC。当前不引入第二种传输、NAT 穿透、音频、公共 SDK 或独立仓库。
 
@@ -164,7 +164,7 @@ QUIC 控制网络可发送量，媒体 ABR 控制生成多少视频，不要再�
 
 ### 第二关：重组不能买来新的等待
 
-**现有数字只用于选择测法。** 本机[历史跨机报告](dist/bench-remote-g16-baseline.json)是 `4671bda413b8`、`git_dirty=true`，2560×1440、HEVC 4:4:4、CUDA-GL。3 轮各 10 秒连续画面，轮内 `total P95` 分别为 29.239、20.586、20.800 ms，`active_jitter P95` 为 20.014、10.767、11.022 ms。交互变色探针每轮仅 30 次。不能把最好一轮当当前版本基线，也不能把 30 次的 P99 当稳定尾部。只凭[现有比较器](crates/localdesk-app/src/bench_suite.rs#L900)的 0.5 ms 与 5% 过滤无法判定非劣；[路径差异只警告](crates/localdesk-app/src/bench_suite.rs#L1003)，[缺少的指标会跳过](crates/localdesk-app/src/bench_suite.rs#L1037)。
+**现有数字只用于选择测法。** 本机历史跨机报告（`dist/bench-remote-g16-baseline.json`）是 `4671bda413b8`、`git_dirty=true`，2560×1440、HEVC 4:4:4、CUDA-GL。3 轮各 10 秒连续画面，轮内 `total P95` 分别为 29.239、20.586、20.800 ms，`active_jitter P95` 为 20.014、10.767、11.022 ms。交互变色探针每轮仅 30 次。不能把最好一轮当当前版本基线，也不能把 30 次的 P99 当稳定尾部。只凭[现有比较器](../../crates/localdesk-app/src/bench_suite.rs#L900)的 0.5 ms 与 5% 过滤无法判定非劣；[路径差异只警告](../../crates/localdesk-app/src/bench_suite.rs#L1003)，[缺少的指标会跳过](../../crates/localdesk-app/src/bench_suite.rs#L1037)。
 
 **建议试验协议，仅在改动运行路径时执行。** 先做同版本 A/A，冻结两端构建、驱动、供电、分辨率、色度、编解码后端、渲染、刷新率、负载与链路。分开测小字滚动、拖动变色、连续画面及变化后静止；有线和无线分组。每组先做 5 对交替顺序的 A/B，跨两个时段，预热相同；按轮配对，不能把相邻帧当独立重复。先筛查，再对拟合入的运行路径做双平台和长会话验收。只增加测试、不改运行时代码，无需为此重跑整套硬件矩阵。
 
@@ -173,16 +173,16 @@ QUIC 控制网络可发送量，媒体 ABR 控制生成多少视频，不要再�
 | 行为与工程收益 | 两个反例有自动保护；策略测试不打开窗口、不重复实现规则。若选 B，测试不构造 `ViewerUiShared`，一次只改策略时无需改 SDL/平台代码。若选 C，还须在无 SDL 依赖的独立消费者中构建并运行真实收端，不能仅靠开关跳过创建窗口 |
 | 交互与画面 | 分别记录光标 RTT、输入至远端内容变色的软件代理值、采集至软件呈现的 P50/P95/P99。纯结构改动建议 P95 配对退化上限 +1 ms，P99 +2 ms；成功率与超时不得恶化。稀少交互样本先报原始分布和超时，不足以验 P99 就标未验证 |
 | 节奏与恢复 | 持续更新时记本机单调钟帧间隔 P99、最长间隔、每活跃分钟 `>100 ms` 次数和超额时间 `Σmax(间隔−100 ms,0)`；静止后单测最后一次正确更新。未恢复也计入，不能只统计成功帧。区分异常至正确画面、请求至解码两段。新增可重复长停顿、误恢复或错帧均阻止合入 |
-| 质量与代价 | 固定码率预算、同内容、同缩放；保留 [4:4:4 质量门槛](crates/localdesk-app/src/verify.rs#L399)：亮度 SSIM ≥0.96、RGB PSNR ≥32 dB、单像素笔画 ≥90%、彩色细节增益 >3 dB，并与原版对比。快路径新增整帧主机回读、串行队列、线程交接、每帧锁或 GPU 同步点为 0；核对实际帧类型、CPU/GPU、常驻内存、显存、输出码率及覆盖率 |
+| 质量与代价 | 固定码率预算、同内容、同缩放；保留 [4:4:4 质量门槛](../../crates/localdesk-app/src/verify.rs#L399)：亮度 SSIM ≥0.96、RGB PSNR ≥32 dB、单像素笔画 ≥90%、彩色细节增益 >3 dB，并与原版对比。快路径新增整帧主机回读、串行队列、线程交接、每帧锁或 GPU 同步点为 0；核对实际帧类型、CPU/GPU、常驻内存、显存、输出码率及覆盖率 |
 | 稳定性与回退 | 若改会话，至少 20 轮断连/接管/重连、切屏、分辨率变化和 2 小时混合运行作初筛；旧会话帧、残留按键、解码错误、持续资源增长均须调查。触及 GPU 路径须真机核验 Linux CUDA-GL 与 Windows 原生路径；无条件就标待验，不能用 Headless 替代 |
 
 对低为好的主要指标，用同场景每对 `候选−基线` 做差；预先定容忍量，足量独立轮次后看差值的单侧 95% 置信上界是否低于容忍量。5 对只用于筛查。若 A/A 波动已淹没门槛、缺失路径、探针跳过或样本不足，结论是**无法判定**，不可事后放宽门槛。结构变化与策略修复分提交，分别对照；有回归就撤回对应一步，保留测试，不长期维护双轨执行器。
 
 ### 三处容易测错的地方
 
-- [发送时间](crates/localdesk-transport/src/lib.rs#L568)打在开流前，[接收时间](crates/localdesk-transport/src/lib.rs#L704)打在应用读完后。因此第 2.1 节的接纳等待可能被归到 `net`。收齐后的重排又在 [`decode_queue`](crates/localdesk-core/src/lib.rs#L654) 内。Viewer 的 [`queue_backpressure` 固定填零](crates/localdesk-app/src/viewer/mod.rs#L393)，不能用它证明没有反压。最小补点是流序、接纳条件、读完、放行与交帧；不需要另一套遥测系统。
-- [无窗口模式也写 `present_us`](crates/localdesk-app/src/viewer/bench.rs#L515)。[变色探针](crates/localdesk-app/src/viewer/bench.rs#L691)不是物理输入至发光；[公共处理函数](crates/localdesk-app/src/viewer/bench.rs#L481)逐帧做色块识别，CUDA 路径会[回读少量像素](crates/localdesk-app/src/cuda_gl.rs#L1184)。需在相同呈现路径对照采样开关；不能假定只读几个字节就没有同步代价。跨机总时延另标时钟校准质量，禁止对不同阶段的 P95 做加减归因。
-- [活动抖动](crates/localdesk-core/src/lib.rs#L876)是相邻呈现间隔之差的绝对值，按采集间隔过滤，可能把采集停顿排除。以已知持续变化的负载独立计长间隔和无帧期；Viewer 端 [QUIC 丢包率](crates/localdesk-app/src/viewer/bench.rs#L804)来自本端发送方向，不能代替 Host 的视频发送统计。比较画质时还要分清视频有效载荷和连接总字节。
+- [发送时间](../../crates/localdesk-transport/src/lib.rs#L568)打在开流前，[接收时间](../../crates/localdesk-transport/src/lib.rs#L704)打在应用读完后。因此第 2.1 节的接纳等待可能被归到 `net`。收齐后的重排又在 [`decode_queue`](../../crates/localdesk-core/src/lib.rs#L654) 内。Viewer 的 [`queue_backpressure` 固定填零](../../crates/localdesk-app/src/viewer/mod.rs#L393)，不能用它证明没有反压。最小补点是流序、接纳条件、读完、放行与交帧；不需要另一套遥测系统。
+- [无窗口模式也写 `present_us`](../../crates/localdesk-app/src/viewer/bench.rs#L515)。[变色探针](../../crates/localdesk-app/src/viewer/bench.rs#L691)不是物理输入至发光；[公共处理函数](../../crates/localdesk-app/src/viewer/bench.rs#L481)逐帧做色块识别，CUDA 路径会[回读少量像素](../../crates/localdesk-app/src/cuda_gl.rs#L1184)。需在相同呈现路径对照采样开关；不能假定只读几个字节就没有同步代价。跨机总时延另标时钟校准质量，禁止对不同阶段的 P95 做加减归因。
+- [活动抖动](../../crates/localdesk-core/src/lib.rs#L876)是相邻呈现间隔之差的绝对值，按采集间隔过滤，可能把采集停顿排除。以已知持续变化的负载独立计长间隔和无帧期；Viewer 端 [QUIC 丢包率](../../crates/localdesk-app/src/viewer/bench.rs#L804)来自本端发送方向，不能代替 Host 的视频发送统计。比较画质时还要分清视频有效载荷和连接总字节。
 
 ### 何时重开引擎决策
 
@@ -195,7 +195,7 @@ QUIC 控制网络可发送量，媒体 ABR 控制生成多少视频，不要再�
 ## 8. 复核记录
 
 - 本次 Linux 本地运行：core 21、proto 22、transport 10、transport 回环 5、app 选定 24，共 **82 通过、0 失败**。前一组另有 2 个忽略的基准，app 另有 63 项未选。不是全 workspace 放行。没有运行现场采集、远程输入、正式跨机或 1440p 硬件基准，没有修改工作区产品代码、依赖、协议或现有四份报告。
-- 额外实验：Linux x86_64、Rust/Cargo 1.100.1、[Quinn 0.11.12](Cargo.lock#L1062)、[Tokio 1.54.1](Cargo.lock#L1599)。[本机复核包](target/localdesk-engine-review-2f1e79b.zip)含构建辅助、仓库外探针、原始突发/匀速日志和说明，不含二进制或现场记录。它在被忽略的 `target/` 中，`cargo clean` 会移除；实验设计和关键读数保留于本文。SHA-256：`c22de823022d8ce13ff41bfaca1574e570b7b6dd2e35a4e2e04d258caae8f9a4`。
+- 额外实验：Linux x86_64、Rust/Cargo 1.100.1、[Quinn 0.11.12](../../Cargo.lock#L1062)、[Tokio 1.54.1](../../Cargo.lock#L1599)。本机复核包（`target/localdesk-engine-review-2f1e79b.zip`）含构建辅助、仓库外探针、原始突发/匀速日志和说明，不含二进制或现场记录。它在被忽略的 `target/` 中，`cargo clean` 会移除；实验设计和关键读数保留于本文。SHA-256：`c22de823022d8ce13ff41bfaca1574e570b7b6dd2e35a4e2e04d258caae8f9a4`。
 - 以下是已运行的现有测试命令。第 2 节为独立诊断，不在这 82 项内；后续工时和验收阈值均为建议。历史报告及其引用的现场数据只作背景，并未将其重算为本次实测。
 
 ```sh
@@ -210,9 +210,9 @@ cargo test --offline --locked -p localdesk-app --bin localdesk -- \
 
 **决定不变：保留七个 crate。** 在基线逻辑上先运行新增测试，分别重现了 P1 缺尾字节时多发 PLI、三条流都未完成时 3 秒看门狗超时、3 秒冷却结束时发布目标仍为 10,200 kbps。还有一个原接纳规则通常挡住的分支：重排区收齐 P2～P5 时，即使 P1 缺失也会放行。单独的策略测试先确认了这个反例。
 
-- [Viewer 接纳和超时](crates/localdesk-app/src/viewer/reorder.rs#L58)：保留常规 3 帧窗口，窗口满后留 1 ms 给在读任务完成，仍未推进才开放额外读取机会。这个设定是调度宽限，不是精确唤醒保证。最多同时读 4 条流，待重排至多 4 帧，两者合计至多 7（原来发出 PLI 后的上限）。这不是总内存不变的证明。读取位置持续占满 500 ms 时，取消最老的一条以腾出位置；同一个缺口只请求一次关键帧。无流、无待重排帧时没有超时。四条 P 流都卡住时，排在后面的 K5 仍可能等满 500 ms。
-- [参考帧保护](crates/localdesk-app/src/viewer/reorder.rs#L111)：窗口刚满仍可按序补齐；一旦溢出淘汰了参考帧，立即安排恢复，不跨缺口放行 P 帧。代价是持续乱序时可能比原来更早请求关键帧。[接收循环](crates/localdesk-app/src/viewer/mod.rs#L1479)优先处理已读完的帧，避免把已被 IDR 取代的旧流重复计算为丢帧。未改 QUIC 配置、解码通道、线程拓扑或 GPU 帧交接。
-- [Host 发布](crates/localdesk-app/src/host.rs#L572)：控制器[标明本次采样是否允许恢复](crates/localdesk-core/src/lib.rs#L389)，Host 在合格周期重新检查当前目标，不重放历史决定。原 3 秒门槛和低流量降档保护保留。真实计时复测中，连续活跃组在 2.5 秒仍发布 10,200，在 3.0 秒发布 12,000；插入两次空闲时仍在 3.5 秒恢复。这里没有测硬件实际输出码率。
+- [Viewer 接纳和超时](../../crates/localdesk-app/src/viewer/reorder.rs#L58)：保留常规 3 帧窗口，窗口满后留 1 ms 给在读任务完成，仍未推进才开放额外读取机会。这个设定是调度宽限，不是精确唤醒保证。最多同时读 4 条流，待重排至多 4 帧，两者合计至多 7（原来发出 PLI 后的上限）。这不是总内存不变的证明。读取位置持续占满 500 ms 时，取消最老的一条以腾出位置；同一个缺口只请求一次关键帧。无流、无待重排帧时没有超时。四条 P 流都卡住时，排在后面的 K5 仍可能等满 500 ms。
+- [参考帧保护](../../crates/localdesk-app/src/viewer/reorder.rs#L111)：窗口刚满仍可按序补齐；一旦溢出淘汰了参考帧，立即安排恢复，不跨缺口放行 P 帧。代价是持续乱序时可能比原来更早请求关键帧。[接收循环](../../crates/localdesk-app/src/viewer/mod.rs#L1479)优先处理已读完的帧，避免把已被 IDR 取代的旧流重复计算为丢帧。未改 QUIC 配置、解码通道、线程拓扑或 GPU 帧交接。
+- [Host 发布](../../crates/localdesk-app/src/host.rs#L572)：控制器[标明本次采样是否允许恢复](../../crates/localdesk-core/src/lib.rs#L389)，Host 在合格周期重新检查当前目标，不重放历史决定。原 3 秒门槛和低流量降档保护保留。真实计时复测中，连续活跃组在 2.5 秒仍发布 10,200，在 3.0 秒发布 12,000；插入两次空闲时仍在 3.5 秒恢复。这里没有测硬件实际输出码率。
 
 **按第 2.1 节复跑，每格 5 次，单位 ms，列中为中位数。** 重新编译同一探针；仅在计划补写尾字节时，若 K4 已被取到，则不再写已取消的旧流。原始复核包未修改。匀速组起点是准备 K4，突发组起点是准备 P1，终点都是取到解码后的 K4。
 
@@ -224,11 +224,11 @@ cargo test --offline --locked -p localdesk-app --bin localdesk -- \
 | 突发，P1 未完成 | 503.510 | 5.519 | 0/5 |
 | 突发，三条 P 流原定 650 ms 后才补齐 | 653.134 | 4.065 | 0/5 |
 
-修复后 [40 个回环连接的原始日志及探针](target/localdesk-recovery-20261216.zip) 中解码错误和 PLI 均为 0；匀速 P1 未完成组从观察到确认至取帧中位数为 0.560 ms。匀速完整对照两版均为 5/5 轮放行全部帧。复核包与第 8 节一样位于被忽略的 `target/`，`cargo clean` 会移除。
+修复后 40 个回环连接的原始日志及探针（`target/localdesk-recovery-20261216.zip`） 中解码错误和 PLI 均为 0；匀速 P1 未完成组从观察到确认至取帧中位数为 0.560 ms。匀速完整对照两版均为 5/5 轮放行全部帧。复核包与第 8 节一样位于被忽略的 `target/`，`cargo clean` 会移除。
 
 **额外的取舍实验。** 无间隔突发且全帧完整时，直接开放第 4 条流的初版只有 4/20 轮放行全部五帧，同轮基线 13/20。改成给常规窗口一次短宽限，并优先处理已完成的读取后，另一次交替对照为候选 16/20、基线 18/20。每组按 5 个连接成批交替；不属于表中 40 个连接。关键帧抢先到达仍可能取代中间帧，这些样本不足以证明非劣。下一步应对照实机突发频率、跳帧、最长间隔、关键帧请求频率与资源占用。
 
-本地已通过 152 项（core 21、proto 22、transport 15、app 94）；另有 2 项忽略的基准，app 排除 2 项 X11 剪贴板和 3 项图形基准。[五条真实回环测试](crates/localdesk-app/src/viewer/mod.rs#L4820)额外重复 5 轮全部通过，未重复计入总数。没有验证解码通道持续满载、物理输入到显示、双平台 1440p HEVC 4:4:4 或长时间运行。复测命令：
+本地已通过 152 项（core 21、proto 22、transport 15、app 94）；另有 2 项忽略的基准，app 排除 2 项 X11 剪贴板和 3 项图形基准。[五条真实回环测试](../../crates/localdesk-app/src/viewer/mod.rs#L4820)额外重复 5 轮全部通过，未重复计入总数。没有验证解码通道持续满载、物理输入到显示、双平台 1440p HEVC 4:4:4 或长时间运行。复测命令：
 
 ```sh
 cargo check --offline --locked -p localdesk-app --bin localdesk

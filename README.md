@@ -32,7 +32,7 @@ The current Linux and Windows release is [v1.13.1](CHANGELOG.md#1131---2026-12-2
 
 [v1.10.0](CHANGELOG.md#1100---2026-12-18) introduced `localdesk bench`, streaming recovery fixes and [ordered pointer input](#pointer-input-and-compatibility). Some later test builds also report `1.10.0`. For A/B tests, record the Git revision and SHA-256 of both Host and Viewer binaries.
 
-The [1440p frame pacing investigation](FRAME_PACING_1_10.md) covers local GPU load, Windows desktop timing and Wi-Fi scans. Intermittent stalls and the two-hour color stability check remain open.
+The [1440p frame pacing investigation](docs/archive/FRAME_PACING_1_10.md) covers local GPU load, Windows desktop timing and Wi-Fi scans. Intermittent stalls and the two-hour color stability check remain open.
 
 ## Core Capabilities
 

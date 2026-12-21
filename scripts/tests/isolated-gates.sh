@@ -128,6 +128,66 @@ grep -Fq 'ERROR: cargo clippy is required' "$work/no-clippy.log"
 if grep -q 'SKIP:' "$work/no-clippy.log"; then exit 1; fi
 pass_case 'missing cargo-clippy stops check.sh before builds (rc=1)'
 
+# A new repository keeps the link tests independent of local files and build outputs.
+md_repo="$work/markdown"
+git init -q "$md_repo"
+mkdir -p "$md_repo/docs/archive"
+cat > "$md_repo/README.md" <<'MD'
+# Guide
+## Getting Started!
+## 中文标题：快速入门
+## Getting Started!
+## [1.10.1] - 2026-12-19
+
+Other Section
+-------------
+```md
+## Missing Anchor
+[x](no-such-file.md)
+```
+MD
+printf '%s\n' '[x](no-such-file.md)' > "$md_repo/untracked.md"
+md_source="$md_repo/docs/archive/log.md"
+touch "$md_source"
+git -C "$md_repo" add -- README.md docs/archive/log.md
+
+markdown_case() {
+  local name=$1 expected=$2 message=$3 rc=0
+  cat > "$md_source"
+  (cd "$md_repo" && python3 "$ROOT/scripts/lib/check-markdown.py") > "$work/md.log" 2>&1 || rc=$?
+  if [[ $rc != "$expected" ]] || ! grep -Fq "$message" "$work/md.log"; then
+    cat "$work/md.log" >&2
+    return 1
+  fi
+  pass_case "Markdown $name rc=$rc"
+}
+
+markdown_case 'missing file' 1 'missing.md: missing or untracked target' <<'MD'
+[broken](missing.md)
+MD
+markdown_case 'missing anchor' 1 'README.md#missing-anchor: missing heading anchor' <<'MD'
+[broken](../../README.md#missing-anchor)
+MD
+markdown_case 'untracked target' 1 'untracked.md: missing or untracked target' <<'MD'
+[local only](../../untracked.md)
+MD
+markdown_case 'zero local links' 1 'no local Markdown links checked' <<'MD'
+[external](https://example.org) [web](http://example.org) [mail](mailto:test@example.org)
+MD
+markdown_case 'code examples' 0 'files=2 local_links=1 anchors=0 errors=0' <<'MD'
+```md
+[x](no-such-file.md)
+```
+`[x](no-such-file.md)` and ``[x](example.md)`` beside [real](../../README.md#L1)
+MD
+markdown_case 'cross-directory and bilingual anchors' 0 'files=2 local_links=6 anchors=6 errors=0' <<'MD'
+# Local
+[English](../../README.md#getting-started) [中文](../../README.md#中文标题快速入门)
+[Duplicate](../../README.md#getting-started-1)
+[Version](../../README.md#1101---2026-12-19) [`here`](#local)
+[Underline](../../README.md#other-section)
+MD
+
 source "$ROOT/scripts/lib/check-gates.sh"
 for scope in workspace native_hardware; do
   rc=0
