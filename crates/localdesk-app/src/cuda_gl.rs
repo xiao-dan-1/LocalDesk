@@ -15,6 +15,13 @@ use crate::viewer::{compute_viewport_rect, OverlayPosition};
 use crate::decode_profile::RenderTimes;
 
 mod cleanup;
+mod shader;
+#[cfg(all(test, target_os = "linux"))]
+mod scaling;
+use shader::{
+    effective_scale_filter, parse_scale_filter_pref, ScaleFilterPref, CURSOR_FRAG_SRC,
+    CURSOR_VERT_SRC, VIDEO_FRAG_SRC, VIDEO_VERT_SRC,
+};
 use cleanup::{Device, GlCurrent};
 
 const GL_VENDOR: u32 = 0x1F00;
@@ -449,6 +456,9 @@ pub struct CudaGlPresenter {
     cuda: CudaDriverApi,
     vao: u32,
     video_prog: u32,
+    scale_filter: ScaleFilterPref,
+    u_filter: i32,
+    active_filter: i32,
     u_mode: i32,
     u_full_range: i32,
     cursor_prog: u32,
@@ -466,84 +476,6 @@ pub struct CudaGlPresenter {
     hud_tex_w: u32,
     hud_tex_h: u32,
 }
-
-const VIDEO_VERT_SRC: &str = r#"#version 330 core
-out vec2 v_uv;
-void main() {
-    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-    v_uv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
-    gl_Position = vec4(pos, 0.0, 1.0);
-}
-"#;
-
-const VIDEO_FRAG_SRC: &str = r#"#version 330 core
-in vec2 v_uv;
-out vec4 frag_color;
-uniform sampler2D u_tex0;
-uniform sampler2D u_tex1;
-uniform sampler2D u_tex2;
-uniform int u_mode;       // 0=Yuv444/I420, 1=Nv12, 2=Bgra
-uniform int u_full_range; // 0=BT.601 limited, 1=BT.601 full
-
-void main() {
-    if (u_mode == 2) {
-        vec4 bgra = texture(u_tex0, v_uv);
-        frag_color = vec4(bgra.rgb, 1.0);
-        return;
-    }
-    float y_raw = texture(u_tex0, v_uv).r;
-    float u_raw;
-    float v_raw;
-    if (u_mode == 1) {
-        vec2 uv = texture(u_tex1, v_uv).rg;
-        u_raw = uv.x;
-        v_raw = uv.y;
-    } else {
-        u_raw = texture(u_tex1, v_uv).r;
-        v_raw = texture(u_tex2, v_uv).r;
-    }
-    float y;
-    float r;
-    float g;
-    float b;
-    float d = u_raw - (128.0 / 255.0);
-    float e = v_raw - (128.0 / 255.0);
-    if (u_full_range != 0) {
-        y = y_raw;
-        r = y + 1.402000 * e;
-        g = y - 0.344136 * d - 0.714136 * e;
-        b = y + 1.772000 * d;
-    } else {
-        y = max(y_raw - (16.0 / 255.0), 0.0) * (255.0 / 219.0);
-        r = y + 1.596027 * e;
-        g = y - 0.391762 * d - 0.812968 * e;
-        b = y + 2.017232 * d;
-    }
-    frag_color = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
-}
-"#;
-
-const CURSOR_VERT_SRC: &str = r#"#version 330 core
-uniform vec4 u_rect; // (x0, y0, x1, y1) in NDC
-out vec2 v_uv;
-void main() {
-    vec2 uvs[4] = vec2[](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
-    vec2 uv = uvs[gl_VertexID];
-    v_uv = uv;
-    float x = mix(u_rect.x, u_rect.z, uv.x);
-    float y = mix(u_rect.y, u_rect.w, uv.y);
-    gl_Position = vec4(x, y, 0.0, 1.0);
-}
-"#;
-
-const CURSOR_FRAG_SRC: &str = r#"#version 330 core
-in vec2 v_uv;
-out vec4 frag_color;
-uniform sampler2D u_cursor_tex;
-void main() {
-    frag_color = texture(u_cursor_tex, v_uv);
-}
-"#;
 
 fn compile_shader(gl: &GlFns, ty: u32, src: &str) -> Result<u32> {
     let csrc = CString::new(src)?;
@@ -644,6 +576,20 @@ fn measure<T>(us: Option<&mut u64>, run: impl FnOnce() -> T) -> T {
     result
 }
 
+fn draw_and_fence<T>(
+    state: &mut T,
+    mut times: Option<&mut RenderTimes>,
+    draw: impl FnOnce(&mut T),
+    fence: impl FnOnce(&mut T) -> Result<()>,
+) -> Result<()> {
+    measure(times.as_deref_mut().map(|t| &mut t.draw_surface_us), || draw(state));
+    let result = measure(times.as_deref_mut().map(|t| &mut t.fence_create_us), || fence(state));
+    if let Some(t) = times {
+        t.draw_us = t.draw_surface_us.saturating_add(t.fence_create_us);
+    }
+    result
+}
+
 fn present_stages<T>(
     state: &mut T,
     mut times: Option<&mut RenderTimes>,
@@ -726,7 +672,10 @@ impl CudaGlPresenter {
                 "OpenGL context is not NVIDIA (vendor={vendor}, renderer={renderer}); CUDA-GL interop requires an NVIDIA GL context"
             );
         }
+        let pref = std::env::var_os("LOCALDESK_VIEWER_SCALE_FILTER");
+        let scale_filter = parse_scale_filter_pref(pref.as_ref().map(|s| s.to_string_lossy()).as_deref());
         info!(
+            ?scale_filter,
             gl_vendor = %vendor,
             gl_renderer = %renderer,
             gl_version = %version,
@@ -747,6 +696,7 @@ impl CudaGlPresenter {
             (gl.gen_textures)(1, &mut cursor_tex);
             (gl.gen_textures)(1, &mut hud_tex);
         }
+        let u_filter = unsafe { (gl.get_uniform_location)(video_prog, c"u_filter".as_ptr()) };
         let u_mode = unsafe { (gl.get_uniform_location)(video_prog, c"u_mode".as_ptr()) };
         let u_full_range =
             unsafe { (gl.get_uniform_location)(video_prog, c"u_full_range".as_ptr()) };
@@ -771,6 +721,9 @@ impl CudaGlPresenter {
             cuda,
             vao,
             video_prog,
+            scale_filter,
+            u_filter,
+            active_filter: 0, // Newly linked uniforms start at zero.
             u_mode,
             u_full_range,
             cursor_prog,
@@ -1070,11 +1023,11 @@ impl CudaGlPresenter {
             t.texture_update_us += start.elapsed().as_micros() as u64;
         }
         let draw = times.is_some().then(Instant::now);
-        self.draw_current_surface(hud_overlay, cursor_overlay);
-        self.fence_current()?;
-        if let (Some(t), Some(draw)) = (times.as_deref_mut(), draw) {
-            t.draw_us = draw.elapsed().as_micros() as u64;
-        }
+        draw_and_fence(
+            self, times.as_deref_mut(),
+            |p| p.draw_current_surface(hud_overlay, cursor_overlay),
+            Self::fence_current,
+        )?;
         measure(times.as_deref_mut().map(|t| &mut t.swap_us), || self.window.gl_swap_window());
         if let (Some(t), Some(draw)) = (times, draw) {
             t.draw_present_us = draw.elapsed().as_micros() as u64;
@@ -1340,6 +1293,11 @@ impl CudaGlPresenter {
         self.window.gl_swap_window();
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    fn set_scale_filter(&mut self, pref: ScaleFilterPref) {
+        self.scale_filter = pref;
+    }
+
     fn draw_current_surface(
         &mut self,
         hud_overlay: Option<&GlHudOverlay<'_>>,
@@ -1377,6 +1335,11 @@ impl CudaGlPresenter {
                 (self.gl.viewport)(vx, gl_vy, vw as i32, vh as i32);
                 (self.gl.disable)(GL_BLEND);
                 (self.gl.use_program)(self.video_prog);
+                let filter = effective_scale_filter(self.scale_filter, self.tex_w, self.tex_h, vw, vh);
+                if self.active_filter != filter {
+                    (self.gl.uniform1i)(self.u_filter, filter);
+                    self.active_filter = filter;
+                }
                 (self.gl.uniform1i)(self.u_mode, u_mode_val);
                 (self.gl.uniform1i)(self.u_full_range, i32::from(self.tex_full_range));
                 for i in 0..plane_count {
@@ -1783,6 +1746,10 @@ mod tests {
             report("copy", |t| t.copy_us);
             report("unmap", |t| t.unmap_us);
             report("fence_wait", |t| t.fence_wait_us);
+            assert!(timings.iter().all(|t| t.busy_retries == 0
+                && t.draw_us == t.draw_surface_us.saturating_add(t.fence_create_us)));
+            report("draw_surface", |t| t.draw_surface_us);
+            report("fence_create", |t| t.fence_create_us);
             report("draw", |t| t.draw_us);
             report("swap", |t| t.swap_us);
             report("UI", |t| t.texture_update_us + t.draw_present_us);
@@ -1849,6 +1816,37 @@ mod tests {
         assert!(!prefer.load(std::sync::atomic::Ordering::Acquire));
         assert!(matches!(frame, DecodedFrame::Cpu(_)));
         assert_eq!(frame.seq(), seq);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires NVIDIA GL, NVDEC and NVENC"]
+    fn cuda_gl_scaling_quality_hardware() -> Result<()> {
+        scaling::run()
+    }
+
+    #[test]
+    fn gl_draw_and_fence_timings_are_independent() -> Result<()> {
+        let mut times = RenderTimes::default();
+        let mut calls = Vec::new();
+        for profile in [Some(&mut times), None] {
+            draw_and_fence(&mut calls, profile, |v| {
+                v.push(1);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }, |v| {
+                v.push(2);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                Ok(())
+            })?;
+        }
+        assert_eq!(calls, [1, 2, 1, 2]);
+        assert!(times.draw_surface_us > 0 && times.fence_create_us > 0);
+        assert_eq!(times.draw_us, times.draw_surface_us + times.fence_create_us);
+        for profile in [Some(&mut times), None] {
+            assert!(draw_and_fence(&mut calls, profile, |v| v.push(3), |_| bail!("fence")).is_err());
+        }
+        assert_eq!(calls, [1, 2, 1, 2, 3, 3]);
         Ok(())
     }
 

@@ -323,7 +323,8 @@ fn decode_profile_switch_overwrite_sdl_and_drop() -> Result<()> {
     for k in ["packet_prepare_us", "decode_submit_receive_us", "hw_download_us",
               "hw_download_retries", "cpu_convert_us", "decode_total_us", "ui_wait_us",
               "texture_recreate_us", "texture_update_us", "draw_present_us", "payload_bytes",
-              "map_us", "copy_us", "unmap_us", "fence_wait_us", "draw_us", "swap_us", "busy_retries"] {
+              "map_us", "copy_us", "unmap_us", "fence_wait_us", "draw_surface_us",
+              "fence_create_us", "draw_us", "swap_us", "busy_retries"] {
         assert!(row[k].is_u64(), "{k}");
     }
     Ok(())
