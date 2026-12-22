@@ -792,19 +792,26 @@ pub trait ClipboardBackend: Send {
 pub struct ClockOffsetEstimator {
     capacity: usize,
     samples: VecDeque<(u64, i64)>,
+    // Quarantine even low-RTT outliers until the step is confirmed.
+    pending_step: Vec<(u64, i64)>,
 }
 
 impl Default for ClockOffsetEstimator {
     fn default() -> Self {
-        Self::new(16)
+        // Three minutes at one ping per second.
+        Self::new(180)
     }
 }
 
 impl ClockOffsetEstimator {
+    const STEP_CONFIRMATIONS: usize = 3;
+    const SCHEDULING_SLACK_US: u128 = 20_000;
+
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
             samples: VecDeque::with_capacity(capacity.max(1)),
+            pending_step: Vec::new(),
         }
     }
 
@@ -825,11 +832,47 @@ impl ClockOffsetEstimator {
         let midpoint = ((t1_client_us as i128) + (t3_recv_us as i128)) / 2;
         let offset_us = ((t2_host_us as i128) - midpoint)
             .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        if let Some((best_offset, best_rtt)) = self.best() {
+            // Each midpoint can err by half its RTT. Widen before adding the RTTs.
+            let bound = (u128::from(best_rtt) + u128::from(rtt_us)) / 2
+                + Self::SCHEDULING_SLACK_US;
+            if u128::from(offset_us.abs_diff(best_offset)) > bound {
+                return self.record_possible_step((rtt_us, offset_us), (best_offset, best_rtt));
+            }
+            self.pending_step.clear();
+        }
         if self.samples.len() == self.capacity {
             self.samples.pop_front();
         }
         self.samples.push_back((rtt_us, offset_us));
         self.best().unwrap_or((offset_us, rtt_us))
+    }
+
+    fn record_possible_step(
+        &mut self,
+        (rtt, offset): (u64, i64),
+        best: (i64, u64),
+    ) -> (i64, u64) {
+        if self.pending_step.first().is_some_and(|&(_, first)| {
+            (first > best.0) != (offset > best.0)
+        }) {
+            self.pending_step.clear();
+        }
+        self.pending_step.push((rtt, offset));
+        if self.pending_step.len() < Self::STEP_CONFIRMATIONS {
+            return best;
+        }
+
+        self.samples.clear();
+        // Preserve the minimum RTT even for custom windows smaller than three.
+        while self.pending_step.len() > self.capacity {
+            let worst = self.pending_step.iter().enumerate().max_by_key(|(_, s)| s.0);
+            if let Some((index, _)) = worst {
+                self.pending_step.remove(index);
+            }
+        }
+        self.samples.extend(self.pending_step.drain(..));
+        self.best().unwrap_or((offset, rtt))
     }
 
     /// Returns `(best_offset_us, best_rtt_us)` from the minimum-RTT sample seen so far.
@@ -1414,6 +1457,58 @@ mod tests {
         assert_eq!(f1.seq, 1);
         assert_eq!(f1.data.len(), 128 * 64 * 4);
         assert_eq!(f1.dirty_rects[0].x, 8);
+    }
+
+    #[test]
+    fn clock_offset_default_survives_sustained_wifi_jitter_burst() {
+        let mut est = ClockOffsetEstimator::default();
+        let base = est.record_pong(0, 3_000, 4_000);
+        assert_eq!(base, (1_000, 4_000));
+        for i in 1..180 {
+            let t1 = i * 1_000_000;
+            let rtt = 18_000 + (i % 8) * 1_000;
+            // The return path takes 2 ms, all jitter is on the forward path.
+            let sample = est.record_pong(t1, t1 + rtt - 2_000 + 1_000, t1 + rtt);
+            assert_eq!(sample, base);
+        }
+        // The initial sample ages out on the 180th subsequent ping.
+        assert_eq!(est.record_pong(180_000_000, 180_010_000, 180_020_000).1, 18_000);
+    }
+
+    #[test]
+    fn clock_offset_rebases_after_three_consistent_clock_steps() {
+        for step in [500_000i64, -200_000] {
+            let mut est = ClockOffsetEstimator::default();
+            let mut t1 = 0;
+            let mut sample = |offset: i64, rtt: u64| {
+                t1 += 1_000_000;
+                est.record_pong(t1, (t1 + rtt / 2).saturating_add_signed(offset), t1 + rtt)
+            };
+            let base = sample(0, 4_000);
+            // Even faster outliers must not displace the baseline. A reversal
+            // starts a new streak, and an in-bound sample clears it.
+            for noise in [step, step, -step, step, -step, step, step] {
+                assert_eq!(sample(noise, 1_000), base);
+            }
+            assert_eq!(sample(0, 6_000), base);
+            assert_eq!(sample(step + 500, 9_000), base);
+            assert_eq!(sample(step, 5_000), base);
+            assert_eq!(sample(step - 500, 8_000), (step, 5_000));
+            assert_eq!(sample(step, 7_000), (step, 5_000));
+        }
+    }
+
+    #[test]
+    fn clock_offset_step_bound_is_inclusive_and_ignores_invalid_pongs() {
+        let mut est = ClockOffsetEstimator::new(1);
+        assert_eq!(est.record_pong(0, 2_000, 4_000), (0, 4_000));
+        // 20 ms slack + (4 ms + 6 ms) / 2 is still admissible.
+        let base = est.record_pong(0, 28_000, 6_000);
+        assert_eq!(base, (25_000, 6_000));
+        assert_eq!(est.record_pong(0, 52_001, 2_000), base);
+        assert_eq!(est.record_pong(1, 0, 0), base);
+        assert_eq!(est.record_pong(0, 53_001, 4_000), base);
+        assert_eq!(est.record_pong(0, 54_001, 6_000), (51_001, 2_000));
     }
 
     #[test]
