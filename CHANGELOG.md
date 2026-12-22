@@ -4,6 +4,14 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.2] - 2026-12-22
+
+### Changed
+- Poteto Pyramid L2/L3 gates now close production `.expect()` and `unreachable!` paths, and `--hw-full` runs the unified six GPU hardware checks.
+- QUIC Host and Client UDP sockets request 4 MiB receive and send buffers, replacing the Linux 208 KiB and Windows 64 KiB defaults for large IDR bursts.
+- Linux PipeWire to native NVENC uses three RAII CUDA pinned-staging slots with zero extra copies, reducing 1080p/1440p upload plus encode P50 by about 9% and P95 by 10–11%; a post-resolution-change `libnvcuvid` crash is fixed.
+
+
 ## [1.14.1] - 2026-12-21
 
 ### Fixed

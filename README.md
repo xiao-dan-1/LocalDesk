@@ -22,7 +22,7 @@ One question guides our architecture, performance optimizations, and feature cho
 
 ## Release status
 
-The current Linux and Windows release is [v1.14.1](CHANGELOG.md#1141---2026-12-21). The Host prefers native NVENC for in-place bitrate changes without extra IDRs. The Viewer uses three asynchronous CUDA-GL slots and reports transit jitter.
+The current Linux and Windows release is [v1.14.2](CHANGELOG.md#1142---2026-12-22). The Host prefers native NVENC for in-place bitrate changes without extra IDRs. The Viewer uses three asynchronous CUDA-GL slots and reports transit jitter.
 
 [v1.11.0](CHANGELOG.md#1110---2026-12-19) enabled CUDA-GL by default on compatible Windows systems and added opt-in per-frame diagnostics on both platforms.
 
