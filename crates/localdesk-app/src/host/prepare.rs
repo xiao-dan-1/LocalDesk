@@ -206,7 +206,7 @@ struct PrepareHostParams {
 fn prepare_host_with_capturer_identity(params: PrepareHostParams) -> Result<PreparedHost> {
     let PrepareHostParams {
         bind,
-        capturer,
+        mut capturer,
         encoder_pref,
         chroma,
         bitrate_kbps,
@@ -225,6 +225,7 @@ fn prepare_host_with_capturer_identity(params: PrepareHostParams) -> Result<Prep
     };
     let encoder = DesktopEncoder::new(encoder_cfg).context("initialize video encoder")?;
 
+    capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());
     let (enc_w, enc_h) = encoder.output_resolution();
     let host_info = HostInfo {
         host_name: hostname_string(),

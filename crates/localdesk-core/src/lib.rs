@@ -29,8 +29,25 @@ pub use d3d11::BorrowedD3d11Texture;
 #[cfg(any(windows, test))]
 pub use d3d11::D3d11Input;
 
-/// Opaque GPU-resident captured frame handle (e.g., Windows DXGI `ID3D11Texture2D`).
+/// Exclusive staging storage, frozen into a shared immutable surface at publication.
+pub trait PinnedFrameBuffer: Send {
+    /// Exactly the byte count requested from the pool, including row padding.
+    fn as_mut_slice(&mut self) -> &mut [u8];
+    fn into_surface(self: Box<Self>) -> Arc<dyn GpuCaptureSurface>;
+}
+
+/// Optional capture destination. Exhaustion or allocation failure selects CPU storage.
+pub trait PinnedFramePool: Send + Sync {
+    fn acquire(&self, bytes: usize) -> Option<Box<dyn PinnedFrameBuffer>>;
+}
+
+/// Opaque GPU texture or host staging surface.
 pub trait GpuCaptureSurface: Send + Sync + std::fmt::Debug {
+    /// Borrow the staging allocation until the synchronous upload completes.
+    fn pinned_bgra(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// Monotonic generation ID incremented whenever the backing GPU device is recreated.
     fn device_generation(&self) -> u64;
 
@@ -55,7 +72,7 @@ pub trait GpuCaptureSurface: Send + Sync + std::fmt::Debug {
     fn download_bgra(&self) -> Result<Vec<u8>>;
 }
 
-/// Captured video frame whose pixel payload remains resident in GPU memory.
+/// Captured video frame backed by a GPU texture or pinned host allocation.
 #[derive(Debug, Clone)]
 pub struct GpuRawFrame {
     pub seq: u64,
@@ -90,6 +107,12 @@ impl GpuRawFrame {
 pub enum CapturedFrame {
     Cpu(RawFrame),
     Gpu(GpuRawFrame),
+}
+
+impl From<RawFrame> for CapturedFrame {
+    fn from(raw: RawFrame) -> Self {
+        Self::Cpu(raw)
+    }
 }
 
 impl CapturedFrame {
@@ -230,6 +253,8 @@ pub struct ResolutionMatchOutcome {
 
 /// Platform screen capturer abstraction (PipeWire/X11 on Linux, DXGI on Windows).
 pub trait ScreenCapturer: Send {
+    fn set_pinned_frame_pool(&mut self, _pool: Option<Arc<dyn PinnedFramePool>>) {}
+
     fn supports_resolution_match(&self) -> bool {
         false
     }

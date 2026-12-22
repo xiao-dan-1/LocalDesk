@@ -58,7 +58,44 @@ impl Driver {
 }
 
 type ContextFn = unsafe extern "system" fn(Ptr) -> i32;
+#[cfg(target_os = "linux")]
+use super::pinned::{CudaPinnedPool, HostOps};
+#[cfg(target_os = "linux")]
+use std::{ptr::NonNull, sync::{Mutex, Weak}};
+
+#[cfg(target_os = "linux")]
+struct HostFns {
+    // SAFETY: matching CUDA driver ABI. Cuda owns the library for both entry points.
+    alloc: unsafe extern "system" fn(*mut Ptr, usize, u32) -> i32,
+    free: ContextFn,
+}
+
+#[cfg(target_os = "linux")]
+impl HostFns {
+    fn load(lib: &Library) -> Result<Self> {
+        Ok(Self {
+            alloc: symbol!(lib, c"cuMemHostAlloc", (*mut Ptr, usize, u32)),
+            free: symbol!(lib, c"cuMemFreeHost", (Ptr)),
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Default)]
+pub(super) struct Counts {
+    pub host_alloc: std::sync::atomic::AtomicUsize,
+    pub host_free: std::sync::atomic::AtomicUsize,
+    pub device_alloc: std::sync::atomic::AtomicUsize,
+    pub device_free: std::sync::atomic::AtomicUsize,
+}
+
 pub(super) struct Cuda {
+    #[cfg(target_os = "linux")]
+    host: Option<HostFns>,
+    #[cfg(target_os = "linux")]
+    pool: Mutex<Weak<CudaPinnedPool<Self>>>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub counts: Arc<Counts>,
     _lib: Library,
     pub ctx: Ptr,
     push: ContextFn,
@@ -69,9 +106,11 @@ pub(super) struct Cuda {
     upload: unsafe extern "system" fn(u64, *const u8, usize) -> i32,
     sync: ContextFn,
 }
-// SAFETY: only shared by a single encoder and its replacement while rebuilding.
-// Context binding is thread-local, balanced by Current, with no concurrent calls.
+// SAFETY: the context is detached before publication. Its library and entry points
+// remain live until the last encoder or host block releases its Arc.
 unsafe impl Send for Cuda {}
+// SAFETY: CUDA supports concurrent thread-local push/pop of a shared context.
+// Capture allocates independent host blocks, only the encoder uses its device buffer.
 unsafe impl Sync for Cuda {}
 pub(super) struct Current<'a>(&'a Cuda);
 impl Drop for Current<'_> {
@@ -97,6 +136,12 @@ impl Cuda {
             free: symbol!(lib, c"cuMemFree_v2", (u64)),
             upload: symbol!(lib, c"cuMemcpyHtoD_v2", (u64, *const u8, usize)),
             sync: symbol!(lib, c"cuStreamSynchronize", (Ptr)),
+            #[cfg(target_os = "linux")]
+            host: HostFns::load(&lib).ok(),
+            #[cfg(target_os = "linux")]
+            pool: Mutex::default(),
+            #[cfg(all(test, target_os = "linux"))]
+            counts: Arc::default(),
             _lib: lib,
         };
         let mut id = 0;
@@ -115,6 +160,8 @@ impl Cuda {
     pub fn allocate(&self, len: usize) -> Result<u64> {
         let mut ptr = 0;
         check(unsafe { (self.alloc)(&mut ptr, len) }, "cuMemAlloc")?;
+        #[cfg(all(test, target_os = "linux"))]
+        self.counts.device_alloc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(ptr)
     }
     pub fn copy(&self, ptr: u64, src: &[u8]) -> Result<()> {
@@ -126,13 +173,68 @@ impl Cuda {
             .context("complete BGRA upload")
     }
     pub fn free(&self, p: u64) -> Result<()> {
-        check(unsafe { (self.free)(p) }, "cuMemFree")
+        // SAFETY: CudaInputBuffer drops its unique device allocation once, after
+        // unregistering the input and before releasing the owning context.
+        check(unsafe { (self.free)(p) }, "cuMemFree")?;
+        #[cfg(all(test, target_os = "linux"))]
+        self.counts.device_free.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pinned_pool(self: &Arc<Self>) -> Option<Arc<dyn localdesk_core::PinnedFramePool>> {
+        self.host.as_ref()?;
+        let mut weak = self.pool.lock().ok()?;
+        let pool = weak.upgrade().unwrap_or_else(|| {
+            let pool = Arc::new(CudaPinnedPool::new(self.clone()));
+            *weak = Arc::downgrade(&pool);
+            pool
+        });
+        Some(pool)
     }
 }
 impl Drop for Cuda {
     fn drop(&mut self) {
         if !self.ctx.is_null() && unsafe { (self.destroy)(self.ctx) } != 0 {
             tracing::warn!("cuCtxDestroy failed")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: portable CUDA host allocations are disjoint, CPU accessible across threads,
+// and remain live until freed with the matching driver under this context.
+unsafe impl HostOps for Cuda {
+    fn allocate_host(&self, bytes: usize) -> Option<NonNull<u8>> {
+        const CU_MEMHOSTALLOC_PORTABLE: u32 = 0x01;
+        let host = self.host.as_ref()?;
+        let _guard = self.enter().ok()?;
+        let mut ptr = null_mut();
+        // SAFETY: valid output pointer, current context and a supported flag.
+        let status = unsafe { (host.alloc)(&mut ptr, bytes, CU_MEMHOSTALLOC_PORTABLE) };
+        if status != 0 {
+            tracing::warn!(status, bytes, "cuMemHostAlloc failed, using pageable frame");
+            return None;
+        }
+        #[cfg(test)]
+        self.counts.host_alloc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        NonNull::new(ptr.cast())
+    }
+
+    // SAFETY: the caller returns the exact pointer from allocate_host once.
+    unsafe fn free_host(&self, ptr: NonNull<u8>, _bytes: usize) {
+        let (Some(host), Ok(_guard)) = (&self.host, self.enter()) else {
+            tracing::error!("cannot bind CUDA context to release host memory");
+            return;
+        };
+        // SAFETY: Block::drop transfers its unique live allocation under this context.
+        let status = unsafe { (host.free)(ptr.as_ptr().cast()) };
+        if status != 0 {
+            tracing::error!(status, "cuMemFreeHost failed");
+        }
+        #[cfg(test)]
+        if status == 0 {
+            self.counts.host_free.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }

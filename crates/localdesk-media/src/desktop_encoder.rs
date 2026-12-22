@@ -99,9 +99,40 @@ impl DesktopEncoder {
         }
     }
     pub fn rebuild(&mut self, config: EncoderConfig) -> Result<()> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if let ActiveEncoder::Native(old) = &self.active {
+            // Overlapping sessions on one context can crash the Linux driver
+            // hundreds of submissions after resize, even with pageable input.
+            let open = old.cuda_reopener();
+            let codec = old.codec();
+            let next = Self::select(config, self.choice, None, || {
+                self.active = ActiveEncoder::Retired(codec);
+                open(config).map(|n| ActiveEncoder::Native(Box::new(n)))
+            });
+            if next.is_err() && matches!(self.active, ActiveEncoder::Retired(_)) {
+                // Both replacements failed. Try to restore the original stream.
+                // Retired still supports lazy FFmpeg recovery on the next encode.
+                if let Ok(mut original) = open(self.config) {
+                    if self.bitrate != self.config.bitrate_kbps {
+                        original.reconfigure(self.bitrate, self.config.fps)?;
+                    }
+                    self.active = ActiveEncoder::Native(Box::new(original));
+                }
+            }
+            *self = next?;
+            return Ok(());
+        }
         *self = Self::open(config, self.choice, Some(self))?;
         Ok(())
     }
+    pub fn pinned_frame_pool(&self) -> Option<Arc<dyn localdesk_core::PinnedFramePool>> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if let ActiveEncoder::Native(n) = &self.active {
+            return n.pinned_frame_pool();
+        }
+        None
+    }
+
     pub fn codec(&self) -> VideoCodec {
         match &self.active {
             #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
@@ -262,7 +293,10 @@ impl VideoEncoder for DesktopEncoder {
             #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
             ActiveEncoder::Native(n) => match frame {
                 CapturedFrame::Cpu(x) => self.encode(x, force),
-                #[cfg(windows)]
+                #[cfg(target_os = "linux")]
+                CapturedFrame::Gpu(gpu) if gpu.surface.pinned_bgra().is_none() => {
+                    self.encode(&gpu.to_cpu_raw_frame()?, force)
+                }
                 CapturedFrame::Gpu(gpu) => match n.surface(gpu, force, self.bitrate) {
                     Ok(p) => Ok(p),
                     Err(err) => {
@@ -270,11 +304,6 @@ impl VideoEncoder for DesktopEncoder {
                         self.encode_captured(frame, true)
                     }
                 },
-                #[cfg(not(windows))]
-                CapturedFrame::Gpu(gpu) => {
-                    let _ = n;
-                    self.encode(&gpu.to_cpu_raw_frame()?, force)
-                }
             },
         }
     }

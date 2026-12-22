@@ -4,7 +4,8 @@ use anyhow::{anyhow, Result};
 use ashpd::desktop::remote_desktop::RemoteDesktop;
 use ashpd::desktop::screencast::Screencast;
 use ashpd::desktop::Session;
-use localdesk_core::{CaptureAvailabilityState, CursorUpdate, RawFrame};
+use super::frames::{Latest, SharedPool};
+use localdesk_core::{CaptureAvailabilityState, CursorUpdate};
 use localdesk_proto::InputEvent;
 use pipewire as pw;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -270,7 +271,8 @@ pub(super) struct WaylandRuntime {
     pub(super) shutdown: AtomicBool,
     pub(super) generation: AtomicU64,
     pub(super) frame_seq: Arc<AtomicU64>,
-    pub(super) latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    pub(super) latest: Latest,
+    pub(super) pinned_pool: SharedPool,
     pub(super) recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
     pub(super) cursor_metadata_active: AtomicBool,
     pub(super) cursor_pending: Arc<AtomicBool>,
@@ -310,6 +312,7 @@ impl WaylandRuntime {
             generation: AtomicU64::new(1),
             frame_seq: Arc::new(AtomicU64::new(0)),
             latest: Arc::new((Mutex::new(None), Condvar::new())),
+            pinned_pool: Arc::default(),
             recycled_bufs: Arc::new(Mutex::new(Vec::with_capacity(2))),
             cursor_metadata_active: AtomicBool::new(false),
             cursor_pending: Arc::new(AtomicBool::new(false)),
@@ -350,6 +353,7 @@ impl WaylandRuntime {
             generation: AtomicU64::new(initial_gen),
             frame_seq: Arc::new(AtomicU64::new(0)),
             latest: Arc::new((Mutex::new(None), Condvar::new())),
+            pinned_pool: Arc::default(),
             recycled_bufs: Arc::new(Mutex::new(Vec::with_capacity(2))),
             cursor_metadata_active: AtomicBool::new(false),
             cursor_pending: Arc::new(AtomicBool::new(false)),

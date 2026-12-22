@@ -2,7 +2,7 @@
 
 use super::dmabuf_pod::DmaBufMapCache;
 use super::runtime::{StreamReadyReply, WaylandCursorState};
-use localdesk_core::{push_recycled_frame_buffer, RawFrame};
+use localdesk_core::{push_recycled_frame_buffer, CapturedFrame, PinnedFramePool};
 use pipewire as pw;
 use pw::spa;
 use spa::param::video::VideoInfoRaw;
@@ -11,6 +11,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+pub(super) type Latest = Arc<(Mutex<Option<CapturedFrame>>, Condvar)>;
+pub(super) type SharedPool = Arc<Mutex<Option<Arc<dyn PinnedFramePool>>>>;
 
 pub(super) struct StreamState {
     pub(super) format: VideoInfoRaw,
@@ -27,7 +30,8 @@ pub(super) struct StreamState {
     pub(super) dmabuf_maps: DmaBufMapCache,
     pub(super) ready_tx: Option<StreamReadyReply>,
     pub(super) switched_out: Rc<Cell<bool>>,
-    pub(super) latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    pub(super) latest: Latest,
+    pub(super) pinned_pool: SharedPool,
     pub(super) recycled_bufs: Arc<Mutex<Vec<Vec<u8>>>>,
     pub(super) cursor_pending: Arc<AtomicBool>,
     pub(super) cursor_state: Arc<Mutex<WaylandCursorState>>,
@@ -165,15 +169,15 @@ pub(super) fn validate_pipewire_chunk(
     Some((u32::try_from(stride).ok()?, expected_bytes))
 }
 
-pub(super) fn wake_for_cursor_update(latest: &(Mutex<Option<RawFrame>>, Condvar)) {
+pub(super) fn wake_for_cursor_update(latest: &(Mutex<Option<CapturedFrame>>, Condvar)) {
     let _guard = latest.0.lock();
     latest.1.notify_one();
 }
 
-pub(super) fn push_latest_frame(
-    latest: &(Mutex<Option<RawFrame>>, Condvar),
+pub(super) fn push_latest_frame<T: Into<CapturedFrame>>(
+    latest: &(Mutex<Option<T>>, Condvar),
     recycled_bufs: &Mutex<Vec<Vec<u8>>>,
-    frame: RawFrame,
+    frame: T,
 ) {
     let (lock, cvar) = latest;
     let displaced = if let Ok(mut guard) = lock.lock() {
@@ -185,7 +189,7 @@ pub(super) fn push_latest_frame(
     } else {
         None
     };
-    if let Some(old_frame) = displaced {
+    if let Some(CapturedFrame::Cpu(old_frame)) = displaced.map(Into::into) {
         if let Ok(mut pool) = recycled_bufs.lock() {
             push_recycled_frame_buffer(&mut pool, old_frame.data, 2);
         }

@@ -172,49 +172,42 @@ pub(super) fn build_buffers_param_pod(allow_dmabuf: bool) -> Result<Vec<u8>> {
 pub(super) fn copy_from_wc_memory(src: &[u8], dst: &mut Vec<u8>) {
     dst.clear();
     dst.reserve(src.len());
+    let spare = &mut dst.spare_capacity_mut()[..src.len()];
+    copy_wc_into(src, spare);
+    // SAFETY: copy_wc_into initialized all src.len() bytes in the reserved capacity.
+    unsafe { dst.set_len(src.len()) };
+}
+
+fn copy_wc_into(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
+    assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability was just checked and all pointer arithmetic stays inside `src`/`dst`.
-            unsafe { copy_from_wc_memory_avx2(src, dst) };
-            return;
-        }
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available and the two slices have identical lengths.
+        unsafe { copy_from_wc_memory_avx2(src, dst) };
+        return;
     }
-    dst.extend_from_slice(src);
+    dst.write_copy_of_slice(src);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn copy_from_wc_memory_avx2(src: &[u8], dst: &mut Vec<u8>) {
-    use std::arch::x86_64::{__m256i, _mm256_storeu_si256, _mm256_stream_load_si256};
+// SAFETY: the caller checks AVX2 support and equal slice lengths.
+unsafe fn copy_from_wc_memory_avx2(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
+    use std::arch::x86_64::{_mm256_storeu_si256, _mm256_stream_load_si256};
 
-    let len = src.len();
-    let prefix = (src.as_ptr() as usize).wrapping_neg() & 31;
-    let prefix = prefix.min(len);
-    dst.extend_from_slice(&src[..prefix]);
-
-    let aligned = &src[prefix..];
-    let chunks = aligned.len() / 32;
-    if chunks > 0 {
-        // SAFETY: `in_ptr` starts on a 32-byte boundary (`(src.as_ptr() + prefix) % 32 == 0`)
-        // within `src`, `dst` was reserved for `len` bytes by the caller, and `prefix + chunks * 32 <= len`.
+    let prefix = ((src.as_ptr() as usize).wrapping_neg() & 31).min(src.len());
+    dst[..prefix].write_copy_of_slice(&src[..prefix]);
+    let (input, tail) = src[prefix..].as_chunks::<32>();
+    let (output, rest) = dst[prefix..].as_chunks_mut::<32>();
+    for (from, to) in input.iter().zip(output) {
+        // SAFETY: prefix aligns each source block to 32 bytes. Each destination is a
+        // disjoint full block, and the unaligned store initializes all 32 bytes.
         unsafe {
-            let mut in_ptr = aligned.as_ptr() as *const __m256i;
-            let mut out_ptr = dst.as_mut_ptr().add(prefix) as *mut __m256i;
-            for _ in 0..chunks {
-                let v = _mm256_stream_load_si256(in_ptr);
-                _mm256_storeu_si256(out_ptr, v);
-                in_ptr = in_ptr.add(1);
-                out_ptr = out_ptr.add(1);
-            }
-            dst.set_len(prefix + chunks * 32);
+            let value = _mm256_stream_load_si256(from.as_ptr().cast());
+            _mm256_storeu_si256(to.as_mut_ptr().cast(), value);
         }
     }
-
-    let tail = &aligned[chunks * 32..];
-    if !tail.is_empty() {
-        dst.extend_from_slice(tail);
-    }
+    rest.write_copy_of_slice(tail);
 }
 
 struct CachedDmaBufMap {
@@ -308,6 +301,35 @@ pub(super) fn read_dmabuf_linear_cached(
     maxsize: usize,
     dst: &mut Vec<u8>,
 ) -> Result<()> {
+    with_dmabuf_linear(cache, fd, map_offset, chunk_offset, expected_bytes, maxsize,
+        |src| copy_from_wc_memory(src, dst))
+}
+
+pub(super) fn read_dmabuf_linear_into_slice(
+    cache: &mut DmaBufMapCache,
+    fd: RawFd,
+    map_offset: usize,
+    chunk_offset: usize,
+    maxsize: usize,
+    dst: &mut [u8],
+) -> Result<()> {
+    with_dmabuf_linear(cache, fd, map_offset, chunk_offset, dst.len(), maxsize, |src| {
+        // SAFETY: MaybeUninit<u8> has the same layout. copy_wc_into writes only
+        // initialized bytes and never invalidates any previously initialized byte.
+        let out = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        copy_wc_into(src, out);
+    })
+}
+
+fn with_dmabuf_linear(
+    cache: &mut DmaBufMapCache,
+    fd: RawFd,
+    map_offset: usize,
+    chunk_offset: usize,
+    expected_bytes: usize,
+    maxsize: usize,
+    copy: impl FnOnce(&[u8]),
+) -> Result<()> {
     #[repr(C)]
     struct DmaBufSync {
         flags: u64,
@@ -364,7 +386,7 @@ pub(super) fn read_dmabuf_linear_cached(
 
     // SAFETY: `ptr` is valid for `mapped_len >= map_len >= need_len` readable bytes while cached.
     let mapped = unsafe { std::slice::from_raw_parts(ptr, mapped_len) };
-    copy_from_wc_memory(&mapped[total_offset..total_offset + expected_bytes], dst);
+    copy(&mapped[total_offset..need_len]);
     Ok(())
 }
 

@@ -430,7 +430,9 @@ pub(super) async fn serve_sessions_inner(
                             next_cfg.width = target_w;
                             next_cfg.height = target_h;
                             next_cfg.bitrate_kbps = max_bitrate_kbps;
-                            match encoder.rebuild(next_cfg) {
+                            let rebuilt = encoder.rebuild(next_cfg);
+                            capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());
+                            match rebuilt {
                                 Ok(()) => {
                                     encoder_cfg = next_cfg;
                                     if let Some(s) = &session {
@@ -505,7 +507,12 @@ pub(super) async fn serve_sessions_inner(
                     if send {
                         if let Some(frame) = cache.frame() {
                             let anchor = frame_pace_anchor(Instant::now(), tick_start, frame_interval);
+                            let was_native = encoder.backend().is_native();
                             let res = encode(&mut encoder, frame, key, counters, published);
+                            // Both reconfiguration and submission can retire the native session.
+                            if was_native && !encoder.backend().is_native() {
+                                capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());
+                            }
                             if fresh && res.is_ok() {
                                 redraw_pacer.mark_encoded(anchor);
                             }

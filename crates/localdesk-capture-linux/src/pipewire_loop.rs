@@ -3,17 +3,20 @@
 use super::dmabuf_pod::{
     build_buffers_param_pod, build_enum_format_dmabuf_linear_pod, build_enum_format_pod,
     build_meta_cursor_param_pod, build_meta_damage_param_pod, build_meta_header_param_pod,
-    extract_pipewire_cursor_update, read_dmabuf_linear_cached, DmaBufMapCache,
+    extract_pipewire_cursor_update, read_dmabuf_linear_cached, read_dmabuf_linear_into_slice,
+    DmaBufMapCache,
 };
 use super::frames::{
     inspect_pipewire_video_buffer, pipewire_max_fps_for_target, push_latest_frame,
     select_latest_valid_video_buffer, validate_pipewire_chunk, wake_for_cursor_update,
-    PipeWireFramePacer, StreamState,
+    Latest, PipeWireFramePacer, SharedPool, StreamState,
 };
 use super::owned_stream::ActiveStream;
 use super::runtime::{PwCommand, StreamReadyReply, WaylandCursorState, WaylandRuntime};
 use anyhow::{anyhow, Context, Result};
-use localdesk_core::{pop_recycled_frame_buffer, RawFrame};
+use localdesk_core::{
+    pop_recycled_frame_buffer, CapturedFrame, GpuRawFrame, PinnedFrameBuffer, PinnedFramePool, RawFrame,
+};
 use localdesk_proto::{unix_now_us, PixelFormat};
 use pipewire as pw;
 use pw::properties::properties;
@@ -24,7 +27,7 @@ use std::cell::{Cell, RefCell};
 use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -37,11 +40,65 @@ pub(super) struct PwStreamSpec {
     pub(super) gen: u64,
 }
 
+enum Pixels {
+    Cpu(Vec<u8>),
+    Pinned(Box<dyn PinnedFrameBuffer>, Arc<dyn PinnedFramePool>),
+}
+
+impl Pixels {
+    fn acquire(pool: &SharedPool, recycled: &Mutex<Vec<Vec<u8>>>, bytes: usize) -> Self {
+        let current = pool.lock().ok().and_then(|p| p.clone());
+        if let Some(pool) = current {
+            if let Some(mut buffer) = pool.acquire(bytes) {
+                if buffer.as_mut_slice().len() == bytes {
+                    return Self::Pinned(buffer, pool);
+                }
+            }
+        }
+        let data = recycled.lock().ok()
+            .and_then(|mut buffers| pop_recycled_frame_buffer(&mut buffers, bytes))
+            .unwrap_or_else(|| Vec::with_capacity(bytes));
+        Self::Cpu(data)
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Cpu(data) => data,
+            Self::Pinned(buffer, _) => buffer.as_mut_slice(),
+        }
+    }
+
+    fn publish(self, latest: &Latest, recycled: &Mutex<Vec<Vec<u8>>>, pool: &SharedPool,
+               seq: u64, size: (u32, u32), stride: u32) {
+        let (width, height) = size;
+        let format = PixelFormat::Bgra;
+        let capture_us = unix_now_us();
+        let dirty_rects = Vec::new();
+        match self {
+            Self::Cpu(data) => {
+                let frame = RawFrame { seq, width, height, stride, format, data, dirty_rects, capture_us };
+                push_latest_frame(latest, recycled, CapturedFrame::Cpu(frame));
+            }
+            Self::Pinned(buffer, owner) => {
+                // Synchronize publication with pool removal without locking during the copy.
+                let Ok(current) = pool.lock() else { return };
+                if current.as_ref().is_some_and(|p| Arc::ptr_eq(p, &owner)) {
+                    let frame = GpuRawFrame {
+                        seq, width, height, stride, format, dirty_rects, capture_us,
+                        surface: buffer.into_surface(),
+                    };
+                    push_latest_frame(latest, recycled, CapturedFrame::Gpu(frame));
+                }
+            }
+        }
+    }
+}
+
 fn connect_active_stream(
     core: &pw::core::CoreRc,
     mainloop: &pw::main_loop::MainLoopRc,
     runtime: &Arc<WaylandRuntime>,
-    latest: &Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    latest: &Latest,
     spec: PwStreamSpec,
     ready_tx: StreamReadyReply,
 ) -> Result<ActiveStream> {
@@ -96,6 +153,7 @@ fn connect_active_stream(
         ready_tx: Some(ready_tx),
         switched_out: Rc::clone(&switched_out),
         latest: Arc::clone(latest),
+        pinned_pool: runtime.pinned_pool.clone(),
         recycled_bufs: Arc::clone(&runtime.recycled_bufs),
         cursor_pending: Arc::clone(&runtime.cursor_pending),
         cursor_state: Arc::clone(&runtime.cursor_state),
@@ -393,21 +451,20 @@ fn connect_active_stream(
                     }
                     return;
                 };
-                let mut pixels = user_data
-                    .recycled_bufs
-                    .lock()
-                    .ok()
-                    .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
-                    .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
-                if let Err(err) = read_dmabuf_linear_cached(
-                    &mut user_data.dmabuf_maps,
-                    fd,
-                    map_offset,
-                    chunk_offset,
-                    expected_bytes,
-                    maxsize,
-                    &mut pixels,
-                ) {
+                let mut pixels = Pixels::acquire(
+                    &user_data.pinned_pool, &user_data.recycled_bufs, expected_bytes,
+                );
+                let result = match &mut pixels {
+                    Pixels::Cpu(dst) => read_dmabuf_linear_cached(
+                        &mut user_data.dmabuf_maps, fd, map_offset, chunk_offset,
+                        expected_bytes, maxsize, dst,
+                    ),
+                    Pixels::Pinned(dst, _) => read_dmabuf_linear_into_slice(
+                        &mut user_data.dmabuf_maps, fd, map_offset, chunk_offset,
+                        maxsize, dst.as_mut_slice(),
+                    ),
+                };
+                if let Err(err) = result {
                     if !user_data.warned_dmabuf {
                         user_data.warned_dmabuf = true;
                         warn!(target: crate::LOG_TARGET, error = %err, fd, map_offset, chunk_offset, maxsize, "failed to read linear DMA-BUF frame");
@@ -439,20 +496,22 @@ fn connect_active_stream(
                     return;
                 };
                 let frame_slice = &slice[chunk_offset..chunk_offset + chunk_size];
-                let mut pixels = user_data
-                    .recycled_bufs
-                    .lock()
-                    .ok()
-                    .and_then(|mut pool| pop_recycled_frame_buffer(&mut pool, expected_bytes))
-                    .unwrap_or_else(|| Vec::with_capacity(expected_bytes));
-                pixels.extend_from_slice(&frame_slice[..expected_bytes]);
+                let mut pixels = Pixels::acquire(
+                    &user_data.pinned_pool, &user_data.recycled_bufs, expected_bytes,
+                );
+                let src = &frame_slice[..expected_bytes];
+                match &mut pixels {
+                    Pixels::Cpu(dst) => dst.extend_from_slice(src),
+                    Pixels::Pinned(dst, _) => dst.as_mut_slice().copy_from_slice(src),
+                }
                 (stride, expected_bytes, pixels)
             };
 
+            let bytes = pixels.as_mut_slice();
             let pw_fmt = user_data.format.format();
             if pw_fmt == VideoFormat::RGBA || pw_fmt == VideoFormat::RGBx {
                 // Convert RGBA/RGBx -> BGRA in place by swapping R and B channels.
-                for row in pixels.chunks_exact_mut(stride as usize) {
+                for row in bytes.chunks_exact_mut(stride as usize) {
                     for px in row[..(width as usize * 4)].as_chunks_mut::<4>().0 {
                         px.swap(0, 2);
                     }
@@ -468,7 +527,7 @@ fn connect_active_stream(
                 let mut non_zero_px = 0usize;
                 let (mut sum_b, mut sum_g, mut sum_r) = (0u64, 0u64, 0u64);
                 let mut samples = 0u64;
-                for px in pixels.as_chunks::<4>().0.iter().step_by((step / 4).max(1)).take(64) {
+                for px in bytes.as_chunks::<4>().0.iter().step_by((step / 4).max(1)).take(64) {
                     sum_b += u64::from(px[0]);
                     sum_g += u64::from(px[1]);
                     sum_r += u64::from(px[2]);
@@ -500,19 +559,11 @@ fn connect_active_stream(
                 );
             }
 
-            let frame = RawFrame {
-                seq: frame_seq,
-                width,
-                height,
-                stride,
-                format: PixelFormat::Bgra,
-                data: pixels,
-                dirty_rects: Vec::new(),
-                capture_us: unix_now_us(),
-            };
             user_data.stream_frames += 1;
-
-            push_latest_frame(&user_data.latest, &user_data.recycled_bufs, frame);
+            pixels.publish(
+                &user_data.latest, &user_data.recycled_bufs, &user_data.pinned_pool,
+                frame_seq, (width, height), stride,
+            );
         })
         .register()
         .context("register PipeWire stream listener")?;
@@ -544,7 +595,7 @@ fn connect_active_stream(
 pub(super) fn run_pipewire_loop(
     fd: std::os::fd::OwnedFd,
     spec: PwStreamSpec,
-    latest: Arc<(Mutex<Option<RawFrame>>, Condvar)>,
+    latest: Latest,
     cmd_rx: pw::channel::Receiver<PwCommand>,
     ready_tx: oneshot::Sender<Result<(u32, u32)>>,
     runtime: Arc<WaylandRuntime>,
@@ -651,5 +702,74 @@ pub(super) fn run_pipewire_loop(
     }
     if !runtime.shutdown.load(Ordering::Acquire) {
         runtime.invalidate(gen, "PipeWire mainloop exited");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WaylandPipeWireCapturer;
+    use localdesk_core::{GpuCaptureSurface, ScreenCapturer};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Pool(Arc<AtomicUsize>);
+    #[derive(Debug)]
+    struct Lease(Arc<AtomicUsize>, Vec<u8>);
+
+    impl PinnedFramePool for Pool {
+        fn acquire(&self, bytes: usize) -> Option<Box<dyn PinnedFrameBuffer>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(Box::new(Lease(self.0.clone(), vec![0; bytes])))
+        }
+    }
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    impl PinnedFrameBuffer for Lease {
+        fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.1 }
+        fn into_surface(self: Box<Self>) -> Arc<dyn GpuCaptureSurface> { Arc::<Self>::from(self) }
+    }
+    impl GpuCaptureSurface for Lease {
+        fn device_generation(&self) -> u64 { 0 }
+        fn pinned_bgra(&self) -> Option<&[u8]> { Some(&self.1) }
+        fn download_bgra(&self) -> Result<Vec<u8>> { Ok(self.1.clone()) }
+    }
+
+    #[test]
+    fn wayland_latest_slot_eviction_returns_pinned_slot_without_leak() -> Result<()> {
+        let rt = WaylandRuntime::new_for_test(1, true);
+        let mut cap = WaylandPipeWireCapturer {
+            runtime: rt.clone(), recovery_task: None, sleep_watcher_task: None,
+        };
+        let pool = Arc::new(Pool::default());
+        let live = pool.0.clone();
+        cap.set_pinned_frame_pool(Some(pool));
+        let acquire = || Pixels::acquire(&rt.pinned_pool, &rt.recycled_bufs, 16);
+        let publish = |mut pixels: Pixels, seq| {
+            pixels.as_mut_slice().fill(seq as u8);
+            pixels.publish(&rt.latest, &rt.recycled_bufs, &rt.pinned_pool, seq, (2, 2), 8);
+        };
+        for seq in 0..100 {
+            publish(acquire(), seq);
+            assert_eq!(live.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(cap.next_frame()?.context("CPU compatibility")?.data, [99; 16]);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        publish(acquire(), 100);
+        let held = cap.next_captured_frame()?.context("missing surface")?;
+        assert!(matches!(held, CapturedFrame::Gpu(_)));
+        publish(acquire(), 101);
+        let in_flight = acquire();
+        cap.set_pinned_frame_pool(None);
+        publish(in_flight, 102);
+        assert!(rt.latest.0.lock().is_ok_and(|f| f.is_none()));
+        assert!(matches!(acquire(), Pixels::Cpu(_)));
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+        drop(held);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 }

@@ -2,6 +2,8 @@
 //! unlock precedes input unmap. A failed submission retires the whole session.
 mod abi;
 mod driver;
+#[cfg(target_os = "linux")]
+mod pinned;
 #[cfg(test)]
 mod lifecycle_tests;
 use self::{
@@ -555,6 +557,16 @@ struct Stream {
     pts: u64,
 }
 
+struct BgraInput<'a> {
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    stride: u32,
+    seq: u64,
+    capture_us: u64,
+    data: &'a [u8],
+}
+
 pub(super) struct Native {
     ready: std::mem::ManuallyDrop<Resources>,
     stream: Stream,
@@ -753,7 +765,45 @@ impl Native {
         self.init.cfg = from_mut(&mut *self.config);
         Ok(())
     }
+    // Keep the CUDA context and staging pool identity across a Linux resize
+    // without keeping the old NVENC session alive while its successor opens.
+    #[cfg(target_os = "linux")]
+    pub fn cuda_reopener(&self) -> impl Fn(EncoderConfig) -> Result<Self> + 'static {
+        let Resources::Cuda(session) = &*self.ready;
+        let cu = session.backing.cu.clone();
+        move |cfg| {
+            let _bound = cu.enter()?;
+            Self::open(cfg, Device::Cuda(&cu))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pinned_frame_pool(&self) -> Option<Arc<dyn localdesk_core::PinnedFramePool>> {
+        self.ready.cuda()?.pinned_pool()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn surface(
+        &mut self,
+        x: &localdesk_core::GpuRawFrame,
+        key: bool,
+        k: u32,
+    ) -> Result<EncodedPacket> {
+        let data = x.surface.pinned_bgra().context("missing pinned input")?;
+        self.upload(BgraInput {
+            format: x.format, width: x.width, height: x.height, stride: x.stride,
+            seq: x.seq, capture_us: x.capture_us, data,
+        }, key, k)
+    }
+
     pub fn cpu(&mut self, x: &RawFrame, key: bool, k: u32) -> Result<EncodedPacket> {
+        self.upload(BgraInput {
+            format: x.format, width: x.width, height: x.height, stride: x.stride,
+            seq: x.seq, capture_us: x.capture_us, data: &x.data,
+        }, key, k)
+    }
+
+    fn upload(&mut self, x: BgraInput<'_>, key: bool, k: u32) -> Result<EncodedPacket> {
         let stride = self.stream.spec.width * 4;
         ensure!(
             x.format == PixelFormat::Bgra
@@ -1095,3 +1145,6 @@ fn capped_cq_round_trip_preserves_policy_across_frame_sizes() {
         assert_eq!((c.rc.cq, c.rc.flags), (0, ZERO_REORDER));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod pinned_hardware;

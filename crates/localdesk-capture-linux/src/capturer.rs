@@ -11,7 +11,7 @@ use super::unlock::is_gnome_screen_locked;
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
     push_recycled_frame_buffer, CaptureAvailabilityState, CaptureMonitor, CursorUpdate, RawFrame,
-    ScreenCapturer,
+    CapturedFrame, PinnedFramePool, ScreenCapturer,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -319,7 +319,31 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
             .and_then(|g| g.current.clone())
     }
 
+    fn set_pinned_frame_pool(&mut self, pool: Option<Arc<dyn PinnedFramePool>>) {
+        if let Ok(mut current) = self.runtime.pinned_pool.lock() {
+            if let (Some(old), Some(new)) = (&*current, &pool) {
+                if Arc::ptr_eq(old, new) {
+                    return;
+                }
+            }
+            *current = pool;
+            if let Ok(mut latest) = self.runtime.latest.0.lock() {
+                if matches!(*latest, Some(CapturedFrame::Gpu(_))) {
+                    *latest = None;
+                }
+            }
+        }
+    }
+
     fn next_frame(&mut self) -> Result<Option<RawFrame>> {
+        match self.next_captured_frame()? {
+            Some(CapturedFrame::Gpu(gpu)) => gpu.to_cpu_raw_frame().map(Some),
+            Some(CapturedFrame::Cpu(raw)) => Ok(Some(raw)),
+            None => Ok(None),
+        }
+    }
+
+    fn next_captured_frame(&mut self) -> Result<Option<CapturedFrame>> {
         if !self.is_available() {
             return Ok(None);
         }
