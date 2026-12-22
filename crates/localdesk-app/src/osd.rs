@@ -11,6 +11,7 @@ use crate::osd_font::{glyph_alpha_at, CHAR_ADV_X, GLYPH_H, GLYPH_W};
 pub const OSD_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 pub const OSD_WINDOW_DURATION: Duration = Duration::from_secs(2);
 const OSD_LATENCY_CAP: usize = 240;
+const OSD_MIN_STEADY_SAMPLES: usize = 5;
 const OSD_FIXED_COLS: usize = 48;
 
 pub fn choose_osd_scale(drawable_w: u32, drawable_h: u32, logical_w: u32, logical_h: u32) -> u32 {
@@ -623,31 +624,33 @@ pub fn format_osd_lines(s: &OsdSnapshot) -> Vec<OsdRow> {
     rows.push(OsdRow::Divider);
 
     let rep = s.report.as_ref();
-    let tot_col = rep
-        .map(|r| classify_stage_p95(r.total.p95_ms, 25.0, 45.0))
-        .unwrap_or(OsdColor::Muted);
-    let jit_p95 = rep.map(|r| r.transit_jitter.or(r.active_jitter).unwrap_or(r.jitter).p95_ms);
-    let jit_col = jit_p95
-        .map(|ms| classify_stage_p95(ms, 15.0, 30.0))
-        .unwrap_or(OsdColor::Muted);
-    let enc_col = rep
-        .map(|r| classify_stage_p95(r.encode.p95_ms, 12.0, 20.0))
-        .unwrap_or(OsdColor::Muted);
-    let net_col = rep
-        .map(|r| classify_stage_p95(r.net.p95_ms, 12.0, 30.0))
-        .unwrap_or(OsdColor::Muted);
-    let dec_col = rep
-        .map(|r| classify_stage_p95(r.decode.p95_ms, 8.0, 15.0))
-        .unwrap_or(OsdColor::Muted);
-    let prs_col = rep
-        .map(|r| classify_stage_p95(r.present.p95_ms, 8.0, 14.0))
-        .unwrap_or(OsdColor::Muted);
+    let sparse = rep.is_some_and(|r| r.sample_count < OSD_MIN_STEADY_SAMPLES);
+    let delay_label = match rep {
+        Some(r) if sparse => {
+            let label = format!("P50/P95 (n={})", r.sample_count);
+            format!("{label:<17}")
+        }
+        _ => "P50/P95 (ms)     ".to_string(),
+    };
+    let jit_p95 = rep
+        .filter(|r| r.sample_count >= 2)
+        .map(|r| r.transit_jitter.or(r.active_jitter).unwrap_or(r.jitter).p95_ms);
+    let stage_color = |p95: Option<f64>, warn, alert| match p95 {
+        Some(ms) if !sparse => classify_stage_p95(ms, warn, alert),
+        _ => OsdColor::Muted,
+    };
+    let tot_col = stage_color(rep.map(|r| r.total.p95_ms), 25.0, 45.0);
+    let jit_col = stage_color(jit_p95, 15.0, 30.0);
+    let enc_col = stage_color(rep.map(|r| r.encode.p95_ms), 12.0, 20.0);
+    let net_col = stage_color(rep.map(|r| r.net.p95_ms), 12.0, 30.0);
+    let dec_col = stage_color(rep.map(|r| r.decode.p95_ms), 8.0, 15.0);
+    let prs_col = stage_color(rep.map(|r| r.present.p95_ms), 8.0, 14.0);
 
     let tot_cell = format_p50_p95_fixed9(rep.map(|r| (r.total.p50_ms, r.total.p95_ms)));
     let jit_cell = format_ms_cell5(jit_p95);
     rows.push(OsdRow::Text(vec![
         OsdSpan::new("Delay  ", OsdColor::Muted),
-        OsdSpan::new("P50/P95 (ms)     ", OsdColor::Muted),
+        OsdSpan::new(delay_label, OsdColor::Muted),
         OsdSpan::new("Tot ", OsdColor::Muted),
         OsdSpan::new(format!("{tot_cell} "), tot_col),
         OsdSpan::new("Jit ", OsdColor::Muted),
@@ -1048,14 +1051,17 @@ mod tests {
             decode_done_us: 6400,
             present_us: 6700,
         });
-        st.push_timestamps(FrameTimestamps {
-            capture_us: 17667,
-            encode_done_us: 19867,
-            send_us: 19967,
-            recv_us: 21467,
-            decode_done_us: 23367,
-            present_us: 23667,
-        });
+        for i in 1..5 {
+            let capture_us = 1_000 + i * 16_667;
+            st.push_timestamps(FrameTimestamps {
+                capture_us,
+                encode_done_us: capture_us + 2_200,
+                send_us: capture_us + 2_300,
+                recv_us: capture_us + 3_800,
+                decode_done_us: capture_us + 5_700,
+                present_us: capture_us + 6_000,
+            });
+        }
         OsdSnapshot {
             width: 2560,
             height: 1440,
@@ -1246,6 +1252,84 @@ mod tests {
         assert_eq!(dim_min, dim_max, "OSD texture dimensions must never jitter");
     }
 
+    fn latency_cell<'a>(rows: &'a [OsdRow], label: &str) -> &'a OsdSpan {
+        rows.iter()
+            .find_map(|row| match row {
+                OsdRow::Text(spans) => spans
+                    .windows(2)
+                    .find(|pair| pair[0].text == label)
+                    .map(|pair| &pair[1]),
+                OsdRow::Divider => None,
+            })
+            .unwrap_or_else(|| panic!("missing latency cell after {label}"))
+    }
+
+    #[test]
+    fn sparse_osd_window_labels_sample_count_mutes_alerts_and_hides_single_frame_jitter() {
+        let mut snap = sample_snapshot();
+        let mut stats = LatencyStats::new(5);
+        let mut cache = OsdRasterCache::new();
+        let mut idle_dimensions = None;
+
+        for n in 0..=5 {
+            if n > 0 {
+                // The first frame spends 40 ms longer in transit than the others.
+                let capture_us = n * 300_000;
+                let send_us = capture_us + 12_000;
+                let recv_us = send_us + if n == 1 { 50_000 } else { 10_000 };
+                stats.push_timestamps(FrameTimestamps {
+                    capture_us,
+                    encode_done_us: send_us,
+                    send_us,
+                    recv_us,
+                    decode_done_us: recv_us + 15_000,
+                    present_us: recv_us + 23_000,
+                });
+            }
+            snap.report = stats.report();
+            snap.display_fps = Some(n as f64 / 2.0);
+            let rows = format_osd_lines(&snap);
+            for row in &rows {
+                if let OsdRow::Text(spans) = row {
+                    assert!(row_char_len(spans) <= 48, "n={n}: {spans:?}");
+                    for span in spans {
+                        assert!(span.text.bytes().all(|b| (b' '..=b'~').contains(&b)));
+                    }
+                    if spans[0].text == "Delay  " {
+                        assert_eq!(row_char_len(spans), 48);
+                    }
+                }
+            }
+            let label = match n {
+                1..=4 => format!("P50/P95 (n={n})    "),
+                _ => "P50/P95 (ms)     ".to_string(),
+            };
+            assert_eq!(latency_cell(&rows, "Delay  ").text, label);
+            let jit = latency_cell(&rows, "Jit ");
+            assert_eq!(jit.text, if n < 2 { "   -- " } else { " 40.0 " });
+            assert_eq!(jit.color, if n < 5 { OsdColor::Muted } else { OsdColor::Alert });
+            if n > 0 {
+                let total = if n <= 2 { "85.0/85.0" } else { "45.0/85.0" };
+                let net = if n <= 2 { "50.0/50.0" } else { "10.0/50.0" };
+                for (name, value, steady_color) in [
+                    ("Tot ", total, OsdColor::Alert),
+                    ("Enc ", "12.0/12.0", OsdColor::Warn),
+                    ("Net ", net, OsdColor::Alert),
+                    ("Dec ", "15.0/15.0", OsdColor::Alert),
+                    ("Prs ", "8.0/8.0", OsdColor::Warn),
+                ] {
+                    let span = latency_cell(&rows, name);
+                    assert_eq!(span.text.trim(), value, "{name} at n={n}");
+                    let color = if n < 5 { OsdColor::Muted } else { steady_color };
+                    assert_eq!(span.color, color, "{name} at n={n}");
+                }
+            }
+            assert!(cache.update(rows, 1));
+            let dimensions = cache.dimensions();
+            assert_eq!(dimensions, *idle_dimensions.get_or_insert(dimensions), "n={n}");
+        }
+    }
+
     #[test]
     fn jit_cell_uses_transit_p95_and_preserves_thresholds_and_fallback() {
         let mut snap = sample_snapshot();
@@ -1259,10 +1343,7 @@ mod tests {
             report.active_jitter = Some(localdesk_core::StageSummary { p95_ms: 55.0, ..Default::default() });
             report.transit_jitter = value.map(|p95_ms| localdesk_core::StageSummary { p95_ms, ..Default::default() });
             let rows = format_osd_lines(&snap);
-            let cell = rows.iter().find_map(|row| match row {
-                OsdRow::Text(spans) => spans.windows(2).find(|p| p[0].text == "Jit ").map(|p| &p[1]),
-                _ => None,
-            }).unwrap();
+            let cell = latency_cell(&rows, "Jit ");
             assert_eq!(cell.text.trim(), format!("{expected:.1}"));
             assert_eq!(cell.color, color);
         }
