@@ -1443,6 +1443,80 @@ impl ClientSession {
     }
 }
 
+const QUIC_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+struct UdpSocketBufferInfo {
+    requested: usize,
+    recv_actual: Option<usize>,
+    send_actual: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EndpointRole {
+    Host,
+    Client,
+}
+
+fn bind_quic_udp(
+    addr: SocketAddr,
+    role: EndpointRole,
+) -> std::io::Result<(std::net::UdpSocket, UdpSocketBufferInfo)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = match role {
+        EndpointRole::Host => Socket::from(std::net::UdpSocket::bind(addr)?),
+        EndpointRole::Client => {
+            let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+            if addr.is_ipv6() {
+                if let Err(error) = socket.set_only_v6(false) {
+                    tracing::debug!(%error, "unable to make QUIC client socket dual-stack");
+                }
+            }
+            socket.bind(&addr.into())?;
+            socket
+        }
+    };
+    let requested = QUIC_UDP_SOCKET_BUFFER_BYTES;
+    let tune = |direction: &str, set: std::io::Result<()>, get: std::io::Result<usize>| {
+        if let Err(error) = set {
+            tracing::warn!(?role, direction, requested, %error, "cannot set QUIC UDP buffer");
+        }
+        match get {
+            Ok(actual) => {
+                if actual < requested {
+                    tracing::warn!(?role, direction, requested, actual, "QUIC UDP buffer capped");
+                }
+                Some(actual)
+            }
+            Err(error) => {
+                tracing::warn!(?role, direction, %error, "cannot read QUIC UDP buffer");
+                None
+            }
+        }
+    };
+    let info = UdpSocketBufferInfo {
+        requested,
+        recv_actual: tune("recv", socket.set_recv_buffer_size(requested), socket.recv_buffer_size()),
+        send_actual: tune("send", socket.set_send_buffer_size(requested), socket.send_buffer_size()),
+    };
+    socket.set_nonblocking(true)?;
+    Ok((socket.into(), info))
+}
+
+fn quic_endpoint(addr: SocketAddr, server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint> {
+    let role = if server.is_some() { EndpointRole::Host } else { EndpointRole::Client };
+    let (socket, UdpSocketBufferInfo { requested, recv_actual, send_actual }) =
+        bind_quic_udp(addr, role)?;
+    match role {
+        EndpointRole::Host => tracing::info!(%addr, requested, ?recv_actual, ?send_actual, "QUIC host UDP buffers"),
+        EndpointRole::Client => tracing::debug!(%addr, requested, ?recv_actual, ?send_actual, "QUIC client UDP buffers"),
+    }
+    let runtime = quinn::default_runtime().context("no async runtime found")?;
+    Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), server, socket, runtime)?)
+}
+
+
 /// QUIC server listening for incoming viewer sessions.
 pub struct QuicHost {
     endpoint: quinn::Endpoint,
@@ -1476,7 +1550,7 @@ impl QuicHost {
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         server_config.transport_config(transport_config(settings));
 
-        let endpoint = quinn::Endpoint::server(server_config, addr)
+        let endpoint = quic_endpoint(addr, Some(server_config))
             .with_context(|| format!("bind QUIC host endpoint on {addr}"))?;
 
         Ok(Self {
@@ -1715,7 +1789,7 @@ impl QuicClient {
                 SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
             };
             let mut endpoint =
-                quinn::Endpoint::client(bind_addr).context("create QUIC client endpoint")?;
+                quic_endpoint(bind_addr, None).context("create QUIC client endpoint")?;
             endpoint.set_default_client_config(client_config);
 
             let conn = endpoint
@@ -1857,6 +1931,77 @@ mod tests {
     use super::*;
     use localdesk_proto::{InputEvent, MouseButton};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn check_udp_buffers(addr: SocketAddr) -> Result<()> {
+        for role in [EndpointRole::Host, EndpointRole::Client] {
+            let (socket, info) = bind_quic_udp(addr, role)?;
+            assert_eq!(socket.local_addr()?.ip(), addr.ip());
+            assert_ne!(socket.local_addr()?.port(), 0);
+            assert!(socket.take_error()?.is_none());
+            let socket = socket2::SockRef::from(&socket);
+            let recv = socket.recv_buffer_size()?;
+            let send = socket.send_buffer_size()?;
+            println!("{role:?} {addr} recv={recv} send={send}");
+            assert_eq!(info.requested, 4 * 1024 * 1024);
+            assert_eq!(info.recv_actual, Some(recv));
+            assert_eq!(info.send_actual, Some(send));
+            assert!(recv >= 1024 * 1024 && send >= 1024 * 1024);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quic_udp_socket_tunes_recv_and_send_buffers_ipv4() -> Result<()> {
+        check_udp_buffers("127.0.0.1:0".parse()?)
+    }
+
+    #[test]
+    fn quic_udp_socket_binds_ipv6_loopback() -> Result<()> {
+        check_udp_buffers("[::1]:0".parse()?)
+    }
+
+    #[tokio::test]
+    async fn quic_loopback_large_idr_burst_zero_packet_loss() -> Result<()> {
+        const COUNT: usize = 20;
+        const SIZE: usize = 384 * 1024;
+        let (client, host) = loopback_sessions().await;
+        let send = async {
+            for seq in 0..COUNT {
+                host.video.send_video_frame(&EncodedPacket {
+                    header: localdesk_proto::VideoFrameHeader {
+                        seq: seq as u64,
+                        width: 2560,
+                        height: 1440,
+                        codec: VideoCodec::Hevc,
+                        chroma: ChromaFormat::Yuv444,
+                        is_keyframe: true,
+                        timestamps: Default::default(),
+                        payload_len: SIZE as u32,
+                    },
+                    payload: Bytes::from(vec![seq as u8; SIZE]),
+                }).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let receive = async {
+            let mut seen = [false; COUNT];
+            for _ in 0..COUNT {
+                let frame = client.video.recv_video_frame().await?;
+                let seq = usize::try_from(frame.header.seq)?;
+                assert!(seq < COUNT && !seen[seq] && frame.header.is_keyframe);
+                seen[seq] = true;
+                assert_eq!(frame.payload.len(), SIZE);
+                assert!(frame.payload.iter().all(|&byte| byte == seq as u8));
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(20), async { tokio::try_join!(send, receive) }).await??;
+        let lost = (host.stats().lost_packets, client.stats().lost_packets);
+        println!("{COUNT} x {SIZE} bytes, lost_packets (host, client) = {lost:?}");
+        assert_eq!(lost, (0, 0));
+        Ok(())
+    }
+
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
