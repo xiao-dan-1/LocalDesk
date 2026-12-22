@@ -4,6 +4,15 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.3] - 2026-12-22
+
+### Fixed
+- Native NVENC keeps `frameRateNum` at the configured frame rate. Removing dynamic updates from `FpsFilter` prevents 2×–4× outbound bitrate spikes and cascading ABR cuts when window dragging starts after idle.
+- `AbrController` (`AbrCadence` and `effective_budget_kbps`) and the gate for publishing bitrate cuts share a budget scaled by observed frame rate and clamped to 40%–100%. With the fixed time base, 24/30 fps VFR can recover while sparse 0–12 fps updates no longer trigger false increases.
+
+### Validation
+- `--hw-full` replaces `native_dynamic_fps` with `native_vfr_idle_burst_bounded` to check idle-to-motion bitrate spikes on real hardware.
+
 ## [1.14.2] - 2026-12-22
 
 ### Changed
