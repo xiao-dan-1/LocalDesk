@@ -183,7 +183,7 @@ localdesk-app --bin localdesk cuda_gl::tests::cuda_gl_scaling_quality_hardware c
 verify --width 1920 --height 1080 --require-hw
 verify --width 2560 --height 1440 --require-hw
 localdesk-media --lib tests::native_hardware cuda=unset
-localdesk-media --lib tests::native_dynamic_fps cuda=unset
+localdesk-media --lib tests::native_vfr_idle_burst_bounded cuda=unset
 localdesk-media --lib native_nvenc::tests::native_resize_reuses_cuda_and_fallback_releases_it cuda=unset
 localdesk-media --lib tests::auto_without_cuda_uses_software cuda=-1
 localdesk-app --bin localdesk cuda_gl::tests::cuda_gl_async_hardware cuda=unset

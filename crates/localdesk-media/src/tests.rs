@@ -101,9 +101,10 @@ fn nvenc_backend_choices() {
 
 #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
 #[test]
-#[ignore = "requires HEVC 4:4:4 NVENC/NVDEC, paced at 60/30/60 fps"]
-fn native_dynamic_fps() -> Result<()> {
+#[ignore = "requires HEVC 4:4:4 NVENC/NVDEC, checks VFR 30fps and idle-to-60fps burst bounds"]
+fn native_vfr_idle_burst_bounded() -> Result<()> {
     use std::time::Duration;
+
     let fixture = HardwareDecoders::acquire();
     let cfg = EncoderConfig {
         width: 2560,
@@ -118,18 +119,15 @@ fn native_dynamic_fps() -> Result<()> {
     let mut src = localdesk_core::FineTextCapturer::new(cfg.width, cfg.height);
     let mut frame = src.next_frame()?.context("missing FineText frame")?;
     let mut packets = Vec::new();
-    for (k, fps) in [(12000, 60), (10200, 30), (8400, 30), (5880, 30),
-                     (3500, 30), (1500, 30), (12000, 60)] {
-        enc.update_rate_and_fps(k, fps)?;
-        let start = Instant::now();
-        let mut bytes = 0usize;
-        for i in 0..60 {
-            let seq = packets.len();
-            // Animate the top 1/16 with the moving tile pattern from verify Suite 8.
-            for (y, row) in frame.data.chunks_exact_mut(frame.stride as usize).take(90).enumerate() {
+    let mut send = |enc: &mut DesktopEncoder, moving: bool| -> Result<usize> {
+        let seq = packets.len();
+        if moving {
+            // A 1280x720 window of Suite 8's moving tiles over the text desktop.
+            let rows = frame.data.chunks_exact_mut(frame.stride as usize);
+            for (y, row) in rows.take(720).enumerate() {
                 let sy = y + seq * 7;
                 let by = sy >> 4;
-                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().take(1280).enumerate() {
                     let sx = x + seq * 11;
                     let bx = sx >> 4;
                     let tile = ((bx * 37) ^ (by * 73)) + seq * 3;
@@ -138,32 +136,78 @@ fn native_dynamic_fps() -> Result<()> {
                     pixel[2] = (tile + (sx & 15) * 6) as u8;
                 }
             }
+        }
+        frame.seq = seq as u64;
+        frame.capture_us = unix_now_us();
+        let pkt = enc.encode(&frame, false)?;
+        assert_eq!(enc.backend(), CodecBackend::NativeNvenc);
+        assert_eq!(pkt.header.seq, frame.seq);
+        assert_eq!(annex_b_has_idr(&pkt), seq == 0, "IDR mismatch at {seq}");
+        assert_eq!(pkt.header.is_keyframe, seq == 0);
+        let bytes = pkt.payload.len();
+        packets.push(pkt);
+        Ok(bytes)
+    };
+
+    // Exclude the initial IDR from the VFR utilization measurement.
+    send(&mut enc, true)?;
+    const IDLE_FPS: u32 = 2;
+    let mut window = |enc: &mut DesktopEncoder, fps: u32, frames: u32| -> Result<f64> {
+        let start = Instant::now();
+        let mut bytes = 0;
+        for i in 1..=frames {
+            bytes += send(enc, fps != IDLE_FPS)?;
             let due = Duration::from_secs_f64(f64::from(i) / f64::from(fps));
             std::thread::sleep(due.saturating_sub(start.elapsed()));
-            frame.seq = seq as u64;
-            frame.capture_us = unix_now_us();
-            let pkt = enc.encode(&frame, false)?;
-            assert_eq!(enc.backend(), CodecBackend::NativeNvenc);
-            assert_eq!(annex_b_has_idr(&pkt), seq == 0, "IDR mismatch at {seq}");
-            assert_eq!(pkt.header.is_keyframe, seq == 0);
-            bytes += pkt.payload.len();
-            packets.push(pkt);
         }
-        let actual = bytes as f64 * 8.0 * f64::from(fps) / 60000.0;
-        let pct = actual * 100.0 / f64::from(k);
-        eprintln!("fps={fps} target={k} kbps={actual:.1} utilization={pct:.2}%");
-        if matches!(k, 10200 | 8400 | 5880) {
-            assert!(pct >= 75.0, "underused {k} at {fps} fps");
+        let elapsed = start.elapsed().as_secs_f64();
+        let expected = f64::from(frames) / f64::from(fps);
+        assert!(elapsed <= expected * 1.05, "missed {fps} fps pacing: {elapsed:.4}s");
+        let kbps = bytes as f64 * 0.008 / elapsed;
+        eprintln!(
+            "fps={fps} frames={frames} target={} elapsed={elapsed:.4}s kbps={kbps:.1}",
+            enc.accepted_bitrate_kbps()
+        );
+        Ok(kbps)
+    };
+    for k in [12_000, 8_400, 4_248] {
+        enc.update_rate(k)?;
+        // Let the previous tier's VBV history settle before measuring 30 frames.
+        window(&mut enc, 30, 60)?;
+        let kbps = window(&mut enc, 30, 30)?;
+        if k < cfg.bitrate_kbps {
+            assert!((0.30..=0.75).contains(&(kbps / f64::from(k))), "{k}: {kbps}");
         }
     }
+    // The RTX 2070 reached 20.22 Mbps from a fresh ceiling and 21.96 Mbps
+    // after rate switches. Bound the latter at 1.5 times the 15 Mbps peak.
+    for k in [8_400, 4_248, 12_000] {
+        let limit = if k == cfg.bitrate_kbps {
+            22_500.0
+        } else {
+            f64::from(k) * 1.45
+        };
+        enc.update_rate(k)?;
+        window(&mut enc, IDLE_FPS, 3)?;
+        for burst in 1..=2 {
+            let kbps = window(&mut enc, 60, 30)?;
+            assert!(kbps <= limit, "target={k} burst={burst}: {kbps} > {limit}");
+        }
+    }
+    enc.update_rate(4_248)?;
+    send(&mut enc, true)?;
+    enc.update_rate(12_000)?;
+    send(&mut enc, true)?;
+
+    assert_eq!(packets.len(), 1 + 3 * (60 + 30) + 3 * (3 + 60) + 2);
     let mut dec = fixture.open(enc.codec())?;
-    for pkt in packets {
-        let raw = dec.decode(&pkt)?;
+    for pkt in &packets {
+        let raw = dec.decode(pkt)?;
         assert_eq!(dec.name(), "hevc-cuda");
         assert_eq!(raw.seq, pkt.header.seq);
         dec.recycle_buffer(raw.data);
     }
-    eprintln!("decoded=420 extra_idr=0");
+    eprintln!("decoded={} extra_idr=0", packets.len());
     Ok(())
 }
 

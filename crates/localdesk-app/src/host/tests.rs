@@ -1834,58 +1834,10 @@ fn test_encoder_profile(spaced: bool) -> EncoderProfile {
     }
 }
 
-#[test]
-fn abr_native_fps_converges_freezes_and_resets() {
-    let counters = HostSessionCounters::new(12_000, 60);
-    let mut host = HostAbrLoop::new(12_000, QuicStatsSnapshot::default());
-    let mut now = Instant::now();
-    counters.lock_rates().observe(test_encoder_profile(false), Some(12_000));
-    let mut tick = |frames| {
-        counters.frames_sent.fetch_add(frames, Ordering::Relaxed);
-        now += ABR_TICK_INTERVAL;
-        host.step_at(QuicStatsSnapshot::default(), &counters, now);
-        counters.rates().published_fps
-    };
-    assert_eq!([tick(15), tick(15), tick(15)], [60, 60, 30]);
-    for n in [30, 15, 15, 15, 15, 0, 0, 1, 2, 30, 30] {
-        assert_eq!(tick(n), 30);
-    }
-    assert_eq!(tick(30), 60);
-    for _ in 0..8 {
-        tick(15);
-    }
-    assert_eq!(counters.rates().published_fps, 30);
-    counters.lock_rates().reset_fps();
-    assert_eq!(tick(15), 60);
-    assert_eq!(tick(15), 60);
-    assert_eq!(tick(15), 30);
-    counters.lock_rates().observe(test_encoder_profile(true), Some(12_000));
-    assert_eq!(counters.rates().published_fps, 60);
-}
-
-#[test]
-fn abr_fps_respects_custom_cap_and_ignores_ffmpeg() {
-    let counters = HostSessionCounters::new(12_000, 48);
-    let mut rates = counters.lock_rates();
-    rates.observe(test_encoder_profile(true), None);
-    for _ in 0..8 {
-        rates.sample_fps(15, ABR_TICK_INTERVAL);
-        assert_eq!(rates.published_fps, 48);
-    }
-    rates.observe(test_encoder_profile(false), None);
-    for (frames, expected) in [(15, 30), (8, 15), (10, 20), (30, 48)] {
-        for _ in 0..10 {
-            rates.sample_fps(frames, ABR_TICK_INTERVAL);
-            assert!(rates.published_fps <= 48);
-        }
-        assert_eq!(rates.published_fps, expected);
-    }
-}
-
 fn abr_trace_for_encoder(ticks: &[AbrSample], space_drops: bool) -> Vec<(u32, u32)> {
     let mut stats = QuicStatsSnapshot::default();
-    let mut host = HostAbrLoop::new(12_000, stats);
-    let counters = HostSessionCounters::new(12_000, 60);
+    let mut host = HostAbrLoop::new(12_000, 60, stats);
+    let counters = HostSessionCounters::new(12_000);
     counters.rates.lock().unwrap().encoder = Some(test_encoder_profile(space_drops));
     let start = Instant::now();
     let mut targets = Vec::new();
@@ -1895,7 +1847,13 @@ fn abr_trace_for_encoder(ticks: &[AbrSample], space_drops: bool) -> Vec<(u32, u3
         stats.sent_packets += tick.sent_packets;
         stats.lost_packets += tick.lost_packets;
         stats.congestion_events += tick.congestion_events;
-        stats.udp_tx_bytes += tick.sent_packets * 625;
+        // Explicit rates use the real 500 ms byte counter. Existing loss traces
+        // model 625-byte packets when no measured rate is specified.
+        stats.udp_tx_bytes += if tick.measured_kbps == 0 {
+            tick.sent_packets * 625
+        } else {
+            u64::from(tick.measured_kbps) * 500 / 8
+        };
         counters
             .frames_sent
             .fetch_add(tick.active_frames, Ordering::Relaxed);
@@ -1924,10 +1882,73 @@ fn clean_abr_tick() -> AbrSample {
 }
 
 #[test]
+fn host_abr_30fps_drops_on_congestion_and_recovers_to_ceiling() {
+    let busy = AbrSample {
+        active_frames: 15,
+        measured_kbps: 4_368,
+        ..clean_abr_tick()
+    };
+    let congested = AbrSample {
+        measured_kbps: 5_500,
+        congestion_events: 2,
+        ..busy
+    };
+    let mut ticks = [busy; 9];
+    ticks[0] = congested;
+    let trace = abr_trace_for_encoder(&ticks, false);
+    assert_eq!(trace[0], (8_400, 8_400));
+    assert_eq!(trace[6], (10_080, 8_400));
+    assert_eq!(trace[8], (12_000, 12_000));
+
+    // Suppress a low-traffic cut at full cadence and on a quiet 30 fps desktop.
+    for tick in [
+        AbrSample { active_frames: 30, ..congested },
+        AbrSample { measured_kbps: 2_000, ..congested },
+    ] {
+        assert_eq!(abr_trace_for_encoder(&[tick], false), [(8_400, 12_000)]);
+    }
+}
+
+#[test]
+fn host_abr_uses_configured_cap_and_actual_elapsed_time() {
+    // 18 frames in 750 ms at a 48 fps cap gives a 4,200 kbps cut budget.
+    // Only the second rate reaches it with the 15% publication margin.
+    for (measured_kbps, expected) in [(3_200_u64, 12_000), (4_800, 8_400)] {
+        let mut stats = QuicStatsSnapshot::default();
+        let counters = HostSessionCounters::new(12_000);
+        let mut host = HostAbrLoop::new(12_000, 48, stats);
+        let start = Instant::now();
+        host.step_at(stats, &counters, start);
+        stats.udp_tx_bytes = measured_kbps * 750 / 8;
+        stats.congestion_events = 2;
+        counters.frames_sent.store(18, Ordering::Relaxed);
+        host.step_at(stats, &counters, start + Duration::from_millis(750));
+        assert_eq!(counters.rates().desired_kbps, 8_400);
+        assert_eq!(counters.rates().published_kbps, expected);
+    }
+}
+
+#[test]
+fn host_abr_idle_and_low_fps_never_falsely_recover() {
+    for frames in 0..=6 {
+        let quiet = AbrSample {
+            active_frames: frames,
+            measured_kbps: frames as u32 * 280,
+            sent_packets: frames * 28,
+            ..clean_abr_tick()
+        };
+        let mut ticks = [quiet; 24];
+        ticks[0] = AbrSample { congestion_events: 2, ..clean_abr_tick() };
+        let trace = abr_trace_for_encoder(&ticks, false);
+        assert!(trace.iter().all(|&pair| pair == (8_400, 8_400)), "{frames}: {trace:?}");
+    }
+}
+
+#[test]
 fn abr_deferred_recovery_can_escape_a_low_encoder_cap() {
     let mut stats = QuicStatsSnapshot::default();
-    let mut host = HostAbrLoop::new(12_000, stats);
-    let counters = HostSessionCounters::new(12_000, 60);
+    let mut host = HostAbrLoop::new(12_000, 60, stats);
+    let counters = HostSessionCounters::new(12_000);
     counters.rates.lock().unwrap().encoder = Some(test_encoder_profile(true));
     let start = Instant::now();
     for i in 0..=15 {
@@ -1964,9 +1985,9 @@ fn abr_app_limited_tick_blocks_deferred_recovery_at_cap() {
 
 #[test]
 fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
-    let counters = HostSessionCounters::new(12_000, 60);
+    let counters = HostSessionCounters::new(12_000);
     let mut stats = QuicStatsSnapshot::default();
-    let mut abr = HostAbrLoop::new(12_000, stats);
+    let mut abr = HostAbrLoop::new(12_000, 60, stats);
     let now = Instant::now();
     let native = test_encoder_profile(false);
     let ffmpeg = test_encoder_profile(true);
@@ -2019,7 +2040,7 @@ fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
 
 #[test]
 fn monotonic_send_pressure_distinguishes_idle_zero_and_expiry() {
-    let counters = HostSessionCounters::new(12_000, 60);
+    let counters = HostSessionCounters::new(12_000);
     let origin = Instant::now();
     let sample = |at| counters.pressure.lock().unwrap().sample(at, 1, 12_000);
     assert!(sample(origin).is_none());
@@ -2207,20 +2228,24 @@ fn abr_nvenc_recovery_preserves_1440p_text() -> Result<()> {
 
 #[test]
 fn abr_reconfig_gate_skips_redundant_and_oscillating_steps() {
-    assert!(!should_apply_abr_reconfig(12_000, 12_000, 12_000, 5_000, 0, None));
+    let sample = |measured_kbps, queue_backpressure| AbrSample {
+        measured_kbps,
+        queue_backpressure,
+        ..Default::default()
+    };
+    assert!(!should_apply_abr_reconfig(12_000, 12_000, 12_000, &sample(5_000, 0), None));
 
     // Drop when stream already sits well below desired cap and backpressure=0: skip NVENC IDR churn.
-    assert!(!should_apply_abr_reconfig(12_000, 8_400, 12_000, 5_000, 0, None));
+    assert!(!should_apply_abr_reconfig(12_000, 8_400, 12_000, &sample(5_000, 0), None));
 
     // Drop when measured bitrate approaches/exceeds desired cap, or queue backpressure hits >=4: apply.
-    assert!(should_apply_abr_reconfig(12_000, 8_400, 12_000, 8_000, 0, None));
-    assert!(should_apply_abr_reconfig(12_000, 10_200, 12_000, 5_000, 4, None));
+    assert!(should_apply_abr_reconfig(12_000, 8_400, 12_000, &sample(8_000, 0), None));
+    assert!(should_apply_abr_reconfig(12_000, 10_200, 12_000, &sample(5_000, 4), None));
     assert!(should_apply_abr_reconfig(
         12_000,
         8_400,
         12_000,
-        7_500,
-        0,
+        &sample(7_500, 0),
         Some(Duration::from_millis(500))
     ));
 
@@ -2229,32 +2254,28 @@ fn abr_reconfig_gate_skips_redundant_and_oscillating_steps() {
         6_000,
         12_000,
         12_000,
-        4_000,
-        0,
+        &sample(4_000, 0),
         Some(Duration::from_millis(2999))
     ));
     assert!(!should_apply_abr_reconfig(
         6_000,
         7_500,
         12_000,
-        4_000,
-        0,
+        &sample(4_000, 0),
         Some(Duration::from_millis(4000))
     ));
     assert!(should_apply_abr_reconfig(
         6_000,
         8_700,
         12_000,
-        4_000,
-        0,
+        &sample(4_000, 0),
         Some(Duration::from_millis(3000))
     ));
     assert!(should_apply_abr_reconfig(
         8_400,
         12_000,
         12_000,
-        5_000,
-        0,
+        &sample(5_000, 0),
         Some(Duration::from_millis(3000))
     ));
 }

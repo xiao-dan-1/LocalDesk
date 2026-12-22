@@ -1,6 +1,5 @@
 //! Shared rate and pressure snapshots, video send accounting and telemetry.
 
-use super::abr::FpsFilter;
 use crate::observability::{
     chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
     BackpressureSummary, TelemetrySummary, TransportSummary, SESSION_STATS_CAPACITY,
@@ -57,40 +56,17 @@ impl EncoderProfile {
 pub(super) struct RateSnapshot {
     pub(super) desired_kbps: u32,
     pub(super) published_kbps: u32,
-    pub(super) published_fps: u32,
-    max_fps: u32,
-    fps_filter: FpsFilter,
     pub(super) accepted_kbps: Option<u32>,
     pub(super) encoder: Option<EncoderProfile>,
 }
 
 impl RateSnapshot {
-    fn new(max_kbps: u32, max_fps: u32) -> Self {
+    fn new(max_kbps: u32) -> Self {
         let initial = max_kbps.max(500);
         Self {
             desired_kbps: initial,
             published_kbps: initial,
-            max_fps: max_fps.max(1),
-            published_fps: max_fps.max(1),
             ..Self::default()
-        }
-    }
-
-    pub(super) fn reset_fps(&mut self) {
-        self.fps_filter = FpsFilter::default();
-        self.published_fps = self.max_fps;
-    }
-
-    pub(super) fn sample_fps(&mut self, frames: u64, interval: Duration) {
-        if !self.encoder.is_some_and(|e| e.backend.is_native()) {
-            return;
-        }
-        if let Some(new_fps) = self.fps_filter.sample(frames, interval, self.max_fps) {
-            let old_fps = self.published_fps;
-            if old_fps != new_fps {
-                self.published_fps = new_fps;
-                debug!(target: super::LOG_TARGET, old_fps, new_fps, "NVENC frame budget changed");
-            }
         }
     }
 
@@ -100,11 +76,7 @@ impl RateSnapshot {
         if let Some(kbps) = accepted {
             self.accepted_kbps = Some(kbps);
         }
-        let changed = self.encoder.replace(encoder) != Some(encoder);
-        if changed {
-            self.reset_fps();
-        }
-        changed
+        self.encoder.replace(encoder) != Some(encoder)
     }
 }
 
@@ -216,9 +188,9 @@ impl Drop for PendingWrite<'_> {
 }
 
 impl HostSessionCounters {
-    pub(super) fn new(max_kbps: u32, max_fps: u32) -> Self {
+    pub(super) fn new(max_kbps: u32) -> Self {
         Self {
-            rates: std::sync::Mutex::new(RateSnapshot::new(max_kbps, max_fps)),
+            rates: std::sync::Mutex::new(RateSnapshot::new(max_kbps)),
             ..Self::default()
         }
     }

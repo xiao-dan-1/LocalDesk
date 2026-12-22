@@ -79,13 +79,13 @@ pub(super) fn spawn_session_task(
     let bulk_tx = session.bulk_sender();
     let bulk_rx = session.bulk_receiver();
     let peer = conn.remote_address().to_string();
-    let counters = Arc::new(HostSessionCounters::new(max_bitrate_kbps, max_fps));
+    let counters = Arc::new(HostSessionCounters::new(max_bitrate_kbps));
     let v4 = session.resolution_match_enabled();
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
     let video_tx = session.video;
 
-    let mut abr_loop = HostAbrLoop::new(max_bitrate_kbps, conn.stats());
+    let mut abr_loop = HostAbrLoop::new(max_bitrate_kbps, max_fps, conn.stats());
     let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>(2);
     let stop_dgram_rx = Arc::clone(&session_stop);
     let guard_dgram_rx = Arc::clone(input_guard);

@@ -81,11 +81,10 @@ fn rates(rc: &mut Rate, k: u32, ceiling: u32) {
 
 // Only the caller-owned candidate is updated. The live configuration is
 // replaced after the synchronous reconfigure call succeeds.
-fn reconfigure_params(init: Init, next: &mut Config, kbps: u32, ceiling: u32, fps: u32) -> Reconfigure {
+fn reconfigure_params(init: Init, next: &mut Config, kbps: u32, ceiling: u32) -> Reconfigure {
     rates(&mut next.rc, kbps, ceiling);
     let mut request = Reconfigure::new();
     request.params = init;
-    request.params.fps = fps;
     request.params.cfg = from_mut(next);
     request.flags = RECONFIG_PRESERVE_REF_AND_RC;
     request
@@ -747,20 +746,16 @@ impl Native {
         );
         Ok(s)
     }
-    pub fn fps(&self) -> u32 {
-        self.init.fps
-    }
-    pub fn reconfigure(&mut self, k: u32, fps: u32) -> Result<()> {
+    pub fn reconfigure(&mut self, k: u32) -> Result<()> {
         let _bound = self.ready.cuda().map(|cu| cu.enter()).transpose()?;
         let mut next = self.config.clone();
-        let mut r = reconfigure_params(self.init, &mut next, k, self.stream.spec.bitrate_kbps, fps);
+        let mut r = reconfigure_params(self.init, &mut next, k, self.stream.spec.bitrate_kbps);
         let ops = self.ready.ops();
         ops.call(
             ops.driver.table.reconfigure,
             from_mut(&mut r).cast(),
             "reconfigureEncoder",
         )?;
-        self.init.fps = fps;
         self.config = next;
         self.init.cfg = from_mut(&mut *self.config);
         Ok(())
@@ -817,8 +812,8 @@ impl Native {
         #[cfg(windows)]
         if matches!(&*self.ready, Resources::Direct(_)) {
             let mut cpu = Self::cuda(self.stream.spec, None)?;
-            if k != self.stream.spec.bitrate_kbps || self.init.fps != self.stream.spec.fps {
-                cpu.reconfigure(k, self.init.fps)?
+            if k != self.stream.spec.bitrate_kbps {
+                cpu.reconfigure(k)?
             }
             *self = cpu;
         }
@@ -873,8 +868,8 @@ impl Native {
                 && current.backing.device() == lease.device())
         {
             let mut next = Self::direct(self.stream.spec, &lease)?;
-            if k != self.stream.spec.bitrate_kbps || self.init.fps != self.stream.spec.fps {
-                next.reconfigure(k, self.init.fps)?
+            if k != self.stream.spec.bitrate_kbps {
+                next.reconfigure(k)?
             }
             *self = next;
         }
@@ -1036,12 +1031,12 @@ mod tests {
                 let mut init = Init::new();
                 init.cfg = from_mut(&mut live);
                 init.width = spec.width;
-                init.fps = 60;
+                init.fps = spec.fps;
                 let mut candidate = live;
                 for rate in [12_000, 10200, 8400, 8399, 5880, 4116, 2000, 250, 12_000, 12_000] {
-                    let r = reconfigure_params(init, &mut candidate, rate, spec.bitrate_kbps, 30);
-                    assert_eq!(r.params.fps, 30);
-                    assert_eq!(init.fps, 60);
+                    let r = reconfigure_params(init, &mut candidate, rate, spec.bitrate_kbps);
+                    assert_eq!(r.params.fps, init.fps);
+                    assert_eq!(init.fps, spec.fps);
                     assert_eq!(r.version, 0xf001000c);
                     assert_eq!(r.params.version, 0xf005000c);
                     assert_eq!(r.flags, 0);

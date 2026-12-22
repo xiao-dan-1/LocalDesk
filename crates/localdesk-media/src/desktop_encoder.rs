@@ -114,7 +114,7 @@ impl DesktopEncoder {
                 // Retired still supports lazy FFmpeg recovery on the next encode.
                 if let Ok(mut original) = open(self.config) {
                     if self.bitrate != self.config.bitrate_kbps {
-                        original.reconfigure(self.bitrate, self.config.fps)?;
+                        original.reconfigure(self.bitrate)?;
                     }
                     self.active = ActiveEncoder::Native(Box::new(original));
                 }
@@ -198,27 +198,8 @@ impl DesktopEncoder {
     }
 
     pub fn update_rate(&mut self, k: u32) -> Result<()> {
-        self.update_rate_and_fps(k, self.effective_fps())
-    }
-
-    fn effective_fps(&self) -> u32 {
-        #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
-        if let ActiveEncoder::Native(n) = &self.active {
-            return n.fps();
-        }
-        self.config.fps
-    }
-
-    /// Keep the configured cadence for rebuilds and FFmpeg fallback. Only native
-    /// NVENC can change its per-picture budget without restarting the stream.
-    pub fn update_rate_and_fps(&mut self, k: u32, fps: u32) -> Result<()> {
         let k = k.clamp(250, self.config.bitrate_kbps.max(250));
-        let fps = if self.backend().is_native() && self.supports_idr_free_reconfig() {
-            fps.clamp(1, self.config.fps.max(1))
-        } else {
-            self.config.fps
-        };
-        if k == self.bitrate && fps == self.effective_fps() {
+        if k == self.bitrate {
             return Ok(());
         }
         match &mut self.active {
@@ -230,7 +211,7 @@ impl DesktopEncoder {
             }
             #[cfg(all(target_pointer_width = "64", any(target_os = "linux", windows)))]
             ActiveEncoder::Native(n) => {
-                if let Err(e) = n.reconfigure(k, fps) {
+                if let Err(e) = n.reconfigure(k) {
                     self.fallback(e)?;
                     return self.update_rate(k);
                 }
@@ -316,7 +297,7 @@ mod tests {
     use localdesk_proto::ChromaFormat;
 
     #[test]
-    fn ffmpeg_ignores_fps_hints_without_restarting() -> Result<()> {
+    fn update_rate_is_idempotent_and_clamps_accepted_bitrate() -> Result<()> {
         let config = EncoderConfig {
             width: 640,
             height: 360,
@@ -327,16 +308,18 @@ mod tests {
         };
         let mut encoder = DesktopEncoder::open(config, BackendChoice::Ffmpeg, None)?;
         let mut src = FineTextCapturer::new(config.width, config.height);
-        for (i, fps) in [60, 30, 15, 60].into_iter().enumerate() {
-            encoder.update_rate_and_fps(4000, fps)?;
-            assert_eq!(encoder.effective_fps(), 60);
-            let pkt = encoder.encode(&src.next_frame()?.expect("active source"), false)?;
+        for (i, k) in [4000, 4000, u32::MAX, 4000].into_iter().enumerate() {
+            encoder.update_rate(k)?;
+            assert_eq!(encoder.accepted_bitrate_kbps(), 4000);
+            let frame = src.next_frame()?.ok_or_else(|| anyhow::anyhow!("missing text frame"))?;
+            let pkt = encoder.encode(&frame, false)?;
             assert_eq!(pkt.header.is_keyframe, i == 0);
             assert_eq!(crate::annex_b_has_idr(&pkt), i == 0);
         }
-        encoder.update_rate_and_fps(3000, 30)?;
-        assert_eq!(encoder.accepted_bitrate_kbps(), 3000);
-        assert_eq!(encoder.effective_fps(), 60);
+        for (requested, accepted) in [(3000, 3000), (0, 250), (249, 250), (4001, 4000)] {
+            encoder.update_rate(requested)?;
+            assert_eq!(encoder.accepted_bitrate_kbps(), accepted);
+        }
         Ok(())
     }
 }

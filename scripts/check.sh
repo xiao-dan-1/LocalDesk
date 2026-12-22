@@ -9,7 +9,7 @@ usage() {
   echo "Usage: $0 [--no-hw | --hw-full]"
   echo "Default: verify 1080p hardware. --no-hw skips hardware gates."
   echo "--hw-full adds 1440p verification, CUDA-GL scaling quality and async rendering,"
-  echo "  native NVENC bitrate, dynamic FPS, resize/CUDA reuse and software fallback without CUDA."
+  echo "  native NVENC bitrate, VFR idle-to-burst bounds, resize/CUDA reuse and software fallback without CUDA."
 }
 if (( $# > 1 )); then usage >&2; exit 2; fi
 case "${1:-}" in
@@ -109,7 +109,7 @@ else
   if [[ $hw == full ]]; then
     verify_hw 2560 1440
     run_gpu_test tests::native_hardware -p localdesk-media --lib
-    run_gpu_test tests::native_dynamic_fps -p localdesk-media --lib
+    run_gpu_test tests::native_vfr_idle_burst_bounded -p localdesk-media --lib
     run_gpu_test native_nvenc::tests::native_resize_reuses_cuda_and_fallback_releases_it \
       -p localdesk-media --lib
     CUDA_VISIBLE_DEVICES=-1 run_gpu_test tests::auto_without_cuda_uses_software -p localdesk-media --lib

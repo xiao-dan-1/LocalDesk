@@ -3,7 +3,7 @@
 use super::telemetry::HostSessionCounters;
 use crate::pli::PliOrigin;
 use anyhow::Result;
-use localdesk_core::{AbrController, AbrSample};
+use localdesk_core::{AbrCadence, AbrController, AbrSample};
 use localdesk_transport::QuicStatsSnapshot;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -46,18 +46,20 @@ pub(super) fn should_apply_abr_reconfig(
     published_kbps: u32,
     desired_kbps: u32,
     max_kbps: u32,
-    measured_kbps: u32,
-    backpressure: u64,
+    sample: &AbrSample,
     elapsed_since_publish: Option<Duration>,
 ) -> bool {
     if desired_kbps == published_kbps {
         return false;
     }
     if desired_kbps < published_kbps {
-        if backpressure == 0 && desired_kbps > measured_kbps.saturating_mul(115) / 100 {
+        let effective_desired_kbps = sample.effective_budget_kbps(desired_kbps);
+        if sample.queue_backpressure == 0
+            && u64::from(effective_desired_kbps) > u64::from(sample.measured_kbps) * 115 / 100
+        {
             return false;
         }
-        return backpressure >= 4
+        return sample.queue_backpressure >= 4
             || desired_kbps <= published_kbps.saturating_mul(75) / 100
             || elapsed_since_publish.is_none_or(|d| d >= Duration::from_millis(2500));
     }
@@ -75,48 +77,10 @@ pub(super) fn after_rate_update<T>(
     }
 }
 
-/// A half-weight exponential average plus three consecutive votes. A single
-/// spike must not earn further votes while its tail is still in the average.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct FpsFilter {
-    average: Option<f64>,
-    candidate: u32,
-    votes: u8,
-}
-
-impl FpsFilter {
-    pub(super) fn sample(&mut self, frames: u64, interval: Duration, max: u32) -> Option<u32> {
-        if frames < 3 || interval.is_zero() {
-            *self = Self::default();
-            return None;
-        }
-        let raw = (frames as f64 / interval.as_secs_f64()).min(f64::from(max));
-        let avg = self.average.map_or(raw, |prev| (prev + raw) * 0.5);
-        self.average = Some(avg);
-        let bucket = |fps: f64| {
-            [15, 20, 30, 45, 60, max]
-                .into_iter()
-                .filter(|&v| v <= max)
-                .min_by_key(|&v| v.abs_diff(fps.round() as u32))
-                .unwrap_or(max)
-        };
-        let next = bucket(avg);
-        if next != self.candidate {
-            self.candidate = next;
-            self.votes = 0;
-        }
-        if next != bucket(raw) {
-            self.votes = 0;
-            return None;
-        }
-        self.votes = self.votes.saturating_add(1);
-        (self.votes == 3).then_some(next)
-    }
-}
-
 pub(super) struct HostAbrLoop {
     pub(super) abr: AbrController,
     max_bitrate_kbps: u32,
+    max_fps: u32,
     last_publish_at: Option<Instant>,
     last_drop_at: Option<Instant>,
     last_sample_at: Option<Instant>,
@@ -127,10 +91,15 @@ pub(super) struct HostAbrLoop {
 }
 
 impl HostAbrLoop {
-    pub(super) fn new(max_bitrate_kbps: u32, initial_quic: QuicStatsSnapshot) -> Self {
+    pub(super) fn new(
+        max_bitrate_kbps: u32,
+        max_fps: u32,
+        initial_quic: QuicStatsSnapshot,
+    ) -> Self {
         Self {
             abr: AbrController::new(max_bitrate_kbps),
             max_bitrate_kbps: max_bitrate_kbps.max(500),
+            max_fps,
             last_publish_at: None,
             last_drop_at: None,
             last_sample_at: None,
@@ -166,9 +135,6 @@ impl HostAbrLoop {
         let measured_kbps = (u128::from(qd.udp_tx_bytes) * 8_000 / interval.as_micros().max(1))
             .min(u128::from(u32::MAX)) as u32;
         let mut rates = counters.lock_rates();
-        // Publish under the same lock as bitrate, including ticks on which
-        // the bitrate gate defers an adjustment.
-        rates.sample_fps(d_frames, interval);
         let published_kbps = rates.published_kbps;
         let space_drops = rates.encoder.is_some_and(|e| e.needs_drop_spacing);
         let sample = AbrSample {
@@ -182,6 +148,10 @@ impl HostAbrLoop {
             queue_backpressure: d_qbp,
             send_dropped: d_drop,
             active_frames: d_frames,
+            cadence: Some(AbrCadence {
+                max_fps: self.max_fps,
+                interval_us: interval.as_micros().min(u128::from(u64::MAX)) as u64,
+            }),
         };
         let decision = self.abr.update(sample);
         let desired_kbps = self.abr.current_bitrate_kbps();
@@ -211,8 +181,7 @@ impl HostAbrLoop {
                 published_kbps,
                 desired_kbps,
                 self.max_bitrate_kbps,
-                measured_kbps,
-                d_qbp,
+                &sample,
                 elapsed,
             ) {
                 return;

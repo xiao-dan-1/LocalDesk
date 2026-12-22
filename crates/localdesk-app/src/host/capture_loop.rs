@@ -223,9 +223,8 @@ pub(super) async fn serve_sessions_inner(
             let mut capture_active = true;
             let mut redraw_pacer = ContinuousRedrawPacer::new(frame_interval);
             let mut encode = |encoder: &mut DesktopEncoder, frame: &Arc<CapturedFrame>,
-                              key: bool, counters: &HostSessionCounters, published: (u32, u32)| {
-                let (kbps, fps) = published;
-                let update = encoder.update_rate_and_fps(kbps, fps)
+                              key: bool, counters: &HostSessionCounters, published_kbps: u32| {
+                let update = encoder.update_rate(published_kbps)
                     .map(|()| encoder.accepted_bitrate_kbps());
                 let (accepted, packet) = after_rate_update(update, || encoder.encode_shared(frame, key));
                 if let Some(observe) = &mut encoder_observer {
@@ -435,9 +434,6 @@ pub(super) async fn serve_sessions_inner(
                             match rebuilt {
                                 Ok(()) => {
                                     encoder_cfg = next_cfg;
-                                    if let Some(s) = &session {
-                                        s.counters.lock_rates().reset_fps();
-                                    }
                                     let (enc_w, enc_h) = encoder.output_resolution();
                                     quic_host_cap.update_stream_info(
                                         enc_w,
@@ -488,11 +484,10 @@ pub(super) async fn serve_sessions_inner(
                     let tx = &session.video;
                     let counters = &session.counters;
                     let key = session.keyframe.swap(false, Ordering::AcqRel);
-                    let rates = counters.rates();
-                    let published = (rates.published_kbps, rates.published_fps);
+                    let published_kbps = counters.rates().published_kbps;
                     let active = capturer.is_available() && !session.paused.load(Ordering::Acquire);
                     let send = if fresh {
-                        if counters.should_defer(key, tx.capacity(), tx.max_capacity(), rates.published_kbps) {
+                        if counters.should_defer(key, tx.capacity(), tx.max_capacity(), published_kbps) {
                             cache.defer(session.sid);
                             counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
                             false
@@ -508,7 +503,7 @@ pub(super) async fn serve_sessions_inner(
                         if let Some(frame) = cache.frame() {
                             let anchor = frame_pace_anchor(Instant::now(), tick_start, frame_interval);
                             let was_native = encoder.backend().is_native();
-                            let res = encode(&mut encoder, frame, key, counters, published);
+                            let res = encode(&mut encoder, frame, key, counters, published_kbps);
                             // Both reconfiguration and submission can retire the native session.
                             if was_native && !encoder.backend().is_native() {
                                 capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());

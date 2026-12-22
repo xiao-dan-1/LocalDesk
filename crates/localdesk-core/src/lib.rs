@@ -453,7 +453,14 @@ fn rising_send_queue_preserves_keys_and_ignores_idle_rtt() {
     assert!(!stalled.defer(true, 0));
 }
 
-/// One 500ms interval snapshot fed into [`AbrController`].
+/// Configured frame rate and actual duration of one ABR sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbrCadence {
+    pub max_fps: u32,
+    pub interval_us: u64,
+}
+
+/// One interval snapshot fed into [`AbrController`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AbrSample {
     /// Measured QUIC transmit rate for this interval, including protocol overhead.
@@ -468,6 +475,24 @@ pub struct AbrSample {
     pub queue_backpressure: u64,
     pub send_dropped: u64,
     pub active_frames: u64,
+    pub cadence: Option<AbrCadence>,
+}
+
+impl AbrSample {
+    /// Scale a fixed per-frame budget to the observed cadence. The 40% floor
+    /// keeps sparse cursor or typing updates from qualifying as a busy stream.
+    pub fn effective_budget_kbps(&self, nominal_kbps: u32) -> u32 {
+        let Some(AbrCadence { max_fps, interval_us }) = self.cadence else {
+            return nominal_kbps;
+        };
+        if max_fps == 0 || interval_us == 0 {
+            return nominal_kbps;
+        }
+        let raw_bps = u128::from(self.active_frames) * 10_000 * 1_000_000
+            / (u128::from(max_fps) * u128::from(interval_us));
+        let effective_bps = raw_bps.clamp(4_000, 10_000);
+        (u128::from(nominal_kbps) * effective_bps / 10_000) as u32
+    }
 }
 
 /// Bitrate adjustment emitted by [`AbrController`] when hysteresis threshold is met.
@@ -609,7 +634,9 @@ impl AbrController {
 
         let current = self.current_bitrate_kbps;
         let applied = sample.applied_kbps.unwrap_or(current);
-        let utilized = |kbps: u32| u64::from(sample.measured_kbps) * 100 >= u64::from(kbps) * 55;
+        let utilized = |kbps: u32| {
+            u64::from(sample.measured_kbps) * 100 >= u64::from(sample.effective_budget_kbps(kbps)) * 55
+        };
         let (target, reason) = if loss_rate >= 0.02
             || sample.congestion_events >= 2
             || sample.send_dropped > 0
@@ -1758,24 +1785,84 @@ mod tests {
         }
     }
 
-    #[test]
-    fn abr_30fps_recovers_when_per_frame_budget_is_restored() {
-        let mut abr = AbrController::new(12_000);
-        let clean = active_30fps();
-        abr.update(AbrSample { congestion_events: 2, ..clean });
-        for _ in 0..10 {
-            assert_eq!(abr.update(AbrSample { measured_kbps: 4_368, ..clean }), None);
+    fn vfr_sample(active_frames: u64, measured_kbps: u32) -> AbrSample {
+        AbrSample {
+            cadence: Some(AbrCadence {
+                max_fps: 60,
+                interval_us: 500_000,
+            }),
+            active_frames,
+            measured_kbps,
+            ..active_30fps()
         }
+    }
+
+    #[test]
+    fn abr_30fps_vfr_recovers_without_mutating_encoder_fps() {
+        let mut abr = AbrController::new(12_000);
+        let clean = vfr_sample(15, 4_368);
+        abr.update(AbrSample { congestion_events: 2, ..clean });
         assert_eq!(abr.current_bitrate_kbps(), 8_400);
+        assert_eq!(clean.effective_budget_kbps(8_400), 4_200);
         let mut steps = Vec::new();
         for _ in 0..12 {
-            let measured_kbps = abr.current_bitrate_kbps() * 90 / 100;
-            if let Some(d) = abr.update(AbrSample { measured_kbps, ..clean }) {
+            if let Some(d) = abr.update(clean) {
                 assert_eq!(d.reason, "recovery");
                 steps.push(d.new_bitrate_kbps);
             }
         }
         assert_eq!(steps, [10_080, 12_000]);
+    }
+
+    #[test]
+    fn abr_vfr_blocks_quiet_30fps_and_low_fps_typing() {
+        for (frames, measured, target) in [
+            (15, 2_000, 8_400),
+            (3, 840, 8_400),
+            (3, 150, 1_500),
+            (6, 1_680, 8_400),
+            (30, 4_368, 8_400),
+        ] {
+            let mut abr = AbrController::new(12_000);
+            let sample = vfr_sample(frames, measured);
+            while abr.current_bitrate_kbps() > target {
+                assert!(abr.update(AbrSample { congestion_events: 2, ..sample }).is_some());
+            }
+            assert_eq!(abr.current_bitrate_kbps(), target);
+            for _ in 0..20 {
+                assert_eq!(abr.update(sample), None);
+                assert!(!abr.recovery_ready());
+            }
+            assert_eq!(abr.current_bitrate_kbps(), target);
+        }
+    }
+
+    #[test]
+    fn abr_24fps_vfr_recovers_and_effective_budget_handles_edge_cases() {
+        let sample = vfr_sample(12, 2_400);
+        assert_eq!(sample.effective_budget_kbps(8_400), 3_360);
+        let mut abr = AbrController::new(12_000);
+        abr.update(AbrSample { congestion_events: 2, ..sample });
+        for _ in 0..8 {
+            abr.update(sample);
+        }
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
+
+        let budget = |max_fps, interval_us| {
+            AbrSample {
+                cadence: Some(AbrCadence { max_fps, interval_us }),
+                ..sample
+            }
+            .effective_budget_kbps(10_000)
+        };
+        assert_eq!(active_30fps().effective_budget_kbps(4_116), 4_116);
+        assert_eq!(budget(0, 500_000), 10_000);
+        assert_eq!(budget(60, 0), 10_000);
+        assert_eq!(budget(48, 500_000), 5_000);
+        assert_eq!(budget(60, 333_333), 6_000);
+        assert_eq!(budget(u32::MAX, u64::MAX), 4_000);
+        assert_eq!(vfr_sample(30, 0).effective_budget_kbps(u32::MAX), u32::MAX);
+        assert_eq!(vfr_sample(u64::MAX, 0).effective_budget_kbps(u32::MAX), u32::MAX);
     }
 
     #[test]
@@ -2035,6 +2122,7 @@ mod tests {
                     queue_backpressure: rng.next() % 6,
                     send_dropped: rng.next() % 2,
                     active_frames: rng.next() % 30,
+                    cadence: None,
                 };
                 if let Some(d) = abr.update(sample) {
                     assert_ne!(d.old_bitrate_kbps, d.new_bitrate_kbps);
