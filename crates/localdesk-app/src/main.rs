@@ -12,6 +12,7 @@ mod osd;
 mod osd_font;
 mod pli;
 mod sys_metrics;
+mod telemetry_analyze;
 mod telemetry_check;
 mod verify;
 mod viewer;
@@ -133,6 +134,8 @@ enum Commands {
     Doctor,
     /// Check real-session telemetry-*.jsonl against latency, HW codec, jitter, and loss gates.
     CheckTelemetry(CheckTelemetryArgs),
+    /// Analyze telemetry-*.jsonl to attribute bottlenecks and compare two runs with a noise floor.
+    AnalyzeTelemetry(AnalyzeTelemetryArgs),
     /// Manage saved host profiles and aliases in known_hosts.
     Hosts(HostsArgs),
 }
@@ -215,6 +218,28 @@ struct CheckTelemetryArgs {
     /// Maximum allowed QUIC packet loss rate percentage.
     #[arg(long, default_value_t = 0.5)]
     max_loss_rate_pct: f64,
+}
+
+#[derive(Args)]
+pub(crate) struct AnalyzeTelemetryArgs {
+    /// Path to telemetry-*.jsonl (defaults to newest non-empty file in --log-dir or default log dir).
+    #[arg(long)]
+    pub(crate) file: Option<PathBuf>,
+    /// Filter sessions by role (viewer or host).
+    #[arg(long)]
+    pub(crate) role: Option<String>,
+    /// Filter sessions by session_id.
+    #[arg(long)]
+    pub(crate) session_id: Option<u64>,
+    /// Baseline telemetry file to compare against the analyzed file.
+    #[arg(long)]
+    pub(crate) compare: Option<PathBuf>,
+    /// Print a single JSON document to stdout.
+    #[arg(long, default_value_t = false)]
+    pub(crate) json: bool,
+    /// Exit non-zero when compare mode reports a regression outside the noise floor.
+    #[arg(long, default_value_t = false)]
+    pub(crate) fail_on_regression: bool,
 }
 
 #[derive(Args)]
@@ -473,6 +498,7 @@ enum Dispatch {
 enum ImmediateCommand {
     BenchCompare(BenchCompareArgs),
     CheckTelemetry(CheckTelemetryArgs),
+    AnalyzeTelemetry(AnalyzeTelemetryArgs),
     GdmUnlockHelper,
     DisplayRestoreWatchdog(Option<PathBuf>),
     Monitors,
@@ -508,6 +534,7 @@ impl Commands {
                 BenchAction::Compare(args) => Immediate(ImmediateCommand::BenchCompare(args)),
             },
             Self::CheckTelemetry(args) => Immediate(ImmediateCommand::CheckTelemetry(args)),
+            Self::AnalyzeTelemetry(args) => Immediate(ImmediateCommand::AnalyzeTelemetry(args)),
             Self::DisplayRestoreWatchdog { mock_state_file } => {
                 Immediate(ImmediateCommand::DisplayRestoreWatchdog(mock_state_file))
             }
@@ -522,6 +549,7 @@ impl Commands {
     fn console_log(&self) -> ConsoleLog {
         let json = match self {
             Self::BenchRemote(args) => args.json,
+            Self::AnalyzeTelemetry(args) => args.json,
             Self::Bench(args) => match &args.action {
                 BenchAction::Local(local) => local.json,
                 BenchAction::Remote(remote) => remote.json,
@@ -690,6 +718,17 @@ async fn run_immediate(command: ImmediateCommand, log_dir: Option<PathBuf>) -> R
                 max_jitter_p95_ms: args.max_jitter_p95_ms,
                 max_dropped_frames: args.max_dropped_frames,
                 max_loss_rate_pct: args.max_loss_rate_pct,
+            })
+        }
+        ImmediateCommand::AnalyzeTelemetry(args) => {
+            telemetry_analyze::run_analyze_telemetry(telemetry_analyze::AnalyzeOptions {
+                file: args.file,
+                log_dir,
+                role: args.role,
+                session_id: args.session_id,
+                compare: args.compare,
+                json: args.json,
+                fail_on_regression: args.fail_on_regression,
             })
         }
         ImmediateCommand::DisplayRestoreWatchdog(path) => {

@@ -32,7 +32,7 @@ pub struct CheckTelemetryOptions {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowKind {
+pub(crate) enum WindowKind {
     Interval,
     SessionEnd,
     Other,
@@ -49,52 +49,58 @@ impl From<&str> for WindowKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JitterMetric {
+pub(crate) enum JitterMetric {
     Raw,
     Active,
     Transit,
 }
 
 #[derive(Debug, Clone)]
-struct TelemetryRecord {
-    ts_utc: String,
-    event: WindowKind,
-    session_id: u64,
-    version: String,
-    role: String,
-    mode: String,
-    peer: String,
-    width: u64,
-    height: u64,
-    chroma: String,
-    encoder: Option<String>,
-    decoder: Option<String>,
-    elapsed_ms: u64,
-    window_ms: u64,
-    encode: StageSummaryJson,
-    decode_queue: Option<StageSummaryJson>,
-    decode_exec: Option<StageSummaryJson>,
-    present: Option<StageSummaryJson>,
-    total: Option<StageSummaryJson>,
-    frames: u64,
-    stats_samples: Option<u64>,
-    stats_truncated: Option<bool>,
-    jitter: StageSummaryJson,
-    active_jitter: Option<StageSummaryJson>,
-    transit_jitter: Option<StageSummaryJson>,
-    active_jitter_samples: Option<u64>,
-    frames_dropped: u64,
-    codec_errors: u64,
-    quic_lost_packets: u64,
-    quic_sent_packets: u64,
-    quic_loss_rate_pct: f64,
-    log_dropped_events: u64,
+pub(crate) struct TelemetryRecord {
+    pub(crate) ts_utc: String,
+    pub(crate) event: WindowKind,
+    pub(crate) session_id: u64,
+    pub(crate) version: String,
+    pub(crate) role: String,
+    pub(crate) mode: String,
+    pub(crate) peer: String,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) chroma: String,
+    pub(crate) encoder: Option<String>,
+    pub(crate) decoder: Option<String>,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) window_ms: u64,
+    pub(crate) encode: StageSummaryJson,
+    pub(crate) net: Option<StageSummaryJson>,
+    pub(crate) decode: Option<StageSummaryJson>,
+    pub(crate) decode_queue: Option<StageSummaryJson>,
+    pub(crate) decode_exec: Option<StageSummaryJson>,
+    pub(crate) present: Option<StageSummaryJson>,
+    pub(crate) total: Option<StageSummaryJson>,
+    pub(crate) frames: u64,
+    pub(crate) fps: f64,
+    pub(crate) stats_samples: Option<u64>,
+    pub(crate) stats_truncated: Option<bool>,
+    pub(crate) jitter: StageSummaryJson,
+    pub(crate) active_jitter: Option<StageSummaryJson>,
+    pub(crate) transit_jitter: Option<StageSummaryJson>,
+    pub(crate) active_jitter_samples: Option<u64>,
+    pub(crate) frames_dropped: u64,
+    pub(crate) codec_errors: u64,
+    pub(crate) quic_lost_packets: u64,
+    pub(crate) quic_sent_packets: u64,
+    pub(crate) quic_loss_rate_pct: f64,
+    pub(crate) bitrate_kbps: f64,
+    pub(crate) quic_rtt_ms: f64,
+    pub(crate) quic_min_rtt_ms: f64,
+    pub(crate) log_dropped_events: u64,
 }
 
 impl TelemetryRecord {
     // Transit is diagnostic. Its presence must never bypass the existing
     // active gate or the raw gate on older records.
-    fn gated_jitter(&self) -> JitterMetric {
+    pub(crate) fn gated_jitter(&self) -> JitterMetric {
         if self.active_jitter_samples.is_some() || self.active_jitter.is_some() {
             JitterMetric::Active
         } else {
@@ -102,7 +108,7 @@ impl TelemetryRecord {
         }
     }
 
-    fn jitter_p95(&self, metric: JitterMetric) -> Option<f64> {
+    pub(crate) fn jitter_p95(&self, metric: JitterMetric) -> Option<f64> {
         match metric {
             JitterMetric::Raw => self.jitter.p95,
             JitterMetric::Active => self.active_jitter?.p95,
@@ -110,7 +116,7 @@ impl TelemetryRecord {
         }
     }
 
-    fn validate_active_samples(&self) -> Result<()> {
+    pub(crate) fn validate_active_samples(&self) -> Result<()> {
         // A Viewer with no presentations may report received frames and zero samples.
         // Older logs do not include the sample count.
         if self.stats_samples == Some(0) {
@@ -135,7 +141,7 @@ impl TelemetryRecord {
         Ok(())
     }
 
-    fn from_json_line(line: &str) -> Result<Self> {
+    pub(crate) fn from_json_line(line: &str) -> Result<Self> {
         let raw: TelemetryJsonRecord =
             serde_json::from_str(line).context("parse telemetry JSON line")?;
         let latency = raw.latency_ms.unwrap_or_default();
@@ -155,11 +161,14 @@ impl TelemetryRecord {
             elapsed_ms: raw.elapsed_ms,
             window_ms: raw.window_ms,
             encode: latency.encode.unwrap_or_default(),
+            net: latency.net,
+            decode: latency.decode,
             decode_queue: latency.decode_queue,
             decode_exec: latency.decode_exec,
             present: latency.present,
             total: latency.total,
             frames: raw.frames,
+            fps: raw.fps,
             stats_samples: raw.stats_samples,
             stats_truncated: raw.stats_truncated,
             jitter: raw.inter_frame_jitter_ms.unwrap_or_default(),
@@ -171,19 +180,22 @@ impl TelemetryRecord {
             quic_lost_packets: raw.transport.quic_lost_packets,
             quic_sent_packets: raw.transport.quic_sent_packets,
             quic_loss_rate_pct: raw.transport.quic_loss_rate_pct,
+            bitrate_kbps: raw.transport.bitrate_kbps,
+            quic_rtt_ms: raw.transport.quic_rtt_ms,
+            quic_min_rtt_ms: raw.transport.quic_min_rtt_ms,
             log_dropped_events: raw.log_dropped_events,
         })
     }
 }
 
 #[derive(Debug, Clone)]
-struct SessionGroup {
-    records: Vec<TelemetryRecord>,
-    last_elapsed_ms: u64,
-    last_seq: usize,
+pub(crate) struct SessionGroup {
+    pub(crate) records: Vec<TelemetryRecord>,
+    pub(crate) last_elapsed_ms: u64,
+    pub(crate) last_seq: usize,
 }
 
-fn group_sessions(records: Vec<TelemetryRecord>) -> Vec<SessionGroup> {
+pub(crate) fn group_sessions(records: Vec<TelemetryRecord>) -> Vec<SessionGroup> {
     let mut sessions: Vec<SessionGroup> = Vec::new();
     let mut active_by_key: HashMap<(String, u64, String, String), usize> = HashMap::new();
 
@@ -794,7 +806,7 @@ fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<
     rows
 }
 
-fn discover_telemetry_file(log_dir: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn discover_telemetry_file(log_dir: Option<&Path>) -> Result<PathBuf> {
     let dir = match log_dir {
         Some(d) => d.to_path_buf(),
         None => default_config_dir()
@@ -829,7 +841,7 @@ fn discover_telemetry_file(log_dir: Option<&Path>) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("no non-empty telemetry-*.jsonl found in {}", dir.display()))
 }
 
-fn load_telemetry_records(path: &Path) -> Result<(Vec<TelemetryRecord>, usize)> {
+pub(crate) fn load_telemetry_records(path: &Path) -> Result<(Vec<TelemetryRecord>, usize)> {
     let file = File::open(path)
         .with_context(|| format!("open telemetry file {}", path.display()))?;
     let reader = BufReader::new(file);
