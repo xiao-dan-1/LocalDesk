@@ -10,6 +10,8 @@ pub(super) const MAX_CONCURRENT_VIDEO_RECV: usize = 4;
 const MAX_REORDER_QUEUE: usize = 4;
 const MAX_BUFFERED_VIDEO_FRAMES: usize = NORMAL_WINDOW + MAX_REORDER_QUEUE;
 pub(super) const VIDEO_STALL_TIMEOUT: Duration = Duration::from_millis(500);
+const PLI_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_PLI_ATTEMPTS: u8 = 3;
 
 #[derive(Debug)]
 pub(crate) struct ReorderOutput {
@@ -38,6 +40,8 @@ pub(crate) struct VideoReorderBuffer {
     gap_deadline: Option<Instant>,
     full_deadline: Option<Instant>,
     pli_sent_for_stall: bool,
+    pli_retry_at: Option<Instant>,
+    pli_attempts: u8,
 }
 
 impl VideoReorderBuffer {
@@ -51,6 +55,8 @@ impl VideoReorderBuffer {
             gap_deadline: None,
             full_deadline: None,
             pli_sent_for_stall: false,
+            pli_retry_at: None,
+            pli_attempts: 0,
         }
     }
 
@@ -60,19 +66,19 @@ impl VideoReorderBuffer {
         if reading >= MAX_CONCURRENT_VIDEO_RECV || total >= MAX_BUFFERED_VIDEO_FRAMES {
             // A full set of unfinished reads has no completed packet to start a gap timer.
             self.full_deadline.get_or_insert(now + self.stall_timeout);
-            return (false, self.stall_deadline());
+            return (false, self.wake_deadline());
         }
         self.full_deadline = None;
         if total < NORMAL_WINDOW || self.pli_sent_for_stall {
             self.lookahead_at = None;
-            return (true, self.gap_deadline);
+            return (true, self.wake_deadline());
         }
         // One grace period per gap, not per accepted stream. No wait on the normal path.
         let at = *self.lookahead_at.get_or_insert(now + LOOKAHEAD_GRACE);
         if now < at {
-            (false, Some(self.gap_deadline.map_or(at, |t| t.min(at))))
+            (false, Some(self.wake_deadline().map_or(at, |t| t.min(at))))
         } else {
-            (true, self.gap_deadline)
+            (true, self.wake_deadline())
         }
     }
 
@@ -83,16 +89,40 @@ impl VideoReorderBuffer {
         }
     }
 
+    /// A recovery PLI can be throttled or dropped by the host, so keep retrying
+    /// while the stream is stalled and an IDR has not yet arrived.
+    fn retry_deadline(&self) -> Option<Instant> {
+        if self.pli_sent_for_stall && (self.next_expected.is_some() || !self.pending.is_empty()) {
+            self.pli_retry_at
+        } else {
+            None
+        }
+    }
+
+    fn wake_deadline(&self) -> Option<Instant> {
+        match (self.stall_deadline(), self.retry_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     pub(super) fn poll_stall(&mut self, now: Instant) -> StallAction {
-        if self.stall_deadline().is_none_or(|t| now < t) {
+        let stall_due = self.stall_deadline().is_some_and(|t| now >= t);
+        let retry_due = self.retry_deadline().is_some_and(|t| now >= t);
+        if !stall_due && !retry_due {
             return StallAction::default();
         }
         let cancel_oldest = self.full_deadline.is_some_and(|t| now >= t);
         if cancel_oldest {
             self.full_deadline = None;
         }
-        let request_keyframe = !self.pli_sent_for_stall;
+        let request_keyframe = !self.pli_sent_for_stall || retry_due;
         self.pli_sent_for_stall = true;
+        if request_keyframe {
+            self.pli_attempts = self.pli_attempts.saturating_add(1);
+            self.pli_retry_at = (self.pli_attempts < MAX_PLI_ATTEMPTS)
+                .then(|| now + PLI_RETRY_INTERVAL);
+        }
         self.gap_deadline = None;
         StallAction {
             cancel_oldest,
@@ -142,6 +172,8 @@ impl VideoReorderBuffer {
             self.next_expected = Some(next);
             self.lookahead_at = None;
             self.pli_sent_for_stall = false;
+            self.pli_retry_at = None;
+            self.pli_attempts = 0;
             self.gap_deadline = (!self.pending.is_empty()).then(|| now + self.stall_timeout);
             return ReorderOutput {
                 ready,
@@ -264,6 +296,39 @@ mod tests {
         buf.push(mk_pkt(5, true), 5, 23, deadline + VIDEO_STALL_TIMEOUT);
         assert_eq!(buf.stall_deadline(), None);
         assert!(!buf.pli_sent_for_stall);
+    }
+
+    #[test]
+    fn stalled_pli_retries_until_progress_or_keyframe() {
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        let t0 = Instant::now();
+        let idr = buf.push(mk_pkt(0, true), 0, 3, t0);
+        assert_eq!(idr.ready.len(), 1);
+        // Frame 1 is missing; frame 2 is buffered out of order.
+        let gap_at = t0 + Duration::from_millis(10);
+        let out = buf.push(mk_pkt(2, false), 2, 11, gap_at);
+        assert!(out.ready.is_empty());
+        let first = gap_at + VIDEO_STALL_TIMEOUT;
+        assert!(buf.poll_stall(first).request_keyframe);
+
+        // If the host throttled or ignored that PLI, the viewer must ask again
+        // instead of waiting forever for an IDR that was never requested.
+        let retry = first + PLI_RETRY_INTERVAL;
+        assert_eq!(buf.receive_plan(0, first + Duration::from_millis(100)).1, Some(retry));
+        assert!(!buf.poll_stall(retry - Duration::from_millis(1)).request_keyframe);
+        assert!(buf.poll_stall(retry).request_keyframe);
+        let retry2 = retry + PLI_RETRY_INTERVAL;
+        assert_eq!(buf.receive_plan(0, retry).1, Some(retry2));
+        assert!(buf.poll_stall(retry2).request_keyframe);
+        // Retries are bounded so a long pause/outage cannot generate PLI traffic forever.
+        assert_eq!(buf.receive_plan(0, retry2).1, None);
+        assert!(!buf.poll_stall(retry2 + PLI_RETRY_INTERVAL).request_keyframe);
+
+        // Progress resets the retry state.
+        let out = buf.push(mk_pkt(1, false), 1, 7, retry + Duration::from_millis(10));
+        let ready: Vec<_> = out.ready.iter().map(|pkt| pkt.header.seq).collect();
+        assert_eq!(ready, [1, 2]);
+        assert_eq!(buf.receive_plan(0, retry + Duration::from_millis(20)), (true, None));
     }
 
     #[test]
