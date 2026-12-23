@@ -638,15 +638,16 @@ impl AbrController {
             u64::from(sample.measured_kbps) * 100 >= u64::from(sample.effective_budget_kbps(kbps)) * 55
         };
         // Path/local stall signals only prove the encoder target is limiting
-        // when the stream actually pushes near the configured budget. During a
-        // path RTT spike or blocked send path, an app-limited stream reports
-        // high backpressure with near-zero throughput; cutting its target
-        // ratchets to the floor without relieving the stall.
-        let rate_utilized = utilized(current);
+        // when the stream actually pushes near the configured cap. During a
+        // path RTT spike or blocked send path, an app-limited/VFR stream reports
+        // high backpressure at a small fraction of the nominal cap; cutting a
+        // non-binding target ratchets to the floor without relieving the stall.
+        let local_rate_utilized =
+            u64::from(sample.measured_kbps) * 100 >= u64::from(current) * 55;
         let network_severe = loss_rate >= 0.02
             || sample.congestion_events >= 2
             || sample.send_dropped > 0;
-        let local_severe = rate_utilized
+        let local_severe = local_rate_utilized
             && (sample.queue_backpressure >= 5
                 || (sample.active_frames >= 3 && rtt_inflation_us >= 45_000)
                 || (sample.queue_backpressure >= 2 && rtt_inflation_us >= 25_000));
@@ -660,7 +661,7 @@ impl AbrController {
             (next, "severe_congestion")
         } else if loss_rate >= 0.005
             || sample.congestion_events >= 1
-            || (rate_utilized && sample.queue_backpressure >= 4)
+            || (local_rate_utilized && sample.queue_backpressure >= 4)
         {
             self.clean_ticks = 0;
             self.cooldown_ticks = 1;
@@ -668,7 +669,7 @@ impl AbrController {
             self.bp_streak = 0;
             let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
             (next, "mild_congestion")
-        } else if rate_utilized && sample.queue_backpressure >= 2 {
+        } else if local_rate_utilized && sample.queue_backpressure >= 2 {
             self.bp_streak = self.bp_streak.saturating_add(1);
             self.rtt_streak = 0;
             self.clean_ticks = 0;
@@ -680,7 +681,7 @@ impl AbrController {
             } else {
                 return None;
             }
-        } else if rate_utilized && sample.active_frames >= 3 && rtt_inflation_us >= 20_000 {
+        } else if local_rate_utilized && sample.active_frames >= 3 && rtt_inflation_us >= 20_000 {
             self.clean_ticks = 0;
             self.bp_streak = 0;
             self.rtt_streak = self.rtt_streak.saturating_add(1);
@@ -2027,6 +2028,54 @@ mod tests {
             );
         }
         assert_eq!(abr.current_bitrate_kbps(), 12_000);
+    }
+
+    #[test]
+    fn abr_vfr_rtt_spike_below_nominal_utilization_does_not_cut() {
+        let cadence = Some(AbrCadence {
+            max_fps: 60,
+            interval_us: 500_000,
+        });
+        let sparse = AbrSample {
+            active_frames: 8,
+            measured_kbps: 3_000,
+            rtt_us: 20_000,
+            min_rtt_us: 5_000,
+            sent_packets: 120,
+            cadence,
+            ..Default::default()
+        };
+        let mut abr = AbrController::new(12_000);
+        for _ in 0..3 {
+            assert_eq!(abr.update(sparse), None);
+        }
+        // 3,000 kbps clears the VFR-scaled effective budget (40% floor -> 55%
+        // = 2,640 kbps) but is far below 55% of the nominal 12,000 kbps cap.
+        // A path RTT spike cannot be relieved by cutting a non-binding cap.
+        let spike = AbrSample {
+            rtt_us: 155_000,
+            queue_backpressure: 8,
+            ..sparse
+        };
+        assert_eq!(abr.update(spike), None);
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
+
+        // A stream actually pushing near the nominal cap still fast-drops.
+        let busy = AbrSample {
+            active_frames: 30,
+            measured_kbps: 9_000,
+            rtt_us: 20_000,
+            ..sparse
+        };
+        assert_eq!(abr.update(busy), None);
+        let busy_spike = AbrSample {
+            rtt_us: 155_000,
+            ..busy
+        };
+        assert_eq!(
+            abr.update(busy_spike).map(|d| d.new_bitrate_kbps),
+            Some(8_400)
+        );
     }
 
     #[test]
