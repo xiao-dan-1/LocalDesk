@@ -39,6 +39,29 @@ pub(super) fn normalize_pointer_coords(x: f32, y: f32, stream_width: u32, stream
     Some((px, py))
 }
 
+const MAX_INPUT_BATCH: usize = 256;
+
+/// Collapse consecutive absolute-pointer samples to their latest position.
+/// Keys and pointer actions keep their exact order, but stale motion queued
+/// while an earlier D-Bus round trip is in flight never delays them.
+fn coalesce_input_batch(events: Vec<InputEvent>) -> Vec<InputEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        match ev {
+            InputEvent::MouseMoveAbs { x, y } => {
+                if let Some(InputEvent::MouseMoveAbs { x: lx, y: ly }) = out.last_mut() {
+                    *lx = x;
+                    *ly = y;
+                } else {
+                    out.push(InputEvent::MouseMoveAbs { x, y });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub(super) fn spawn_input_worker(
     remote_desktop: RemoteDesktop,
     session: Arc<PortalSessionGuard>,
@@ -52,33 +75,43 @@ pub(super) fn spawn_input_worker(
             PortalSessionGuard::RemoteDesktop(s) => s,
             PortalSessionGuard::ScreenCast(_) => return,
         };
-        while let Some(ev) = cmd_rx.recv().await {
-            if runtime.generation.load(Ordering::Acquire) != gen
-                || !runtime.available.load(Ordering::Acquire)
-            {
-                break;
+        'worker: while let Some(first) = cmd_rx.recv().await {
+            let mut batch = Vec::with_capacity(8);
+            batch.push(first);
+            while batch.len() < MAX_INPUT_BATCH {
+                match cmd_rx.try_recv() {
+                    Ok(ev) => batch.push(ev),
+                    Err(_) => break,
+                }
             }
-            // Read live stream node & dimensions so mid-session monitor switches stay aligned.
-            let stream_node_id = runtime.active_node_id.load(Ordering::Acquire);
-            let stream_width = runtime.width.load(Ordering::Acquire).max(1);
-            let stream_height = runtime.height.load(Ordering::Acquire).max(1);
-            if let Err(err) = dispatch_portal_input(
-                &remote_desktop,
-                rd_session,
-                stream_node_id,
-                stream_width,
-                stream_height,
-                &ev,
-            )
-            .await
-            {
-                warn!(target: crate::LOG_TARGET,
-                    generation = gen,
-                    error = %err,
-                    "Wayland RemoteDesktop input injection failed"
-                );
-                runtime.invalidate(gen, &format!("RemoteDesktop input failed: {err}"));
-                break;
+            for ev in coalesce_input_batch(batch) {
+                if runtime.generation.load(Ordering::Acquire) != gen
+                    || !runtime.available.load(Ordering::Acquire)
+                {
+                    break 'worker;
+                }
+                // Read live stream node & dimensions so mid-session monitor switches stay aligned.
+                let stream_node_id = runtime.active_node_id.load(Ordering::Acquire);
+                let stream_width = runtime.width.load(Ordering::Acquire).max(1);
+                let stream_height = runtime.height.load(Ordering::Acquire).max(1);
+                if let Err(err) = dispatch_portal_input(
+                    &remote_desktop,
+                    rd_session,
+                    stream_node_id,
+                    stream_width,
+                    stream_height,
+                    &ev,
+                )
+                .await
+                {
+                    warn!(target: crate::LOG_TARGET,
+                        generation = gen,
+                        error = %err,
+                        "Wayland RemoteDesktop input injection failed"
+                    );
+                    runtime.invalidate(gen, &format!("RemoteDesktop input failed: {err}"));
+                    break 'worker;
+                }
             }
         }
     });
@@ -204,5 +237,34 @@ impl Drop for WaylandInputInjector {
         if self.tracker.active_count() > 0 {
             let _ = self.release_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localdesk_proto::MouseButton;
+
+    #[test]
+    fn input_batch_coalesces_latest_motion_without_reordering_actions() {
+        let key = InputEvent::Key { scancode: 4, pressed: true };
+        let button = InputEvent::MouseButton { button: MouseButton::Left, pressed: true };
+        let batch = coalesce_input_batch(vec![
+            InputEvent::MouseMoveAbs { x: 0.1, y: 0.2 },
+            InputEvent::MouseMoveAbs { x: 0.3, y: 0.4 },
+            InputEvent::MouseMoveAbs { x: 0.5, y: 0.6 },
+            key.clone(),
+            button.clone(),
+            InputEvent::MouseMoveAbs { x: 0.7, y: 0.8 },
+            InputEvent::MouseMoveAbs { x: 0.9, y: 1.0 },
+            InputEvent::ReleaseAll,
+        ]);
+        assert_eq!(batch.len(), 5);
+        assert!(matches!(batch[0], InputEvent::MouseMoveAbs { x, y } if x == 0.5 && y == 0.6));
+        assert!(matches!(batch[1], InputEvent::Key { scancode: 4, pressed: true }));
+        assert!(matches!(batch[2], InputEvent::MouseButton { button: MouseButton::Left, pressed: true }));
+        assert!(matches!(batch[3], InputEvent::MouseMoveAbs { x, y } if x == 0.9 && y == 1.0));
+        assert!(matches!(batch[4], InputEvent::ReleaseAll));
+        let _ = (key, button);
     }
 }
