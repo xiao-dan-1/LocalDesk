@@ -170,6 +170,16 @@ localdesk check-telemetry --role viewer
 
 By default, `check-telemetry` reads the newest nonempty `telemetry-*.jsonl` file. Use `--file` to choose a log and `--role` or `--session-id` to filter sessions. Use `--last-intervals N` to check the last N five-second windows in place of the `session_end` summary. Add `--allow-sw` to permit software codecs.
 
+To attribute the bottleneck and compare two runs with a noise floor, use `analyze-telemetry`. It reports median per-stage latency (encode, net, decode, present, total), jitter, bitrate, RTT, loss and the dominant bottleneck (`network_queue`, `bitrate_abuse`, `decode`, `encode`, `render`, or `mixed`).
+
+```bash
+localdesk analyze-telemetry --file ~/.config/localdesk/logs/telemetry-2026-12-23.jsonl --role viewer
+localdesk analyze-telemetry --file candidate.jsonl --compare baseline.jsonl --fail-on-regression
+localdesk analyze-telemetry --file telemetry.jsonl --role viewer --json
+```
+
+`--compare` treats the `--compare` file as the baseline. Differences below the median absolute deviation and 5% relative noise floor are reported as `within_noise`. `--fail-on-regression` exits non-zero only when a metric regresses beyond that floor. `--json` prints a single JSON document to stdout.
+
 Even when using the session summary, the checker inspects each active interval for hardware fallback and missing required samples. With `--last-intervals N`, only the selected windows count. An idle window does not establish a hardware or jitter failure. A selection with no frames still lacks enough data to pass.
 
 For short bursts of stutter, compare `active_jitter_ms` in the five-second records with the session summary. A low session P95 can hide a burst. To locate a delay, compare consecutive frame intervals at capture, send, receive and presentation. Jitter alone cannot identify the cause.
