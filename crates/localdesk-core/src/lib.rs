@@ -637,12 +637,20 @@ impl AbrController {
         let utilized = |kbps: u32| {
             u64::from(sample.measured_kbps) * 100 >= u64::from(sample.effective_budget_kbps(kbps)) * 55
         };
-        let (target, reason) = if loss_rate >= 0.02
+        // Path/local stall signals only prove the encoder target is limiting
+        // when the stream actually pushes near the configured budget. During a
+        // path RTT spike or blocked send path, an app-limited stream reports
+        // high backpressure with near-zero throughput; cutting its target
+        // ratchets to the floor without relieving the stall.
+        let rate_utilized = utilized(current);
+        let network_severe = loss_rate >= 0.02
             || sample.congestion_events >= 2
-            || sample.send_dropped > 0
-            || sample.queue_backpressure >= 5
-            || (sample.active_frames >= 3 && rtt_inflation_us >= 45_000)
-            || (sample.queue_backpressure >= 2 && rtt_inflation_us >= 25_000)
+            || sample.send_dropped > 0;
+        let local_severe = rate_utilized
+            && (sample.queue_backpressure >= 5
+                || (sample.active_frames >= 3 && rtt_inflation_us >= 45_000)
+                || (sample.queue_backpressure >= 2 && rtt_inflation_us >= 25_000));
+        let (target, reason) = if network_severe || local_severe
         {
             self.clean_ticks = 0;
             self.cooldown_ticks = 2;
@@ -652,7 +660,7 @@ impl AbrController {
             (next, "severe_congestion")
         } else if loss_rate >= 0.005
             || sample.congestion_events >= 1
-            || sample.queue_backpressure >= 4
+            || (rate_utilized && sample.queue_backpressure >= 4)
         {
             self.clean_ticks = 0;
             self.cooldown_ticks = 1;
@@ -660,7 +668,7 @@ impl AbrController {
             self.bp_streak = 0;
             let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
             (next, "mild_congestion")
-        } else if sample.queue_backpressure >= 2 {
+        } else if rate_utilized && sample.queue_backpressure >= 2 {
             self.bp_streak = self.bp_streak.saturating_add(1);
             self.rtt_streak = 0;
             self.clean_ticks = 0;
@@ -672,7 +680,7 @@ impl AbrController {
             } else {
                 return None;
             }
-        } else if sample.active_frames >= 3 && rtt_inflation_us >= 20_000 {
+        } else if rate_utilized && sample.active_frames >= 3 && rtt_inflation_us >= 20_000 {
             self.clean_ticks = 0;
             self.bp_streak = 0;
             self.rtt_streak = self.rtt_streak.saturating_add(1);
@@ -1709,6 +1717,7 @@ mod tests {
         // Sustained pre-encode stall backpressure (>= 5) triggers severe 30% drop even at low RTT.
         let d_qbp = abr
             .update(AbrSample {
+                measured_kbps: 8_000,
                 rtt_us: 4_000,
                 min_rtt_us: 3_000,
                 sent_packets: 20,
@@ -1940,6 +1949,7 @@ mod tests {
         // must NOT trigger a bitrate step (which would force an unrequested NVENC IDR).
         assert_eq!(
             abr.update(AbrSample {
+                measured_kbps: 10_800,
                 rtt_us: 13_000,
                 min_rtt_us: 3_500,
                 sent_packets: 60,
@@ -1954,6 +1964,7 @@ mod tests {
         // Single isolated queue_backpressure == 2 with 0% loss and low RTT is debounced;
         // 2 consecutive ticks with queue_backpressure == 2 triggers mild 0.85x drop.
         let bp2 = AbrSample {
+            measured_kbps: 10_800,
             rtt_us: 13_000,
             min_rtt_us: 3_500,
             sent_packets: 60,
@@ -1971,6 +1982,7 @@ mod tests {
         // queue_backpressure == 5 triggers severe 0.70x drop.
         let d_sev = abr
             .update(AbrSample {
+                measured_kbps: 10_800,
                 rtt_us: 13_000,
                 min_rtt_us: 3_500,
                 sent_packets: 60,
@@ -1984,9 +1996,44 @@ mod tests {
     }
 
     #[test]
+    fn abr_stalled_send_with_low_utilization_does_not_collapse_bitrate() {
+        // Replays host log 2026-12-23: a path RTT spike and blocked send path
+        // inflate queue_backpressure while measured throughput stays far below
+        // the configured target. Cutting the encoder cap cannot relieve that
+        // stall and previously ratcheted the target down 30% per tick to floor.
+        let active = AbrSample {
+            active_frames: 15,
+            measured_kbps: 700,
+            rtt_us: 20_000,
+            min_rtt_us: 5_000,
+            sent_packets: 120,
+            ..Default::default()
+        };
+        let mut abr = AbrController::new(12_000);
+        for _ in 0..4 {
+            assert_eq!(abr.update(active), None);
+        }
+        let stalled = [
+            AbrSample { rtt_us: 119_000, queue_backpressure: 24, ..active },
+            AbrSample { rtt_us: 160_853, queue_backpressure: 2, ..active },
+            AbrSample { rtt_us: 238_752, queue_backpressure: 0, ..active },
+            AbrSample { rtt_us: 17_230, measured_kbps: 0, queue_backpressure: 30, ..active },
+        ];
+        for sample in stalled {
+            assert_eq!(
+                abr.update(sample),
+                None,
+                "app-limited stall must not cut target: {sample:?}"
+            );
+        }
+        assert_eq!(abr.current_bitrate_kbps(), 12_000);
+    }
+
+    #[test]
     fn abr_controller_debounces_transient_mild_backpressure_without_delaying_severe() {
         let mut abr = AbrController::new(12_000);
         let clean = AbrSample {
+            measured_kbps: 10_800,
             rtt_us: 4_000,
             min_rtt_us: 3_000,
             sent_packets: 60,
@@ -1994,6 +2041,7 @@ mod tests {
             ..Default::default()
         };
         let transient_bp2 = AbrSample {
+            measured_kbps: 10_800,
             rtt_us: 9_000,
             min_rtt_us: 3_000,
             sent_packets: 60,
@@ -2050,6 +2098,7 @@ mod tests {
         assert_eq!(abr_low.min_bitrate_kbps(), 800);
         for _ in 0..3 {
             abr_low.update(AbrSample {
+                measured_kbps: 1_800,
                 rtt_us: 3_000,
                 min_rtt_us: 3_000,
                 sent_packets: 50,
@@ -2059,6 +2108,7 @@ mod tests {
         }
         for _ in 0..20 {
             abr_low.update(AbrSample {
+                measured_kbps: 1_800,
                 rtt_us: 28_000,
                 min_rtt_us: 3_000,
                 sent_packets: 50,
@@ -2072,6 +2122,7 @@ mod tests {
         assert_eq!(abr_tiny.min_bitrate_kbps(), 400);
         for _ in 0..3 {
             abr_tiny.update(AbrSample {
+                measured_kbps: 1_500,
                 rtt_us: 3_000,
                 min_rtt_us: 3_000,
                 sent_packets: 50,
@@ -2081,6 +2132,7 @@ mod tests {
         }
         for _ in 0..20 {
             abr_tiny.update(AbrSample {
+                measured_kbps: 1_500,
                 rtt_us: 28_000,
                 min_rtt_us: 3_000,
                 sent_packets: 50,
