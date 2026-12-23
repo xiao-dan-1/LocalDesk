@@ -469,6 +469,18 @@ fn bug5_viewer_redraw_state_triggers_present_without_new_frame() {
 
 
 #[test]
+fn stale_osd_refresh_never_forces_sdl_loop_to_spin() {
+    // Right-Ctrl grab toggles set osd_force_refresh even with --osd off; the
+    // SDL loop must still wait for events instead of re-rendering forever.
+    assert!(!viewer_needs_immediate_iteration(false, true, false, false));
+    // Paused streams skip OSD rendering, so the flag must not bypass waiting.
+    assert!(!viewer_needs_immediate_iteration(false, true, true, true));
+    // Active OSD refresh still takes one immediate iteration.
+    assert!(viewer_needs_immediate_iteration(false, true, true, false));
+    assert!(viewer_needs_immediate_iteration(true, false, false, true));
+}
+
+#[test]
 fn counterexamples_cursor_pos_nan_rejected_and_bitmap_arc_zero_copy() {
     assert_eq!(normalize_cursor_pos(f32::NAN, 0.5), None);
     assert_eq!(normalize_cursor_pos(0.5, f32::NEG_INFINITY), None);

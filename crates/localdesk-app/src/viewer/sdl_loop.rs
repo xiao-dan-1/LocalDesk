@@ -17,7 +17,7 @@ use super::{
     shared::{CursorSnapshot, ViewerWakeEvent},
     should_forward_sdl_key, should_hide_local_cursor, should_stop_text_input,
     telemetry::ConnState,
-    viewer_event_wait_ms, viewer_sdl_hints,
+    viewer_event_wait_ms, viewer_needs_immediate_iteration, viewer_sdl_hints,
     window::{next_monitor_from_meta, refresh_viewer_title, ViewerKeyGrab, ViewerTitleState},
     window_pos_to_normalized, ControlTxSlot, MouseCoalescer, OverlayPosition, SdlCreator,
     SdlTexTarget, ViewCursorOverlay, ViewOsdOverlay, ViewerDisplay, ViewerRedrawState,
@@ -820,11 +820,13 @@ pub(super) fn run_sdl_inner(
                 }
                 redraw_state.request_redraw();
             }
-        } else if !show_osd && (osd_cache.version() > 0 || overlay_osd.is_some()) {
-            osd_cache.clear();
-            overlay_osd = None;
+        } else if !show_osd {
             osd_force_refresh = false;
-            redraw_state.request_redraw();
+            if osd_cache.version() > 0 || overlay_osd.is_some() {
+                osd_cache.clear();
+                overlay_osd = None;
+                redraw_state.request_redraw();
+            }
         }
 
         let (frame_generation, mut maybe_frame) = latest.take_for_ui()?;
@@ -1112,7 +1114,15 @@ pub(super) fn run_sdl_inner(
             sync_title!(cur_banner.as_deref());
         }
 
-        if latest.prepare_sdl_wait(closed, redraw_state.needs_redraw() || osd_force_refresh) {
+        if latest.prepare_sdl_wait(
+            closed,
+            viewer_needs_immediate_iteration(
+                redraw_state.needs_redraw(),
+                osd_force_refresh,
+                show_osd,
+                stream_paused,
+            ),
+        ) {
             let now = Instant::now();
             let mouse_due = if enable_input && is_connected {
                 coalescer.next_due_in(now)

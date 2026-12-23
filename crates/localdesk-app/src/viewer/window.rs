@@ -106,6 +106,18 @@ pub(super) fn refresh_viewer_title(
     *last_hud = Instant::now();
 }
 
+/// Returns true when the SDL loop must process another iteration without
+/// waiting for events. A stale OSD refresh flag must not spin the loop when
+/// OSD is hidden or streaming is paused.
+pub(crate) fn viewer_needs_immediate_iteration(
+    redraw_needed: bool,
+    osd_force_refresh: bool,
+    show_osd: bool,
+    stream_paused: bool,
+) -> bool {
+    redraw_needed || (osd_force_refresh && show_osd && !stream_paused)
+}
+
 pub(crate) fn viewer_event_wait_ms(
     mouse_due_in: Option<Duration>,
     clip_poll_due_in: Option<Duration>,
