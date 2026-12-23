@@ -31,7 +31,7 @@ pub fn run_analyze_telemetry(_opts: AnalyzeOptions) -> Result<()> {
 #[serde(rename_all = "snake_case")]
 pub enum Bottleneck {
     NetworkQueue,
-    BitrateLimited,
+    BitrateAbuse,
     Decode,
     Encode,
     Render,
@@ -76,6 +76,30 @@ pub struct AnalysisReport {
     pub network_queue_windows: usize,
     pub bottleneck: Bottleneck,
     pub bottleneck_evidence: Vec<String>,
+    #[serde(skip)]
+    pub(crate) samples: ReportSamples,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReportSamples {
+    pub total_p50: Vec<f64>,
+    pub total_p95: Vec<f64>,
+    pub net_p50: Vec<f64>,
+    pub net_p95: Vec<f64>,
+    pub jitter_p95: Vec<f64>,
+    pub bitrate_kbps: Vec<f64>,
+    pub rtt_ms: Vec<f64>,
+}
+
+fn stage_values(
+    active: &[&TelemetryRecord],
+    get: impl Fn(&TelemetryRecord) -> Option<StageSummaryJson>,
+    field: impl Fn(&StageSummaryJson) -> Option<f64>,
+) -> Vec<f64> {
+    active
+        .iter()
+        .filter_map(|r| get(r).and_then(|s| field(&s)))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +129,167 @@ pub struct ComparisonReport {
     pub improved_count: usize,
     pub regressed_count: usize,
     pub within_noise_count: usize,
+}
+
+/// Attribute the dominant bottleneck using the spec's first-match rule order.
+pub fn classify_bottleneck(report: &AnalysisReport) -> (Bottleneck, Vec<String>) {
+    let stage = |name: &str| report.stages.iter().find(|s| s.stage == name);
+    let net_p95 = stage("net").and_then(|s| s.p95_median);
+    let encode_p95 = stage("encode").and_then(|s| s.p95_median);
+    let decode_p95 = stage("decode").and_then(|s| s.p95_median);
+    let present_p95 = stage("present").and_then(|s| s.p95_median);
+    let total_p95 = stage("total").and_then(|s| s.p95_median);
+    let queue_ratio = if report.active_windows == 0 {
+        0.0
+    } else {
+        report.network_queue_windows as f64 / report.active_windows as f64
+    };
+
+    if queue_ratio > 0.5 && report.max_loss_rate_pct < 1.0 {
+        let mut evidence = vec![format!(
+            "queued windows {}/{} ({:.0}%)",
+            report.network_queue_windows,
+            report.active_windows,
+            queue_ratio * 100.0
+        )];
+        if let Some(v) = net_p95 {
+            evidence.push(format!("net_p95_median={v:.1}ms"));
+        }
+        evidence.push(format!("loss={:.2}%", report.max_loss_rate_pct));
+        return (Bottleneck::NetworkQueue, evidence);
+    }
+    if let Some(bitrate) = report.bitrate_median_kbps {
+        if bitrate < 2500.0 {
+            return (
+                Bottleneck::BitrateAbuse,
+                vec![
+                    format!("bitrate_median={bitrate:.0}kbps < 2500kbps"),
+                    format!("net_p95_median={}", fmt_opt(net_p95)),
+                    format!("rtt_median={}", fmt_opt(report.rtt_median_ms)),
+                ],
+            );
+        }
+    }
+    if let Some(v) = decode_p95 {
+        if v >= 10.0 {
+            return (
+                Bottleneck::Decode,
+                vec![
+                    format!("decode_p95_median={v:.1}ms >= 10ms"),
+                    format!("total_p95_median={}", fmt_opt(total_p95)),
+                    format!("present_p95_median={}", fmt_opt(present_p95)),
+                ],
+            );
+        }
+    }
+    if let Some(v) = encode_p95 {
+        if v >= 12.0 {
+            return (
+                Bottleneck::Encode,
+                vec![
+                    format!("encode_p95_median={v:.1}ms >= 12ms"),
+                    format!("total_p95_median={}", fmt_opt(total_p95)),
+                    format!("bitrate_median={}", fmt_opt(report.bitrate_median_kbps)),
+                ],
+            );
+        }
+    }
+    if let Some(v) = present_p95 {
+        if v >= 5.0 {
+            return (
+                Bottleneck::Render,
+                vec![
+                    format!("present_p95_median={v:.1}ms >= 5ms"),
+                    format!("total_p95_median={}", fmt_opt(total_p95)),
+                    format!("jitter_p95_median={}", fmt_opt(report.jitter_p95_median)),
+                ],
+            );
+        }
+    }
+    (
+        Bottleneck::Mixed,
+        vec![
+            format!("encode_p95_median={}", fmt_opt(encode_p95)),
+            format!("net_p95_median={}", fmt_opt(net_p95)),
+            format!("total_p95_median={}", fmt_opt(total_p95)),
+        ],
+    )
+}
+
+fn fmt_opt(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{x:.1}ms"),
+        None => "n/a".to_string(),
+    }
+}
+
+fn fmt_kbps(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{x:.0}kbps"),
+        None => "n/a".to_string(),
+    }
+}
+
+/// Render a human-readable report for one analyzed telemetry file.
+pub fn render_report(report: &AnalysisReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "=== LocalDesk Telemetry Analyze ({}) ===\n",
+        report.file
+    ));
+    out.push_str(&format!(
+        "session: role={} mode={} id={} version={} peer={} {}x{} chroma={} encoder={} decoder={} active={}/{} frames={}\n",
+        report.role,
+        report.mode,
+        report.session_id,
+        report.version,
+        report.peer,
+        report.width,
+        report.height,
+        report.chroma,
+        report.encoder.as_deref().unwrap_or("n/a"),
+        report.decoder.as_deref().unwrap_or("n/a"),
+        report.active_windows,
+        report.total_windows,
+        report.frames,
+    ));
+    out.push_str("stage | p50_med | p95_med | p95_p95 | n\n");
+    for s in &report.stages {
+        out.push_str(&format!(
+            "{} | {} | {} | {} | {}\n",
+            s.stage,
+            fmt_opt(s.p50_median),
+            fmt_opt(s.p95_median),
+            fmt_opt(s.p95_p95),
+            s.samples
+        ));
+    }
+    out.push_str(&format!(
+        "jitter_p95: median={} p95={} n={} | bitrate: median={} p95={} | rtt: median={} | loss_max={:.2}% | dropped={} codec_errors={}\n",
+        fmt_opt(report.jitter_p95_median),
+        fmt_opt(report.jitter_p95_p95),
+        report.jitter_samples,
+        fmt_kbps(report.bitrate_median_kbps),
+        fmt_kbps(report.bitrate_p95_kbps),
+        fmt_opt(report.rtt_median_ms),
+        report.max_loss_rate_pct,
+        report.frames_dropped,
+        report.codec_errors,
+    ));
+    let (bottleneck, evidence) = if report.bottleneck_evidence.is_empty() {
+        classify_bottleneck(report)
+    } else {
+        (report.bottleneck, report.bottleneck_evidence.clone())
+    };
+    out.push_str(&format!(
+        "BOTTLENECK: {}\n",
+        serde_json::to_value(bottleneck)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{bottleneck:?}"))
+    ));
+    out.push_str(&format!("evidence: {}\n", evidence.join("; ")));
+    out
 }
 
 fn is_active(rec: &TelemetryRecord) -> bool {
@@ -264,7 +449,7 @@ fn analyze_windows(source_file: &str, group: &SessionGroup) -> AnalysisReport {
     let codec_errors = intervals.iter().map(|r| r.codec_errors).sum();
     let frames = active.iter().map(|r| r.frames).sum();
 
-    AnalysisReport {
+    let mut report = AnalysisReport {
         file: source_file.to_string(),
         role,
         mode,
@@ -292,7 +477,20 @@ fn analyze_windows(source_file: &str, group: &SessionGroup) -> AnalysisReport {
         network_queue_windows,
         bottleneck: Bottleneck::Mixed,
         bottleneck_evidence: Vec::new(),
-    }
+        samples: ReportSamples {
+            total_p50: stage_values(&active, |r| r.total, |s| s.p50),
+            total_p95: stage_values(&active, |r| r.total, |s| s.p95),
+            net_p50: stage_values(&active, |r| r.net, |s| s.p50),
+            net_p95: stage_values(&active, |r| r.net, |s| s.p95),
+            jitter_p95: jitters,
+            bitrate_kbps: bitrates,
+            rtt_ms: rtts,
+        },
+    };
+    let (bottleneck, evidence) = classify_bottleneck(&report);
+    report.bottleneck = bottleneck;
+    report.bottleneck_evidence = evidence;
+    report
 }
 
 fn total_windows_refs(records: &[&TelemetryRecord]) -> usize {
@@ -360,6 +558,111 @@ mod tests {
         let refs: Vec<&TelemetryRecord> = rows.iter().collect();
         assert_eq!(stage_median(&refs, |r| r.total.and_then(|t| t.p95)), None);
         assert_eq!(stage_median(&refs, |r| r.present.and_then(|p| p.p95)), None);
+    }
+
+    fn synthetic_report(
+        net_p95_windows: (usize, usize),
+        loss_pct: f64,
+        bitrate: Option<f64>,
+        decode_p95: Option<f64>,
+        encode_p95: Option<f64>,
+        present_p95: Option<f64>,
+    ) -> AnalysisReport {
+        let stage = |name: &str, p95: Option<f64>| StageSummary {
+            stage: name.to_string(),
+            p50_median: p95,
+            p95_median: p95,
+            p95_p95: p95,
+            samples: usize::from(p95.is_some()),
+        };
+        AnalysisReport {
+            file: "synthetic.jsonl".to_string(),
+            role: "viewer".to_string(),
+            mode: "sdl".to_string(),
+            session_id: 1,
+            version: "1.14.3".to_string(),
+            peer: "10.100.24.235:9443".to_string(),
+            width: 1920,
+            height: 1080,
+            chroma: "4:4:4".to_string(),
+            encoder: Some("native_hevc_nvenc".to_string()),
+            decoder: Some("hevc-cuda".to_string()),
+            total_windows: net_p95_windows.1,
+            active_windows: net_p95_windows.1,
+            frames: 600,
+            stages: vec![
+                stage("encode", encode_p95),
+                stage("net", None),
+                stage("decode", decode_p95),
+                stage("present", present_p95),
+                stage("total", Some(30.0)),
+            ],
+            jitter_p95_median: Some(5.0),
+            jitter_p95_p95: Some(12.0),
+            jitter_samples: 2,
+            bitrate_median_kbps: bitrate,
+            bitrate_p95_kbps: bitrate,
+            rtt_median_ms: Some(20.0),
+            max_loss_rate_pct: loss_pct,
+            frames_dropped: 0,
+            codec_errors: 0,
+            network_queue_windows: net_p95_windows.0,
+            bottleneck: Bottleneck::Mixed,
+            bottleneck_evidence: Vec::new(),
+            samples: ReportSamples::default(),
+        }
+    }
+
+    #[test]
+    fn bottleneck_network_queue_when_most_windows_queued_and_loss_low() {
+        let report = synthetic_report((4, 5), 0.0, Some(6000.0), None, Some(5.0), Some(1.0));
+        assert_eq!(classify_bottleneck(&report).0, Bottleneck::NetworkQueue);
+    }
+
+    #[test]
+    fn bottleneck_skips_network_queue_when_loss_is_high() {
+        let report = synthetic_report((5, 5), 1.5, Some(6000.0), None, Some(5.0), Some(1.0));
+        assert_eq!(classify_bottleneck(&report).0, Bottleneck::Mixed);
+    }
+
+    #[test]
+    fn bottleneck_bitrate_abuse_when_median_bitrate_low() {
+        let report = synthetic_report((0, 5), 0.0, Some(1800.0), None, Some(5.0), Some(1.0));
+        assert_eq!(classify_bottleneck(&report).0, Bottleneck::BitrateAbuse);
+    }
+
+    #[test]
+    fn bottleneck_decode_encode_render_in_order() {
+        let decode = synthetic_report((0, 5), 0.0, Some(6000.0), Some(10.0), Some(14.0), Some(6.0));
+        assert_eq!(classify_bottleneck(&decode).0, Bottleneck::Decode);
+        let encode = synthetic_report((0, 5), 0.0, Some(6000.0), Some(5.0), Some(12.0), Some(6.0));
+        assert_eq!(classify_bottleneck(&encode).0, Bottleneck::Encode);
+        let render = synthetic_report((0, 5), 0.0, Some(6000.0), Some(5.0), Some(5.0), Some(5.0));
+        assert_eq!(classify_bottleneck(&render).0, Bottleneck::Render);
+        let mixed = synthetic_report((0, 5), 0.0, Some(6000.0), Some(5.0), Some(5.0), Some(4.0));
+        assert_eq!(classify_bottleneck(&mixed).0, Bottleneck::Mixed);
+    }
+
+    #[test]
+    fn render_report_contains_session_table_and_bottleneck() {
+        let report = synthetic_report((0, 5), 0.0, Some(1600.0), Some(2.0), Some(5.0), Some(1.0));
+        let text = render_report(&report);
+        assert!(text.contains("=== LocalDesk Telemetry Analyze (synthetic.jsonl) ==="));
+        assert!(text.contains("stage | p50_med | p95_med | p95_p95 | n"));
+        assert!(text.contains("BOTTLENECK: bitrate_abuse"));
+        assert!(text.contains("active=5/5"));
+    }
+
+    #[test]
+    fn render_report_shows_network_queue_attribution() {
+        let mut report = synthetic_report((4, 5), 0.0, Some(1600.0), Some(2.0), Some(5.0), Some(1.0));
+        let (bottleneck, evidence) = classify_bottleneck(&report);
+        assert_eq!(bottleneck, Bottleneck::NetworkQueue);
+        report.bottleneck = bottleneck;
+        report.bottleneck_evidence = evidence;
+        let text = render_report(&report);
+        assert!(text.contains("BOTTLENECK: network_queue"));
+        assert!(text.contains("queued windows 4/5"));
     }
 
     #[test]
