@@ -56,22 +56,22 @@ fn rates(rc: &mut Rate, k: u32, ceiling: u32) {
     let at_ceiling = k >= ceiling;
     let cq = rc.cq != 0;
     rc.initial = 0;
-    // Keep plain VBR (no IR) on its original average and buffer policy.
-    let (peak, buffer_ms) = if at_ceiling && cq {
-        (1250, 0) // Driver default VBV keeps recovery pictures legible.
+    // Keep the CQ ladder within the ceiling's envelope. Every lower tier uses
+    // the same peak and 150 ms credit, so neither value can fall when k rises.
+    let (peak, buffer_ms) = if cq {
+        (1000, 150)
     } else if at_ceiling {
         (1350, 200)
-    } else if cq && u64::from(k) >= u64::from(ceiling) * 70 / 100 {
-        (1150, 250)
     } else {
         (1050, 125)
     };
     rc.peak = k.saturating_mul(peak);
-    (rc.average, rc.vbv) = if buffer_ms == 0 {
-        (0, 0)
-    } else {
-        (k.saturating_mul(1000), k.saturating_mul(buffer_ms).max(100_000))
-    };
+    rc.average = k.saturating_mul(1000);
+    // Even the 100 kbit floor must fit in 300 ms at the lowest ABR rates.
+    rc.vbv = k
+        .saturating_mul(buffer_ms)
+        .max(100_000)
+        .min(k.saturating_mul(300));
     // Keep recovery IDRs legible after high-entropy content. ABR cuts
     // release the intra bound, leaving the full QP range for every picture.
     if rc.flags & LIMIT_QP != 0 {
@@ -1021,7 +1021,7 @@ mod tests {
     #[test]
     fn reconfigure_keeps_reference_chain_and_points_to_candidate_rc() {
         for hevc in [false, true] {
-            for ir in [false, true] {
+            for ir in [true, false] {
                 let mut spec = config();
                 if !hevc {
                     spec.chroma = ChromaFormat::Yuv420;
@@ -1033,7 +1033,7 @@ mod tests {
                 init.width = spec.width;
                 init.fps = spec.fps;
                 let mut candidate = live;
-                for rate in [12_000, 10200, 8400, 8399, 5880, 4116, 2000, 250, 12_000, 12_000] {
+                for rate in (250..=12_000).rev().chain([12_000, 12_000]) {
                     let r = reconfigure_params(init, &mut candidate, rate, spec.bitrate_kbps);
                     assert_eq!(r.params.fps, init.fps);
                     assert_eq!(init.fps, spec.fps);
@@ -1044,27 +1044,44 @@ mod tests {
                     assert_ne!(r.params.cfg, init.cfg);
                     assert!(std::ptr::eq(r.params.cfg, &candidate));
                     let rc = &candidate.rc;
-                    let top = rate == spec.bitrate_kbps;
-                    assert_eq!(rc.average, if ir && top { 0 } else { rate * 1000 });
+                    assert!(
+                        rc.vbv > 0 && rc.vbv <= rate * 300,
+                        "ir={ir} rate={rate} vbv={}",
+                        rc.vbv
+                    );
+                    assert_eq!(rc.average, rate * 1000);
+                    assert_eq!(rc.initial, 0);
                     let (peak, ms) = match (ir, rate) {
-                        (true, 12000) => (1250, 0),
+                        (true, _) => (1000, 150),
                         (false, 12000) => (1350, 200),
-                        (true, 8400..=11999) => (1150, 250),
                         _ => (1050, 125),
                     };
                     assert_eq!(rc.peak, rate * peak);
-                    assert_eq!(
-                        rc.vbv,
-                        if ir && top {
-                            0
-                        } else {
-                            (rate * ms).max(100_000)
-                        }
-                    );
+                    let expected = (rate * ms).max(100_000).min(rate * 300);
+                    assert_eq!(rc.vbv, expected);
                     assert_eq!(rc.cq, if ir { 18 } else { 0 });
-                    assert_eq!(live.rc.peak, if ir { 15_000_000 } else { 16_200_000 });
+                    assert_eq!(live.rc.peak, if ir { 12_000_000 } else { 16_200_000 });
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cq_rates_are_monotonic_across_the_full_ladder() {
+        let spec = config();
+        let mut c = Config::new();
+        configure(&mut c, spec, true, true);
+        let mut previous = (0, 0, 0);
+        for k in 250..=12_000 {
+            rates(&mut c.rc, k, spec.bitrate_kbps);
+            let current = (c.rc.vbv, c.rc.peak, c.rc.average);
+            assert!(
+                previous.0 <= current.0
+                    && previous.1 <= current.1
+                    && previous.2 <= current.2,
+                "k={k}: previous={previous:?}, current={current:?}"
+            );
+            previous = current;
         }
     }
 
@@ -1080,7 +1097,7 @@ mod tests {
         rates(&mut c.rc, 2000, 12000);
         assert_eq!(
             (c.rc.average, c.rc.peak, c.rc.vbv),
-            (2_000_000, 2_100_000, 250_000)
+            (2_000_000, 2_000_000, 300_000)
         );
         assert_eq!(c.rc.max_qp, [51; 3]);
         let mut c = Config::new();
@@ -1116,17 +1133,17 @@ fn capped_cq_round_trip_preserves_policy_across_frame_sizes() {
         let mut c = Config::new();
         configure(&mut c, spec, true, true);
         let snapshot = |r: &Rate| (r.average, r.peak, r.vbv, r.initial, r.max_qp);
-        let top = (0, 15_000_000, 0, 0, [51, 51, 32]);
+        let top = (12_000_000, 12_000_000, 1_800_000, 0, [51, 51, 32]);
         assert_eq!(snapshot(&c.rc), top);
         for k in [10200, 8400] {
             rates(&mut c.rc, k, spec.bitrate_kbps);
-            assert_eq!(snapshot(&c.rc), (k * 1000, k * 1150, k * 250, 0, [51; 3]));
+            assert_eq!(snapshot(&c.rc), (k * 1000, k * 1000, k * 150, 0, [51; 3]));
         }
         for k in [8399, 5880, 4116, 2000, 1500, 250] {
             rates(&mut c.rc, k, spec.bitrate_kbps);
             assert_eq!(
                 snapshot(&c.rc),
-                (k * 1000, k * 1050, (k * 125).max(100_000), 0, [51; 3])
+                (k * 1000, k * 1000, if k == 250 { 75_000 } else { k * 150 }, 0, [51; 3])
             );
         }
         rates(&mut c.rc, spec.bitrate_kbps, spec.bitrate_kbps);

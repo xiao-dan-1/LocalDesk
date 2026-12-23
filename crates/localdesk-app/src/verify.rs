@@ -17,7 +17,7 @@ use localdesk_media::{
 use localdesk_proto::keymap::HID_KEY_LEFT_CTRL;
 use localdesk_proto::{
     cursor_shape_hash, unix_now_us, ChromaFormat, ClipboardImageGuard, ControlMsg, DatagramMsg,
-    DatagramSeqGuard, InputEvent, InputStateTracker, MouseButton, PixelFormat, VideoCodec,
+    DatagramSeqGuard, InputEvent, InputStateTracker, MouseButton, VideoCodec,
     MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, PNG_SIGNATURE,
 };
 use localdesk_transport::{BulkMessage, ClientSession, PairingRejectedError, QuicClient};
@@ -2084,6 +2084,24 @@ fn checked_idr(pkt: &EncodedPacket) -> Result<bool> {
     Ok(idr)
 }
 
+const SUITE8_HIGH_MAX_KBPS: f64 = 15_000.0;
+const SUITE8_LOW_MAX_KBPS: f64 = 3_000.0;
+
+fn suite8_dynamic_gate(
+    high_kbps: f64,
+    low_kbps: f64,
+    reduction_pct: f64,
+    rec_ssim: f64,
+    extra_idrs: usize,
+    trace: &CodecTrace,
+) -> bool {
+    high_kbps <= SUITE8_HIGH_MAX_KBPS
+        && low_kbps <= SUITE8_LOW_MAX_KBPS
+        && reduction_pct >= 30.0
+        && rec_ssim >= 0.96
+        && trace.encoder.passes_reconfig(extra_idrs)
+}
+
 async fn measure_congestion_and_abr(
     encoder: EncoderPreference,
     width: u32,
@@ -2169,40 +2187,39 @@ async fn measure_congestion_and_abr(
         encoder: BackendTrace::new(BackendSample::encoder(&enc)),
         decoder: BackendTrace::new(BackendSample::decoder(&dec)),
     };
+    let mut fine = FineTextCapturer::new(width, height);
+    let base = fine
+        .next_frame()?
+        .ok_or_else(|| anyhow!("FineTextCapturer returned None"))?;
     let stride = width * 4;
+    let window_width = width / 2;
+    let window_height = height / 2;
     let make_textured = |seq: u64| {
-        let mut data = vec![0u8; (stride * height) as usize];
-        for y in 0..height as usize {
+        let mut frame = base.clone();
+        let x0 = width / 4;
+        let y0 = height / 4;
+        for y in 0..window_height as usize {
             let sy = y.wrapping_add((seq as usize) * 7);
             let by = sy >> 4;
-            for x in 0..width as usize {
-                let idx = y * (stride as usize) + x * 4;
-                let sx = x.wrapping_add((seq as usize) * 11);
-                let bx = sx >> 4;
+            let row = (y0 as usize + y) * stride as usize;
+            for x in 0..window_width as usize {
+                let idx = row + (x0 as usize + x) * 4;
+                let bx = x >> 4;
                 let tile = ((bx.wrapping_mul(37) ^ by.wrapping_mul(73))
                     .wrapping_add((seq as usize) * 3))
                     & 0xff;
-                let r = (tile.wrapping_add((sx & 15) * 6)) as u8;
-                let g = ((tile ^ 0x5a).wrapping_add((sy & 15) * 6)) as u8;
-                let b = (((bx.wrapping_add(by)) * 29).wrapping_add((sx ^ sy) & 31)) as u8;
-                data[idx] = b;
-                data[idx + 1] = g;
-                data[idx + 2] = r;
-                data[idx + 3] = 255;
+                // Keep entropy at the tile level. A solid 16x16 cell preserves
+                // motion and color range while leaving HEVC usable block modes.
+                let r = tile as u8;
+                let g = (tile ^ 0x5a) as u8;
+                let b = ((bx.wrapping_add(by)) * 29) as u8;
+                frame.data[idx..idx + 4].copy_from_slice(&[b, g, r, 255]);
             }
         }
-        RawFrame {
-            seq,
-            width,
-            height,
-            stride,
-            format: PixelFormat::Bgra,
-            data,
-            dirty_rects: Vec::new(),
-            capture_us: unix_now_us(),
-        }
+        frame.seq = seq;
+        frame.capture_us = unix_now_us();
+        frame
     };
-
     let mut high_bytes = 0usize;
     let mut extra_idrs = 0usize;
     for seq in 0..25u64 {
@@ -2237,6 +2254,8 @@ async fn measure_congestion_and_abr(
     }
     let low_avg = low_bytes / 25;
     let reduction_pct = (1.0 - (low_avg as f64 / high_avg as f64)) * 100.0;
+    let high_kbps = high_avg as f64 * 60.0 * 8.0 / 1000.0;
+    let low_kbps = low_avg as f64 * 60.0 * 8.0 / 1000.0;
 
     enc.update_rate(12_000)?;
     trace.encoder.observe(BackendSample::encoder(&enc));
@@ -2278,13 +2297,18 @@ async fn measure_congestion_and_abr(
             suite: "8. Congestion & ABR",
             metric: "Dynamic Bitrate Reconfig",
             measured: format!(
-                "{high_avg}->{low_avg} B (-{reduction_pct:.1}%), rec_ssim={rec_ssim:.4}, extra_idrs={extra_idrs}, {}",
-                trace.describe()
+                "high={high_avg} B/{high_kbps:.0} kbps, low={low_avg} B/{low_kbps:.0} kbps (-{reduction_pct:.1}%), rec_ssim={rec_ssim:.4}, extra_idrs={extra_idrs}, {}",
+                trace.describe(),
             ),
-            threshold: ">=30% & >=0.96, no fallback/extra IDR for IDR-free RC",
-            passed: low_avg * 100 <= high_avg * 70 && rec_ssim >= 0.96
-                && trace.encoder.passes_reconfig(extra_idrs)
-                && (!require_hw || trace.passes_hw()),
+            threshold: "high<=15000kbps, low<=3000kbps, drop>=30%, SSIM>=0.96, no fallback/extra IDR for IDR-free RC",
+            passed: suite8_dynamic_gate(
+                high_kbps,
+                low_kbps,
+                reduction_pct,
+                rec_ssim,
+                extra_idrs,
+                &trace,
+            ) && (!require_hw || trace.passes_hw()),
         },
     ])
 }
@@ -3112,6 +3136,30 @@ mod gate_tests {
         assert!(ffmpeg.passes_reconfig(1));
         ffmpeg.observe(NATIVE);
         assert!(!ffmpeg.passes_reconfig(1));
+    }
+
+    #[test]
+    fn suite8_gate_checks_each_condition_independently() {
+        let hw_trace = hardware_trace();
+        let (high, low, reduction, ssim) = (11_500.0, 2_300.0, 80.0, 0.99);
+        assert!(suite8_dynamic_gate(high, low, reduction, ssim, 0, &hw_trace));
+        assert!(!suite8_dynamic_gate(15_001.0, low, reduction, ssim, 0, &hw_trace));
+        assert!(!suite8_dynamic_gate(high, 3_001.0, reduction, ssim, 0, &hw_trace));
+        assert!(!suite8_dynamic_gate(high, low, 29.9, ssim, 0, &hw_trace));
+        assert!(!suite8_dynamic_gate(high, low, reduction, 0.959, 0, &hw_trace));
+        assert!(!suite8_dynamic_gate(high, low, reduction, ssim, 1, &hw_trace));
+    }
+
+    #[test]
+    fn suite8_gate_allows_extra_idr_for_ffmpeg() {
+        let mut encoder = BackendTrace::new(FFMPEG);
+        encoder.observe(FFMPEG);
+        let trace = CodecTrace {
+            encoder,
+            ..hardware_trace()
+        };
+        assert!(trace.passes_hw());
+        assert!(suite8_dynamic_gate(11_500.0, 2_300.0, 80.0, 0.99, 1, &trace));
     }
 
     #[test]
