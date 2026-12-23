@@ -10,7 +10,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
 
 pub(super) type Latest = Arc<(Mutex<Option<CapturedFrame>>, Condvar)>;
 pub(super) type SharedPool = Arc<Mutex<Option<Arc<dyn PinnedFramePool>>>>;
@@ -21,12 +20,10 @@ pub(super) struct StreamState {
     pub(super) was_active: bool,
     pub(super) cursor_metadata: bool,
     pub(super) enable_dmabuf: bool,
-    pub(super) enable_pacer: bool,
     pub(super) warned_dmabuf: bool,
     pub(super) skipped_invalid_frames: u64,
     pub(super) stream_frames: u64,
     pub(super) frame_seq: Arc<AtomicU64>,
-    pub(super) pacer: PipeWireFramePacer,
     pub(super) dmabuf_maps: DmaBufMapCache,
     pub(super) ready_tx: Option<StreamReadyReply>,
     pub(super) switched_out: Rc<Cell<bool>>,
@@ -224,45 +221,3 @@ pub(super) fn pipewire_max_fps_for_target_with(
     target
 }
 
-/// Phase-accumulating pacer run inside PipeWire `process()` BEFORE DMA-BUF copy so
-/// fractional high-refresh streams (e.g. `72.0 Hz` on `144.003 Hz` output) align cleanly
-/// to `target_fps` without sitting stale in `latest`.
-pub(super) struct PipeWireFramePacer {
-    interval: Duration,
-    early_tolerance: Duration,
-    next_due: Option<Instant>,
-}
-
-impl PipeWireFramePacer {
-    pub(super) fn new(target_fps: u32) -> Self {
-        let interval = Duration::from_micros(1_000_000 / u64::from(target_fps.max(1)));
-        let early_tolerance = (interval / 10).min(Duration::from_micros(1_500));
-        Self {
-            interval,
-            early_tolerance,
-            next_due: None,
-        }
-    }
-
-    pub(super) fn should_emit(&mut self, now: Instant) -> bool {
-        let Some(due) = self.next_due else {
-            self.next_due = Some(now + self.interval);
-            return true;
-        };
-        if now + self.early_tolerance < due {
-            return false;
-        }
-        let advanced = due + self.interval;
-        if advanced <= now {
-            // Reset anchor after idle periods or slower sources to avoid burst catch-up.
-            self.next_due = Some(now + self.interval);
-        } else {
-            self.next_due = Some(advanced);
-        }
-        true
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.next_due = None;
-    }
-}

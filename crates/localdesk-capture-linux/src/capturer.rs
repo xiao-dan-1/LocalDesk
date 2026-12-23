@@ -377,10 +377,6 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
         }
     }
 
-    fn is_self_paced(&self) -> bool {
-        std::env::var("LOCALDESK_PW_PACER").ok().as_deref() != Some("0")
-    }
-
     fn set_capture_active(&mut self, active: bool) -> Result<()> {
         let prev = self.runtime.capture_active.swap(active, Ordering::AcqRel);
         if prev == active {

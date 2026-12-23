@@ -9,7 +9,7 @@ use super::dmabuf_pod::{
 use super::frames::{
     inspect_pipewire_video_buffer, pipewire_max_fps_for_target, push_latest_frame,
     select_latest_valid_video_buffer, validate_pipewire_chunk, wake_for_cursor_update,
-    Latest, PipeWireFramePacer, SharedPool, StreamState,
+    Latest, SharedPool, StreamState,
 };
 use super::owned_stream::ActiveStream;
 use super::runtime::{PwCommand, StreamReadyReply, WaylandCursorState, WaylandRuntime};
@@ -134,7 +134,6 @@ fn connect_active_stream(
 
     let effective_pw_fps = pipewire_max_fps_for_target(runtime.max_fps);
     let enable_dmabuf = std::env::var("LOCALDESK_PW_DMABUF").ok().as_deref() != Some("0");
-    let enable_pacer = std::env::var("LOCALDESK_PW_PACER").ok().as_deref() != Some("0");
     let switched_out = Rc::new(Cell::new(false));
 
     let state = StreamState {
@@ -143,12 +142,10 @@ fn connect_active_stream(
         was_active: false,
         cursor_metadata,
         enable_dmabuf,
-        enable_pacer,
         warned_dmabuf: false,
         skipped_invalid_frames: 0,
         stream_frames: 0,
         frame_seq: Arc::clone(&runtime.frame_seq),
-        pacer: PipeWireFramePacer::new(runtime.max_fps),
         dmabuf_maps: DmaBufMapCache::default(),
         ready_tx: Some(ready_tx),
         switched_out: Rc::clone(&switched_out),
@@ -230,7 +227,6 @@ fn connect_active_stream(
             }
 
             user_data.dmabuf_maps.clear();
-            user_data.pacer.reset();
 
             if let Err(err) = user_data.format.parse(param) {
                 warn!(target: crate::LOG_TARGET, ?err, "failed to parse PipeWire VideoInfoRaw");
@@ -391,21 +387,6 @@ fn connect_active_stream(
                     wake_for_cursor_update(&user_data.latest);
                 }
                 return;
-            }
-
-            // Pace BEFORE copying 8.3 MB of frame data so Mutter's 72 Hz / 144 Hz DMA-BUF
-            // stream aligns to the configured target FPS without sitting stale in `latest`.
-            if user_data.enable_pacer {
-                let now = Instant::now();
-                if user_data.stream_frames == 0 {
-                    user_data.pacer.reset();
-                    let _ = user_data.pacer.should_emit(now);
-                } else if !user_data.pacer.should_emit(now) {
-                    if cursor_updated {
-                        wake_for_cursor_update(&user_data.latest);
-                    }
-                    return;
-                }
             }
 
             let data = &mut datas[0];

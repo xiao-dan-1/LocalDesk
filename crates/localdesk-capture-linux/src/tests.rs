@@ -7,7 +7,7 @@ use super::dmabuf_pod::{
 use super::frames::{
     classify_pipewire_video_buffer, pipewire_max_fps_for_target_with, push_latest_frame,
     select_latest_valid_video_buffer, validate_pipewire_chunk, wake_for_cursor_update,
-    PipeWireFramePacer, PipeWireVideoSkipReason,
+    PipeWireVideoSkipReason,
 };
 use super::input::normalize_pointer_coords;
 use super::monitors::{parse_mutter_monitors, RawLogicalMonitor, RawMutterMode, RawMutterMonitor};
@@ -449,125 +449,6 @@ use tokio::sync::mpsc;
     }
 
     #[test]
-    fn pipewire_frame_pacer_hits_exact_60fps_across_72hz_144hz_60hz_and_idle() {
-        let base = Instant::now();
-
-        // 72 Hz (13,888 us/frame) over 600 source ticks (~8.33s) -> ~500 emitted (60.0 fps).
-        let mut p72 = PipeWireFramePacer::new(60);
-        let mut t = base;
-        let mut emitted = 0usize;
-        for i in 0..600u64 {
-            t = base + Duration::from_micros(i * 13_888);
-            if p72.should_emit(t) {
-                emitted += 1;
-            }
-        }
-        assert!(
-            (499..=501).contains(&emitted),
-            "expected ~500 emitted at 72Hz->60fps, got {emitted}"
-        );
-
-        // 144 Hz (6,944 us/frame) over 1200 source ticks (~8.33s) -> ~500 emitted (60.0 fps)
-        // with consecutive inter-frame jitter <= 7.0 ms (half of 72 Hz's 13.9 ms step).
-        let mut p144 = PipeWireFramePacer::new(60);
-        emitted = 0;
-        let mut p144_emit_times = Vec::with_capacity(505);
-        for i in 0..1200u64 {
-            t = base + Duration::from_micros(i * 6_944);
-            if p144.should_emit(t) {
-                emitted += 1;
-                p144_emit_times.push(t);
-            }
-        }
-        assert!(
-            (499..=501).contains(&emitted),
-            "expected ~500 emitted at 144Hz->60fps, got {emitted}"
-        );
-        let max_144_jitter_us = p144_emit_times
-            .windows(3)
-            .map(|w| {
-                let d1 = w[1].duration_since(w[0]).as_micros() as u64;
-                let d2 = w[2].duration_since(w[1]).as_micros() as u64;
-                d1.abs_diff(d2)
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_144_jitter_us <= 7_000,
-            "expected 144Hz->60fps max consecutive jitter <= 7000us, got {max_144_jitter_us}us"
-        );
-
-        // 120 Hz (8,333 us/frame) over 600 source ticks (5.0s) -> 300 emitted (60.0 fps) with ~0 jitter.
-        let mut p120 = PipeWireFramePacer::new(60);
-        let mut p120_emit_times = Vec::with_capacity(300);
-        for i in 0..600u64 {
-            t = base + Duration::from_micros(i * 8_333);
-            if p120.should_emit(t) {
-                p120_emit_times.push(t);
-            }
-        }
-        assert_eq!(p120_emit_times.len(), 300);
-        let max_120_jitter_us = p120_emit_times
-            .windows(3)
-            .map(|w| {
-                let d1 = w[1].duration_since(w[0]).as_micros() as u64;
-                let d2 = w[2].duration_since(w[1]).as_micros() as u64;
-                d1.abs_diff(d2)
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_120_jitter_us <= 100,
-            "expected 120Hz->60fps max consecutive jitter <= 100us, got {max_120_jitter_us}us"
-        );
-
-        // 60 Hz with deterministic +-1,000 us jitter over 300 ticks -> >= 299 emitted.
-        let mut p60 = PipeWireFramePacer::new(60);
-        emitted = 0;
-        for i in 0..300u64 {
-            let jitter: i64 = match i % 3 {
-                0 => 0,
-                1 => -1_000,
-                _ => 1_000,
-            };
-            let ts_us = (i as i64 * 16_667 + jitter).max(0) as u64;
-            t = base + Duration::from_micros(ts_us);
-            if p60.should_emit(t) {
-                emitted += 1;
-            }
-        }
-        assert!(
-            emitted >= 299,
-            "expected >=299 emitted at jittered 60Hz, got {emitted}"
-        );
-
-        // 48 Hz (20,833 us/frame) -> all 300 emitted.
-        let mut p48 = PipeWireFramePacer::new(60);
-        emitted = 0;
-        for i in 0..300u64 {
-            t = base + Duration::from_micros(i * 20_833);
-            if p48.should_emit(t) {
-                emitted += 1;
-            }
-        }
-        assert_eq!(emitted, 300, "48 Hz stream must never drop frames");
-
-        // After 500ms idle gap, first frame emits immediately and next 60 ticks @ 72Hz emit ~50 (no catch-up burst).
-        let after_idle = t + Duration::from_millis(500);
-        assert!(p48.should_emit(after_idle), "first frame after idle must emit immediately");
-        let mut post_idle = 0usize;
-        for i in 1..=60u64 {
-            if p48.should_emit(after_idle + Duration::from_micros(i * 13_888)) {
-                post_idle += 1;
-            }
-        }
-        assert!(
-            (49..=51).contains(&post_idle),
-            "expected ~50 emitted post-idle at 72Hz->60fps, got {post_idle}"
-        );
-    }
-
-    #[test]
     fn parse_mutter_monitors_joins_current_mode_and_logical_layout() {
         let raw_monitors = vec![
             RawMutterMonitor {
@@ -930,7 +811,7 @@ AutomaticLoginEnable=false
     }
 
     #[test]
-    fn select_latest_valid_video_buffer_keeps_valid_frame_and_preserves_pacer() {
+    fn select_latest_valid_video_buffer_keeps_valid_frame_and_ignores_cursor_only_buffers() {
         const FULL_BYTES: usize = 1920 * 1080 * 4;
 
         // Batch: valid frame followed by cursor-only corrupted zero-chunk buffer -> keeps valid frame.
@@ -968,12 +849,7 @@ AutomaticLoginEnable=false
         );
         assert_eq!(slot, Some(103));
 
-        // Batch containing only invalid/cursor-only buffers leaves `slot == None`
-        // and does NOT advance `PipeWireFramePacer` so an immediately following valid frame emits.
-        let base = Instant::now();
-        let mut pacer = PipeWireFramePacer::new(60);
-        assert!(pacer.should_emit(base));
-
+        // Batch containing only invalid/cursor-only buffers leaves `slot == None`.
         let mut cursor_only_slot: Option<u32> = None;
         for id in [201u32, 202u32] {
             let skipped = select_latest_valid_video_buffer(
@@ -989,9 +865,6 @@ AutomaticLoginEnable=false
             assert_eq!(skipped, Some(PipeWireVideoSkipReason::ChunkCorrupted));
         }
         assert_eq!(cursor_only_slot, None);
-        // Because `cursor_only_slot` is `None`, `.process()` returns before touching `pacer`;
-        // verify `pacer` still emits at the exact next 60 Hz due tick (base + 16.667 ms).
-        assert!(pacer.should_emit(base + Duration::from_micros(16_667)));
     }
 
     #[test]
@@ -1012,6 +885,20 @@ AutomaticLoginEnable=false
             meta_type.map(|p| &p.value),
             Some(spa::pod::Value::Id(id)) if id.0 == spa::sys::SPA_META_Header
         ));
+    }
+
+    #[test]
+    fn pipewire_capture_leaves_pacing_to_host_capture_loop() {
+        // Pacing inside the PipeWire callback used to discard an early buffer
+        // with no future buffer to supersede it, so a single keystroke's final
+        // frame could stay invisible until the next key press.
+        let rt = WaylandRuntime::new_for_test(1, true);
+        let cap = WaylandPipeWireCapturer {
+            runtime: rt,
+            recovery_task: None,
+            sleep_watcher_task: None,
+        };
+        assert!(!cap.is_self_paced());
     }
 
     #[test]
