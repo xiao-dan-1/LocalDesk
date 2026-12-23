@@ -57,7 +57,7 @@ fn compare_metric(
             delta: None,
             delta_pct: None,
             noise_threshold: None,
-            verdict: ComparisonVerdict::WithinNoise,
+            verdict: ComparisonVerdict::Unavailable,
         };
     };
     let threshold = noise_threshold(base, baseline_samples);
@@ -171,6 +171,10 @@ pub fn compare_reports(
         .iter()
         .filter(|m| m.verdict == ComparisonVerdict::WithinNoise)
         .count();
+    let unavailable_count = metrics
+        .iter()
+        .filter(|m| m.verdict == ComparisonVerdict::Unavailable)
+        .count();
     Ok(ComparisonReport {
         baseline_file: baseline.file.clone(),
         candidate_file: candidate.file.clone(),
@@ -178,6 +182,7 @@ pub fn compare_reports(
         improved_count,
         regressed_count,
         within_noise_count,
+        unavailable_count,
     })
 }
 
@@ -186,6 +191,7 @@ fn verdict_label(v: ComparisonVerdict) -> &'static str {
         ComparisonVerdict::Improved => "improved",
         ComparisonVerdict::Regressed => "regressed",
         ComparisonVerdict::WithinNoise => "within_noise",
+        ComparisonVerdict::Unavailable => "unavailable",
     }
 }
 
@@ -210,8 +216,11 @@ pub fn render_comparison(cmp: &ComparisonReport) -> String {
         ));
     }
     out.push_str(&format!(
-        "summary: improved={} regressed={} within_noise={}\n",
-        cmp.improved_count, cmp.regressed_count, cmp.within_noise_count
+        "summary: improved={} regressed={} within_noise={} unavailable={}\n",
+        cmp.improved_count,
+        cmp.regressed_count,
+        cmp.within_noise_count,
+        cmp.unavailable_count
     ));
     out
 }
@@ -293,11 +302,7 @@ pub fn run_analyze_telemetry(opts: AnalyzeOptions) -> Result<()> {
     let report = load_report(&path, opts.role.as_deref(), opts.session_id)?;
 
     if let Some(compare_path) = opts.compare.as_ref() {
-        let baseline = load_report(
-            compare_path,
-            opts.role.as_deref().or(Some(report.role.as_str())),
-            None,
-        )?;
+        let baseline = load_report(compare_path, None, opts.session_id)?;
         let cmp = compare_reports(&baseline, &report)?;
         if opts.json {
             let doc = serde_json::json!({
@@ -407,6 +412,7 @@ pub enum ComparisonVerdict {
     Improved,
     Regressed,
     WithinNoise,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,6 +434,7 @@ pub struct ComparisonReport {
     pub improved_count: usize,
     pub regressed_count: usize,
     pub within_noise_count: usize,
+    pub unavailable_count: usize,
 }
 
 /// Attribute the dominant bottleneck using the spec's first-match rule order.
@@ -444,7 +451,8 @@ pub fn classify_bottleneck(report: &AnalysisReport) -> (Bottleneck, Vec<String>)
         report.network_queue_windows as f64 / report.active_windows as f64
     };
 
-    if queue_ratio > 0.5 && report.max_loss_rate_pct < 1.0 {
+    let is_viewer = report.role != "host";
+    if is_viewer && queue_ratio > 0.5 && report.max_loss_rate_pct < 1.0 {
         let mut evidence = vec![format!(
             "queued windows {}/{} ({:.0}%)",
             report.network_queue_windows,
@@ -458,7 +466,7 @@ pub fn classify_bottleneck(report: &AnalysisReport) -> (Bottleneck, Vec<String>)
         return (Bottleneck::NetworkQueue, evidence);
     }
     if let Some(bitrate) = report.bitrate_median_kbps {
-        if bitrate < 2500.0 {
+        if is_viewer && bitrate < 2500.0 {
             return (
                 Bottleneck::BitrateAbuse,
                 vec![
@@ -488,7 +496,7 @@ pub fn classify_bottleneck(report: &AnalysisReport) -> (Bottleneck, Vec<String>)
                 vec![
                     format!("encode_p95_median={v:.1}ms >= 12ms"),
                     format!("total_p95_median={}", fmt_opt(total_p95)),
-                    format!("bitrate_median={}", fmt_opt(report.bitrate_median_kbps)),
+                    format!("bitrate_median={}", fmt_kbps(report.bitrate_median_kbps)),
                 ],
             );
         }
@@ -591,8 +599,18 @@ pub fn render_report(report: &AnalysisReport) -> String {
     out
 }
 
+fn effective_fps(rec: &TelemetryRecord) -> f64 {
+    if rec.fps > 0.0 {
+        rec.fps
+    } else if rec.window_ms > 0 {
+        rec.frames as f64 * 1000.0 / rec.window_ms as f64
+    } else {
+        0.0
+    }
+}
+
 fn is_active(rec: &TelemetryRecord) -> bool {
-    rec.frames >= 5 && rec.fps >= 5.0
+    rec.frames >= 5 && effective_fps(rec) >= 5.0
 }
 
 #[cfg(test)]
@@ -739,7 +757,8 @@ fn analyze_windows(source_file: &str, group: &SessionGroup) -> AnalysisReport {
         .iter()
         .filter(|r| {
             let net_high = r.net.and_then(|n| n.p95).is_some_and(|v| v >= 25.0);
-            let queue_high = (r.quic_rtt_ms - r.quic_min_rtt_ms) >= 20.0;
+            let queue_high = r.quic_min_rtt_ms > 0.0
+                && (r.quic_rtt_ms - r.quic_min_rtt_ms) >= 20.0;
             net_high || queue_high
         })
         .count();
@@ -1051,6 +1070,96 @@ mod tests {
         let text = render_comparison(&cmp);
         assert!(text.contains("metric | baseline | candidate | delta | delta_pct | noise_threshold | verdict"));
         assert!(text.contains("regressed=1"));
+    }
+
+    #[test]
+    fn legacy_record_without_fps_derives_fps_for_active_window() {
+        let mut rec = record("viewer", 60, 0.0, Some(8.0), None, Some(40.0));
+        rec.window_ms = 5000;
+        assert!(is_active(&rec));
+        rec.frames = 2;
+        assert!(!is_active(&rec));
+    }
+
+    #[test]
+    fn analyze_windows_real_queue_rule_and_zero_min_rtt() {
+        let mut rows = Vec::new();
+        for i in 0..5 {
+            let mut r = record("viewer", 60, 60.0, Some(8.0), Some(if i < 4 { 30.0 } else { 10.0 }), Some(40.0));
+            r.quic_rtt_ms = if i < 4 { 50.0 } else { 10.0 };
+            r.quic_min_rtt_ms = 5.0;
+            r.quic_loss_rate_pct = 0.0;
+            rows.push(r);
+        }
+        let group = SessionGroup { records: rows, last_elapsed_ms: 5000, last_seq: 4 };
+        let report = analyze_windows("sample.jsonl", &group);
+        assert_eq!(report.network_queue_windows, 4);
+        assert_eq!(report.bottleneck, Bottleneck::NetworkQueue);
+
+        let mut zero_min = Vec::new();
+        for _ in 0..5 {
+            let mut r = record("viewer", 60, 60.0, Some(8.0), Some(10.0), Some(40.0));
+            r.quic_rtt_ms = 50.0;
+            r.quic_min_rtt_ms = 0.0;
+            zero_min.push(r);
+        }
+        let group = SessionGroup { records: zero_min, last_elapsed_ms: 5000, last_seq: 4 };
+        let report = analyze_windows("sample.jsonl", &group);
+        assert_eq!(report.network_queue_windows, 0);
+    }
+
+    #[test]
+    fn host_report_does_not_get_viewer_only_bottleneck_rules() {
+        let mut report = synthetic_report((0, 5), 0.0, Some(500.0), None, None, None);
+        report.role = "host".to_string();
+        assert_eq!(classify_bottleneck(&report).0, Bottleneck::Mixed);
+    }
+
+    #[test]
+    fn compare_missing_metric_is_unavailable_not_within_noise() {
+        let mut baseline = report_with_samples("viewer", vec![40.0], vec![3000.0]);
+        baseline.stages[1] = StageSummary { stage: "net".to_string(), p50_median: None, p95_median: None, p95_p95: None, samples: 0 };
+        baseline.samples.net_p50.clear();
+        baseline.samples.net_p95.clear();
+        let mut candidate = report_with_samples("viewer", vec![40.0], vec![3000.0]);
+        candidate.stages[1] = StageSummary { stage: "net".to_string(), p50_median: Some(10.0), p95_median: None, p95_p95: None, samples: 0 };
+        let cmp = compare_reports(&baseline, &candidate).expect("same role");
+        let net = cmp.metrics.iter().find(|m| m.metric == "net_p95_median").unwrap();
+        assert_eq!(net.verdict, ComparisonVerdict::Unavailable);
+        assert_eq!(cmp.unavailable_count, 3);
+    }
+
+    #[test]
+    fn cli_compare_role_mismatch_bails_with_role_error() {
+        let dir = std::env::temp_dir().join(format!("ld-analyze-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let viewer = dir.join("viewer.jsonl");
+        let host = dir.join("host.jsonl");
+        std::fs::write(&viewer, sample_jsonl("viewer", 1)).unwrap();
+        std::fs::write(&host, sample_jsonl("host", 1)).unwrap();
+        let err = run_analyze_telemetry(AnalyzeOptions {
+            file: Some(viewer),
+            log_dir: None,
+            role: Some("viewer".to_string()),
+            session_id: None,
+            compare: Some(host),
+            json: false,
+            fail_on_regression: false,
+        })
+        .expect_err("role mismatch must fail");
+        assert!(err.to_string().contains("different roles"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_jsonl(role: &str, count: usize) -> String {
+        let mut out = String::new();
+        for i in 0..count {
+            out.push_str(&format!(
+                "{{\"schema_version\":1,\"ts_utc\":\"2026-12-23T00:00:00.000Z\",\"event\":\"interval\",\"session_id\":1,\"version\":\"1.14.3\",\"role\":\"{role}\",\"mode\":\"sdl\",\"peer\":\"10.100.24.235:9443\",\"width\":1920,\"height\":1080,\"chroma\":\"4:4:4\",\"encoder\":\"native_hevc_nvenc\",\"decoder\":\"hevc-cuda\",\"elapsed_ms\":{},\"window_ms\":5000,\"latency_ms\":{{\"encode\":{{\"p50\":5.0,\"p95\":8.0,\"p99\":9.0}},\"net\":{{\"p50\":10.0,\"p95\":12.0,\"p99\":14.0}},\"decode\":{{\"p50\":2.0,\"p95\":3.0,\"p99\":4.0}},\"present\":{{\"p50\":0.2,\"p95\":0.3,\"p99\":0.4}},\"total\":{{\"p50\":20.0,\"p95\":25.0,\"p99\":30.0}}}},\"frames\":60,\"fps\":60.0,\"inter_frame_jitter_ms\":{{\"p50\":1.0,\"p95\":5.0,\"p99\":8.0}},\"backpressure\":{{\"frames_dropped\":0,\"codec_errors\":0}},\"transport\":{{\"bitrate_kbps\":3000.0,\"quic_rtt_ms\":10.0,\"quic_min_rtt_ms\":5.0,\"quic_loss_rate_pct\":0.0}}}}\n",
+                (i as u64 + 1) * 5000
+            ));
+        }
+        out
     }
 
     #[test]
