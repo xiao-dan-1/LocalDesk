@@ -96,7 +96,7 @@ impl VideoReorderBuffer {
         };
         let lo = GAP_TIMEOUT_MIN.min(self.stall_timeout);
         let hi = GAP_TIMEOUT_MAX.min(self.stall_timeout);
-        (interval * 3).clamp(lo, hi)
+        (interval * 2).clamp(lo, hi)
     }
 
     fn record_in_order_cadence(&mut self, now: Instant) {
@@ -300,14 +300,29 @@ mod tests {
         // Frame 5 is missing; frame 6 completes one cadence later.
         let gap_at = t0 + step * 5;
         assert!(buf.push(mk_pkt(6, false), 6, 3 + 6 * 4, gap_at).ready.is_empty());
-        // 3 x the observed 40 ms cadence is 120 ms instead of the idle 500 ms timeout.
-        let deadline = gap_at + Duration::from_millis(120);
+        // 2 x the observed 40 ms cadence clamps to the 100 ms floor instead of
+        // the idle 500 ms timeout.
+        let deadline = gap_at + Duration::from_millis(100);
         assert_eq!(buf.receive_plan(1, gap_at), (true, Some(deadline)));
         assert_eq!(
             buf.poll_stall(deadline - Duration::from_millis(1)),
             StallAction::default()
         );
         assert!(buf.poll_stall(deadline).request_keyframe);
+
+        // A slower 100 ms cadence gets 200 ms, still well below the 250 ms cap.
+        let mut slow = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        slow.push(mk_pkt(0, true), 0, 3, t0);
+        let step = Duration::from_millis(100);
+        for idx in 1..=3 {
+            slow.push(mk_pkt(idx, false), idx, 3 + idx * 4, t0 + step * idx as u32);
+        }
+        let gap_at = t0 + step * 4;
+        slow.push(mk_pkt(5, false), 5, 3 + 5 * 4, gap_at);
+        assert_eq!(
+            slow.receive_plan(1, gap_at).1,
+            Some(gap_at + Duration::from_millis(200))
+        );
     }
 
     #[test]
