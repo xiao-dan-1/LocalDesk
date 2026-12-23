@@ -4,6 +4,19 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-24
+
+### Added
+- `localdesk analyze-telemetry` reads telemetry JSONL and reports active-window medians (frames ≥ 5 and fps ≥ 5) for encode, net, decode, present and total latency. It attributes the dominant bottleneck (`network_queue`, `bitrate_abuse`, `decode`, `encode`, `render`, or `mixed`) and supports `--file`, `--role`, `--session-id`, `--json`, baseline `--compare` with median-absolute-deviation and 5% noise floors, and `--fail-on-regression`.
+
+### Fixed
+- Native NVENC CQ rate control uses monotonic average and peak bitrate settings with a nominal 150 ms VBV buffer (bounded to at least 300 ms at low rates). The rate-ladder, cold-start, burst and decoded text-quality tests are expanded, and Suite 8 is tightened.
+- Viewer reorder-stall recovery retries keyframe requests up to three times at 500 ms intervals, shortens active gap timeouts to two frame intervals (100–250 ms), reduces post-loss recovery time, and has the Host drop stale queued P-frames after an accepted PLI.
+- `AbrController` requires nominal bitrate utilization for local RTT-spike and backpressure cuts, preventing bitrate collapse at low VFR utilization.
+- Linux Wayland PipeWire capture no longer drops the final damage frame: the pre-copy pacer is removed and the host capture loop paces while always taking the latest captured frame.
+- The Wayland portal input worker coalesces queued absolute pointer-motion events while preserving key and action ordering.
+- The Viewer clears stale `osd_force_refresh` state so the SDL loop no longer spins when OSD is disabled.
+
 ## [1.14.3] - 2026-12-22
 
 ### Fixed
