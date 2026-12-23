@@ -339,6 +339,7 @@ pub(super) fn spawn_session_task(
                         debug!(target: super::LOG_TARGET, %reason, "viewer requested keyframe");
                         counters_ctrl.pli_requests.fetch_add(1, Ordering::Relaxed);
                         active.keyframe.store(true, Ordering::Release);
+                        counters_ctrl.request_recovery_keyframe();
                     } else {
                         debug!(target: super::LOG_TARGET, %reason, "throttled burst keyframe request (PLI)");
                     }

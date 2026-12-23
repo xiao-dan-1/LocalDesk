@@ -289,6 +289,19 @@ async fn unlock_session_does_not_evict_active_viewer() {
 }
 
 #[test]
+fn recovery_keyframe_request_drops_stale_queued_p_frames() {
+    let counters = HostSessionCounters::default();
+    assert!(counters.should_send_video_frame(false));
+    counters.request_recovery_keyframe();
+    // P frames encoded before the requested IDR are useless to a stalled viewer.
+    assert!(!counters.should_send_video_frame(false));
+    assert!(!counters.should_send_video_frame(false));
+    // The first keyframe clears the gate for frames that follow it.
+    assert!(counters.should_send_video_frame(true));
+    assert!(counters.should_send_video_frame(false));
+}
+
+#[test]
 fn pli_throttle_limits_bursts_and_allows_user_override() {
     let mut throttle = PliThrottle::new(Duration::from_millis(250));
     let t0 = Instant::now();

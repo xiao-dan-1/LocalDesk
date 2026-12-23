@@ -111,6 +111,9 @@ pub(super) fn spawn_video_send_task(
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
+            if !counters.should_send_video_frame(pkt.header.is_keyframe) {
+                continue;
+            }
             if let Err(err) = send_video_tracked(&video_tx, &pkt, &counters).await {
                 debug!(target: super::LOG_TARGET, error = %err, "video send ended");
                 break;
@@ -188,6 +191,22 @@ impl Drop for PendingWrite<'_> {
 }
 
 impl HostSessionCounters {
+    /// Drop queued P frames encoded before an accepted recovery keyframe
+    /// request so the next IDR reaches a stalled viewer without waiting behind
+    /// obsolete delta frames.
+    pub(super) fn request_recovery_keyframe(&self) {
+        self.drop_until_keyframe.store(true, Ordering::Release);
+    }
+
+    pub(super) fn should_send_video_frame(&self, is_keyframe: bool) -> bool {
+        if is_keyframe {
+            self.drop_until_keyframe.store(false, Ordering::Release);
+            true
+        } else {
+            !self.drop_until_keyframe.load(Ordering::Acquire)
+        }
+    }
+
     pub(super) fn new(max_kbps: u32) -> Self {
         Self {
             rates: std::sync::Mutex::new(RateSnapshot::new(max_kbps)),
@@ -229,6 +248,7 @@ pub(super) struct HostSessionCounters {
     pub(super) send_dropped: AtomicU64,
     pub(super) pli_requests: AtomicU64,
     pub(super) frames_sent: AtomicU64,
+    drop_until_keyframe: AtomicBool,
 }
 
 #[derive(Default, Clone, Copy)]

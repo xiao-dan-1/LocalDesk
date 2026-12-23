@@ -12,6 +12,10 @@ const MAX_BUFFERED_VIDEO_FRAMES: usize = NORMAL_WINDOW + MAX_REORDER_QUEUE;
 pub(super) const VIDEO_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 const PLI_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_PLI_ATTEMPTS: u8 = 3;
+// Active desktop cadence bounds how long a gap may wait before recovery starts.
+const GAP_TIMEOUT_MIN: Duration = Duration::from_millis(100);
+const GAP_TIMEOUT_MAX: Duration = Duration::from_millis(250);
+const MAX_CADENCE_SAMPLE: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
 pub(crate) struct ReorderOutput {
@@ -42,6 +46,8 @@ pub(crate) struct VideoReorderBuffer {
     pli_sent_for_stall: bool,
     pli_retry_at: Option<Instant>,
     pli_attempts: u8,
+    recent_frame_interval: Option<Duration>,
+    last_ready_at: Option<Instant>,
 }
 
 impl VideoReorderBuffer {
@@ -57,6 +63,8 @@ impl VideoReorderBuffer {
             pli_sent_for_stall: false,
             pli_retry_at: None,
             pli_attempts: 0,
+            recent_frame_interval: None,
+            last_ready_at: None,
         }
     }
 
@@ -80,6 +88,28 @@ impl VideoReorderBuffer {
         } else {
             (true, self.wake_deadline())
         }
+    }
+
+    fn gap_timeout(&self) -> Duration {
+        let Some(interval) = self.recent_frame_interval else {
+            return self.stall_timeout;
+        };
+        let lo = GAP_TIMEOUT_MIN.min(self.stall_timeout);
+        let hi = GAP_TIMEOUT_MAX.min(self.stall_timeout);
+        (interval * 3).clamp(lo, hi)
+    }
+
+    fn record_in_order_cadence(&mut self, now: Instant) {
+        if let Some(prev) = self.last_ready_at {
+            let elapsed = now.saturating_duration_since(prev);
+            if !elapsed.is_zero() && elapsed <= MAX_CADENCE_SAMPLE {
+                self.recent_frame_interval = Some(match self.recent_frame_interval {
+                    Some(old) => (old + elapsed) / 2,
+                    None => elapsed,
+                });
+            }
+        }
+        self.last_ready_at = Some(now);
     }
 
     fn stall_deadline(&self) -> Option<Instant> {
@@ -155,7 +185,14 @@ impl VideoReorderBuffer {
         }
 
         let is_keyframe = pkt.header.is_keyframe;
-        if is_keyframe || (self.evicted_in_gap == 0 && self.next_expected == Some(stream_idx)) {
+        let contiguous = self.evicted_in_gap == 0 && self.next_expected == Some(stream_idx);
+        if is_keyframe || contiguous {
+            let pending_was_empty = self.pending.is_empty();
+            if !is_keyframe && contiguous && pending_was_empty {
+                self.record_in_order_cadence(now);
+            } else {
+                self.last_ready_at = Some(now);
+            }
             let mut dropped = 0;
             if is_keyframe {
                 let before = self.pending.len();
@@ -174,7 +211,7 @@ impl VideoReorderBuffer {
             self.pli_sent_for_stall = false;
             self.pli_retry_at = None;
             self.pli_attempts = 0;
-            self.gap_deadline = (!self.pending.is_empty()).then(|| now + self.stall_timeout);
+            self.gap_deadline = (!self.pending.is_empty()).then(|| now + self.gap_timeout());
             return ReorderOutput {
                 ready,
                 dropped,
@@ -201,7 +238,7 @@ impl VideoReorderBuffer {
             if overflow {
                 self.gap_deadline = Some(now);
             } else {
-                self.gap_deadline.get_or_insert(now + self.stall_timeout);
+                self.gap_deadline.get_or_insert(now + self.gap_timeout());
             }
         }
         ReorderOutput {
@@ -248,6 +285,29 @@ mod tests {
         let ready: Vec<_> = out.ready.iter().map(|pkt| pkt.header.seq).collect();
         assert_eq!(ready, [1, 2, 3, 4, 5]);
         assert_eq!(buf.stall_deadline(), None);
+    }
+
+    #[test]
+    fn active_cadence_shortens_gap_recovery_deadline() {
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        let t0 = Instant::now();
+        let step = Duration::from_millis(40);
+        assert_eq!(buf.push(mk_pkt(0, true), 0, 3, t0).ready.len(), 1);
+        for idx in 1..=4 {
+            let out = buf.push(mk_pkt(idx, false), idx, 3 + idx * 4, t0 + step * idx as u32);
+            assert_eq!(out.ready.len(), 1);
+        }
+        // Frame 5 is missing; frame 6 completes one cadence later.
+        let gap_at = t0 + step * 5;
+        assert!(buf.push(mk_pkt(6, false), 6, 3 + 6 * 4, gap_at).ready.is_empty());
+        // 3 x the observed 40 ms cadence is 120 ms instead of the idle 500 ms timeout.
+        let deadline = gap_at + Duration::from_millis(120);
+        assert_eq!(buf.receive_plan(1, gap_at), (true, Some(deadline)));
+        assert_eq!(
+            buf.poll_stall(deadline - Duration::from_millis(1)),
+            StallAction::default()
+        );
+        assert!(buf.poll_stall(deadline).request_keyframe);
     }
 
     #[test]
