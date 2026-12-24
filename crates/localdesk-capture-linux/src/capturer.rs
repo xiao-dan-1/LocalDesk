@@ -11,7 +11,7 @@ use super::unlock::is_gnome_screen_locked;
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{
     push_recycled_frame_buffer, CaptureAvailabilityState, CaptureMonitor, CursorUpdate, RawFrame,
-    CapturedFrame, PinnedFramePool, ScreenCapturer,
+    CapturedFrame, CaptureWake, PinnedFramePool, ScreenCapturer,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -125,7 +125,21 @@ impl WaylandPipeWireCapturer {
     }
 }
 
+impl CaptureWake for WaylandRuntime {
+    fn wake(&self) {
+        // Serialize with the empty-slot check and wait. The flag is protected
+        // by the slot mutex, including when the notification precedes capture.
+        let _guard = self.latest.0.lock();
+        self.control_pending.store(true, Ordering::Relaxed);
+        self.latest.1.notify_one();
+    }
+}
+
 impl ScreenCapturer for WaylandPipeWireCapturer {
+    fn capture_waker(&self) -> Option<Arc<dyn CaptureWake>> {
+        Some(self.runtime.clone())
+    }
+
     fn resolution(&self) -> (u32, u32) {
         (
             self.runtime.width.load(Ordering::Acquire),
@@ -351,6 +365,10 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
         let mut guard = lock
             .lock()
             .map_err(|_| anyhow!("PipeWire frame mutex poisoned"))?;
+        if self.runtime.control_pending.load(Ordering::Relaxed) {
+            self.runtime.control_pending.store(false, Ordering::Relaxed);
+            return Ok(guard.take());
+        }
         if let Some(frame) = guard.take() {
             return Ok(Some(frame));
         }
@@ -361,6 +379,7 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
         let (mut guard, _) = cvar
             .wait_timeout(guard, Duration::from_millis(50))
             .map_err(|_| anyhow!("PipeWire frame mutex poisoned"))?;
+        self.runtime.control_pending.store(false, Ordering::Relaxed);
         if !self.is_available() {
             *guard = None;
             return Ok(None);

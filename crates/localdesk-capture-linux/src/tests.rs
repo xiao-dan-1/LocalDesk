@@ -888,17 +888,39 @@ AutomaticLoginEnable=false
     }
 
     #[test]
-    fn pipewire_capture_leaves_pacing_to_host_capture_loop() {
-        // Pacing inside the PipeWire callback used to discard an early buffer
-        // with no future buffer to supersede it, so a single keystroke's final
-        // frame could stay invisible until the next key press.
+    fn control_wake_coalesces_and_preserves_a_newer_frame() {
         let rt = WaylandRuntime::new_for_test(1, true);
-        let cap = WaylandPipeWireCapturer {
-            runtime: rt,
+        let mut cap = WaylandPipeWireCapturer {
+            runtime: Arc::clone(&rt),
             recovery_task: None,
             sleep_watcher_task: None,
         };
-        assert!(!cap.is_self_paced());
+        let wake = cap.capture_waker().unwrap();
+        wake.wake();
+        wake.wake();
+        let start = Instant::now();
+        assert!(cap.next_captured_frame().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_millis(25));
+        assert!(!rt.control_pending.load(Ordering::Relaxed));
+
+        let mut source = localdesk_core::SyntheticCapturer::new(32, 32);
+        let frame = source.next_captured_frame().unwrap().unwrap();
+        let seq = frame.seq();
+        wake.wake();
+        push_latest_frame(&rt.latest, &rt.recycled_bufs, frame);
+        assert_eq!(cap.next_captured_frame().unwrap().unwrap().seq(), seq);
+        assert!(!rt.control_pending.load(Ordering::Relaxed));
+        assert!(!rt.cursor_pending.load(Ordering::Acquire));
+
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            wake.wake();
+        });
+        let start = Instant::now();
+        assert!(cap.next_captured_frame().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_millis(40));
+        producer.join().unwrap();
+        assert!(!rt.control_pending.load(Ordering::Relaxed));
     }
 
     #[test]

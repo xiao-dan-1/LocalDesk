@@ -1,6 +1,7 @@
+use super::telemetry::QueuedVideo;
 use super::{build_monitor_list_msg, HostSessionCounters};
 use anyhow::Result;
-use localdesk_core::{CapturedFrame, EncodedPacket, ScreenCapturer};
+use localdesk_core::{CapturedFrame, ScreenCapturer};
 use localdesk_proto::ControlMsg;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -20,17 +21,29 @@ pub(super) enum FrameDeliveryCache {
 }
 
 impl FrameDeliveryCache {
-    pub(super) fn quarantine(&mut self) -> Option<Arc<CapturedFrame>> {
+    fn take_frame(&mut self) -> Option<Arc<CapturedFrame>> {
         match std::mem::take(self) {
             Self::Empty => None,
             Self::Cached(frame) | Self::Pending { frame, .. } => Some(frame),
         }
     }
 
-    pub(super) fn replace(&mut self, frame: CapturedFrame) -> Option<Arc<CapturedFrame>> {
-        let old = self.quarantine();
+    pub(super) fn quarantine(&mut self) -> Option<CapturedFrame> {
+        self.take_frame().and_then(Arc::into_inner)
+    }
+
+    pub(super) fn replace(&mut self, frame: CapturedFrame) -> Option<CapturedFrame> {
+        // A synchronous encoder normally leaves the cache as sole owner.
+        // FFmpeg can still hold a reference to the old input after submission.
+        if let Some(mut shared) = self.take_frame() {
+            if let Some(slot) = Arc::get_mut(&mut shared) {
+                let old = std::mem::replace(slot, frame);
+                *self = Self::Cached(shared);
+                return Some(old);
+            }
+        }
         *self = Self::Cached(Arc::new(frame));
-        old
+        None
     }
 
     pub(super) fn frame(&self) -> Option<&Arc<CapturedFrame>> {
@@ -41,7 +54,7 @@ impl FrameDeliveryCache {
     }
 
     pub(super) fn defer(&mut self, sid: u64) {
-        if let Some(frame) = self.quarantine() {
+        if let Some(frame) = self.take_frame() {
             *self = Self::Pending { frame, sid };
         }
     }
@@ -55,8 +68,10 @@ impl FrameDeliveryCache {
     }
 
     fn clear_pending(&mut self) {
-        if let Self::Pending { frame, .. } = self {
-            *self = Self::Cached(frame.clone());
+        if matches!(self, Self::Pending { .. }) {
+            if let Some(frame) = self.take_frame() {
+                *self = Self::Cached(frame);
+            }
         }
     }
 
@@ -79,7 +94,7 @@ impl FrameDeliveryCache {
 
 pub(super) struct ActiveSessionSnapshot {
     pub sid: u64,
-    pub video: mpsc::Sender<EncodedPacket>,
+    pub video: mpsc::Sender<QueuedVideo>,
     pub control: mpsc::UnboundedSender<ControlMsg>,
     pub counters: Arc<HostSessionCounters>,
     pub keyframe: AtomicBool,
@@ -95,7 +110,7 @@ impl ActiveSessionSnapshot {
     pub(super) fn new(
         v4_resolution_enabled: bool,
         sid: u64,
-        video: mpsc::Sender<EncodedPacket>,
+        video: mpsc::Sender<QueuedVideo>,
         control: mpsc::UnboundedSender<ControlMsg>,
         counters: Arc<HostSessionCounters>,
     ) -> Self {
@@ -176,9 +191,9 @@ impl ActiveSessions {
     }
 
     pub(super) fn keyframe_requested(&self) -> bool {
-        self.slot()
-            .as_ref()
-            .is_some_and(|s| s.keyframe.load(Ordering::Acquire))
+        self.slot().as_ref().is_some_and(|s| {
+            s.keyframe.load(Ordering::Acquire) || s.counters.frame_request().needs_keyframe()
+        })
     }
 
     // This is the sole source of a dispatch snapshot. A takeover may happen
@@ -208,6 +223,24 @@ mod tests {
             .unwrap();
         frame.seq = seq;
         CapturedFrame::Cpu(frame)
+    }
+
+    #[test]
+    fn replaces_unique_frames_in_place_and_preserves_encoder_leases() {
+        let mut cache = FrameDeliveryCache::default();
+        cache.replace(frame(0));
+        let slot = Arc::as_ptr(cache.frame().unwrap());
+        for seq in 1..=600 {
+            cache.defer(7);
+            assert_eq!(cache.replace(frame(seq)).unwrap().seq(), seq - 1);
+            assert_eq!(Arc::as_ptr(cache.frame().unwrap()), slot);
+            assert!(!cache.idle_retry(7, false, 1, true));
+        }
+        let leased = cache.frame().unwrap().clone();
+        assert!(cache.replace(frame(601)).is_none());
+        assert_eq!(leased.seq(), 600);
+        assert!(!Arc::ptr_eq(cache.frame().unwrap(), &leased));
+        assert_eq!(cache.quarantine().unwrap().seq(), 601);
     }
 
     #[test]

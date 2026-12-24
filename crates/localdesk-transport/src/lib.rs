@@ -720,6 +720,11 @@ impl IncomingVideoStream {
 }
 
 impl VideoReceiver {
+    /// A connection shutdown terminates every reader and cannot be repaired by an IDR.
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
     /// Accepts the next incoming unidirectional video stream without reading its body.
     pub async fn accept_video_stream(&self) -> Result<IncomingVideoStream> {
         let recv = self

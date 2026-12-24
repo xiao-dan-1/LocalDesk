@@ -66,16 +66,18 @@ fn spawn_portal_session_watcher(
     cancel_tx
 }
 
-async fn choose_portal_cursor_mode(screencast: &Screencast) -> CursorMode {
+async fn choose_portal_cursor_mode(screencast: &Screencast) -> Option<CursorMode> {
     match screencast.available_cursor_modes().await {
-        Ok(modes) if modes.contains(CursorMode::Metadata) => CursorMode::Metadata,
+        Ok(modes) if modes.contains(CursorMode::Metadata) => Some(CursorMode::Metadata),
+        Ok(modes) if modes.contains(CursorMode::Embedded) => Some(CursorMode::Embedded),
+        Ok(modes) if modes.contains(CursorMode::Hidden) => Some(CursorMode::Hidden),
         Ok(modes) => {
-            debug!(target: crate::LOG_TARGET, ?modes, "portal does not advertise CursorMode::Metadata; using Embedded");
-            CursorMode::Embedded
+            debug!(target: crate::LOG_TARGET, ?modes, "portal does not advertise a usable cursor mode; leaving cursor mode unset");
+            None
         }
         Err(err) => {
-            debug!(target: crate::LOG_TARGET, error = %err, "failed to query AvailableCursorModes; defaulting to Embedded");
-            CursorMode::Embedded
+            debug!(target: crate::LOG_TARGET, error = %err, "failed to query AvailableCursorModes; leaving cursor mode unset");
+            None
         }
     }
 }
@@ -85,7 +87,7 @@ async fn select_screencast_sources_with_fallback<I>(
     session: &Session<I>,
     gen: u64,
     label: &str,
-    build_opts: impl Fn(CursorMode) -> SelectSourcesOptions,
+    build_opts: impl Fn(Option<CursorMode>) -> SelectSourcesOptions,
 ) -> Result<bool>
 where
     I: ashpd::desktop::SessionPortal + ashpd::desktop::screencast::IsScreencastSession,
@@ -95,13 +97,13 @@ where
         .select_sources(session, build_opts(cursor_mode))
         .await
     {
-        if cursor_mode == CursorMode::Metadata {
+        if cursor_mode == Some(CursorMode::Metadata) {
             warn!(target: crate::LOG_TARGET,
                 generation = gen,
                 error = %err,
                 "{label} select_sources rejected CursorMode::Metadata; falling back to Embedded"
             );
-            cursor_mode = CursorMode::Embedded;
+            cursor_mode = Some(CursorMode::Embedded);
             screencast
                 .select_sources(session, build_opts(cursor_mode))
                 .await
@@ -111,7 +113,7 @@ where
         }
     }
     info!(target: crate::LOG_TARGET, generation = gen, ?cursor_mode, "{label}: selected Wayland cursor mode");
-    Ok(cursor_mode == CursorMode::Metadata)
+    Ok(cursor_mode == Some(CursorMode::Metadata))
 }
 
 async fn run_portal_start_guarded<I, R, F, Fut>(

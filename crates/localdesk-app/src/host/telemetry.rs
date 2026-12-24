@@ -89,7 +89,12 @@ async fn send_video_tracked(
     let res = video_tx.send_video_frame(pkt).await;
     drop(pending);
     if res.is_ok() {
-        counters.frames_sent.fetch_add(1, Ordering::Relaxed);
+        // This is the sole writer of server uni streams. A failed write ends
+        // the session, so the previous frame count is the QUIC stream index.
+        let index = counters.frames_sent.fetch_add(1, Ordering::Relaxed);
+        if pkt.header.is_keyframe {
+            counters.last_idr_index.store(index, Ordering::Release);
+        }
     }
     res
 }
@@ -98,7 +103,7 @@ type SentFrame = (VideoFrameHeader, usize, u64, Instant);
 
 pub(super) fn spawn_video_send_task(
     video_tx: localdesk_transport::VideoSender,
-    mut pkt_rx: mpsc::Receiver<EncodedPacket>,
+    mut pkt_rx: mpsc::Receiver<QueuedVideo>,
     counters: Arc<HostSessionCounters>,
     stop_flag: Arc<AtomicBool>,
 ) -> (
@@ -107,13 +112,14 @@ pub(super) fn spawn_video_send_task(
 ) {
     let (sent_tx, sent_rx) = mpsc::unbounded_channel();
     let handle = tokio::spawn(async move {
-        while let Some(pkt) = pkt_rx.recv().await {
+        while let Some(queued) = pkt_rx.recv().await {
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
-            if !counters.should_send_video_frame(pkt.header.is_keyframe) {
+            if queued.generation != counters.pli_requests.load(Ordering::Acquire) {
                 continue;
             }
+            let pkt = queued.packet;
             if let Err(err) = send_video_tracked(&video_tx, &pkt, &counters).await {
                 debug!(target: super::LOG_TARGET, error = %err, "video send ended");
                 break;
@@ -190,20 +196,53 @@ impl Drop for PendingWrite<'_> {
     }
 }
 
-impl HostSessionCounters {
-    /// Drop queued P frames encoded before an accepted recovery keyframe
-    /// request so the next IDR reaches a stalled viewer without waiting behind
-    /// obsolete delta frames.
-    pub(super) fn request_recovery_keyframe(&self) {
-        self.drop_until_keyframe.store(true, Ordering::Release);
+pub(super) struct QueuedVideo {
+    pub(super) packet: EncodedPacket,
+    generation: u64,
+}
+
+// A PLI arriving during encode belongs to the next frame. Only the single
+// capture thread acknowledges requests, using the generation it saw at start.
+pub(super) struct FrameRequest<'a> {
+    generation: u64,
+    pending: Option<&'a AtomicU64>,
+}
+
+impl FrameRequest<'_> {
+    pub(super) fn needs_keyframe(&self) -> bool {
+        self.pending.is_some()
     }
 
-    pub(super) fn should_send_video_frame(&self, is_keyframe: bool) -> bool {
-        if is_keyframe {
-            self.drop_until_keyframe.store(false, Ordering::Release);
-            true
-        } else {
-            !self.drop_until_keyframe.load(Ordering::Acquire)
+    pub(super) fn complete(self, packet: EncodedPacket) -> Result<QueuedVideo> {
+        if let Some(recovered) = self.pending {
+            anyhow::ensure!(
+                packet.header.is_keyframe,
+                "encoder did not honor recovery request"
+            );
+            recovered.store(self.generation, Ordering::Relaxed);
+        }
+        Ok(QueuedVideo {
+            packet,
+            generation: self.generation,
+        })
+    }
+}
+
+impl HostSessionCounters {
+    pub(super) fn last_idr_index(&self) -> u64 {
+        self.last_idr_index.load(Ordering::Acquire)
+    }
+
+    pub(super) fn request_recovery_keyframe(&self) {
+        self.pli_requests.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn frame_request(&self) -> FrameRequest<'_> {
+        let generation = self.pli_requests.load(Ordering::Acquire);
+        FrameRequest {
+            generation,
+            pending: (self.recovered.load(Ordering::Relaxed) != generation)
+                .then_some(&self.recovered),
         }
     }
 
@@ -226,6 +265,22 @@ impl HostSessionCounters {
         *self.lock_rates()
     }
 
+    pub(super) fn observe_encoder(
+        &self,
+        before: RateSnapshot,
+        profile: EncoderProfile,
+        accepted: Option<u32>,
+    ) -> bool {
+        // Only the capture thread writes these two fields. ABR can publish a
+        // new target during encode, so merge changes into the live snapshot.
+        if before.encoder == Some(profile)
+            && (accepted.is_none() || before.accepted_kbps == accepted)
+        {
+            return false;
+        }
+        self.lock_rates().observe(profile, accepted)
+    }
+
     pub(super) fn begin_write(&self, now: Instant, bytes: usize) -> PendingWrite<'_> {
         self.lock_pressure().pending = Some((now, bytes));
         PendingWrite(self)
@@ -246,9 +301,10 @@ pub(super) struct HostSessionCounters {
     pub(super) encode_errors: AtomicU64,
     pub(super) queue_backpressure: AtomicU64,
     pub(super) send_dropped: AtomicU64,
-    pub(super) pli_requests: AtomicU64,
+    pli_requests: AtomicU64,
     pub(super) frames_sent: AtomicU64,
-    drop_until_keyframe: AtomicBool,
+    last_idr_index: AtomicU64,
+    recovered: AtomicU64,
 }
 
 #[derive(Default, Clone, Copy)]

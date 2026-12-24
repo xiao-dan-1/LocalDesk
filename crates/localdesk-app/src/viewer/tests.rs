@@ -588,9 +588,14 @@ fn viewer_title_shows_reconnecting_banner() {
     assert!(title.contains("msi (1920x1080)"));
 }
 
+enum ReadFault {
+    Hold(usize),
+    TruncateLast,
+}
+
 async fn check_recovery_idr(
     key: usize,
-    held_p_frames: usize,
+    fault: ReadFault,
     expected_plis: usize,
 ) -> Result<()> {
     use localdesk_core::{ScreenCapturer, SyntheticCapturer, VideoEncoder};
@@ -649,25 +654,37 @@ async fn check_recovery_idr(
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         server.video.send_video_frame(&packets[0]).await?;
         anyhow::ensure!(next_seq().await? == 0, "missing initial IDR");
-        // Hold the last byte until the next IDR decodes: no P-frame can pass P1.
+        // A delayed payload can still complete. A short FIN must cause a PLI
+        // even if no later stream arrives to expose the gap.
+        let mut requests = Vec::new();
         let mut held = Vec::new();
         for (i, pkt) in packets[1..key].iter().enumerate() {
-            if i < held_p_frames {
+            let truncate = matches!(fault, ReadFault::TruncateLast) && i + 2 == key;
+            if truncate || matches!(fault, ReadFault::Hold(n) if i < n) {
                 let mut stream = server.conn.open_uni().await?;
                 stream.write_all(&encode_video_header_fixed(&pkt.header)).await?;
                 stream.write_all(&pkt.payload[..pkt.payload.len() - 1]).await?;
-                held.push(stream);
+                if truncate {
+                    stream.finish()?;
+                    loop {
+                        if let ControlMsg::RequestKeyframe { reason } = server.control_rx.recv_control().await? {
+                            requests.push(reason);
+                            break;
+                        }
+                    }
+                } else {
+                    held.push(stream);
+                }
             } else {
                 server.video.send_video_frame(pkt).await?;
             }
         }
         server.video.send_video_frame(&packets[key]).await?;
         while next_seq().await? != key as u64 {
-            anyhow::ensure!(held_p_frames == 0, "dependent frame escaped the gap");
+            anyhow::ensure!(matches!(fault, ReadFault::Hold(0)), "dependent frame escaped the gap");
         }
         // A marker on the same ordered control channel fences all earlier requests.
         workers.ctrl_out_tx.send(ControlMsg::Ping { client_us: 0 })?;
-        let mut requests = Vec::new();
         loop {
             match server.control_rx.recv_control().await? {
                 ControlMsg::RequestKeyframe { reason } => requests.push(reason),
@@ -678,7 +695,7 @@ async fn check_recovery_idr(
         anyhow::ensure!(requests.len() == expected_plis, "unexpected PLIs: {requests:?}");
         let counters = workers.telemetry_counters.snapshot();
         anyhow::ensure!(counters.decode_errors == 0);
-        anyhow::ensure!(held_p_frames == 0 || counters.frames_received == 2);
+        anyhow::ensure!(matches!(fault, ReadFault::Hold(0)) || counters.frames_received == 2);
         anyhow::ensure!(
             counters.frames_received + counters.seq_gap_dropped == key as u64 + 1,
             "received {}, skipped {}",
@@ -694,27 +711,32 @@ async fn check_recovery_idr(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_idr_counts_superseded_frames_once_in_a_complete_burst() -> Result<()> {
-    check_recovery_idr(4, 0, 0).await
+    check_recovery_idr(4, ReadFault::Hold(0), 0).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncated_last_stream_recovers_during_idle() -> Result<()> {
+    check_recovery_idr(2, ReadFault::TruncateLast, 1).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_idr_passes_a_gap_with_two_pending_frames() -> Result<()> {
-    check_recovery_idr(4, 1, 0).await
+    check_recovery_idr(4, ReadFault::Hold(1), 0).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_idr_passes_three_incomplete_streams() -> Result<()> {
-    check_recovery_idr(4, 3, 0).await
+    check_recovery_idr(4, ReadFault::Hold(3), 0).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_idr_passes_a_full_reorder_window() -> Result<()> {
-    check_recovery_idr(6, 1, 0).await
+    check_recovery_idr(6, ReadFault::Hold(1), 0).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_idr_after_all_readers_stall_needs_one_request() -> Result<()> {
-    check_recovery_idr(5, 4, 1).await
+    check_recovery_idr(5, ReadFault::Hold(4), 1).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

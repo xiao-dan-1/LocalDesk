@@ -6,11 +6,11 @@ use super::input::InputGuard;
 use super::session::{
     spawn_session_task, teardown_active_session, ActiveSession, HostSessionShared,
 };
-use super::telemetry::{EncoderProfile, HostSessionCounters, HostTelemetryMeta};
+use super::telemetry::{EncoderProfile, HostSessionCounters, HostTelemetryMeta, QueuedVideo, RateSnapshot};
 use super::unlock::{compute_can_unlock, handle_unlock_session, UnlockCoordinator};
 use super::PreparedHost;
 use anyhow::{bail, Context, Result};
-use localdesk_core::{CapturedFrame, CursorUpdate, EncodedPacket, ScreenCapturer, VideoEncoder};
+use localdesk_core::{CapturedFrame, CursorUpdate, ScreenCapturer, VideoEncoder};
 use localdesk_media::DesktopEncoder;
 use localdesk_proto::{ControlMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME};
 use localdesk_transport::{HostSession, CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL};
@@ -124,18 +124,18 @@ pub(super) fn frame_pace_anchor(
 }
 
 fn dispatch_encoded_frame(
-    tx: &mpsc::Sender<EncodedPacket>,
+    tx: &mpsc::Sender<QueuedVideo>,
     counters: &HostSessionCounters,
     fk_cap: &AtomicBool,
     last_emitted_seq: &mut Option<u64>,
-    res: Result<EncodedPacket>,
+    res: Result<QueuedVideo>,
     key: bool,
 ) {
     match res {
-        Ok(mut pkt) => {
-            ensure_monotonic_frame_seq(last_emitted_seq, &mut pkt.header);
+        Ok(mut queued) => {
+            ensure_monotonic_frame_seq(last_emitted_seq, &mut queued.packet.header);
             let wait_t0 = (tx.capacity() == 0).then(Instant::now);
-            if tx.blocking_send(pkt).is_err() {
+            if tx.blocking_send(queued).is_err() {
                 counters.send_dropped.fetch_add(1, Ordering::Relaxed);
                 if key {
                     fk_cap.store(true, Ordering::Release);
@@ -163,8 +163,8 @@ pub(super) fn ensure_monotonic_frame_seq(last_emitted_seq: &mut Option<u64>, hea
     *last_emitted_seq = Some(header.seq);
 }
 
-fn recycle_capture(capturer: &mut dyn ScreenCapturer, frame: Arc<CapturedFrame>) {
-    if let Some(buf) = Arc::into_inner(frame).and_then(CapturedFrame::into_recyclable_buffer) {
+fn recycle_capture(capturer: &mut dyn ScreenCapturer, frame: CapturedFrame) {
+    if let Some(buf) = frame.into_recyclable_buffer() {
         capturer.recycle_frame_buffer(buf);
     }
 }
@@ -200,6 +200,7 @@ pub(super) async fn serve_sessions_inner(
     let input_guard = Arc::new(std::sync::Mutex::new(InputGuard::new(injector)));
     let clipboard_backend = Arc::new(std::sync::Mutex::new(clipboard));
     let sessions = Arc::new(ActiveSessions::default());
+    let capture_waker = capturer.capture_waker();
     let capture_dead = Arc::new(AtomicBool::new(false));
     let max_bitrate_kbps = encoder_cfg.bitrate_kbps;
 
@@ -223,15 +224,15 @@ pub(super) async fn serve_sessions_inner(
             let mut capture_active = true;
             let mut redraw_pacer = ContinuousRedrawPacer::new(frame_interval);
             let mut encode = |encoder: &mut DesktopEncoder, frame: &Arc<CapturedFrame>,
-                              key: bool, counters: &HostSessionCounters, published_kbps: u32| {
-                let update = encoder.update_rate(published_kbps)
+                              key: bool, counters: &HostSessionCounters, rates: RateSnapshot| {
+                let update = encoder.update_rate(rates.published_kbps)
                     .map(|()| encoder.accepted_bitrate_kbps());
                 let (accepted, packet) = after_rate_update(update, || encoder.encode_shared(frame, key));
                 if let Some(observe) = &mut encoder_observer {
                     observe(encoder);
                 }
                 let profile = EncoderProfile::current(encoder);
-                if counters.lock_rates().observe(profile, accepted) {
+                if counters.observe_encoder(rates, profile, accepted) {
                     let (w, h) = encoder.output_resolution();
                     quic_host_cap.update_stream_info(w, h, encoder.codec(), profile.name);
                 }
@@ -483,27 +484,30 @@ pub(super) async fn serve_sessions_inner(
                 if let Some(session) = session {
                     let tx = &session.video;
                     let counters = &session.counters;
-                    let key = session.keyframe.swap(false, Ordering::AcqRel);
-                    let published_kbps = counters.rates().published_kbps;
+                    let request = counters.frame_request();
+                    let forced = session.keyframe.swap(false, Ordering::AcqRel);
+                    let key = forced || request.needs_keyframe();
                     let active = capturer.is_available() && !session.paused.load(Ordering::Acquire);
-                    let send = if fresh {
-                        if counters.should_defer(key, tx.capacity(), tx.max_capacity(), published_kbps) {
+                    let rates = if fresh {
+                        let rates = counters.rates();
+                        if counters.should_defer(key, tx.capacity(), tx.max_capacity(), rates.published_kbps) {
                             cache.defer(session.sid);
                             counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
-                            false
+                            None
                         } else {
-                            active
+                            active.then_some(rates)
                         }
                     } else {
                         // Retry the final desktop update as soon as there is space,
                         // even if the pressure signal would reject a new delta.
-                        cache.idle_retry(session.sid, key, tx.capacity(), active)
+                        cache.idle_retry(session.sid, key, tx.capacity(), active).then(|| counters.rates())
                     };
-                    if send {
+                    if let Some(rates) = rates {
                         if let Some(frame) = cache.frame() {
                             let anchor = frame_pace_anchor(Instant::now(), tick_start, frame_interval);
                             let was_native = encoder.backend().is_native();
-                            let res = encode(&mut encoder, frame, key, counters, published_kbps);
+                            let res = encode(&mut encoder, frame, key, counters, rates)
+                                .and_then(|packet| request.complete(packet));
                             // Both reconfiguration and submission can retire the native session.
                             if was_native && !encoder.backend().is_native() {
                                 capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());
@@ -512,9 +516,9 @@ pub(super) async fn serve_sessions_inner(
                                 redraw_pacer.mark_encoded(anchor);
                             }
                             cache.encoded(session.sid, res.is_ok());
-                            dispatch_encoded_frame(tx, counters, &session.keyframe, &mut last_emitted_seq, res, key);
+                            dispatch_encoded_frame(tx, counters, &session.keyframe, &mut last_emitted_seq, res, forced);
                         }
-                    } else if key {
+                    } else if forced {
                         session.keyframe.store(true, Ordering::Release);
                     }
                 }
@@ -596,6 +600,7 @@ pub(super) async fn serve_sessions_inner(
                         max_bitrate_kbps,
                         max_fps: fps,
                         sessions: &sessions,
+                        capture_waker: capture_waker.clone(),
                         input_guard: &input_guard,
                         clipboard_backend: &clipboard_backend,
                         capture_state: &capture_state,

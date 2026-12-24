@@ -289,16 +289,164 @@ async fn unlock_session_does_not_evict_active_viewer() {
 }
 
 #[test]
-fn recovery_keyframe_request_drops_stale_queued_p_frames() {
+fn recovery_keyframe_failure_or_older_idr_leaves_the_newest_request_pending() -> Result<()> {
+    use localdesk_core::EncodedPacket;
+    use localdesk_proto::VideoCodec;
+
+    let packet = |is_keyframe| EncodedPacket {
+        header: VideoFrameHeader {
+            seq: 1,
+            width: 160,
+            height: 96,
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            is_keyframe,
+            timestamps: Default::default(),
+            payload_len: 1,
+        },
+        payload: vec![0].into(),
+    };
     let counters = HostSessionCounters::default();
-    assert!(counters.should_send_video_frame(false));
+    assert!(!counters.frame_request().needs_keyframe());
     counters.request_recovery_keyframe();
-    // P frames encoded before the requested IDR are useless to a stalled viewer.
-    assert!(!counters.should_send_video_frame(false));
-    assert!(!counters.should_send_video_frame(false));
-    // The first keyframe clears the gate for frames that follow it.
-    assert!(counters.should_send_video_frame(true));
-    assert!(counters.should_send_video_frame(false));
+    let in_flight = counters.frame_request();
+    assert!(in_flight.needs_keyframe());
+    counters.request_recovery_keyframe();
+    in_flight.complete(packet(true))?;
+    assert!(counters.frame_request().needs_keyframe());
+    let failed = counters.frame_request();
+    assert!(failed.complete(packet(false)).is_err());
+    assert!(counters.frame_request().needs_keyframe());
+    counters.frame_request().complete(packet(true))?;
+    assert!(!counters.frame_request().needs_keyframe());
+    counters.frame_request().complete(packet(false))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_keyframe_rejects_an_idr_queued_before_a_second_pli() -> Result<()> {
+    use super::telemetry::spawn_video_send_task;
+
+    let mut host = prepare_host_with_capturer(
+        "127.0.0.1:0".parse()?,
+        Box::new(SyntheticCapturer::new(160, 96)),
+        EncoderPreference::X264,
+        ChromaFormat::Yuv420,
+        2000,
+        30,
+        true,
+    )?;
+    let connect = QuicClient::connect(
+        host.local_addr()?,
+        host.fingerprint(),
+        host.pairing_token(),
+        "pli",
+    );
+    let (server, (client, _)) = tokio::try_join!(host.quic_host.accept(), connect)?;
+    let counters = Arc::new(HostSessionCounters::default());
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let mut encode = |seq, key| {
+        let request = counters.frame_request();
+        assert_eq!(request.needs_keyframe(), key);
+        let mut frame = host.capturer.next_frame()?.context("synthetic frame")?;
+        frame.seq = seq;
+        let packet = host.encoder.encode(&frame, key)?;
+        assert_eq!(packet.header.is_keyframe, key);
+        request.complete(packet)
+    };
+    // Queue an entire old chain before letting the sender observe the next PLI.
+    counters.request_recovery_keyframe();
+    tx.send(encode(0, true)?).await?;
+    tx.send(encode(1, false)?).await?;
+    counters.request_recovery_keyframe();
+    let (mut sent, sender) =
+        spawn_video_send_task(server.video, rx, counters.clone(), Arc::default());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tx.send(encode(2, true)?).await?;
+        tx.send(encode(3, false)?).await?;
+        drop(tx);
+        sender.await?;
+        let mut seqs = Vec::new();
+        while let Some((header, ..)) = sent.recv().await {
+            seqs.push(header.seq);
+        }
+        assert_eq!(seqs, [2, 3]);
+        for seq in seqs {
+            assert_eq!(client.video.recv_video_frame().await?.header.seq, seq);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn recovery_keyframe_replays_static_capture_after_each_accepted_request() -> Result<()> {
+    use crate::pli::PliRequest;
+
+    let prepared = prepare_host_with_capturer(
+        "127.0.0.1:0".parse()?,
+        Box::new(MockSuspendCapturer {
+            active_transitions: Arc::default(),
+            frames_emitted_while_paused: Arc::default(),
+            paused_flag: Arc::default(),
+            static_after_first: true,
+            emitted: 0,
+        }),
+        EncoderPreference::X264,
+        ChromaFormat::Yuv420,
+        2000,
+        60,
+        true,
+    )?;
+    let addr = prepared.local_addr()?;
+    let fingerprint = prepared.fingerprint().to_owned();
+    let token = prepared.pairing_token().to_owned();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host = tokio::spawn(serve_single_session(prepared, stop.clone()));
+    let (mut client, _) = QuicClient::connect(addr, &fingerprint, &token, "idle-pli").await?;
+    let timeout = Duration::from_secs(3);
+    let result = tokio::time::timeout(timeout, async {
+        let initial = client.video.recv_video_frame().await?.header;
+        for (i, request) in [PliRequest::ReorderStall, PliRequest::UserKey].iter().enumerate() {
+            client.control_tx.send_control(&request.message()).await?;
+            let replay = client.video.recv_video_frame().await?.header;
+            assert!(replay.is_keyframe);
+            assert_eq!(replay.seq, initial.seq + i as u64 + 1);
+            assert_eq!(replay.timestamps.capture_us, initial.timestamps.capture_us);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    client.close("done");
+    stop.store(true, Ordering::Release);
+    tokio::time::timeout(timeout, host).await???;
+    result.context("no cached recovery IDR")?
+}
+
+#[test]
+fn throttle_only_defers_confirmed_failures_and_coalesces_to_the_latest() {
+    let mut throttle = PliThrottle::new(Duration::from_millis(250));
+    let t = Instant::now();
+    let due = t + Duration::from_millis(250);
+    assert!(throttle.allow(PliOrigin::Recovery, t));
+    assert!(!throttle.allow(PliOrigin::Recovery, t));
+    assert!(throttle.deadline().is_none());
+    for i in [3, 8, 6] {
+        assert!(!throttle.allow(PliOrigin::FailedStream(i), t));
+    }
+    assert_eq!(throttle.deadline(), Some(due));
+    assert!(!throttle.retry_due(due - Duration::from_millis(1), 8));
+    assert!(throttle.retry_due(due, 8));
+    assert!(!throttle.retry_due(due, 8));
+    assert!(throttle.deadline().is_none());
+    assert!(!throttle.allow(PliOrigin::FailedStream(9), due));
+    let next = due + Duration::from_millis(250);
+    assert!(!throttle.retry_due(next, 10), "already repaired");
+    assert!(throttle.deadline().is_none());
+    assert!(throttle.allow(PliOrigin::Recovery, next));
+    assert!(!throttle.allow(PliOrigin::FailedStream(11), next));
+    assert!(throttle.allow(PliOrigin::User, next));
+    assert!(throttle.deadline().is_none());
 }
 
 #[test]
@@ -2005,7 +2153,9 @@ fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
     let native = test_encoder_profile(false);
     let ffmpeg = test_encoder_profile(true);
     assert_eq!(counters.rates().accepted_kbps, None);
-    counters.rates.lock().unwrap().observe(native, Some(12_000));
+    assert!(counters.observe_encoder(counters.rates(), native, Some(12_000)));
+    let stable = counters.rates();
+    assert!(!counters.observe_encoder(stable, native, Some(12_000)));
 
     stats.udp_tx_bytes += 625_000;
     stats.congestion_events += 2;
@@ -2024,7 +2174,7 @@ fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
             panic!("must not encode after rejected rate")
         });
     assert!(result.is_err());
-    counters.rates.lock().unwrap().observe(ffmpeg, accepted);
+    assert!(counters.observe_encoder(stable, ffmpeg, accepted));
     stats.udp_tx_bytes += 625_000;
     stats.congestion_events += 2;
     abr.step_at(stats, &counters, now + ABR_TICK_INTERVAL);
@@ -2041,7 +2191,7 @@ fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
 
     let (accepted, result) = after_rate_update::<()>(Ok(8400), || bail!("encode failed"));
     assert!(result.is_err());
-    counters.rates.lock().unwrap().observe(native, accepted);
+    assert!(counters.observe_encoder(second, native, accepted));
     assert_eq!(counters.rates().accepted_kbps, Some(8400));
     stats.udp_tx_bytes += 625_000;
     stats.congestion_events += 2;

@@ -27,6 +27,60 @@ fn verify_packet(enc: &DesktopEncoder, packet: &EncodedPacket, seq: u64) {
     assert!(!packet.payload.is_empty());
 }
 
+#[test]
+#[ignore = "requires Linux CUDA and HEVC 4:4:4 NVENC"]
+fn cached_idr_reuses_only_the_current_pinned_input() -> Result<()> {
+    let cfg = EncoderConfig {
+        width: 2560, height: 1440, fps: 60, bitrate_kbps: 12_000,
+        preference: EncoderPreference::HevcNvenc, chroma: ChromaFormat::Yuv444,
+    };
+    let mut src = FineTextCapturer::new(cfg.width, cfg.height);
+    let text = src.next_frame()?.context("text")?;
+    // Deliberately collide on sequence and timestamp while changing pixels.
+    let mut dark = text.clone();
+    dark.data.fill(32);
+    let run = |cached: bool| -> Result<Vec<Bytes>> {
+        let mut enc = DesktopEncoder::open(cfg, BackendChoice::Native, None)?;
+        let ActiveEncoder::Native(native) = &enc.active else { bail!("native required") };
+        let counts = native.ready.cuda().context("CUDA backend")?.counts.clone();
+        let pool = enc.pinned_frame_pool().context("no pool")?;
+        let held = Arc::new(stage(pool.as_ref(), &text)?);
+        let mut result = Vec::new();
+        for (i, source) in [&text, &text, &dark, &text, &dark, &text, &text, &text].into_iter().enumerate() {
+            match i {
+                1 => enc.update_rate(8400)?,
+                6 => enc.update_rate(12_000)?,
+                7 => enc.rebuild(cfg)?,
+                _ => {}
+            }
+            let packet = if i == 4 || !cached {
+                enc.encode(source, true)?
+            } else if i == 2 {
+                enc.encode_captured(&stage(pool.as_ref(), source)?, true)?
+            } else {
+                enc.encode_shared(&held, true)?
+            };
+            verify_packet(&enc, &packet, text.seq);
+            assert!(packet.header.is_keyframe);
+            assert_eq!(packet.header.timestamps.capture_us, text.capture_us);
+            result.push(packet.payload);
+        }
+        let uploads = counts.uploads.load(Ordering::Relaxed);
+        assert_eq!(uploads, if cached { 6 } else { 8 });
+        drop(held);
+        drop(enc);
+        drop(pool);
+        assert_eq!(counts.host_alloc.load(Ordering::Relaxed), counts.host_free.load(Ordering::Relaxed));
+        assert_eq!(counts.device_alloc.load(Ordering::Relaxed), counts.device_free.load(Ordering::Relaxed));
+        Ok(result)
+    };
+    let reference = run(false)?;
+    for (i, packet) in run(true)?.iter().enumerate() {
+        assert!(packet == &reference[i], "different bitstream at IDR {i}");
+    }
+    Ok(())
+}
+
 // Keep NVDEC teardown and reconfiguration outside NVENC submission and timing.
 // Retain compressed packets, not 180 full-size staging leases.
 struct QualityRun {

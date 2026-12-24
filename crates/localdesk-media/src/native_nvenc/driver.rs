@@ -83,6 +83,7 @@ impl HostFns {
 #[cfg(all(test, target_os = "linux"))]
 #[derive(Default)]
 pub(super) struct Counts {
+    pub uploads: std::sync::atomic::AtomicUsize,
     pub host_alloc: std::sync::atomic::AtomicUsize,
     pub host_free: std::sync::atomic::AtomicUsize,
     pub device_alloc: std::sync::atomic::AtomicUsize,
@@ -165,6 +166,8 @@ impl Cuda {
         Ok(ptr)
     }
     pub fn copy(&self, ptr: u64, src: &[u8]) -> Result<()> {
+        #[cfg(all(test, target_os = "linux"))]
+        self.counts.uploads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         check(
             unsafe { (self.upload)(ptr, src.as_ptr(), src.len()) },
             "cuMemcpyHtoD",

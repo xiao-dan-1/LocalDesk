@@ -81,7 +81,12 @@ impl SessionFramePublisher {
 
     // Validation and publication share the slot lock. Never hold it across
     // decoding, driver teardown, profile I/O, or a wait for another worker.
-    pub(super) fn publish(&self, item: ViewerFrame, name: &str, disable_cuda: bool) -> bool {
+    pub(super) fn publish(
+        &self,
+        item: ViewerFrame,
+        decoder_change: Option<&str>,
+        disable_cuda: bool,
+    ) -> bool {
         let mut slot = self.latest.slot.lock().unwrap_or_else(|e| e.into_inner());
         if slot.generation != self.generation {
             drop(slot);
@@ -91,11 +96,10 @@ impl SessionFramePublisher {
         if disable_cuda {
             self.prefer_cuda.store(false, Ordering::Release);
         }
-        let mut decoder = self.decoder.lock().unwrap_or_else(|e| e.into_inner());
-        if *decoder != name {
+        if let Some(name) = decoder_change {
+            let mut decoder = self.decoder.lock().unwrap_or_else(|e| e.into_inner());
             name.clone_into(&mut decoder);
         }
-        drop(decoder);
         let old = slot.frame.replace(item);
         if old.is_some() {
             self.counters
@@ -177,7 +181,7 @@ mod tests {
             let item = frame(11);
             started.send(()).unwrap();
             blocked.blocking_recv().unwrap();
-            assert!(!late.publish(item, "old-sw", true));
+            assert!(!late.publish(item, Some("old-sw"), true));
             assert!(!late.record_error());
             late.finish(Some(&closed));
         });
@@ -186,7 +190,7 @@ mod tests {
         task.abort();
         let current = SessionFramePublisher::start(&ui, decoder.clone(), counters.clone());
         ui.prefer_cuda_zero_copy.store(true, Ordering::Release);
-        assert!(current.publish(frame(22), "new-cuda", false));
+        assert!(current.publish(frame(22), Some("new-cuda"), false));
         resume.send(()).unwrap();
         task.await.unwrap();
         old.invalidate();
@@ -203,7 +207,7 @@ mod tests {
     fn retired_ui_frame_cannot_reenter_an_empty_new_slot() {
         let ui = ViewerUiShared::new(String::new(), String::new());
         let old = SessionFramePublisher::start(&ui, Arc::default(), Arc::default());
-        assert!(old.publish(frame(1), "old", false));
+        assert!(old.publish(frame(1), Some("old"), false));
         let (generation, pending) = ui.latest.take_for_ui().unwrap();
         old.invalidate();
         let _new = SessionFramePublisher::start(&ui, Arc::default(), Arc::default());

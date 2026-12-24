@@ -4,6 +4,12 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Recover a truncated video stream even when the desktop goes idle. Coalesce confirmed failures during the Host PLI throttle window and wake the Wayland capture wait on acceptance.
+
+### Changed
+- Reuse resident Linux NVENC input on repeated submissions of the same pinned surface. Reuse uniquely owned frame wrappers and skip redundant rate and decoder telemetry locks.
+
 ## [1.15.0] - 2026-12-24
 
 ### Added

@@ -1,6 +1,6 @@
 //! Per-viewer control, input, clipboard and video tasks, including teardown.
 
-use super::abr::{HostAbrLoop, PliThrottle, ABR_TICK_INTERVAL, PLI_MIN_INTERVAL};
+use super::abr::{HostAbrLoop, PliThrottle, ABR_TICK_INTERVAL};
 use super::delivery::{ActiveSessionSnapshot, ActiveSessions};
 use super::input::InputGuard;
 use super::is_host_control_proto_error;
@@ -9,8 +9,8 @@ use super::telemetry::{
 };
 use super::unlock::{compute_can_unlock, compute_host_status, UnlockCoordinator};
 use crate::observability::TELEMETRY_INTERVAL;
-use crate::pli::PliOrigin;
-use localdesk_core::{CaptureAvailabilityState, ClipboardBackend, EncodedPacket, InputBlockStatus};
+use crate::pli::{PliOrigin, PLI_MIN_INTERVAL};
+use localdesk_core::{CaptureAvailabilityState, ClipboardBackend, InputBlockStatus};
 use localdesk_proto::{unix_now_us, ClipboardGuard, ClipboardImageGuard, ControlMsg, DatagramMsg};
 use localdesk_transport::{
     HostSession, SessionHandle, CLOSE_CODE_NORMAL, CLOSE_CODE_PROTOCOL_ERROR,
@@ -43,6 +43,7 @@ pub(super) struct HostSessionShared<'a> {
     pub(super) max_bitrate_kbps: u32,
     pub(super) max_fps: u32,
     pub(super) sessions: &'a Arc<ActiveSessions>,
+    pub(super) capture_waker: Option<Arc<dyn localdesk_core::CaptureWake>>,
     pub(super) input_guard: &'a Arc<std::sync::Mutex<InputGuard>>,
     pub(super) clipboard_backend: &'a Arc<std::sync::Mutex<Option<Box<dyn ClipboardBackend>>>>,
     pub(super) capture_state: &'a Arc<AtomicU8>,
@@ -62,6 +63,7 @@ pub(super) fn spawn_session_task(
         max_bitrate_kbps,
         max_fps,
         sessions,
+        capture_waker,
         input_guard,
         clipboard_backend,
         capture_state,
@@ -86,7 +88,7 @@ pub(super) fn spawn_session_task(
     let video_tx = session.video;
 
     let mut abr_loop = HostAbrLoop::new(max_bitrate_kbps, max_fps, conn.stats());
-    let (pkt_tx, pkt_rx) = mpsc::channel::<EncodedPacket>(2);
+    let (pkt_tx, pkt_rx) = mpsc::channel(2);
     let stop_dgram_rx = Arc::clone(&session_stop);
     let guard_dgram_rx = Arc::clone(input_guard);
     let dgram_recv_task = dgram_rx.map(|rx| {
@@ -324,22 +326,48 @@ pub(super) fn spawn_session_task(
     let guard_ctrl = Arc::clone(input_guard);
     let clip_backend_rx = Arc::clone(clipboard_backend);
     let clip_guard_rx = Arc::clone(&clip_guard);
-    let counters_ctrl = Arc::clone(&counters);
     let pong_tx = ctrl_out_tx;
     let uc_ctrl = Arc::clone(unlock_coord);
     let mut ctrl_task = tokio::spawn(async move {
         let mut pli_throttle = PliThrottle::new(PLI_MIN_INTERVAL);
+        let request_keyframe = || {
+            active.counters.request_recovery_keyframe();
+            if let Some(waker) = &capture_waker {
+                waker.wake();
+            }
+        };
         loop {
             if stop_ctrl.load(Ordering::Relaxed) {
                 break;
             }
-            match control_rx.recv_control().await {
+            // recv_control reads a length and a body. Preserve that same
+            // future across a timeout so a partial message is never discarded.
+            let read = control_rx.recv_control();
+            let message = if let Some(deadline) = pli_throttle.deadline() {
+                let mut read = std::pin::pin!(read);
+                tokio::select! {
+                    msg = &mut read => msg,
+                    _ = tokio::time::sleep_until(deadline.into()) => {
+                        if !stop_ctrl.load(Ordering::Acquire)
+                            && pli_throttle.retry_due(Instant::now(), active.counters.last_idr_index())
+                        {
+                            request_keyframe();
+                        }
+                        read.await
+                    }
+                }
+            } else {
+                read.await
+            };
+            match message {
                 Ok(ControlMsg::RequestKeyframe { reason }) => {
-                    if pli_throttle.allow(PliOrigin::from_wire(&reason), Instant::now()) {
+                    let origin = PliOrigin::from_wire(&reason);
+                    if matches!(origin, PliOrigin::FailedStream(i) if active.counters.last_idr_index() > i) {
+                        continue;
+                    }
+                    if pli_throttle.allow(origin, Instant::now()) {
                         debug!(target: super::LOG_TARGET, %reason, "viewer requested keyframe");
-                        counters_ctrl.pli_requests.fetch_add(1, Ordering::Relaxed);
-                        active.keyframe.store(true, Ordering::Release);
-                        counters_ctrl.request_recovery_keyframe();
+                        request_keyframe();
                     } else {
                         debug!(target: super::LOG_TARGET, %reason, "throttled burst keyframe request (PLI)");
                     }

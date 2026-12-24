@@ -7,6 +7,9 @@ pub(crate) const SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
 
 pub(crate) async fn wait_until(deadline: Option<Instant>) {
     match deadline {
+        // A confirmed failure is already due. Keep select's branch priority
+        // without waiting for the next timer tick.
+        Some(at) if at <= Instant::now() => {}
         Some(at) => sleep_until(at).await,
         None => pending().await,
     }
@@ -17,6 +20,13 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::task::{Context, Waker};
+
+    #[test]
+    fn due_deadline_is_ready_without_a_timer_driver() {
+        let mut wait = std::pin::pin!(wait_until(Some(Instant::now())));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+    }
 
     #[test]
     fn no_deadline_stays_pending_without_a_timer_driver() {

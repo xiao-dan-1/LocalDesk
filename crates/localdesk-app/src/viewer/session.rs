@@ -537,7 +537,7 @@ pub(crate) fn spawn_session_workers(
                         continue;
                     }
                     match res {
-                        Ok(pkt) => {
+                        Ok(Some(pkt)) => {
                             let out = reorder.push(pkt, sidx, sid, Instant::now());
                             if out.dropped > 0 {
                                 counters_recv
@@ -563,8 +563,12 @@ pub(crate) fn spawn_session_workers(
                                 }
                             }
                         }
+                        Ok(None) => {} // Locally cancelled for saturation or supersession.
                         Err(err) => {
                             debug!(target: super::LOG_TARGET, stream_id = sid, error = %err, "video stream read ended");
+                            if !accept_closed && !video_rx.is_closed() {
+                                reorder.read_failed(sidx, Instant::now());
+                            }
                         }
                     }
                 }
@@ -575,9 +579,11 @@ pub(crate) fn spawn_session_workers(
                             debug!(target: super::LOG_TARGET, stream_id = sid, "releasing stalled video reader");
                         }
                     }
-                    if action.request_keyframe {
+                    if action.request_keyframe && !accept_closed && !video_rx.is_closed() {
                         warn!(target: super::LOG_TARGET, "video stream reorder stall; requesting keyframe");
-                        let _ = ctrl_pli_recv.send(PliRequest::ReorderStall.message());
+                        let request = action.failed_stream
+                            .map_or(PliRequest::ReorderStall, PliRequest::FailedStream);
+                        let _ = ctrl_pli_recv.send(request.message());
                     }
                 }
                 accepted = video_rx.accept_video_stream(), if !accept_closed && allow_accept => {
@@ -591,10 +597,10 @@ pub(crate) fn spawn_session_workers(
                             }
                             in_flight.spawn(sid, sidx, |cancel| async move {
                                 tokio::select! {
-                                    res = incoming.read_frame() => res,
+                                    res = incoming.read_frame() => res.map(Some),
                                     _ = cancel => {
                                         incoming.stop(0);
-                                        Err(anyhow!("video stream cancelled"))
+                                        Ok(None)
                                     }
                                 }
                             });
@@ -620,6 +626,8 @@ pub(crate) fn spawn_session_workers(
     // stream accepts keep draining without holding MAX_STREAMS credits or inflating recv_us.
     let decode_task = tokio::task::spawn_blocking(move || {
         let mut decoder = decoder;
+        // This task is the only writer of the session's decoder label.
+        let mut published_name = decoder.name();
 
         while let Some(pkt) = video_pkt_rx.blocking_recv() {
             if stop_rx.load(Ordering::Acquire) {
@@ -670,13 +678,15 @@ pub(crate) fn spawn_session_workers(
                     let disable_cuda = cfg!(target_os = "windows")
                         && requested_cuda
                         && matches!(frame, DecodedFrame::Cpu(_));
+                    let name = decoder.name();
                     if !frames.publish(
                         (frame, ts, decode_start_us, sample),
-                        decoder.name(),
+                        (name != published_name).then_some(name),
                         disable_cuda,
                     ) {
                         break;
                     }
+                    published_name = name;
                 }
                 Err(err) => {
                     if !frames.record_error() {

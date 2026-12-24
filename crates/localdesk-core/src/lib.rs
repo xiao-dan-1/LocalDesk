@@ -43,7 +43,8 @@ pub trait PinnedFramePool: Send + Sync {
 
 /// Opaque GPU texture or host staging surface.
 pub trait GpuCaptureSurface: Send + Sync + std::fmt::Debug {
-    /// Borrow the staging allocation until the synchronous upload completes.
+    /// Borrow the staging allocation. Published pinned pixels must remain
+    /// immutable for the lifetime of this surface, including cached IDR reuse.
     fn pinned_bgra(&self) -> Option<&[u8]> {
         None
     }
@@ -251,8 +252,18 @@ pub struct ResolutionMatchOutcome {
     pub reason: String,
 }
 
+/// Interrupt a blocking frame wait to service control work. A wake just before
+/// the wait must also be observed. Multiple pending notifications may coalesce.
+pub trait CaptureWake: Send + Sync {
+    fn wake(&self);
+}
+
 /// Platform screen capturer abstraction (PipeWire/X11 on Linux, DXGI on Windows).
 pub trait ScreenCapturer: Send {
+    fn capture_waker(&self) -> Option<Arc<dyn CaptureWake>> {
+        None
+    }
+
     fn set_pinned_frame_pool(&mut self, _pool: Option<Arc<dyn PinnedFramePool>>) {}
 
     fn supports_resolution_match(&self) -> bool {
@@ -478,20 +489,42 @@ pub struct AbrSample {
     pub cadence: Option<AbrCadence>,
 }
 
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+struct NominalKbps(u32);
+
+struct EffectiveKbps(u32);
+
 impl AbrSample {
     /// Scale a fixed per-frame budget to the observed cadence. The 40% floor
     /// keeps sparse cursor or typing updates from qualifying as a busy stream.
     pub fn effective_budget_kbps(&self, nominal_kbps: u32) -> u32 {
+        self.effective_budget(NominalKbps(nominal_kbps)).0
+    }
+
+    fn effective_budget(&self, cap: NominalKbps) -> EffectiveKbps {
         let Some(AbrCadence { max_fps, interval_us }) = self.cadence else {
-            return nominal_kbps;
+            return EffectiveKbps(cap.0);
         };
         if max_fps == 0 || interval_us == 0 {
-            return nominal_kbps;
+            return EffectiveKbps(cap.0);
         }
-        let raw_bps = u128::from(self.active_frames) * 10_000 * 1_000_000
+        let cadence_basis_points = u128::from(self.active_frames) * 10_000 * 1_000_000
             / (u128::from(max_fps) * u128::from(interval_us));
-        let effective_bps = raw_bps.clamp(4_000, 10_000);
-        (u128::from(nominal_kbps) * effective_bps / 10_000) as u32
+        let scale = cadence_basis_points.clamp(4_000, 10_000);
+        EffectiveKbps((u128::from(cap.0) * scale / 10_000) as u32)
+    }
+
+    fn meets_minimum_utilization(&self, kbps: u32) -> bool {
+        u64::from(self.measured_kbps) * 100 >= u64::from(kbps) * 55
+    }
+
+    // During sparse updates a blocked send can inflate RTT without saturating the encoder cap.
+    fn local_rate_utilized(&self, cap: NominalKbps) -> bool {
+        self.meets_minimum_utilization(cap.0)
+    }
+
+    fn recovery_utilized(&self, budget: EffectiveKbps) -> bool {
+        self.meets_minimum_utilization(budget.0)
     }
 }
 
@@ -633,17 +666,9 @@ impl AbrController {
         }
 
         let current = self.current_bitrate_kbps;
-        let applied = sample.applied_kbps.unwrap_or(current);
-        let utilized = |kbps: u32| {
-            u64::from(sample.measured_kbps) * 100 >= u64::from(sample.effective_budget_kbps(kbps)) * 55
-        };
-        // Path/local stall signals only prove the encoder target is limiting
-        // when the stream actually pushes near the configured cap. During a
-        // path RTT spike or blocked send path, an app-limited/VFR stream reports
-        // high backpressure at a small fraction of the nominal cap; cutting a
-        // non-binding target ratchets to the floor without relieving the stall.
-        let local_rate_utilized =
-            u64::from(sample.measured_kbps) * 100 >= u64::from(current) * 55;
+        let nominal = NominalKbps(current);
+        let applied = sample.applied_kbps.map(NominalKbps).unwrap_or(nominal);
+        let local_rate_utilized = sample.local_rate_utilized(nominal);
         let network_severe = loss_rate >= 0.02
             || sample.congestion_events >= 2
             || sample.send_dropped > 0;
@@ -699,7 +724,7 @@ impl AbrController {
             && sample.send_dropped == 0
             && rtt_inflation_us < 15_000
             // A quiet desktop doesn't establish that a higher rate is sustainable.
-            && utilized(applied)
+            && sample.recovery_utilized(sample.effective_budget(applied))
         {
             self.rtt_streak = 0;
             self.bp_streak = 0;
@@ -710,8 +735,8 @@ impl AbrController {
             // A deferred step can exceed the rate the encoder can currently
             // produce. Retry it against the applied cap, but don't earn another
             // step until the stream also utilizes the controller's target.
-            self.recovery_ready = current > applied;
-            if !utilized(current) {
+            self.recovery_ready = nominal > applied;
+            if !sample.recovery_utilized(sample.effective_budget(nominal)) {
                 self.clean_ticks = 0;
                 return None;
             }

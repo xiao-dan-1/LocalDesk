@@ -564,6 +564,8 @@ struct BgraInput<'a> {
     seq: u64,
     capture_us: u64,
     data: &'a [u8],
+    #[cfg(target_os = "linux")]
+    owner: Option<&'a Arc<dyn localdesk_core::GpuCaptureSurface>>,
 }
 
 pub(super) struct Native {
@@ -571,6 +573,10 @@ pub(super) struct Native {
     stream: Stream,
     config: Box<Config>,
     init: Init,
+    // A weak identity cannot hold a pool slot or alias a recycled allocation.
+    // The CUDA input is private to this synchronous, single-picture session.
+    #[cfg(target_os = "linux")]
+    resident: Option<std::sync::Weak<dyn localdesk_core::GpuCaptureSurface>>,
 }
 // SAFETY: the full Rc graph moves together. No reference escapes Native.
 // CUDA bindings are scoped per operation. DXGI devices are multithread protected.
@@ -729,6 +735,8 @@ impl Native {
             },
             config,
             init,
+            #[cfg(target_os = "linux")]
+            resident: None,
         };
         info!(
             encoder = s.name(),
@@ -788,6 +796,7 @@ impl Native {
         self.upload(BgraInput {
             format: x.format, width: x.width, height: x.height, stride: x.stride,
             seq: x.seq, capture_us: x.capture_us, data,
+            owner: Some(&x.surface),
         }, key, k)
     }
 
@@ -795,6 +804,8 @@ impl Native {
         self.upload(BgraInput {
             format: x.format, width: x.width, height: x.height, stride: x.stride,
             seq: x.seq, capture_us: x.capture_us, data: &x.data,
+            #[cfg(target_os = "linux")]
+            owner: None,
         }, key, k)
     }
 
@@ -829,23 +840,39 @@ impl Native {
         let buffer = &session.backing;
         let cu = Arc::clone(&buffer.cu);
         let _bound = cu.enter()?;
-        if x.stride == stride {
+        // Never reuse by capture sequence, time or data pointer. A different
+        // surface can reuse all three. Only tightly packed pinned input qualifies.
+        #[cfg(target_os = "linux")]
+        let reuse = x.stride == stride && self.resident.as_ref().zip(x.owner)
+            .is_some_and(|(prev, owner)| std::ptr::addr_eq(prev.as_ptr(), Arc::as_ptr(owner)));
+        #[cfg(windows)]
+        let reuse = false;
+        #[cfg(target_os = "linux")]
+        if !reuse {
+            self.resident = None;
+        }
+        if x.stride == stride && !reuse {
             cu.copy(buffer.address.get(), &x.data[..need])?
-        } else {
+        } else if x.stride != stride {
             let mut packed = Vec::with_capacity((stride * x.height) as usize);
             for row in x.data[..need].chunks(x.stride as usize) {
                 packed.extend_from_slice(&row[..stride as usize]);
             }
             cu.copy(buffer.address.get(), &packed)?
         }
-        self.stream.submit(
+        let packet = self.stream.submit(
             session,
             session.inputs.handle,
             stride,
             x.seq,
             x.capture_us,
             key,
-        )
+        )?;
+        #[cfg(target_os = "linux")]
+        if !reuse && x.stride == stride {
+            self.resident = x.owner.map(Arc::downgrade);
+        }
+        Ok(packet)
     }
     #[cfg(windows)]
     pub fn surface(
