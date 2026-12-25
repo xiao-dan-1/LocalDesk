@@ -1916,6 +1916,15 @@ fn transport_config(settings: EndpointSettings) -> Arc<quinn::TransportConfig> {
     cfg.datagram_receive_buffer_size(settings.datagrams.then_some(64 * 1024));
     cfg.datagram_send_buffer_size(64 * 1024);
     cfg.initial_rtt(Duration::from_millis(15));
+    // Finish equal-priority frames in order. IDRs still preempt at priority 2.
+    cfg.send_fairness(false);
+    // ACK every other packet, immediately on reordering, and promptly at frame tails.
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq
+        .ack_eliciting_threshold(1u32.into())
+        .max_ack_delay(Some(Duration::from_millis(2)))
+        .reordering_threshold(1u32.into());
+    cfg.ack_frequency_config(Some(ack_freq));
     // Default to CUBIC: quinn-proto's experimental BBR triggers Mode::ProbeRtt (200 ms cwnd clamp)
     // at startup and every 10 s, causing severe latency spikes over Wi-Fi; allow opt-in via BBR env.
     if quic_use_bbr_from_env(std::env::var("LOCALDESK_QUIC_CC").ok().as_deref()) {
@@ -1987,6 +1996,110 @@ mod tests {
     #[test]
     fn quic_udp_socket_binds_ipv6_loopback() -> Result<()> {
         check_udp_buffers("[::1]:0".parse()?)
+    }
+
+    #[test]
+    fn quic_transport_config_uses_low_latency_stream_and_ack_settings() {
+        // Quinn 0.11 exposes no getters. Inspect the assembled config, including
+        // whether the ACK policy was actually attached to the transport.
+        let cfg = transport_config(EndpointSettings::default());
+        let actual = format!("{cfg:?}");
+        assert!(actual.contains("send_fairness: false"), "{actual}");
+        let mut expected = quinn::AckFrequencyConfig::default();
+        expected
+            .ack_eliciting_threshold(1u32.into())
+            .max_ack_delay(Some(Duration::from_millis(2)))
+            .reordering_threshold(1u32.into());
+        assert!(actual.contains(&format!("ack_frequency_config: Some({expected:?})")), "{actual}");
+    }
+
+    #[tokio::test]
+    async fn quic_loopback_exchanges_ack_frequency() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut client, mut host) = loopback_sessions().await;
+            let ping = ControlMsg::Ping { client_us: 1 };
+            let pong = ControlMsg::Pong { client_us: 1, host_us: 2 };
+            client.control_tx.send_control(&ping).await?;
+            assert_eq!(host.control_rx.recv_control().await?, ping);
+            host.control_tx.send_control(&pong).await?;
+            assert_eq!(client.control_rx.recv_control().await?, pong);
+            for conn in [&host.conn, &client.conn] {
+                let stats = conn.stats();
+                assert!(stats.frame_tx.ack_frequency >= 1);
+                assert!(stats.frame_rx.ack_frequency >= 1);
+                assert!(conn.close_reason().is_none());
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn quic_loopback_recovers_lost_video_datagram_without_reconnect() -> Result<()> {
+        let (server, identity, addr) = pointer_test_host(EndpointSettings::default())?;
+        let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let relay = proxy.local_addr()?;
+        let armed = std::cell::Cell::new(false);
+        let exchange = async {
+            let ((client, _), host) = tokio::try_join!(
+                QuicClient::connect(relay, &identity.fingerprint_sha256, "246810", "viewer"),
+                server.accept()
+            )?;
+            // This frame fits one datagram, distinguishable from small ACKs
+            // and full-sized MTU probes. Only the first transmission is lost.
+            armed.set(true);
+            for seq in 0..2 {
+                let packet = EncodedPacket {
+                    header: localdesk_proto::VideoFrameHeader {
+                        seq,
+                        width: 640,
+                        height: 360,
+                        codec: VideoCodec::Hevc,
+                        chroma: ChromaFormat::Yuv444,
+                        is_keyframe: seq == 0,
+                        timestamps: Default::default(),
+                        payload_len: 700,
+                    },
+                    payload: Bytes::from(vec![seq as u8; 700]),
+                };
+                host.video.send_video_frame(&packet).await?;
+                let got = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    client.video.recv_video_frame(),
+                )
+                .await??;
+                assert!(!armed.get());
+                assert_eq!(got.header.seq, seq);
+                assert_eq!(got.payload, packet.payload);
+            }
+            assert!(host.conn.close_reason().is_none());
+            assert!(client.conn.close_reason().is_none());
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::pin!(exchange);
+        let mut viewer = None;
+        let mut buf = [0; 2048];
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                tokio::select! {
+                    result = &mut exchange => return result,
+                    datagram = proxy.recv_from(&mut buf) => {
+                        let (n, src) = datagram?;
+                        let dst = if src == addr {
+                            if (700..1200).contains(&n) && armed.replace(false) {
+                                continue;
+                            }
+                            viewer.context("missing viewer address")?
+                        } else {
+                            viewer = Some(src);
+                            addr
+                        };
+                        proxy.send_to(&buf[..n], dst).await?;
+                    }
+                }
+            }
+        })
+        .await?
     }
 
     #[tokio::test]

@@ -23,6 +23,15 @@ All notable changes to LocalDesk are documented in this file.
 - The Wayland portal input worker coalesces queued absolute pointer-motion events while preserving key and action ordering.
 - The Viewer clears stale `osd_force_refresh` state so the SDL loop no longer spins when OSD is disabled.
 
+## [1.14.4] - 2026-12-22
+
+### Changed
+- QUIC uses `send_fairness(false)` and requests a 2 ms maximum ACK delay with `ACK_FREQUENCY`. The Viewer buffers up to 8 reordered frames within an 11-frame total limit.
+- The clock offset estimator keeps 180 samples (3 minutes) and rebases after three consecutive outliers in the same direction following an NTP clock step.
+
+### Fixed
+- The OSD labels latency windows of 1-4 frames with the sample count and keeps measured values visible in muted colors. A single frame shows `--` for jitter because no frame interval exists.
+
 ## [1.14.3] - 2026-12-22
 
 ### Fixed

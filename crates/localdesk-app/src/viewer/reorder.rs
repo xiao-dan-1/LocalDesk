@@ -7,7 +7,7 @@ use localdesk_core::EncodedPacket;
 const NORMAL_WINDOW: usize = 3;
 const LOOKAHEAD_GRACE: Duration = Duration::from_millis(1);
 pub(super) const MAX_CONCURRENT_VIDEO_RECV: usize = 4;
-const MAX_REORDER_QUEUE: usize = 4;
+const MAX_REORDER_QUEUE: usize = 8;
 const MAX_BUFFERED_VIDEO_FRAMES: usize = NORMAL_WINDOW + MAX_REORDER_QUEUE;
 pub(super) const VIDEO_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 const PLI_RETRY_INTERVAL: Duration = Duration::from_millis(500);
@@ -387,7 +387,7 @@ mod tests {
         let t0 = Instant::now();
         let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
         buf.push(mk_pkt(0, true), 0, 3, t0);
-        for idx in 2..=5 {
+        for idx in 2..=9 {
             let out = buf.push(mk_pkt(idx, false), idx, 3 + idx * 4, t0);
             assert!(out.ready.is_empty(), "released P{idx} without P1");
             assert_eq!(out.dropped, 0);
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(buf.pending.len(), MAX_REORDER_QUEUE);
         let out = buf.push(mk_pkt(1, false), 1, 7, t0 + Duration::from_millis(40));
         let ready: Vec<_> = out.ready.iter().map(|pkt| pkt.header.seq).collect();
-        assert_eq!(ready, [1, 2, 3, 4, 5]);
+        assert_eq!(ready, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(buf.stall_deadline(), None);
     }
 
@@ -435,6 +435,31 @@ mod tests {
             slow.receive_plan(1, gap_at).1,
             Some(gap_at + Duration::from_millis(200))
         );
+    }
+
+    #[test]
+    fn wifi_60fps_single_frame_retransmit_recovers_without_pli_or_drop() {
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        let start = Instant::now();
+        let frame = Duration::from_nanos(16_666_667);
+        let p1 = start + frame;
+        assert_eq!(buf.push(mk_pkt(0, true), 0, 3, start).dropped, 0);
+        // P2 arrives 2 ms ahead of its nominal completion. This puts P8 just
+        // before P1's 115 ms retransmission, with 60 fps spacing throughout.
+        for idx in 2..=8 {
+            let now = start + frame * idx as u32 - Duration::from_millis(2);
+            let out = buf.push(mk_pkt(idx, false), idx, 3 + idx * 4, now);
+            assert!(out.ready.is_empty());
+            assert_eq!(out.dropped, 0);
+            assert!(!buf.poll_stall(now).request_keyframe);
+        }
+        let now = p1 + Duration::from_millis(115);
+        assert!(!buf.poll_stall(now).request_keyframe);
+        let out = buf.push(mk_pkt(1, false), 1, 7, now);
+        assert_eq!(out.dropped, 0);
+        let ready: Vec<_> = out.ready.iter().map(|pkt| pkt.header.seq).collect();
+        assert_eq!(ready, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(!buf.poll_stall(now + VIDEO_STALL_TIMEOUT).request_keyframe);
     }
 
     #[test]
@@ -565,7 +590,7 @@ mod tests {
         let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
         let now = Instant::now();
         buf.push(mk_pkt(0, true), 0, 3, now);
-        for idx in 2..=5 {
+        for idx in 2..=9 {
             buf.push(mk_pkt(idx, false), idx, 3 + idx * 4, now);
             assert_eq!(buf.poll_stall(now), StallAction::default());
         }
@@ -573,13 +598,13 @@ mod tests {
         let now = now + LOOKAHEAD_GRACE;
         assert!(buf.receive_plan(2, now).0);
         assert!(!buf.receive_plan(3, now).0);
-        for idx in 6..=12 {
+        for idx in 10..=12 {
             let out = buf.push(mk_pkt(idx, false), idx, 3 + idx * 4, now);
             assert!(out.ready.is_empty());
             assert_eq!(out.dropped, 1);
             assert_eq!(buf.pending.len(), MAX_REORDER_QUEUE);
             let action = buf.poll_stall(now);
-            assert_eq!(action.request_keyframe, idx == 6);
+            assert_eq!(action.request_keyframe, idx == 10);
             assert!(!action.cancel_oldest);
         }
         // P1 can no longer restore the evicted P2. It must not rearm the same PLI.
@@ -590,7 +615,9 @@ mod tests {
         let idr = buf.push(mk_pkt(13, true), 13, 55, now);
         assert_eq!(idr.ready.len(), 1);
         assert_eq!(idr.ready[0].header.seq, 13);
-        assert_eq!(idr.dropped, 4);
+        assert_eq!(idr.dropped, 8);
+        assert_eq!(idr.supersede_below_stream_id, Some(55));
+        assert!(buf.pending.is_empty());
         assert_eq!(buf.stall_deadline(), None);
         assert_eq!(buf.push(mk_pkt(14, false), 14, 59, now).ready.len(), 1);
     }

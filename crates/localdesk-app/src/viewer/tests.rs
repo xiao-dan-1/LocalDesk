@@ -739,7 +739,7 @@ async fn recovery_idr_passes_three_incomplete_streams() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_idr_passes_a_full_reorder_window() -> Result<()> {
-    check_recovery_idr(6, ReadFault::Hold(1), 0).await
+    check_recovery_idr(10, ReadFault::Hold(1), 0).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
