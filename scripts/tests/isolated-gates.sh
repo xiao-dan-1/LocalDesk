@@ -4,7 +4,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work=$(mktemp -d /var/tmp/localdesk-script-tests.XXXXXXXX)
-trap 'rm -r -- "$work"' EXIT
+cleanup_work() {
+  if [[ -n ${work:-} && "$work" == /var/tmp/localdesk-script-tests.* && -d "$work" ]]; then
+    chmod -R u+w -- "$work" 2>/dev/null || true
+    rm -rf -- "$work"
+  fi
+}
+trap cleanup_work EXIT
 export TMPDIR="$work/tmp" CARGO_TARGET_DIR="$work/target" MOCK="$work/mock"
 mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR/release" "$MOCK/bin" "$MOCK/tasks" "$MOCK/temp"
 export LOCALDESK_BIN="$MOCK/bin/localdesk" PATH="$MOCK/bin:$PATH"
@@ -42,8 +48,9 @@ case "$op" in
     fi
     ;;
   cleanup)
-    rm "$MOCK/tasks/$task"
-    rm -r -- "$dir"
+    rm -f -- "$MOCK/tasks/$task"
+    chmod -R u+w -- "$dir" 2>/dev/null || true
+    rm -rf -- "$dir"
     ;;
   *) exit 2 ;;
 esac
@@ -103,6 +110,82 @@ for field in 2 3 4; do
   [[ $(cut -d' ' -f"$field" "$MOCK/runs" | sort -u | wc -l) == 4 ]]
 done
 cat "$MOCK/runs"
+
+# Regression test for cleanup of read-only files in the real PTY path. The
+# child imports the same cleanup function so rm cannot fall back to a prompt.
+export -f cleanup_work
+pty_cleanup_case() {
+  local readonly_dir="$work/readonly-cleanup" log="$work/pty-cleanup.log" rc=0
+  mkdir -p "$readonly_dir/.git/objects/aa"
+  printf '%s' mutation > "$readonly_dir/.git/objects/aa/readonly"
+  chmod 0444 "$readonly_dir/.git/objects/aa/readonly"
+  python3 - "$readonly_dir" "$BASH" > "$log" 2>&1 <<'PY' || rc=$?
+import os
+import pty
+import select
+import shlex
+import shutil
+import signal
+import sys
+import time
+
+target, bash = sys.argv[1:]
+command = f"work={shlex.quote(target)}\ncleanup_work\nprintf 'cleanup-done\\n'\n"
+pid, fd = pty.fork()
+if pid == 0:
+    os.execl(bash, bash, '--noprofile', '--norc', '-c', command)
+
+output = bytearray()
+deadline = time.monotonic() + 3
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        sys.stdout.buffer.write(bytes(output))
+        shutil.rmtree(target, ignore_errors=True)
+        raise SystemExit(124)
+    ready, _, _ = select.select([fd], [], [], remaining)
+    if not ready:
+        continue
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        chunk = b''
+    if not chunk:
+        break
+    output.extend(chunk)
+
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(bytes(output))
+shutil.rmtree(target, ignore_errors=True)
+raise SystemExit(os.waitstatus_to_exitcode(status))
+PY
+  if [[ $rc != 0 || -e "$readonly_dir" ]] || ! tr -d '\r' < "$log" | grep -Fxq 'cleanup-done' || grep -Eiq 'remove .*\?' "$log"; then
+    cat "$log" >&2
+    return 1
+  fi
+  pass_case 'PTY cleanup removes read-only files without a prompt'
+}
+pty_cleanup_case
+
+# The mocked SSH cleanup uses the same read-only-file failure mode.
+mock_cleanup_case() {
+  local id=11111111-1111-1111-1111-111111111111
+  local task="LocalDeskBenchStimulus-$id" folder="localdesk-bench-stimulus-$id"
+  local dir="$MOCK/temp/$folder" encoded
+  mkdir "$dir"
+  touch "$MOCK/tasks/$task"
+  printf '%s' mutation > "$dir/readonly"
+  chmod 0444 "$dir/readonly"
+  encoded=$(printf "%s\n" "\$op = 'cleanup'" "\$task = '$task'" "\$folder = '$folder'" |
+    iconv -f UTF-8 -t UTF-16LE | base64 -w0)
+  "$MOCK/bin/ssh" -o BatchMode=yes g16 "-EncodedCommand $encoded"
+  [[ ! -e "$MOCK/tasks/$task" && ! -e "$dir" ]]
+  pass_case 'mock SSH cleanup removes read-only files without a prompt'
+}
+mock_cleanup_case
+
 if grep -Eiq 'localdesk-win64|Win32_Process|Get-Process +(-Name|powershell)|Stop-Process +-Name' "$MOCK/commands"; then
   echo 'Unexpected production path or global process lookup' >&2
   exit 1

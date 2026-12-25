@@ -26,7 +26,13 @@ git diff --cached --check
 
 # Always override caller paths, including TMPDIR used by rustc and the linker.
 work=$(mktemp -d /var/tmp/localdesk-check.XXXXXXXX)
-trap 'rm -r -- "$work"' EXIT
+cleanup_work() {
+  if [[ -n ${work:-} && "$work" == /var/tmp/localdesk-check.* && -d "$work" ]]; then
+    chmod -R u+w -- "$work" 2>/dev/null || true
+    rm -rf -- "$work"
+  fi
+}
+trap cleanup_work EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export TMPDIR="$work/tmp"
