@@ -4,11 +4,17 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.15.1] - 2026-12-25
+
 ### Fixed
-- Recover a truncated video stream even when the desktop goes idle. Coalesce confirmed failures during the Host PLI throttle window and wake the Wayland capture wait on acceptance.
+- Video recovery & repair generations: recover truncated video while the desktop is idle, coalesce confirmed failures during the PLI throttle window, wake the Wayland capture wait on acceptance, track repair generations across capture, QUIC writes and the Viewer reorder queue, cancel blocked expired delta frames after accepted repair, resume only from independent keyframes, count actual QUIC stream indexes, and reserve real queue slots before encoding.
+- ABR bitrate synchronization: rejected bitrate decreases no longer accumulate across idle or suppressed ticks, and native NVENC recovery has a separate cooldown from FFmpeg reconfiguration.
+- Pointer coalescing: merge queued free pointer motion in the Viewer control writer and Linux Wayland portal input worker while preserving drag and key/button order.
+- Gate script cleanup: prevent `scripts/check.sh` and `scripts/tests/isolated-gates.sh` from hanging interactively on read-only `.git/objects` during TTY cleanup.
 
 ### Changed
-- Reuse resident Linux NVENC input on repeated submissions of the same pinned surface. Reuse uniquely owned frame wrappers and skip redundant rate and decoder telemetry locks.
+- Hot-path & buffer reuse: reuse resident Linux NVENC input on repeated submissions of the same pinned surface, reuse pinned Linux BGRA buffers in the FFmpeg fallback, reuse uniquely owned frame wrappers, and remove redundant bitrate and decoder telemetry locks.
+- Release-line alignment & diagnostics: bring the `v1.14.4` QUIC `send_fairness(false)`, 2 ms ACK, 8-frame reorder queue, clock-offset recalibration and sparse-window OSD improvements into the `1.15.x` line, with regression tests and an optional `input_pixel_echo` loopback probe using `SDL_VIDEODRIVER=dummy`.
 
 ## [1.15.0] - 2026-12-24
 
