@@ -218,8 +218,13 @@ cat > "$MOCK/bin/sccache" <<'SCCACHE'
 set -eu
 printf '%s TMPDIR=%s CARGO_TARGET_DIR=%s RUSTC_WRAPPER=%s\n' "$1" "${TMPDIR-}" \
   "${CARGO_TARGET_DIR-}" "${RUSTC_WRAPPER-}" >> "$MOCK/sccache.log"
+printf '%s %s %s %s\n' "$1" "${SCCACHE_CACHE_SIZE-}" "${SCCACHE_SERVER_UDS-}" "$TMPDIR" >> "$MOCK/endpoints"
 case $1 in
   --start-server)
+    if [[ ${SPAWN_DAEMON:-0} == 1 ]]; then
+      /bin/sleep 30 </dev/null >/dev/null 2>&1 &
+      echo "$!" > "$MOCK/daemon.pid"
+    fi
     if [[ -e "$MOCK/sccache-server" ]]; then exit 2; fi
     touch "$MOCK/sccache-server"
     ;;
@@ -239,28 +244,42 @@ case "$*" in
 esac
 CARGO
 chmod +x "$MOCK/bin/sccache" "$MOCK/bin/cargo"
-: > "$MOCK/sccache.log"; : > "$MOCK/cargo.log"
+cache_env=(env -u RUSTC_WRAPPER -u LOCALDESK_SCCACHE_MANAGED -u SCCACHE_CACHE_SIZE
+  -u SCCACHE_SERVER_UDS -u SCCACHE_SERVER_PORT LOCALDESK_NO_SCCACHE=0)
+cache_case=("${cache_env[@]}" LOCALDESK_CHECK_SLOT_DIR="$work/slot-sccache" SCCACHE_DIR="$work/cache-a")
+: > "$MOCK/sccache.log"; : > "$MOCK/cargo.log"; : > "$MOCK/endpoints"
 rc=0
-env -u RUSTC_WRAPPER LOCALDESK_NO_SCCACHE=0 "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-enabled.log" 2>&1 || rc=$?
+"${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-enabled.log" 2>&1 || rc=$?
 [[ $rc == 23 ]]
 grep -Fq -- '--start-server' "$MOCK/sccache.log"
 start_tmp=$(awk '$1 == "--start-server" {print $2}' "$MOCK/sccache.log")
 check_tmp=$(sed -n 's/.*CARGO_TARGET_DIR=\([^ ]*\).*/\1/p' "$MOCK/cargo.log" | head -1)
 [[ -n $check_tmp && $start_tmp != "TMPDIR=${check_tmp%/target}/tmp" ]]
+[[ $check_tmp == "$work/slot-sccache/target" && ! -e "$work/slot-sccache" ]]
 grep -q '^cargo test .* CARGO_INCREMENTAL=0 ' "$MOCK/cargo.log"
 grep '^cargo test ' "$MOCK/cargo.log" | grep -Fq " RUSTC_WRAPPER=$MOCK/bin/sccache"
 rc=0
-env -u RUSTC_WRAPPER LOCALDESK_NO_SCCACHE=0 "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-existing.log" 2>&1 || rc=$?
+"${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-existing.log" 2>&1 || rc=$?
 [[ $rc == 23 ]]
 [[ $(grep -c -- '--start-server' "$MOCK/sccache.log") == 2 ]]
 grep -Fq 'sccache enabled:' "$work/sccache-existing.log"
 rm -f "$MOCK/sccache.log" "$MOCK/cargo.log"
 rc=0
-env -u RUSTC_WRAPPER LOCALDESK_NO_SCCACHE=1 "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-disabled.log" 2>&1 || rc=$?
+"${cache_case[@]}" LOCALDESK_NO_SCCACHE=1 "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-disabled.log" 2>&1 || rc=$?
 [[ $rc == 23 ]]
 [[ ! -s "$MOCK/sccache.log" ]]
 grep -q '^cargo test .* RUSTC_WRAPPER=$' "$MOCK/cargo.log"
 pass_case 'check.sh sccache lifecycle and no-cache fallback are isolated'
+
+# Startup, probe and exit stats must all use the persistent temp directory.
+read -r action size uds_a tmp < "$MOCK/endpoints"
+[[ $action == --start-server && $size == 2G && $tmp == "$TMPDIR" ]]
+[[ $uds_a == */localdesk-sccache-$(id -u)-*.sock && ${#uds_a} -lt 100 && $uds_a != "$work/"* ]]
+[[ $(wc -l < "$MOCK/endpoints") == 6 ]]
+while read -r action size uds tmp; do
+  [[ $size == 2G && $uds == "$uds_a" && $tmp == "$TMPDIR" ]]
+done < "$MOCK/endpoints"
+pass_case 'managed sccache uses 2G and persistent temp and socket paths'
 
 # The inner loop must reject an empty test selection and preserve clippy/test
 # failures. The temporary repository keeps these checks independent of Cargo.
@@ -403,6 +422,7 @@ ln -s /bin/true "$hw_repo/scripts/tests/isolated-gates.sh"
 cat > "$hw_repo/scripts/build-win64.sh" <<'WIN'
 #!/usr/bin/env bash
 set -eu
+[[ ! -e "$LOCALDESK_WIN64_OUT_DIR/fake-poison.dll" ]]
 mkdir -p "$LOCALDESK_WIN64_OUT_DIR"
 touch "$LOCALDESK_WIN64_OUT_DIR"/{SDL2,avcodec-62,avdevice-62,avfilter-11,avformat-62,avutil-60,swresample-6,swscale-9}.dll
 WIN
@@ -413,6 +433,9 @@ PE
 cat > "$MOCK/bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
 set -eu
+[[ ! -e "$CARGO_TARGET_DIR/stale.rlib" && ! -e "$TMPDIR/readonly" ]]
+[[ ! -e "$LOCALDESK_WIN64_OUT_DIR/fake-poison.dll" ]]
+printf '%s|%s|%s\n' "$CARGO_TARGET_DIR" "${RUSTC_WRAPPER-}" "${LOCALDESK_SCCACHE_MANAGED-}" >> "$MOCK/targets"
 case "$1" in
   clippy) exit 0 ;;
   build)
@@ -441,6 +464,74 @@ VERIFY
 esac
 CARGO
 chmod +x "$hw_repo/scripts/build-win64.sh" "$MOCK/bin/x86_64-w64-mingw32-objdump"
+
+check=("$hw_repo/scripts/check.sh" --no-hw)
+# Shield real paths from destructive commands even if validation regresses.
+mkdir "$work/protected" "$work/shield"
+echo intact > "$work/protected/sentinel"
+ln -s "$work/protected" "$work/slot-link"
+ln -s "$work/protected/sentinel" "$work/slot-linked.lock"
+for tool in rm chmod mkdir; do
+  ln -s /bin/false "$work/shield/$tool"
+done
+for bad in '' "$HOME" /var/tmp/localdesk-dev-inner /var/tmp/other \
+    /var/tmp/localdesk-check-slot-1000/../bad "$work/slot-a..b" "$work/slot-link" "$work/slot-linked"; do
+  rc=0
+  PATH="$work/shield:$PATH" LOCALDESK_CHECK_SLOT_DIR="$bad" "${check[@]}" > "$work/unsafe.log" 2>&1 || rc=$?
+  [[ $rc == 2 ]]
+  grep -Fq "ERROR: refusing unsafe LOCALDESK_CHECK_SLOT_DIR=$bad" "$work/unsafe.log"
+  [[ $(cat "$work/protected/sentinel") == intact && -L "$work/slot-link" && -L "$work/slot-linked.lock" ]]
+done
+pass_case 'unsafe paths and symlinked slots or locks fail closed'
+
+dirty="$work/slot-dirty"
+mkdir -p "$dirty"/{tmp/readonly,target,win64}
+touch "$dirty"/{tmp/readonly/stale,target/stale.rlib,win64/fake-poison.dll}
+chmod 0444 "$dirty"/{tmp/readonly/stale,target/stale.rlib,win64/fake-poison.dll}
+chmod 0555 "$dirty"/{tmp/readonly,target,win64}
+: > "$MOCK/targets"
+LOCALDESK_CHECK_SLOT_DIR="$dirty" timeout 10 script -qec "${check[*]}" /dev/null > "$work/dirty.log" 2>&1
+grep -Fq '8/8 bundled DLLs' "$work/dirty.log"
+grep -Fq "$dirty/target|" "$MOCK/targets"
+[[ ! -e $dirty && -f $dirty.lock && ! -s $dirty.lock ]]
+pass_case 'PTY check wipes read-only artifacts and poison DLLs before building and on exit'
+
+busy="$work/slot-busy"
+mkdir "$busy"
+echo intact > "$busy/sentinel.txt"
+exec 8>"$busy.lock"
+flock -n 8
+for mode in concurrent nested; do
+  wrapper=()
+  if [[ $mode == nested ]]; then
+    wrapper=(RUSTC_WRAPPER="$MOCK/bin/sccache" LOCALDESK_SCCACHE_MANAGED=1)
+  fi
+  : > "$MOCK/targets"; : > "$MOCK/sccache.log"
+  timeout 10 "${cache_env[@]}" "${wrapper[@]}" LOCALDESK_CHECK_SLOT_DIR="$busy" \
+    "${check[@]}" 8>&- > "$work/busy.log" 2>&1
+  random=$(sed -n 's/.*random isolated directory: \([^ ]*\) (sccache disabled)$/\1/p' "$work/busy.log")
+  [[ $random =~ ^/var/tmp/localdesk-check\.[[:alnum:]]{8}$ && ! -e $random ]]
+  [[ $(sort -u "$MOCK/targets") == "$random/target||" && ! -s "$MOCK/sccache.log" ]]
+  [[ $(cat "$busy/sentinel.txt") == intact && ! -e $busy/target ]]
+  pass_case "$mode check falls back without blocking, wrapping cargo or leaving artifacts"
+done
+exec 8>&-
+
+: > "$MOCK/endpoints"
+"${cache_env[@]}" LOCALDESK_CHECK_SLOT_DIR="$work/slot-fd" SCCACHE_DIR="$work/cache-b" \
+  SPAWN_DAEMON=1 "${check[@]}" > "$work/fd.log" 2>&1
+daemon=$(cat "$MOCK/daemon.pid")
+kill -0 "$daemon"
+rc=0
+flock -n "$work/slot-fd.lock" true || rc=$?
+kill "$daemon"
+[[ $rc == 0 && ! -e "$work/slot-fd" ]]
+pass_case 'live sccache daemon does not retain the slot lock'
+read -r action size uds_b tmp < "$MOCK/endpoints"
+[[ $action == --start-server && $size == 2G && $uds_b != "$uds_a" ]]
+[[ $uds_b == */localdesk-sccache-$(id -u)-*.sock && ${#uds_b} -lt 100 && $uds_b != "$work/"* ]]
+pass_case 'distinct cache directories select distinct short sockets'
+
 cat > "$work/expected-hardware" <<'EXPECTED'
 localdesk-app --bin localdesk cuda_gl::tests::cuda_gl_scaling_quality_hardware cuda=unset
 verify --width 1920 --height 1080 --require-hw

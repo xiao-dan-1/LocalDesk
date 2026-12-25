@@ -24,19 +24,68 @@ echo "[check 1/9] git diff --check"
 git diff --check
 git diff --cached --check
 
-# Always override caller paths, including TMPDIR used by rustc and the linker.
-work=$(mktemp -d /var/tmp/localdesk-check.XXXXXXXX)
-cleanup_work() {
-  if [[ -n ${work:-} && "$work" == /var/tmp/localdesk-check.* && -d "$work" ]]; then
-    chmod -R u+w -- "$work" 2>/dev/null || true
+default_slot="/var/tmp/localdesk-check-slot-$(id -u)"
+slot_dir=${LOCALDESK_CHECK_SLOT_DIR-$default_slot}
+slot_lock="${slot_dir}.lock"
+is_safe_slot_dir() {
+  local parent=${slot_dir%/*}
+  [[ -n $slot_dir && $slot_dir != *..* && ! -L $slot_dir && ! -L $slot_lock ]] || return 1
+  [[ $slot_dir =~ ^/var/tmp/localdesk-check-slot-[0-9A-Za-z._-]+$ ||
+     $slot_dir =~ ^/var/tmp/localdesk-script-tests\.[0-9A-Za-z]+/slot(-[0-9A-Za-z._-]+)?$ ]] || return 1
+  [[ ! -L $parent && ( $parent == /var/tmp || -O $parent ) &&
+     ( ! -e $slot_dir || ( -d $slot_dir && -O $slot_dir ) ) &&
+     ( ! -e $slot_lock || ( -f $slot_lock && -O $slot_lock ) ) ]]
+}
+refuse_slot() {
+  echo "ERROR: refusing unsafe LOCALDESK_CHECK_SLOT_DIR=$slot_dir" >&2
+  exit 2
+}
+is_safe_slot_dir || refuse_slot
+
+# Keep the lock inode outside the disposable tree. Never unlink it on exit.
+use_canonical_slot=0
+if command -v flock >/dev/null; then
+  exec 9>>"$slot_lock"
+  [[ ! -L $slot_lock && $slot_lock -ef /proc/self/fd/9 ]] || refuse_slot
+  if flock -n 9; then
+    use_canonical_slot=1
+  else
+    exec 9>&-
+  fi
+fi
+
+wipe_work() {
+  if [[ -d $work && ! -L $work ]]; then
+    chmod -R u+rwX -- "$work" 2>/dev/null || true
     rm -rf -- "$work"
   fi
 }
+cleanup_work() {
+  if (( use_canonical_slot )); then
+    wipe_work
+    exec 9>&-
+  elif [[ $work == /var/tmp/localdesk-check.* ]]; then
+    wipe_work
+  fi
+}
+if (( use_canonical_slot )); then
+  work="$slot_dir"
+  is_safe_slot_dir || refuse_slot
+  wipe_work
+  mkdir -m 0700 -- "$work"
+  echo "Isolated check directory: $work (canonical slot)"
+else
+  work=$(mktemp -d /var/tmp/localdesk-check.XXXXXXXX)
+  if [[ $(basename -- "${RUSTC_WRAPPER:-}") == sccache || ${LOCALDESK_SCCACHE_MANAGED:-0} == 1 ]]; then
+    unset RUSTC_WRAPPER LOCALDESK_SCCACHE_MANAGED
+  fi
+  echo "Canonical slot busy ($slot_dir); falling back to random isolated directory: $work (sccache disabled)"
+fi
 sccache_enabled=0
 print_sccache_stats() {
   if (( sccache_enabled )); then
     echo "[sccache stats]"
-    SCCACHE_DIR="$SCCACHE_DIR" "$sccache_bin" --show-stats || true
+    TMPDIR="$host_tmpdir" "$sccache_bin" --show-stats 9>&- || true
   fi
 }
 trap 'print_sccache_stats; cleanup_work' EXIT
@@ -46,8 +95,7 @@ host_tmpdir=${TMPDIR:-/tmp}
 export TMPDIR="$work/tmp"
 export CARGO_TARGET_DIR="$work/target"
 export LOCALDESK_WIN64_OUT_DIR="$work/win64"
-mkdir "$TMPDIR"
-echo "Isolated check directory: $work"
+mkdir -p -- "$TMPDIR"
 
 # Encoded flags take precedence over RUSTFLAGS. Keep libtest's default concurrency.
 unset CARGO_ENCODED_RUSTFLAGS RUST_TEST_THREADS
@@ -60,16 +108,27 @@ if ! cargo clippy --version; then
   exit 1
 fi
 
-if [[ ${LOCALDESK_NO_SCCACHE:-0} != 1 && -z ${RUSTC_WRAPPER+x} ]]; then
+if (( use_canonical_slot )) && [[ ${LOCALDESK_NO_SCCACHE:-0} != 1 && -z ${RUSTC_WRAPPER+x} ]]; then
   if sccache_bin=$(command -v sccache 2>/dev/null); then
     export SCCACHE_DIR="${SCCACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/localdesk-sccache}"
-    export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-3G}"
-    TMPDIR="$host_tmpdir" SCCACHE_DIR="$SCCACHE_DIR" \
-      SCCACHE_CACHE_SIZE="$SCCACHE_CACHE_SIZE" "$sccache_bin" --start-server >/dev/null 2>&1 || true
-    if TMPDIR="$host_tmpdir" "$sccache_bin" --show-stats >/dev/null 2>&1; then
+    export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-2G}"
+    if [[ -z ${SCCACHE_SERVER_UDS:-} && -z ${SCCACHE_SERVER_PORT:-} ]]; then
+      uds_base=${XDG_RUNTIME_DIR:-/tmp}
+      if [[ ! -d $uds_base || ! -w $uds_base || $(printf '%s' "$uds_base" | wc -c) -gt 40 ]]; then
+        uds_base=/tmp
+      fi
+      sccache_dir_hash=$(printf '%s' "$SCCACHE_DIR" | sha256sum | cut -c1-12)
+      export SCCACHE_SERVER_UDS="${uds_base%/}/localdesk-sccache-$(id -u)-${sccache_dir_hash}.sock"
+    fi
+    # The daemon must outlive this TMPDIR without keeping the slot locked.
+    TMPDIR="$host_tmpdir" "$sccache_bin" --start-server 9>&- >/dev/null 2>&1 || true
+    if TMPDIR="$host_tmpdir" "$sccache_bin" --show-stats 9>&- >/dev/null 2>&1; then
       export RUSTC_WRAPPER="$sccache_bin"
+      export LOCALDESK_SCCACHE_MANAGED=1
       sccache_enabled=1
-      echo "sccache enabled: $sccache_bin (SCCACHE_DIR=$SCCACHE_DIR, size=$SCCACHE_CACHE_SIZE)"
+      endpoint="port=${SCCACHE_SERVER_PORT:-}"
+      if [[ -n ${SCCACHE_SERVER_UDS:-} ]]; then endpoint="uds=$SCCACHE_SERVER_UDS"; fi
+      echo "sccache enabled: $sccache_bin (SCCACHE_DIR=$SCCACHE_DIR, size=$SCCACHE_CACHE_SIZE, $endpoint)"
     else
       echo "WARNING: sccache is unavailable, continuing with rustc" >&2
     fi
