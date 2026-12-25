@@ -124,8 +124,11 @@ fn pinned_surface_drop_order_frees_host_before_cuda_ctx_destroy() -> Result<()> 
 #[test]
 fn pinned_surface_fallback_to_ffmpeg_and_cpu_frame_matches_bytes() -> Result<()> {
     let (pool, events) = mock();
+    // Keep the same 57,600 pixels and rate budget, but use a single slice.
+    // With sliced threads, two CPU encodes of the very same input can
+    // differ under VBV, which would obscure buffer conversion errors.
     let cfg = EncoderConfig {
-        width: 320, height: 180, fps: 60, bitrate_kbps: 4000,
+        width: 960, height: 60, fps: 60, bitrate_kbps: 4000,
         preference: EncoderPreference::X264, chroma: ChromaFormat::Yuv444,
     };
     let bytes = (cfg.width * cfg.height * 4) as usize;
@@ -149,5 +152,104 @@ fn pinned_surface_fallback_to_ffmpeg_and_cpu_frame_matches_bytes() -> Result<()>
     assert!(!packet.payload.is_empty());
     assert_eq!(packet.payload, reference.payload);
     assert_eq!(history(&events).last(), Some(&("destroy_ctx", 0)));
+    Ok(())
+}
+
+#[test]
+fn shared_input_retains_pinned_pixels_after_pool_retirement() -> Result<()> {
+    let (pool, events) = mock();
+    let mut buffer = pool.acquire(64 * 4 * 64).context("staging")?;
+    let pixels = buffer.as_mut_slice();
+    pixels.fill(0x55);
+    let pointer = pixels.as_ptr();
+    let mut gpu = GpuRawFrame {
+        seq: 0,
+        width: 64,
+        height: 64,
+        stride: 64 * 4,
+        format: PixelFormat::Bgra,
+        dirty_rects: vec![],
+        capture_us: 1,
+        surface: buffer.into_surface(),
+    };
+    gpu.stride += 4;
+    let invalid = Arc::new(CapturedFrame::Gpu(gpu.clone()));
+    assert!(crate::ffmpeg_input::shared_bgra_frame(&invalid).is_err());
+    drop(invalid);
+    gpu.stride -= 4;
+    let frame = Arc::new(CapturedFrame::Gpu(gpu));
+    let mut input = crate::ffmpeg_input::shared_bgra_frame(&frame)?.context("pinned input")?;
+    assert_eq!(input.data[0].cast_const(), pointer);
+    drop(frame);
+    drop(pool);
+    assert_eq!(history(&events).len(), 1);
+    input.make_writable()?;
+    assert_ne!(input.data[0].cast_const(), pointer);
+    assert_eq!(history(&events).last(), Some(&("destroy_ctx", 0)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires HEVC NVENC 4:4:4"]
+fn measured_shared_pinned_fallback() -> Result<()> {
+    use localdesk_core::{ScreenCapturer, SyntheticCapturer};
+    use std::time::Instant;
+
+    for (width, height) in [(1920, 1080), (2560, 1440)] {
+        let cfg = EncoderConfig {
+            width,
+            height,
+            fps: 60,
+            bitrate_kbps: 12_000,
+            preference: EncoderPreference::HevcNvenc,
+            chroma: ChromaFormat::Yuv444,
+        };
+        // Use actual CUDA host allocations, even after retiring the native
+        // encoder, as happens when the active session falls back to FFmpeg.
+        let pool = DesktopEncoder::open(cfg, BackendChoice::Native, None)?
+            .pinned_frame_pool()
+            .context("CUDA pinned memory unavailable")?;
+        let mut source = SyntheticCapturer::new(width, height);
+        let mut copied = DesktopEncoder::open(cfg, BackendChoice::Ffmpeg, None)?;
+        let mut shared = DesktopEncoder::open(cfg, BackendChoice::Ffmpeg, None)?;
+        assert_eq!(copied.name(), "hevc_nvenc");
+        for seq in 0..68 {
+            let raw = source.next_frame()?.context("synthetic frame")?;
+            let mut buffer = pool.acquire(raw.data.len()).context("staging")?;
+            buffer.as_mut_slice().copy_from_slice(&raw.data);
+            let frame = Arc::new(CapturedFrame::Gpu(GpuRawFrame {
+                seq,
+                width,
+                height,
+                stride: raw.stride,
+                format: PixelFormat::Bgra,
+                dirty_rects: vec![],
+                capture_us: raw.capture_us,
+                surface: buffer.into_surface(),
+            }));
+            source.recycle_frame_buffer(raw.data);
+            // Explicit encode_captured follows the old download + AVFrame copy path.
+            let mut one = |share: bool| -> Result<_> {
+                let start = Instant::now();
+                let packet = if share {
+                    shared.encode_shared(&frame, seq % 17 == 0)?
+                } else {
+                    copied.encode_captured(&frame, seq % 17 == 0)?
+                };
+                Ok((packet, start.elapsed().as_micros()))
+            };
+            let reverse = seq % 2 == 1;
+            let first = one(reverse)?;
+            let second = one(!reverse)?;
+            let ((a, before), (b, after)) = if reverse {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            assert_eq!(a.header.is_keyframe, b.header.is_keyframe);
+            assert!(a.payload == b.payload, "mismatch on {height}p at {seq}");
+            eprintln!("PIXELS {height} {seq} {before} {after}");
+        }
+    }
     Ok(())
 }

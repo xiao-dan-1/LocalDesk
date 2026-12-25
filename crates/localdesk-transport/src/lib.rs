@@ -629,6 +629,20 @@ impl VideoSender {
     /// writes the framed `VideoFrameHeader` followed by the raw payload bytes,
     /// and finishes the stream.
     pub async fn send_video_frame(&self, packet: &EncodedPacket) -> Result<()> {
+        self.send_video_frame_until(packet, std::future::pending())
+            .await?
+            .context("peer stopped video frame")?;
+        Ok(())
+    }
+
+    /// Return the actual stream index, or None on peer cancellation or a
+    /// superseded delta. After None, resume only at an independent picture.
+    /// Dropping a partial write alone would finish and retransmit its prefix.
+    pub async fn send_video_frame_until(
+        &self,
+        packet: &EncodedPacket,
+        superseded: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<Option<u64>> {
         let mut header = packet.header;
         header.timestamps.send_us = unix_now_us();
         header.payload_len = u32::try_from(packet.payload.len())
@@ -643,11 +657,13 @@ impl VideoSender {
 
         let header_bytes = encode_video_header_fixed(&header);
 
-        let mut send = self
-            .conn
-            .open_uni()
-            .await
-            .context("open unidirectional video stream")?;
+        let delta = !header.is_keyframe;
+        let mut superseded = std::pin::pin!(superseded);
+        let mut send = tokio::select! {
+            biased;
+            result = self.conn.open_uni() => result.context("open unidirectional video stream")?,
+            _ = &mut superseded, if delta => return Ok(None),
+        };
         if packet.header.is_keyframe {
             let _ = send.set_priority(2);
         }
@@ -655,11 +671,19 @@ impl VideoSender {
             Bytes::copy_from_slice(&header_bytes),
             packet.payload.clone(),
         ];
-        send.write_all_chunks(&mut chunks)
-            .await
-            .context("write video frame chunks")?;
+        tokio::select! {
+            biased;
+            result = send.write_all_chunks(&mut chunks) => match result {
+                Err(quinn::WriteError::Stopped(_)) => return Ok(None),
+                result => result.context("write video frame chunks")?,
+            },
+            _ = &mut superseded, if delta => {
+                let _ = send.reset(quinn::VarInt::from_u32(0));
+                return Ok(None);
+            }
+        }
         send.finish().context("finish video stream")?;
-        Ok(())
+        Ok(Some(send.id().index()))
     }
 }
 

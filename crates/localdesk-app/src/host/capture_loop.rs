@@ -124,7 +124,7 @@ pub(super) fn frame_pace_anchor(
 }
 
 fn dispatch_encoded_frame(
-    tx: &mpsc::Sender<QueuedVideo>,
+    permit: mpsc::Permit<'_, QueuedVideo>,
     counters: &HostSessionCounters,
     fk_cap: &AtomicBool,
     last_emitted_seq: &mut Option<u64>,
@@ -134,15 +134,7 @@ fn dispatch_encoded_frame(
     match res {
         Ok(mut queued) => {
             ensure_monotonic_frame_seq(last_emitted_seq, &mut queued.packet.header);
-            let wait_t0 = (tx.capacity() == 0).then(Instant::now);
-            if tx.blocking_send(queued).is_err() {
-                counters.send_dropped.fetch_add(1, Ordering::Relaxed);
-                if key {
-                    fk_cap.store(true, Ordering::Release);
-                }
-            } else if wait_t0.is_some_and(|t0| t0.elapsed() >= Duration::from_millis(5)) {
-                counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
-            }
+            permit.send(queued);
         }
         Err(err) => {
             counters.encode_errors.fetch_add(1, Ordering::Relaxed);
@@ -201,6 +193,7 @@ pub(super) async fn serve_sessions_inner(
     let clipboard_backend = Arc::new(std::sync::Mutex::new(clipboard));
     let sessions = Arc::new(ActiveSessions::default());
     let capture_waker = capturer.capture_waker();
+    let retry_waker = capture_waker.clone();
     let capture_dead = Arc::new(AtomicBool::new(false));
     let max_bitrate_kbps = encoder_cfg.bitrate_kbps;
 
@@ -488,21 +481,22 @@ pub(super) async fn serve_sessions_inner(
                     let forced = session.keyframe.swap(false, Ordering::AcqRel);
                     let key = forced || request.needs_keyframe();
                     let active = capturer.is_available() && !session.paused.load(Ordering::Acquire);
-                    let rates = if fresh {
-                        let rates = counters.rates();
-                        if counters.should_defer(key, tx.capacity(), tx.max_capacity(), rates.published_kbps) {
-                            cache.defer(session.sid);
-                            counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
-                            None
-                        } else {
-                            active.then_some(rates)
-                        }
+                    let eligible = if fresh {
+                        active
                     } else {
-                        // Retry the final desktop update as soon as there is space,
-                        // even if the pressure signal would reject a new delta.
-                        cache.idle_retry(session.sid, key, tx.capacity(), active).then(|| counters.rates())
+                        cache.idle_retry(session.sid, key, tx.capacity(), active)
                     };
-                    if let Some(rates) = rates {
+                    let reserved = if eligible {
+                        let rates = counters.rates();
+                        // Recovery and the final idle update bypass the early
+                        // pressure heuristic, but still need a real queue slot.
+                        let rate = (fresh && !key).then_some(rates.published_kbps);
+                        counters.reserve_video(tx, rate, retry_waker.as_ref())
+                            .map(|permit| (permit, rates))
+                    } else {
+                        None
+                    };
+                    if let Some((permit, rates)) = reserved {
                         if let Some(frame) = cache.frame() {
                             let anchor = frame_pace_anchor(Instant::now(), tick_start, frame_interval);
                             let was_native = encoder.backend().is_native();
@@ -516,10 +510,16 @@ pub(super) async fn serve_sessions_inner(
                                 redraw_pacer.mark_encoded(anchor);
                             }
                             cache.encoded(session.sid, res.is_ok());
-                            dispatch_encoded_frame(tx, counters, &session.keyframe, &mut last_emitted_seq, res, forced);
+                            dispatch_encoded_frame(permit, counters, &session.keyframe, &mut last_emitted_seq, res, forced);
                         }
-                    } else if forced {
-                        session.keyframe.store(true, Ordering::Release);
+                    } else {
+                        if eligible && fresh {
+                            cache.defer(session.sid);
+                            counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if forced {
+                            session.keyframe.store(true, Ordering::Release);
+                        }
                     }
                 }
 

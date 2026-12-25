@@ -536,6 +536,15 @@ pub struct AbrDecision {
     pub reason: &'static str,
 }
 
+/// Publication policy for one ABR sample. Only encoder spacing can
+/// defer an otherwise justified cut, and only while congestion persists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbrAdmission {
+    Publish,
+    Defer,
+    Reject,
+}
+
 /// Fast-drop / slow-ramp congestion controller driven by QUIC path stats & queue backpressure.
 #[derive(Debug, Clone)]
 pub struct AbrController {
@@ -545,6 +554,8 @@ pub struct AbrController {
     clean_ticks: u32,
     cooldown_ticks: u32,
     recovery_ready: bool,
+    deferred_recovery: Option<u32>,
+    spaced_severe_ticks: u8,
     congested_at_floor: bool,
     rtt_streak: u32,
     bp_streak: u8,
@@ -569,6 +580,8 @@ impl AbrController {
             clean_ticks: 0,
             cooldown_ticks: 0,
             recovery_ready: false,
+            deferred_recovery: None,
+            spaced_severe_ticks: 0,
             congested_at_floor: false,
             rtt_streak: 0,
             bp_streak: 0,
@@ -602,7 +615,32 @@ impl AbrController {
         self.congested_at_floor
     }
 
+    /// Encoder-specific deferrals do not carry across a backend change.
+    /// Preserve the published rate and network congestion history.
+    pub fn discard_deferred_steps(&mut self) {
+        self.deferred_recovery = None;
+        self.spaced_severe_ticks = 0;
+        self.clean_ticks = 0;
+    }
+
+    fn severe_cut(&self, kbps: u32) -> u32 {
+        ((f64::from(kbps) * 0.70).round() as u32).max(self.min_bitrate_kbps)
+    }
+
     pub fn update(&mut self, sample: AbrSample) -> Option<AbrDecision> {
+        self.update_with_policy(sample, |_| AbrAdmission::Publish)
+    }
+
+    /// Ingest every sample, but only change the rate when the encoder policy
+    /// accepts the proposal. A rejected reduction must never compound. A
+    /// deferred increase can accumulate clean steps, but cannot fund a cut.
+    /// The policy checks this tick's step against the published rate. Only
+    /// consecutive severe ticks deferred by spacing can compound at publish.
+    pub fn update_with_policy(
+        &mut self,
+        sample: AbrSample,
+        admit_step: impl FnOnce(u32) -> AbrAdmission,
+    ) -> Option<AbrDecision> {
         self.recovery_ready = false;
         self.congested_at_floor = false;
         let loss_rate = if sample.sent_packets >= 10 {
@@ -614,6 +652,7 @@ impl AbrController {
         // Only adjacent, otherwise benign single events corroborate each other.
         // Consume the previous tick even when this one is an idle keepalive.
         let previous_cong = std::mem::take(&mut self.cong_streak);
+        let spaced = std::mem::take(&mut self.spaced_severe_ticks);
 
         // Ignore idle keepalive RTT noise (e.g. Wi-Fi 802.11 power-save wakeups).
         if sample.active_frames == 0
@@ -676,13 +715,16 @@ impl AbrController {
             && (sample.queue_backpressure >= 5
                 || (sample.active_frames >= 3 && rtt_inflation_us >= 45_000)
                 || (sample.queue_backpressure >= 2 && rtt_inflation_us >= 25_000));
-        let (target, reason) = if network_severe || local_severe
-        {
+        let severe = network_severe || local_severe;
+        let (target, reason) = if severe {
             self.clean_ticks = 0;
             self.cooldown_ticks = 2;
             self.rtt_streak = 0;
             self.bp_streak = 0;
-            let next = ((f64::from(current) * 0.70).round() as u32).max(self.min_bitrate_kbps);
+            // Spaced encoders must still respond fully to *continuous*
+            // overload. Price the first step from the published rate and
+            // require it to pass the traffic gate before applying the rest.
+            let next = self.severe_cut(current);
             (next, "severe_congestion")
         } else if loss_rate >= 0.005
             || sample.congestion_events >= 1
@@ -732,25 +774,29 @@ impl AbrController {
                 self.cooldown_ticks -= 1;
                 return None;
             }
-            // A deferred step can exceed the rate the encoder can currently
-            // produce. Retry it against the applied cap, but don't earn another
-            // step until the stream also utilizes the controller's target.
-            self.recovery_ready = nominal > applied;
-            if !sample.recovery_utilized(sample.effective_budget(nominal)) {
-                self.clean_ticks = 0;
-                return None;
-            }
-            self.clean_ticks = self.clean_ticks.saturating_add(1);
-            self.recovery_ready |= self.clean_ticks >= 4;
+            let earned = self.deferred_recovery.unwrap_or(current);
+            // A deferred step can exceed the applied cap. Recheck it on a
+            // clean, utilized sample, but require evidence to earn another.
+            let utilized = sample.recovery_utilized(sample.effective_budget(NominalKbps(earned)));
+            self.clean_ticks = if utilized {
+                self.clean_ticks.saturating_add(1)
+            } else {
+                0
+            };
+            self.recovery_ready = earned > applied.0 || self.clean_ticks >= 4;
             if self.clean_ticks >= 4
                 && (self.clean_ticks - 4).is_multiple_of(2)
-                && current < self.max_bitrate_kbps
+                && earned < self.max_bitrate_kbps
             {
                 let step = 1000u32
-                    .max(current / 5)
-                    .max((self.max_bitrate_kbps - current) / 3);
-                let next = current.saturating_add(step).min(self.max_bitrate_kbps);
-                (next, "recovery")
+                    .max(earned / 5)
+                    .max((self.max_bitrate_kbps - earned) / 3);
+                (
+                    earned.saturating_add(step).min(self.max_bitrate_kbps),
+                    "recovery",
+                )
+            } else if self.deferred_recovery.is_some() {
+                (earned, "deferred_recovery")
             } else {
                 return None;
             }
@@ -761,6 +807,7 @@ impl AbrController {
             return None;
         };
 
+        self.deferred_recovery = None;
         self.congested_at_floor = current == self.min_bitrate_kbps && target == current;
         let min_delta = 250u32.min((current / 10).max(50));
         if target != current
@@ -768,10 +815,31 @@ impl AbrController {
                 || target == self.max_bitrate_kbps
                 || current.abs_diff(target) >= min_delta)
         {
-            self.current_bitrate_kbps = target;
+            match admit_step(target) {
+                AbrAdmission::Reject => return None,
+                AbrAdmission::Defer => {
+                    if severe {
+                        self.spaced_severe_ticks = spaced.saturating_add(1);
+                    } else if target > current {
+                        self.deferred_recovery = Some(target);
+                    }
+                    return None;
+                }
+                AbrAdmission::Publish => {}
+            }
+            let mut published = target;
+            if severe {
+                for _ in 0..spaced {
+                    published = self.severe_cut(published);
+                    if published == self.min_bitrate_kbps {
+                        break;
+                    }
+                }
+            }
+            self.current_bitrate_kbps = published;
             Some(AbrDecision {
                 old_bitrate_kbps: current,
-                new_bitrate_kbps: target,
+                new_bitrate_kbps: published,
                 reason,
             })
         } else {

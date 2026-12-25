@@ -554,7 +554,7 @@ pub(super) fn run_sdl_inner(
                         if let Some(InputEvent::MouseMoveAbs { x: mx, y: my }) =
                             coalescer.push_move(nx, ny, now)
                         {
-                            emit_ephemeral_mouse_move(ctrl_tx, mx, my);
+                            emit_ephemeral_mouse_move(ctrl_tx, &tracker, mx, my);
                         }
                     } else {
                         mouse_in_viewport = false;
@@ -662,7 +662,7 @@ pub(super) fn run_sdl_inner(
             if let Some(InputEvent::MouseMoveAbs { x: mx, y: my }) =
                 coalescer.poll_due(Instant::now())
             {
-                emit_ephemeral_mouse_move(ctrl_tx, mx, my);
+                emit_ephemeral_mouse_move(ctrl_tx, &tracker, mx, my);
             }
             clip_sync.apply_remote(&video, incoming_clip, incoming_clip_png);
             if (window_focused || clip_sync.should_poll_unfocused())

@@ -41,25 +41,30 @@ pub(super) fn normalize_pointer_coords(x: f32, y: f32, stream_width: u32, stream
 
 const MAX_INPUT_BATCH: usize = 256;
 
-/// Collapse consecutive absolute-pointer samples to their latest position.
-/// Keys and pointer actions keep their exact order, but stale motion queued
-/// while an earlier D-Bus round trip is in flight never delays them.
-fn coalesce_input_batch(events: Vec<InputEvent>) -> Vec<InputEvent> {
-    let mut out = Vec::with_capacity(events.len());
-    for ev in events {
-        match ev {
-            InputEvent::MouseMoveAbs { x, y } => {
-                if let Some(InputEvent::MouseMoveAbs { x: lx, y: ly }) = out.last_mut() {
-                    *lx = x;
-                    *ly = y;
-                } else {
-                    out.push(InputEvent::MouseMoveAbs { x, y });
-                }
-            }
-            other => out.push(other),
+/// A drag endpoint and the button release target can be distinct consecutive
+/// moves. Keep button state across batches and only combine free motion.
+fn collect_input_batch(
+    held: &mut InputStateTracker,
+    batch: &mut Vec<InputEvent>,
+    events: impl Iterator<Item = InputEvent>,
+) {
+    batch.clear();
+    // Bound raw dequeues, including motions that replace an earlier sample.
+    for event in events.take(MAX_INPUT_BATCH) {
+        if matches!(
+            event,
+            InputEvent::MouseButton { .. } | InputEvent::ReleaseAll
+        ) {
+            held.apply(&event);
         }
+        if matches!(event, InputEvent::MouseMoveAbs { .. }) && !held.has_pressed_buttons() {
+            if let Some(last @ InputEvent::MouseMoveAbs { .. }) = batch.last_mut() {
+                *last = event;
+                continue;
+            }
+        }
+        batch.push(event);
     }
-    out
 }
 
 pub(super) fn spawn_input_worker(
@@ -75,16 +80,13 @@ pub(super) fn spawn_input_worker(
             PortalSessionGuard::RemoteDesktop(s) => s,
             PortalSessionGuard::ScreenCast(_) => return,
         };
+        let mut held = InputStateTracker::new();
+        let mut batch = Vec::with_capacity(8);
         'worker: while let Some(first) = cmd_rx.recv().await {
-            let mut batch = Vec::with_capacity(8);
-            batch.push(first);
-            while batch.len() < MAX_INPUT_BATCH {
-                match cmd_rx.try_recv() {
-                    Ok(ev) => batch.push(ev),
-                    Err(_) => break,
-                }
-            }
-            for ev in coalesce_input_batch(batch) {
+            let events =
+                std::iter::once(first).chain(std::iter::from_fn(|| cmd_rx.try_recv().ok()));
+            collect_input_batch(&mut held, &mut batch, events);
+            for ev in batch.drain(..) {
                 if runtime.generation.load(Ordering::Acquire) != gen
                     || !runtime.available.load(Ordering::Acquire)
                 {
@@ -246,25 +248,122 @@ mod tests {
     use localdesk_proto::MouseButton;
 
     #[test]
+    fn motion_flood_keeps_batch_bound_and_reuses_storage() {
+        let mut held = InputStateTracker::new();
+        let mut batch = Vec::with_capacity(8);
+        let storage = batch.as_ptr();
+        let mut events = (0..=MAX_INPUT_BATCH).map(|i| InputEvent::MouseMoveAbs {
+            x: i as f32 / MAX_INPUT_BATCH as f32,
+            y: 0.5,
+        });
+        collect_input_batch(&mut held, &mut batch, events.by_ref());
+        assert_eq!(batch.len(), 1);
+        assert_eq!(events.size_hint(), (1, Some(1)));
+        collect_input_batch(&mut held, &mut batch, events);
+        assert!(matches!(
+            batch.as_slice(),
+            [InputEvent::MouseMoveAbs { x: 1.0, .. }]
+        ));
+        assert_eq!(batch.as_ptr(), storage);
+    }
+
+    fn coalesce_input_batch(
+        held: &mut InputStateTracker,
+        events: Vec<InputEvent>,
+    ) -> Vec<InputEvent> {
+        let mut batch = Vec::new();
+        collect_input_batch(held, &mut batch, events.into_iter());
+        batch
+    }
+
+    fn motion(x: f32) -> InputEvent {
+        InputEvent::MouseMoveAbs { x, y: 0.5 }
+    }
+
+    fn button(button: MouseButton, pressed: bool) -> InputEvent {
+        InputEvent::MouseButton { button, pressed }
+    }
+
+    #[test]
+    fn drag_endpoint_precedes_release_target_for_every_batch_split() {
+        let events = [
+            motion(0.25),
+            button(MouseButton::Left, true),
+            motion(0.625),
+            motion(0.75),
+            button(MouseButton::Left, false),
+        ];
+        for cuts in 0..1 << (events.len() - 1) {
+            let mut held = InputStateTracker::new();
+            let mut out = Vec::new();
+            let mut start = 0;
+            for end in 1..=events.len() {
+                if end == events.len() || cuts & (1 << (end - 1)) != 0 {
+                    out.extend(coalesce_input_batch(&mut held, events[start..end].to_vec()));
+                    start = end;
+                }
+            }
+            assert_eq!(out, events, "batch boundaries {cuts:04b}");
+        }
+    }
+
+    #[test]
+    fn drag_across_full_batch_tracks_multiple_buttons_and_resets() {
+        let mut full = vec![motion(0.1); MAX_INPUT_BATCH - 2];
+        full.push(button(MouseButton::Left, true));
+        full.push(button(MouseButton::Right, true));
+        let mut held = InputStateTracker::new();
+        let first = coalesce_input_batch(&mut held, full);
+        assert_eq!(first.len(), 3);
+        let next = coalesce_input_batch(
+            &mut held,
+            vec![
+                button(MouseButton::Left, false),
+                motion(0.2),
+                motion(0.3),
+                InputEvent::MouseWheel { dx: 1, dy: 0 },
+                InputEvent::ReleaseAll,
+                motion(0.4),
+                motion(0.5),
+            ],
+        );
+        assert_eq!(
+            next,
+            [
+                button(MouseButton::Left, false),
+                motion(0.2),
+                motion(0.3),
+                InputEvent::MouseWheel { dx: 1, dy: 0 },
+                InputEvent::ReleaseAll,
+                motion(0.5),
+            ]
+        );
+    }
+
+    #[test]
     fn input_batch_coalesces_latest_motion_without_reordering_actions() {
-        let key = InputEvent::Key { scancode: 4, pressed: true };
-        let button = InputEvent::MouseButton { button: MouseButton::Left, pressed: true };
-        let batch = coalesce_input_batch(vec![
-            InputEvent::MouseMoveAbs { x: 0.1, y: 0.2 },
-            InputEvent::MouseMoveAbs { x: 0.3, y: 0.4 },
-            InputEvent::MouseMoveAbs { x: 0.5, y: 0.6 },
-            key.clone(),
-            button.clone(),
-            InputEvent::MouseMoveAbs { x: 0.7, y: 0.8 },
-            InputEvent::MouseMoveAbs { x: 0.9, y: 1.0 },
+        let mut held = InputStateTracker::new();
+        let batch = coalesce_input_batch(&mut held, vec![
+            motion(0.1),
+            motion(0.2),
+            InputEvent::Key { scancode: 4, pressed: true },
+            button(MouseButton::Left, true),
+            motion(0.3),
+            motion(0.4),
+            button(MouseButton::Left, false),
+            motion(0.5),
+            motion(0.6),
             InputEvent::ReleaseAll,
         ]);
-        assert_eq!(batch.len(), 5);
-        assert!(matches!(batch[0], InputEvent::MouseMoveAbs { x, y } if x == 0.5 && y == 0.6));
-        assert!(matches!(batch[1], InputEvent::Key { scancode: 4, pressed: true }));
-        assert!(matches!(batch[2], InputEvent::MouseButton { button: MouseButton::Left, pressed: true }));
-        assert!(matches!(batch[3], InputEvent::MouseMoveAbs { x, y } if x == 0.9 && y == 1.0));
-        assert!(matches!(batch[4], InputEvent::ReleaseAll));
-        let _ = (key, button);
+        assert_eq!(batch, [
+            motion(0.2),
+            InputEvent::Key { scancode: 4, pressed: true },
+            button(MouseButton::Left, true),
+            motion(0.3),
+            motion(0.4),
+            button(MouseButton::Left, false),
+            motion(0.6),
+            InputEvent::ReleaseAll,
+        ]);
     }
 }

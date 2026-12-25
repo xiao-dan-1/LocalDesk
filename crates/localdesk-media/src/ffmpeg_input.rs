@@ -10,22 +10,22 @@ use std::ffi::c_void;
 use std::slice;
 use std::sync::Arc;
 
-fn checked_bgra_row_bytes(frame: &RawFrame) -> Result<usize> {
-    let row_bytes = (frame.width as usize)
+fn checked_bgra_row_bytes(width: u32, height: u32, stride: u32, len: usize) -> Result<usize> {
+    let row_bytes = (width as usize)
         .checked_mul(4)
         .ok_or_else(|| anyhow!("BGRA width overflow"))?;
-    let src_stride = frame.stride as usize;
+    let src_stride = stride as usize;
     if src_stride < row_bytes {
         bail!("BGRA stride {src_stride} smaller than row_bytes {row_bytes}");
     }
-    let rows = frame.height as usize;
+    let rows = height as usize;
     let needed = src_stride
         .checked_mul(rows)
         .ok_or_else(|| anyhow!("BGRA stride overflow"))?;
-    if frame.data.len() < needed {
+    if len < needed {
         bail!(
             "BGRA frame too small: got {} bytes, expected at least {}",
-            frame.data.len(),
+            len,
             needed
         );
     }
@@ -33,18 +33,29 @@ fn checked_bgra_row_bytes(frame: &RawFrame) -> Result<usize> {
     Ok(row_bytes)
 }
 
-pub(super) fn shared_bgra_frame(frame: &Arc<CapturedFrame>) -> Result<AVFrame> {
-    let CapturedFrame::Cpu(raw) = frame.as_ref() else {
-        bail!("expected a CPU frame");
+/// Borrow only immutable, host-readable BGRA. Opaque textures still need
+/// their platform-specific path, and other pixel formats need conversion.
+pub(super) fn shared_bgra_frame(frame: &Arc<CapturedFrame>) -> Result<Option<AVFrame>> {
+    let (data, stride) = match frame.as_ref() {
+        CapturedFrame::Cpu(raw) if raw.format == PixelFormat::Bgra => {
+            (raw.data.as_slice(), raw.stride)
+        }
+        #[cfg(target_os = "linux")]
+        CapturedFrame::Gpu(gpu) if gpu.format == PixelFormat::Bgra => {
+            let Some(data) = gpu.surface.pinned_bgra() else {
+                return Ok(None);
+            };
+            (data, gpu.stride)
+        }
+        _ => return Ok(None),
     };
-    anyhow::ensure!(raw.format == PixelFormat::Bgra, "expected BGRA pixels");
-    checked_bgra_row_bytes(raw)?;
+    checked_bgra_row_bytes(frame.width(), frame.height(), stride, data.len())?;
     let mut input = AVFrame::new();
     input.set_format(ffi::AV_PIX_FMT_BGRA);
-    input.set_width(i32::try_from(raw.width)?);
-    input.set_height(i32::try_from(raw.height)?);
-    let stride = i32::try_from(raw.stride)?;
-    let pixels = raw.data.as_ptr().cast_mut();
+    input.set_width(i32::try_from(frame.width())?);
+    input.set_height(i32::try_from(frame.height())?);
+    let stride = i32::try_from(stride)?;
+    let pixels = data.as_ptr().cast_mut();
     let owner = Arc::into_raw(Arc::clone(frame));
 
     unsafe extern "C" fn release(owner: *mut c_void, _: *mut u8) {
@@ -52,12 +63,12 @@ pub(super) fn shared_bgra_frame(frame: &Arc<CapturedFrame>) -> Result<AVFrame> {
         unsafe { drop(Arc::from_raw(owner.cast::<CapturedFrame>())) };
     }
 
-    // SAFETY: the extra strong reference pins the Vec allocation even when the
+    // SAFETY: the extra reference retains the Vec or pinned lease even when the
     // codec retains the frame after send_frame. FFmpeg must copy before writing.
     unsafe {
         let buffer = ffi::av_buffer_create(
             pixels,
-            raw.data.len(),
+            data.len(),
             Some(release),
             owner.cast_mut().cast(),
             ffi::AV_BUFFER_FLAG_READONLY as i32,
@@ -71,11 +82,12 @@ pub(super) fn shared_bgra_frame(frame: &Arc<CapturedFrame>) -> Result<AVFrame> {
         inner.data[0] = pixels;
         inner.linesize[0] = stride;
     }
-    Ok(input)
+    Ok(Some(input))
 }
 
 pub(super) fn copy_bgra_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
-    let row_bytes = checked_bgra_row_bytes(frame)?;
+    let row_bytes =
+        checked_bgra_row_bytes(frame.width, frame.height, frame.stride, frame.data.len())?;
     let src_stride = frame.stride as usize;
     let rows = frame.height as usize;
     let dst_ptr = dst.data[0];

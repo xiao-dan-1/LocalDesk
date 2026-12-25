@@ -1,9 +1,9 @@
 //! PLI throttling and adaptive bitrate decisions for the active encoder.
 
-use super::telemetry::HostSessionCounters;
+use super::telemetry::{EncoderProfile, HostSessionCounters};
 use crate::pli::PliOrigin;
 use anyhow::Result;
-use localdesk_core::{AbrCadence, AbrController, AbrSample};
+use localdesk_core::{AbrAdmission, AbrCadence, AbrController, AbrSample};
 use localdesk_transport::QuicStatsSnapshot;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use tracing::info;
 
 pub(super) const ABR_TICK_INTERVAL: Duration = Duration::from_millis(500);
 // FFmpeg HEVC NVENC emits an IDR on each rate change. Keep the first drop immediate,
-// then collapse successive cuts into the latest still-congested target.
+// then re-evaluate against the published cap when the encoder can change again.
 const NVENC_DROP_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) struct PliThrottle {
@@ -104,6 +104,7 @@ pub(super) struct HostAbrLoop {
     last_publish_at: Option<Instant>,
     last_drop_at: Option<Instant>,
     last_sample_at: Option<Instant>,
+    last_encoder: Option<EncoderProfile>,
     prev_quic: QuicStatsSnapshot,
     prev_frames: u64,
     prev_qbp: u64,
@@ -123,6 +124,7 @@ impl HostAbrLoop {
             last_publish_at: None,
             last_drop_at: None,
             last_sample_at: None,
+            last_encoder: None,
             prev_quic: initial_quic,
             prev_frames: 0,
             prev_qbp: 0,
@@ -156,6 +158,10 @@ impl HostAbrLoop {
             .min(u128::from(u32::MAX)) as u32;
         let mut rates = counters.lock_rates();
         let published_kbps = rates.published_kbps;
+        if self.last_encoder != rates.encoder {
+            self.abr.discard_deferred_steps();
+            self.last_encoder = rates.encoder;
+        }
         let space_drops = rates.encoder.is_some_and(|e| e.needs_drop_spacing);
         let sample = AbrSample {
             measured_kbps,
@@ -173,39 +179,38 @@ impl HostAbrLoop {
                 interval_us: interval.as_micros().min(u128::from(u64::MAX)) as u64,
             }),
         };
-        let decision = self.abr.update(sample);
-        let desired_kbps = self.abr.current_bitrate_kbps();
-        rates.desired_kbps = desired_kbps;
-        // Recheck the current target, never replay a stale increase or a suppressed drop.
-        let reason = if desired_kbps > published_kbps {
-            self.abr.recovery_ready().then_some(
-                decision.map_or("deferred_recovery", |dec| dec.reason),
-            )
-        } else if space_drops && self.abr.congested_at_floor() {
-            Some("congestion_at_floor")
-        } else {
-            decision
-                .filter(|dec| dec.new_bitrate_kbps < dec.old_bitrate_kbps)
-                .map(|dec| dec.reason)
-        };
-        if let Some(reason) = reason {
-            let dropping = desired_kbps < published_kbps;
-            if space_drops
-                && dropping
-                && self.last_drop_at.is_some_and(|t| now.duration_since(t) < NVENC_DROP_INTERVAL)
-            {
-                return;
+        let elapsed = self.last_publish_at.map(|t| now.duration_since(t));
+        let native = rates.encoder.is_some_and(|e| e.backend.is_native());
+        let decision = self.abr.update_with_policy(sample, |target| {
+            if target > published_kbps && native {
+                // Native reconfiguration keeps the reference chain. The
+                // controller already requires cooldown and clean, busy ticks.
+                return AbrAdmission::Publish;
             }
-            let elapsed = self.last_publish_at.map(|t| now.duration_since(t));
             if !should_apply_abr_reconfig(
                 published_kbps,
-                desired_kbps,
+                target,
                 self.max_bitrate_kbps,
                 &sample,
                 elapsed,
             ) {
-                return;
+                return if target > published_kbps {
+                    AbrAdmission::Defer
+                } else {
+                    AbrAdmission::Reject
+                };
             }
+            if space_drops && target < published_kbps
+                && self.last_drop_at.is_some_and(|t| now.duration_since(t) < NVENC_DROP_INTERVAL)
+            {
+                return AbrAdmission::Defer;
+            }
+            AbrAdmission::Publish
+        });
+        if let Some(decision) = decision {
+            let desired_kbps = decision.new_bitrate_kbps;
+            let dropping = desired_kbps < published_kbps;
+            let reason = decision.reason;
             rates.published_kbps = desired_kbps;
             drop(rates);
             self.last_publish_at = Some(now);

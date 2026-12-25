@@ -5,7 +5,7 @@ use crate::observability::{
     BackpressureSummary, TelemetrySummary, TransportSummary, SESSION_STATS_CAPACITY,
 };
 use anyhow::Result;
-use localdesk_core::{EncodePressure, EncodedPacket, LatencyStats, StageSummary, VideoEncoder};
+use localdesk_core::{CaptureWake, EncodePressure, EncodedPacket, LatencyStats, StageSummary, VideoEncoder};
 use localdesk_media::{CodecBackend, DesktopEncoder};
 use localdesk_proto::{unix_now_us, ChromaFormat, VideoFrameHeader};
 use localdesk_transport::{HostInfo, QuicStatsSnapshot};
@@ -54,7 +54,6 @@ impl EncoderProfile {
 
 #[derive(Default, Clone, Copy, Debug)]
 pub(super) struct RateSnapshot {
-    pub(super) desired_kbps: u32,
     pub(super) published_kbps: u32,
     pub(super) accepted_kbps: Option<u32>,
     pub(super) encoder: Option<EncoderProfile>,
@@ -64,7 +63,6 @@ impl RateSnapshot {
     fn new(max_kbps: u32) -> Self {
         let initial = max_kbps.max(500);
         Self {
-            desired_kbps: initial,
             published_kbps: initial,
             ..Self::default()
         }
@@ -80,25 +78,6 @@ impl RateSnapshot {
     }
 }
 
-async fn send_video_tracked(
-    video_tx: &localdesk_transport::VideoSender,
-    pkt: &EncodedPacket,
-    counters: &HostSessionCounters,
-) -> Result<()> {
-    let pending = counters.begin_write(Instant::now(), pkt.payload.len());
-    let res = video_tx.send_video_frame(pkt).await;
-    drop(pending);
-    if res.is_ok() {
-        // This is the sole writer of server uni streams. A failed write ends
-        // the session, so the previous frame count is the QUIC stream index.
-        let index = counters.frames_sent.fetch_add(1, Ordering::Relaxed);
-        if pkt.header.is_keyframe {
-            counters.last_idr_index.store(index, Ordering::Release);
-        }
-    }
-    res
-}
-
 type SentFrame = (VideoFrameHeader, usize, u64, Instant);
 
 pub(super) fn spawn_video_send_task(
@@ -112,17 +91,46 @@ pub(super) fn spawn_video_send_task(
 ) {
     let (sent_tx, sent_rx) = mpsc::unbounded_channel();
     let handle = tokio::spawn(async move {
+        let mut awaiting_idr = false;
         while let Some(queued) = pkt_rx.recv().await {
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
-            if queued.generation != counters.pli_requests.load(Ordering::Acquire) {
+            // Even discarding an obsolete generation returns a queue slot.
+            let pkt = queued.packet;
+            let pending = counters.begin_write(Instant::now(), pkt.payload.len());
+            if (awaiting_idr && !pkt.header.is_keyframe)
+                || queued.generation != counters.pli_requests.load(Ordering::Acquire)
+            {
                 continue;
             }
-            let pkt = queued.packet;
-            if let Err(err) = send_video_tracked(&video_tx, &pkt, &counters).await {
-                debug!(target: super::LOG_TARGET, error = %err, "video send ended");
-                break;
+            // A delayed delta can still be the final update. Only an accepted
+            // request for an independent picture makes the old chain disposable.
+            let superseded = async {
+                while counters.pli_requests.load(Ordering::Acquire) == queued.generation {
+                    counters.repair.notified().await;
+                }
+            };
+            let result = video_tx.send_video_frame_until(&pkt, superseded).await;
+            drop(pending);
+            let index = match result {
+                Ok(Some(index)) => index,
+                Ok(None) => {
+                    // STOP_SENDING can beat the reliable PLI. Keep the
+                    // session alive but never send dependencies of this frame.
+                    awaiting_idr = true;
+                    continue;
+                }
+                Err(err) => {
+                    counters.send_dropped.fetch_add(1, Ordering::Relaxed);
+                    debug!(target: super::LOG_TARGET, error = %err, "video send ended");
+                    break;
+                }
+            };
+            counters.frames_sent.fetch_add(1, Ordering::Relaxed);
+            if pkt.header.is_keyframe {
+                awaiting_idr = false;
+                counters.last_idr_index.store(index, Ordering::Release);
             }
             if sent_tx
                 .send((pkt.header, pkt.payload.len(), unix_now_us(), Instant::now()))
@@ -163,6 +171,8 @@ impl RecentRtt {
 pub(super) struct SendPressure {
     pending: Option<(Instant, usize)>,
     pub(super) rtt: Option<(Instant, u64)>,
+    on_space: Option<Arc<dyn CaptureWake>>,
+    on_completion: Option<Arc<dyn CaptureWake>>,
 }
 
 impl SendPressure {
@@ -192,7 +202,14 @@ pub(super) struct PendingWrite<'a>(&'a HostSessionCounters);
 
 impl Drop for PendingWrite<'_> {
     fn drop(&mut self) {
-        self.0.lock_pressure().pending = None;
+        let wake = {
+            let mut pressure = self.0.lock_pressure();
+            pressure.pending = None;
+            pressure.on_completion.take()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
     }
 }
 
@@ -235,6 +252,7 @@ impl HostSessionCounters {
 
     pub(super) fn request_recovery_keyframe(&self) {
         self.pli_requests.fetch_add(1, Ordering::Release);
+        self.repair.notify_one();
     }
 
     pub(super) fn frame_request(&self) -> FrameRequest<'_> {
@@ -282,15 +300,56 @@ impl HostSessionCounters {
     }
 
     pub(super) fn begin_write(&self, now: Instant, bytes: usize) -> PendingWrite<'_> {
-        self.lock_pressure().pending = Some((now, bytes));
+        let wake = {
+            let mut pressure = self.lock_pressure();
+            pressure.pending = Some((now, bytes));
+            pressure.on_space.take()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
         PendingWrite(self)
     }
 
-    pub(super) fn should_defer(&self, key: bool, capacity: usize, max_capacity: usize, kbps: u32) -> bool {
-        !key && self
-            .lock_pressure()
-            .sample(Instant::now(), max_capacity.saturating_sub(capacity), kbps)
-            .is_some_and(|p| p.defer(key, capacity))
+    /// Reserve before encoding. Once NVENC has consumed a reference picture
+    /// we cannot drop its packet without breaking the subsequent delta chain.
+    pub(super) fn reserve_video<'a>(
+        &self,
+        tx: &'a mpsc::Sender<QueuedVideo>,
+        fresh_delta_rate: Option<u32>,
+        waker: Option<&Arc<dyn CaptureWake>>,
+    ) -> Option<mpsc::Permit<'a, QueuedVideo>> {
+        // The sender takes this same lock after dequeue and on write completion.
+        // No drain can slip between observing pressure and arming the wake.
+        let mut pressure = self.lock_pressure();
+        // Only the latest capture matters. Supersede its predecessor's wake,
+        // including when the session has closed or an IDR can proceed now.
+        pressure.on_completion = None;
+        pressure.on_space = None;
+        let permit = match tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                pressure.on_space = waker.cloned();
+                return None;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return None,
+        };
+        // Nothing to time or estimate on an empty writer.
+        if let (Some(kbps), Some(_)) = (fresh_delta_rate, pressure.pending) {
+            // Count queued frames without our permit, but use the remaining
+            // space *after* reservation. Otherwise the last-slot guard in
+            // EncodePressure is unreachable even during total ACK loss.
+            let remaining = tx.capacity();
+            let queued = tx.max_capacity() - remaining - 1;
+            if pressure
+                .sample(Instant::now(), queued, kbps)
+                .is_some_and(|p| p.defer(false, remaining))
+            {
+                pressure.on_completion = waker.cloned();
+                return None;
+            }
+        }
+        Some(permit)
     }
 }
 
@@ -302,6 +361,7 @@ pub(super) struct HostSessionCounters {
     pub(super) queue_backpressure: AtomicU64,
     pub(super) send_dropped: AtomicU64,
     pli_requests: AtomicU64,
+    repair: tokio::sync::Notify,
     pub(super) frames_sent: AtomicU64,
     last_idr_index: AtomicU64,
     recovered: AtomicU64,

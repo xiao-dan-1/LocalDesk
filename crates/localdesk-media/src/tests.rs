@@ -1346,7 +1346,7 @@ fn shared_bgra_keeps_pixels_alive_until_the_last_codec_reference() {
     let raw = SyntheticCapturer::new(192, 160).next_frame().unwrap().unwrap();
     let ptr = raw.data.as_ptr();
     let mut frame = Arc::new(CapturedFrame::Cpu(raw));
-    let input = shared_bgra_frame(&frame).unwrap();
+    let input = shared_bgra_frame(&frame).unwrap().unwrap();
     assert_eq!(input.data[0].cast_const(), ptr);
     let mut retained = input.clone();
     drop(input);

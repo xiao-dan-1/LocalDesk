@@ -18,7 +18,11 @@ pub(crate) struct ControlTx(mpsc::UnboundedSender<QueuedControl>);
 #[derive(Debug, PartialEq)]
 pub(super) enum QueuedControl {
     Single(ControlMsg),
-    Motion { x: f32, y: f32 },
+    Motion {
+        x: f32,
+        y: f32,
+        drag: bool,
+    },
     Action {
         action: PointerAction,
         position: Option<(f32, f32)>,
@@ -45,7 +49,7 @@ impl ControlTx {
         x: f32,
         y: f32,
     ) -> Result<(), mpsc::error::SendError<QueuedControl>> {
-        self.0.send(QueuedControl::Motion { x, y })
+        self.0.send(QueuedControl::Motion { x, y, drag: false })
     }
 }
 
@@ -63,7 +67,7 @@ trait ControlSink {
 impl ControlSink for localdesk_transport::ClientControlSender {
     async fn write(&mut self, item: QueuedControl) -> anyhow::Result<Echo> {
         match item {
-            QueuedControl::Motion { x, y } => {
+            QueuedControl::Motion { x, y, .. } => {
                 let sent = self.send_mouse_move(x, y).await?;
                 Ok(if sent.is_some() {
                     Echo::Arm
@@ -112,19 +116,39 @@ async fn write_controls(
     counters: Arc<super::ViewerTelemetryCounters>,
 ) {
     let mut settle = None;
+    let mut barrier = None;
     while !stop.load(Ordering::Acquire) {
-        let item = tokio::select! {
-            biased;
-            item = rx.recv() => match item {
-                Some(item) => item,
-                None => break,
-            },
-            _ = crate::deadline::wait_until(settle) => {
-                settle = None;
-                sender.echo();
-                continue;
+        let mut item = if let Some(next) = barrier.take() {
+            next
+        } else {
+            tokio::select! {
+                biased;
+                item = rx.recv() => match item {
+                    Some(item) => item,
+                    None => break,
+                },
+                _ = crate::deadline::wait_until(settle) => {
+                    settle = None;
+                    sender.echo();
+                    continue;
+                }
             }
         };
+        // A blocked reliable write can leave many superseded positions ahead
+        // of a key or button. Never wait to form a batch or cross an action.
+        // Bound the work even when the producer continuously enqueues motion.
+        if matches!(item, QueuedControl::Motion { drag: false, .. }) {
+            for _ in 1..64 {
+                match rx.try_recv() {
+                    Ok(next @ QueuedControl::Motion { drag: false, .. }) => item = next,
+                    Ok(next) => {
+                        barrier = Some(next);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
         if matches!(
             item,
             QueuedControl::Single(ControlMsg::RequestKeyframe { .. })
@@ -169,8 +193,20 @@ pub(super) fn emit_key(
     send_control_msg(ctrl_slot, ControlMsg::Input(event));
 }
 
-pub(super) fn emit_ephemeral_mouse_move(ctrl_slot: &ControlTxSlot, x: f32, y: f32) {
-    enqueue_control(ctrl_slot, QueuedControl::Motion { x, y });
+pub(super) fn emit_ephemeral_mouse_move(
+    ctrl_slot: &ControlTxSlot,
+    tracker: &InputStateTracker,
+    x: f32,
+    y: f32,
+) {
+    enqueue_control(
+        ctrl_slot,
+        QueuedControl::Motion {
+            x,
+            y,
+            drag: tracker.has_pressed_buttons(),
+        },
+    );
 }
 
 pub(super) fn sdl_mouse_button(btn: SdlMouseButton) -> Option<MouseButton> {
@@ -328,6 +364,77 @@ mod tests {
     use localdesk_transport::QuicClient;
 
     #[tokio::test]
+    async fn writer_keeps_the_last_motion_before_each_control_barrier() {
+        struct Sink(mpsc::UnboundedSender<QueuedControl>);
+        impl ControlSink for Sink {
+            async fn write(&mut self, item: QueuedControl) -> anyhow::Result<Echo> {
+                self.0.send(item)?;
+                Ok(Echo::Clear)
+            }
+            fn echo(&mut self) {
+                panic!("unexpected echo");
+            }
+        }
+
+        let (tx, rx) = ControlTx::channel();
+        let (out, mut received) = mpsc::unbounded_channel();
+        let key = ControlMsg::Input(InputEvent::Key {
+            scancode: 4,
+            pressed: true,
+        });
+        for i in 0..32 {
+            tx.send_motion(i as f32 / 32.0, 0.5).unwrap();
+        }
+        tx.send(key.clone()).unwrap();
+        tx.send_motion(0.1, 0.2).unwrap();
+        tx.send_motion(0.2, 0.3).unwrap();
+        for x in [0.6, 0.7] {
+            tx.0.send(QueuedControl::Motion {
+                x,
+                y: 0.5,
+                drag: true,
+            })
+            .unwrap();
+        }
+        tx.0.send(QueuedControl::ReleaseAll).unwrap();
+        tx.send_motion(0.4, 0.6).unwrap();
+        drop(tx);
+        write_controls(Sink(out), rx, Arc::default(), Arc::default()).await;
+        for item in [
+            QueuedControl::Motion {
+                x: 31.0 / 32.0,
+                y: 0.5,
+                drag: false,
+            },
+            QueuedControl::Single(key),
+            QueuedControl::Motion {
+                x: 0.2,
+                y: 0.3,
+                drag: false,
+            },
+            QueuedControl::Motion {
+                x: 0.6,
+                y: 0.5,
+                drag: true,
+            },
+            QueuedControl::Motion {
+                x: 0.7,
+                y: 0.5,
+                drag: true,
+            },
+            QueuedControl::ReleaseAll,
+            QueuedControl::Motion {
+                x: 0.4,
+                y: 0.6,
+                drag: false,
+            },
+        ] {
+            assert_eq!(received.try_recv().unwrap(), item);
+        }
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn settle_deadline_cannot_cancel_a_partial_control_write() {
         use localdesk_proto::{encode_framed, MAX_CONTROL_MSG_LEN};
         use tokio::sync::oneshot;
@@ -429,7 +536,11 @@ mod tests {
         );
         assert_eq!(
             rx.try_recv().unwrap(),
-            QueuedControl::Motion { x: 0.2, y: 0.3 }
+            QueuedControl::Motion {
+                x: 0.2,
+                y: 0.3,
+                drag: false
+            }
         );
 
         assert!(mouse.push_move(0.45, 0.65, now).is_none());
@@ -631,7 +742,7 @@ mod tests {
             let start = Some((0.25, 0.5));
             mouse.emit_pointer_action(&ctrl, &mut tracker, now, start, button(true));
             assert!(mouse.push_move(0.375, 0.5, now).is_some());
-            emit_ephemeral_mouse_move(&ctrl, 0.375, 0.5);
+            emit_ephemeral_mouse_move(&ctrl, &tracker, 0.375, 0.5);
             assert!(mouse.push_move(0.5, 0.5, now).is_none());
             assert!(mouse.push_move(0.625, 0.5, now).is_none());
             mouse.emit_pointer_action(&ctrl, &mut tracker, now, target, button(false));
@@ -694,7 +805,7 @@ mod tests {
         let mut mouse = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
 
         let recv = || tokio::time::timeout(Duration::from_secs(2), h_rx.recv_datagram());
-        emit_ephemeral_mouse_move(&ctrl, 0.20, 0.30);
+        emit_ephemeral_mouse_move(&ctrl, &tracker, 0.20, 0.30);
         let first = recv().await.unwrap().unwrap();
         assert_eq!(
             first,
@@ -731,7 +842,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            emit_ephemeral_mouse_move(&ctrl, 0.80, 0.90);
+            emit_ephemeral_mouse_move(&ctrl, &tracker, 0.80, 0.90);
             match command {
                 PointerCommand::Action { position, action } => {
                     mouse.emit_pointer_action(

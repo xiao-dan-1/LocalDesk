@@ -359,13 +359,24 @@ async fn recovery_keyframe_rejects_an_idr_queued_before_a_second_pli() -> Result
     tx.send(encode(0, true)?).await?;
     tx.send(encode(1, false)?).await?;
     counters.request_recovery_keyframe();
+    // The queue filled before the sender even began its first write. Neither
+    // an ordinary picture nor a requested IDR can consume encoder state yet.
+    let (wake, signal) = std::sync::mpsc::sync_channel(2);
+    let wake: Arc<dyn localdesk_core::CaptureWake> = Arc::new(TestCaptureWake(wake));
+    assert!(counters.reserve_video(&tx, Some(2000), Some(&wake)).is_none());
+    assert!(counters.reserve_video(&tx, None, Some(&wake)).is_none());
+    assert!(counters.frame_request().needs_keyframe());
+    assert!(signal.try_recv().is_err());
     let (mut sent, sender) =
         spawn_video_send_task(server.video, rx, counters.clone(), Arc::default());
     tokio::time::timeout(Duration::from_secs(3), async {
         tx.send(encode(2, true)?).await?;
+        // Discarding stale generations must also notify capture, exactly once.
+        signal.try_recv()?;
         tx.send(encode(3, false)?).await?;
         drop(tx);
         sender.await?;
+        assert!(signal.try_recv().is_err());
         let mut seqs = Vec::new();
         while let Some((header, ..)) = sent.recv().await {
             seqs.push(header.seq);
@@ -374,6 +385,84 @@ async fn recovery_keyframe_rejects_an_idr_queued_before_a_second_pli() -> Result
         for seq in seqs {
             assert_eq!(client.video.recv_video_frame().await?.header.seq, seq);
         }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn repair_interrupts_a_flow_blocked_delta_without_losing_stream_identity() -> Result<()> {
+    check_blocked_repair(false).await
+}
+
+#[tokio::test]
+async fn stopped_delta_before_pli_keeps_session_and_discards_orphans() -> Result<()> {
+    check_blocked_repair(true).await
+}
+
+async fn check_blocked_repair(peer_stop: bool) -> Result<()> {
+    use super::telemetry::spawn_video_send_task;
+
+    let mut host = prepare_host_with_capturer(
+        "127.0.0.1:0".parse()?,
+        Box::new(SyntheticCapturer::new(160, 96)),
+        EncoderPreference::X264,
+        ChromaFormat::Yuv420,
+        2000,
+        60,
+        true,
+    )?;
+    let connect = QuicClient::connect(
+        host.local_addr()?,
+        host.fingerprint(),
+        host.pairing_token(),
+        "reset",
+    );
+    let (server, (client, _)) = tokio::try_join!(host.quic_host.accept(), connect)?;
+    let counters = Arc::new(HostSessionCounters::default());
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let (mut sent, sender) =
+        spawn_video_send_task(server.video, rx, counters.clone(), Arc::default());
+    let mut encode = |key| {
+        let frame = host.capturer.next_frame()?.context("capture")?;
+        counters
+            .frame_request()
+            .complete(host.encoder.encode(&frame, key)?)
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tx.send(encode(true)?).await?;
+        assert!(client.video.recv_video_frame().await?.header.is_keyframe);
+        // Larger than the stream receive window. Do not drain any part of it.
+        let mut blocked = encode(false)?;
+        blocked.packet.payload = vec![0; 2 * 1024 * 1024].into();
+        tx.send(blocked).await?;
+        let mut partial = client.video.accept_video_stream().await?;
+        assert_eq!(partial.stream_index(), 1);
+        tx.send(encode(false)?).await?;
+        if peer_stop {
+            partial.stop(0);
+            // Wait for the peer stop to reach the writer and for the queued
+            // delta to drain before issuing the reliable repair request.
+            drop(tx.reserve_many(2).await?);
+        }
+        counters.request_recovery_keyframe();
+        tx.send(encode(true)?).await?;
+        drop(tx);
+        let mut repair = client.video.accept_video_stream().await?;
+        assert_eq!(repair.stream_index(), 2);
+        let header = repair.read_frame().await?.header;
+        assert!(header.is_keyframe);
+        assert_eq!(header.seq, 3);
+        if !peer_stop {
+            assert!(partial.read_frame().await.is_err());
+        }
+        sender.await?;
+        assert_eq!(counters.frames_sent.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.last_idr_index(), 2);
+        assert_eq!(counters.send_dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(sent.recv().await.unwrap().0.seq, 0);
+        assert_eq!(sent.recv().await.unwrap().0.seq, 3);
+        assert!(sent.recv().await.is_none());
         Ok::<_, anyhow::Error>(())
     })
     .await?
@@ -518,6 +607,53 @@ async fn bug7_bad_token_does_not_block_valid_viewer_connect() {
     let _ = host_task.await;
 }
 
+struct TestCaptureWake(std::sync::mpsc::SyncSender<()>);
+impl localdesk_core::CaptureWake for TestCaptureWake {
+    fn wake(&self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+#[test]
+fn blocked_writer_keeps_last_slot_for_repair_or_final_update_without_rtt() {
+    let counters = HostSessionCounters::new(12_000);
+    let (tx, _rx) = tokio::sync::mpsc::channel(2);
+    let pending = counters.begin_write(Instant::now() - Duration::from_millis(30), 24_000);
+    let first = counters.reserve_video(&tx, Some(12_000), None).unwrap();
+    assert!(counters.reserve_video(&tx, Some(12_000), None).is_none());
+    assert_eq!(tx.capacity(), 1);
+    assert!(counters.reserve_video(&tx, None, None).is_some());
+    drop(pending);
+    assert!(counters.reserve_video(&tx, Some(12_000), None).is_some());
+    drop(first);
+}
+
+#[test]
+fn soft_pressure_wakes_once_on_completion_unless_superseded() {
+    let counters = HostSessionCounters::default();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let (wake, signal) = std::sync::mpsc::sync_channel(2);
+    let wake: Arc<dyn localdesk_core::CaptureWake> = Arc::new(TestCaptureWake(wake));
+    let reserve = |rate| counters.reserve_video(&tx, rate, Some(&wake));
+    for supersede in [false, true] {
+        let now = Instant::now();
+        counters.lock_pressure().rtt = Some((now, 9_000));
+        let pending = counters.begin_write(now - Duration::from_millis(10), 24_000);
+        assert!(reserve(Some(12_000)).is_none());
+        assert!(reserve(Some(12_000)).is_none());
+        assert_eq!(tx.capacity(), 1);
+        assert!(signal.try_recv().is_err());
+        if supersede {
+            assert!(reserve(None).is_some());
+        }
+        drop(pending);
+        assert_eq!(signal.try_iter().count(), usize::from(!supersede));
+    }
+    drop(rx);
+    assert!(reserve(None).is_none());
+    assert!(signal.try_recv().is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_send_delivers_last_update_once_when_capture_goes_idle() -> Result<()> {
     const LAST: u64 = 12;
@@ -525,8 +661,14 @@ async fn stalled_send_delivers_last_update_once_when_capture_goes_idle() -> Resu
         source: SyntheticCapturer,
         last_us: Option<u64>,
         idle: Option<tokio::sync::oneshot::Sender<u64>>,
+        wake: Arc<TestCaptureWake>,
+        signal: std::sync::mpsc::Receiver<()>,
     }
     impl ScreenCapturer for FiniteCapture {
+        fn capture_waker(&self) -> Option<Arc<dyn localdesk_core::CaptureWake>> {
+            Some(self.wake.clone())
+        }
+
         fn resolution(&self) -> (u32, u32) {
             self.source.resolution()
         }
@@ -534,7 +676,13 @@ async fn stalled_send_delivers_last_update_once_when_capture_goes_idle() -> Resu
         fn next_frame(&mut self) -> Result<Option<RawFrame>> {
             if let Some(ts) = self.last_us {
                 if let Some(idle) = self.idle.take() {
+                    // Ignore any session startup notification.
+                    let _ = self.signal.try_recv();
                     let _ = idle.send(ts);
+                    // A real Wayland wait times out after 50 ms. Require the
+                    // notification itself, independent of scheduler timing.
+                    self.signal.recv_timeout(Duration::from_secs(1))
+                        .context("sender freed space without waking capture")?;
                 }
                 return Ok(None);
             }
@@ -547,30 +695,46 @@ async fn stalled_send_delivers_last_update_once_when_capture_goes_idle() -> Resu
     }
 
     let (idle, idle_rx) = tokio::sync::oneshot::channel();
+    let (wake, signal) = std::sync::mpsc::sync_channel(1);
+    let inj_state = Arc::new(Mutex::new(MockInjectorState {
+        tracker: InputStateTracker::new(),
+        release_all_calls: 0,
+    }));
     let prepared = prepare_host_with_capturer(
         "127.0.0.1:0".parse()?,
         Box::new(FiniteCapture {
             source: SyntheticCapturer::new(320, 180),
             last_us: None,
             idle: Some(idle),
+            wake: Arc::new(TestCaptureWake(wake)),
+            signal,
         }),
         EncoderPreference::X264,
         ChromaFormat::Yuv420,
         2000,
         60,
         true,
-    )?;
+    )?.with_injector(Some(Box::new(MockInjector { state: inj_state.clone() })));
     let addr = prepared.local_addr()?;
     let fp = prepared.fingerprint().to_owned();
     let token = prepared.pairing_token().to_owned();
     let stop = Arc::new(AtomicBool::new(false));
     let host = tokio::spawn(serve_single_session(prepared, stop.clone()));
-    let (client, _) = QuicClient::connect(addr, &fp, &token, "static-tail").await?;
+    let (mut client, _) = QuicClient::connect(addr, &fp, &token, "static-tail").await?;
 
     // Withhold stream credit until the last capture has passed the full send queue.
     let timeout = Duration::from_secs(2);
     let observed = tokio::time::timeout(timeout, async {
         let last_us = idle_rx.await?;
+        // Both edges must reach the injector before we return any video credit.
+        for pressed in [true, false] {
+            client.control_tx.send_control(&ControlMsg::Input(InputEvent::Key {
+                scancode: 0x04, pressed,
+            })).await?;
+            while inj_state.lock().unwrap().tracker.active_count() != usize::from(pressed) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         let mut seqs = Vec::new();
         let last = loop {
             let header = client.video.recv_video_frame().await?.header;
@@ -2026,8 +2190,8 @@ fn abr_trace_for_encoder(ticks: &[AbrSample], space_drops: bool) -> Vec<(u32, u3
             .fetch_add(tick.send_dropped, Ordering::Relaxed);
         host.step_at(stats, &counters, start + ABR_TICK_INTERVAL * i as u32);
         let rates = counters.rates();
-        assert_eq!(rates.desired_kbps, host.abr.current_bitrate_kbps());
-        targets.push((rates.desired_kbps, rates.published_kbps));
+        assert_eq!(rates.published_kbps, host.abr.current_bitrate_kbps());
+        targets.push((host.abr.current_bitrate_kbps(), rates.published_kbps));
     }
     targets
 }
@@ -2058,7 +2222,7 @@ fn host_abr_30fps_drops_on_congestion_and_recovers_to_ceiling() {
     ticks[0] = congested;
     let trace = abr_trace_for_encoder(&ticks, false);
     assert_eq!(trace[0], (8_400, 8_400));
-    assert_eq!(trace[6], (10_080, 8_400));
+    assert_eq!(trace[6], (10_080, 10_080));
     assert_eq!(trace[8], (12_000, 12_000));
 
     // Suppress a low-traffic cut at full cadence and on a quiet 30 fps desktop.
@@ -2066,7 +2230,7 @@ fn host_abr_30fps_drops_on_congestion_and_recovers_to_ceiling() {
         AbrSample { active_frames: 30, ..congested },
         AbrSample { measured_kbps: 2_000, ..congested },
     ] {
-        assert_eq!(abr_trace_for_encoder(&[tick], false), [(8_400, 12_000)]);
+        assert_eq!(abr_trace_for_encoder(&[tick], false), [(12_000, 12_000)]);
     }
 }
 
@@ -2084,7 +2248,7 @@ fn host_abr_uses_configured_cap_and_actual_elapsed_time() {
         stats.congestion_events = 2;
         counters.frames_sent.store(18, Ordering::Relaxed);
         host.step_at(stats, &counters, start + Duration::from_millis(750));
-        assert_eq!(counters.rates().desired_kbps, 8_400);
+        assert_eq!(host.abr.current_bitrate_kbps(), expected);
         assert_eq!(counters.rates().published_kbps, expected);
     }
 }
@@ -2124,7 +2288,7 @@ fn abr_deferred_recovery_can_escape_a_low_encoder_cap() {
         counters.frames_sent.fetch_add(24, Ordering::Relaxed);
         host.step_at(stats, &counters, now);
         if i == 14 {
-            assert_eq!(host.abr.current_bitrate_kbps(), 5_000);
+            assert_eq!(host.abr.current_bitrate_kbps(), 1_500);
             assert_eq!(counters.rates().published_kbps, 1_500);
         }
     }
@@ -2140,7 +2304,7 @@ fn abr_app_limited_tick_blocks_deferred_recovery_at_cap() {
         tick.sent_packets = if i % 2 == 0 { 53 } else { 37 };
     }
     let trace = abr_trace(&ticks);
-    assert!(trace[5..23].iter().all(|&pair| pair == (12_000, 10_200)));
+    assert!(trace[5..23].iter().all(|&pair| pair == (10_200, 10_200)));
     assert_eq!(trace[23], (12_000, 12_000));
 }
 
@@ -2163,7 +2327,7 @@ fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
     let first = counters.rates();
     assert_eq!(
         (
-            first.desired_kbps,
+            abr.abr.current_bitrate_kbps(),
             first.published_kbps,
             first.accepted_kbps
         ),
@@ -2182,11 +2346,11 @@ fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
     assert_eq!(second.encoder, Some(ffmpeg));
     assert_eq!(
         (
-            second.desired_kbps,
+            abr.abr.current_bitrate_kbps(),
             second.published_kbps,
             second.accepted_kbps
         ),
-        (5880, 8400, Some(12_000))
+        (8400, 8400, Some(12_000))
     );
 
     let (accepted, result) = after_rate_update::<()>(Ok(8400), || bail!("encode failed"));
@@ -2198,7 +2362,7 @@ fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
     abr.step_at(stats, &counters, now + ABR_TICK_INTERVAL * 2);
     let restored = counters.rates();
     assert_eq!(restored.encoder, Some(native));
-    assert_eq!(restored.published_kbps, 4116);
+    assert_eq!(restored.published_kbps, 5880);
 }
 
 #[test]
@@ -2236,7 +2400,7 @@ fn recent_rtt_expires_and_native_drops_are_immediate() {
     let severe = AbrSample { congestion_events: 2, ..clean_abr_tick() };
     let ticks = [severe; 2];
     assert_eq!(abr_trace_for_encoder(&ticks, false)[1], (5880, 5880));
-    assert_eq!(abr_trace_for_encoder(&ticks, true)[1], (5880, 8400));
+    assert_eq!(abr_trace_for_encoder(&ticks, true)[1], (8400, 8400));
 }
 
 fn nvenc_drop_trace() -> Vec<(u32, u32)> {
@@ -2251,14 +2415,25 @@ fn nvenc_drop_trace() -> Vec<(u32, u32)> {
 fn abr_nvenc_spaces_drops_and_rechecks_sustained_congestion_at_floor() {
     let trace = nvenc_drop_trace();
     assert_eq!(trace[0], (8_400, 8_400));
-    assert!(trace[1..6].iter().all(|&pair| pair == (5_880, 8_400)));
-    assert_eq!(trace[6], (4_116, 4_116));
+    assert!(trace[1..6].iter().all(|&pair| pair == (8_400, 8_400)));
+    assert_eq!(trace[6], (5_880, 5_880));
 
     let severe = AbrSample { congestion_events: 2, ..clean_abr_tick() };
-    let sustained = abr_trace(&[severe; 9]);
+    let sustained = abr_trace(&[severe; 22]);
     assert_eq!(sustained[4], (2_017, 2_017));
-    assert_eq!(sustained[5], (1_500, 2_017));
     assert_eq!(sustained[8], (1_500, 1_500));
+    assert_eq!(sustained[21], sustained[8]);
+    for interruption in [
+        clean_abr_tick(),
+        AbrSample::default(),
+        AbrSample {
+            measured_kbps: 300,
+            ..severe
+        },
+    ] {
+        let trace = abr_trace(&[severe, severe, severe, interruption, severe]);
+        assert_eq!(trace[4], (5_880, 5_880));
+    }
     assert_eq!(abr_trace_for_encoder(&[severe; 2], false)[1], (5_880, 5_880));
 }
 
@@ -2291,12 +2466,25 @@ fn abr_nvenc_drop_trace_limits_reconfiguration_keyframes() -> Result<()> {
 }
 
 #[test]
+fn native_recovery_publishes_each_earned_step_without_ffmpeg_spacing() {
+    let mut ticks = [clean_abr_tick(); 9];
+    ticks[0].congestion_events = 2;
+    let native = abr_trace_for_encoder(&ticks, false);
+    let ffmpeg = abr_trace_for_encoder(&ticks, true);
+    assert_eq!(native[..6], [(8400, 8400); 6]);
+    assert_eq!(native[6], (10080, 10080));
+    assert_eq!(ffmpeg[6], (8400, 8400));
+    assert_eq!(native[8], (12000, 12000));
+    assert_eq!(ffmpeg[8], native[8]);
+}
+
+#[test]
 fn abr_reconfig_rechecks_recovery_at_first_clean_tick_after_cooldown() {
     let mut ticks = [clean_abr_tick(); 11];
     ticks[0].lost_packets = 10;
     let trace = abr_trace(&ticks);
     assert_eq!(trace[0], (10_200, 10_200));
-    assert_eq!(trace[5], (12_000, 10_200)); // 2.5 s: still cooling down
+    assert_eq!(trace[5], (10_200, 10_200)); // 2.5 s: still cooling down
     assert_eq!(trace[6], (12_000, 12_000)); // 3.0 s: no new controller change
     assert_eq!(trace[10], (12_000, 12_000));
 
@@ -2319,21 +2507,42 @@ fn abr_reconfig_defers_on_idle_or_noise_and_discards_stale_recovery() {
     ] {
         ticks[6] = blocked;
         let trace = abr_trace(&ticks);
-        assert_eq!(trace[6], (12_000, 10_200), "{blocked:?}");
+        assert_eq!(trace[6], (10_200, 10_200), "{blocked:?}");
         assert_eq!(trace[7], (12_000, 12_000), "{blocked:?}");
     }
 
     ticks[6] = AbrSample { send_dropped: 1, ..clean };
     let congested = abr_trace(&ticks);
-    assert_eq!(congested[6], (8_400, 8_400));
-    assert_eq!(congested[7], (8_400, 8_400));
+    assert_eq!(congested[6], (7_140, 7_140));
+    assert_eq!(congested[7], (7_140, 7_140));
 }
 
 #[test]
 fn abr_reconfig_does_not_replay_a_suppressed_low_traffic_drop() {
     let clean = clean_abr_tick();
     let quiet_loss = AbrSample { sent_packets: 100, lost_packets: 1, ..clean };
-    assert_eq!(abr_trace(&[quiet_loss, clean]), [(10_200, 12_000); 2]);
+    assert_eq!(abr_trace(&[quiet_loss, clean]), [(12_000, 12_000); 2]);
+    // Eight suppressed cuts followed by a busy loss burst. Each reduction
+    // must be priced from the last published rate, even across idle ticks.
+    let severe = AbrSample {
+        lost_packets: 127,
+        congestion_events: 8,
+        measured_kbps: 8066,
+        ..clean
+    };
+    for spaced in [false, true] {
+        let quiet = AbrSample {
+            measured_kbps: 300,
+            ..severe
+        };
+        let mut samples = vec![quiet; 8];
+        samples.extend([AbrSample::default(), severe, severe]);
+        let trace = abr_trace_for_encoder(&samples, spaced);
+        assert_eq!(trace[..9], [(12_000, 12_000); 9]);
+        assert_eq!(trace[9], (8_400, 8_400));
+        let expected = if spaced { 8_400 } else { 5_880 };
+        assert_eq!(trace[10], (expected, expected));
+    }
 }
 
 #[test]

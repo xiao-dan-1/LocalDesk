@@ -590,6 +590,7 @@ fn viewer_title_shows_reconnecting_banner() {
 
 enum ReadFault {
     Hold(usize),
+    HoldLast,
     TruncateLast,
 }
 
@@ -659,21 +660,23 @@ async fn check_recovery_idr(
         let mut requests = Vec::new();
         let mut held = Vec::new();
         for (i, pkt) in packets[1..key].iter().enumerate() {
-            let truncate = matches!(fault, ReadFault::TruncateLast) && i + 2 == key;
-            if truncate || matches!(fault, ReadFault::Hold(n) if i < n) {
+            let last = matches!(fault, ReadFault::TruncateLast | ReadFault::HoldLast) && i + 2 == key;
+            if last || matches!(fault, ReadFault::Hold(n) if i < n) {
                 let mut stream = server.conn.open_uni().await?;
                 stream.write_all(&encode_video_header_fixed(&pkt.header)).await?;
                 stream.write_all(&pkt.payload[..pkt.payload.len() - 1]).await?;
-                if truncate {
+                if matches!(fault, ReadFault::TruncateLast) {
                     stream.finish()?;
+                } else {
+                    held.push(stream);
+                }
+                if last {
                     loop {
                         if let ControlMsg::RequestKeyframe { reason } = server.control_rx.recv_control().await? {
                             requests.push(reason);
                             break;
                         }
                     }
-                } else {
-                    held.push(stream);
                 }
             } else {
                 server.video.send_video_frame(pkt).await?;
@@ -717,6 +720,11 @@ async fn recovery_idr_counts_superseded_frames_once_in_a_complete_burst() -> Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn truncated_last_stream_recovers_during_idle() -> Result<()> {
     check_recovery_idr(2, ReadFault::TruncateLast, 1).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfinished_last_stream_recovers_without_a_following_frame_or_fin() -> Result<()> {
+    check_recovery_idr(2, ReadFault::HoldLast, 1).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2193,3 +2201,6 @@ fn osd_overlay_present_overhead_ab() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+mod input_echo;

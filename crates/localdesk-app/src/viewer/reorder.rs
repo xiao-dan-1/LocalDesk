@@ -46,6 +46,7 @@ pub(crate) struct VideoReorderBuffer {
     stall_timeout: Duration,
     lookahead_at: Option<Instant>,
     gap_deadline: Option<Instant>,
+    read_deadline: Option<Instant>,
     full_deadline: Option<Instant>,
     failure_since_pli: bool,
     last_pli_at: Option<Instant>,
@@ -64,6 +65,7 @@ impl VideoReorderBuffer {
             stall_timeout,
             lookahead_at: None,
             gap_deadline: None,
+            read_deadline: None,
             full_deadline: None,
             failure_since_pli: false,
             last_pli_at: None,
@@ -76,8 +78,15 @@ impl VideoReorderBuffer {
     /// Decide admission and its next wakeup using the same clock sample.
     pub(super) fn receive_plan(&mut self, reading: usize, now: Instant) -> (bool, Option<Instant>) {
         let total = reading + self.pending.len();
+        // A lone unfinished stream can be the last change on a VFR desktop.
+        // Once we have evidence of a gap, its shorter deadline takes over.
+        if reading != 0 && self.last_pli_at.is_none() && self.gap_deadline.is_none() {
+            self.read_deadline.get_or_insert(now + self.stall_timeout);
+        } else {
+            self.read_deadline = None;
+        }
         if reading >= MAX_CONCURRENT_VIDEO_RECV || total >= MAX_BUFFERED_VIDEO_FRAMES {
-            // A full set of unfinished reads has no completed packet to start a gap timer.
+            // Start cancellation's grace period only when all slots fill.
             self.full_deadline.get_or_insert(now + self.stall_timeout);
             return (false, self.wake_deadline());
         }
@@ -118,10 +127,10 @@ impl VideoReorderBuffer {
     }
 
     fn stall_deadline(&self) -> Option<Instant> {
-        match (self.gap_deadline, self.full_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (gap, full) => gap.or(full),
-        }
+        [self.gap_deadline, self.read_deadline, self.full_deadline]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub(super) fn read_failed(&mut self, stream_idx: u64, now: Instant) {
@@ -146,9 +155,9 @@ impl VideoReorderBuffer {
     /// while the stream is stalled and an IDR has not yet arrived.
     fn retry_deadline(&self) -> Option<Instant> {
         let sent = self.last_pli_at?;
-        if self.pli_attempts >= MAX_PLI_ATTEMPTS
-            || (self.failed_through.is_none() && self.next_expected.is_none() && self.pending.is_empty())
-        {
+        // An unfinished opening IDR has no next_expected or pending packet.
+        // The first PLI already established a stall. Progress clears last_pli_at.
+        if self.pli_attempts >= MAX_PLI_ATTEMPTS {
             return None;
         }
         Some(sent + if self.failure_since_pli {
@@ -171,6 +180,7 @@ impl VideoReorderBuffer {
         if !stall_due && !retry_due {
             return StallAction::default();
         }
+        self.read_deadline = None;
         let cancel_oldest = self.full_deadline.is_some_and(|t| now >= t);
         if cancel_oldest {
             self.full_deadline = None;
@@ -211,6 +221,7 @@ impl VideoReorderBuffer {
         stream_id: u64,
         now: Instant,
     ) -> ReorderOutput {
+        self.read_deadline = None;
         self.full_deadline = None;
         if self.next_expected.is_some_and(|expected| stream_idx < expected) {
             return ReorderOutput {
@@ -432,7 +443,7 @@ mod tests {
         let now = Instant::now();
         let at = now + LOOKAHEAD_GRACE;
         buf.push(mk_pkt(0, true), 0, 3, now);
-        assert_eq!(buf.receive_plan(2, now), (true, None));
+        assert_eq!(buf.receive_plan(2, now), (true, Some(now + VIDEO_STALL_TIMEOUT)));
         assert_eq!(buf.receive_plan(3, now), (false, Some(at)));
         let later = now + LOOKAHEAD_GRACE / 2;
         buf.push(mk_pkt(2, false), 2, 11, later);
@@ -442,6 +453,48 @@ mod tests {
         assert_eq!(buf.receive_plan(1, at), (true, Some(later + VIDEO_STALL_TIMEOUT)));
         buf.push(mk_pkt(4, true), 4, 19, at);
         assert_eq!(buf.receive_plan(0, at), (true, None));
+    }
+
+    #[test]
+    fn final_read_deadline_survives_admission_and_clears_on_progress() {
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        let now = Instant::now();
+        buf.push(mk_pkt(0, true), 0, 3, now);
+        let start = now + Duration::from_secs(60);
+        assert_eq!(buf.receive_plan(0, start), (true, None));
+        let due = start + VIDEO_STALL_TIMEOUT;
+        assert_eq!(buf.receive_plan(1, start), (true, Some(due)));
+        let later = due - Duration::from_millis(1);
+        assert_eq!(buf.receive_plan(2, later), (true, Some(due)));
+        assert_eq!(buf.poll_stall(later), StallAction::default());
+        let action = buf.poll_stall(due);
+        assert!(action.request_keyframe && !action.cancel_oldest);
+        assert_eq!(buf.receive_plan(2, due), (true, Some(due + PLI_RETRY_INTERVAL)));
+        assert_eq!(buf.push(mk_pkt(1, false), 1, 7, due).ready.len(), 1);
+        assert_eq!(buf.push(mk_pkt(2, false), 2, 11, due).ready.len(), 1);
+        assert_eq!(buf.receive_plan(0, due), (true, None));
+        assert_eq!(buf.poll_stall(due + PLI_RETRY_INTERVAL), StallAction::default());
+    }
+
+    #[test]
+    fn incomplete_opening_idr_retries_but_does_not_cancel_new_readers_early() {
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        let now = Instant::now();
+        let first = now + VIDEO_STALL_TIMEOUT;
+        assert_eq!(buf.receive_plan(1, now), (true, Some(first)));
+        let full = first - Duration::from_millis(1);
+        assert_eq!(buf.receive_plan(4, full), (false, Some(first)));
+        let action = buf.poll_stall(first);
+        assert!(action.request_keyframe && !action.cancel_oldest);
+        let cancel = full + VIDEO_STALL_TIMEOUT;
+        assert_eq!(buf.receive_plan(4, first), (false, Some(cancel)));
+        let action = buf.poll_stall(cancel);
+        assert!(action.cancel_oldest && !action.request_keyframe);
+        let retry = first + PLI_RETRY_INTERVAL;
+        assert_eq!(buf.receive_plan(3, cancel), (true, Some(retry)));
+        assert!(buf.poll_stall(retry).request_keyframe);
+        assert!(buf.poll_stall(retry + PLI_RETRY_INTERVAL).request_keyframe);
+        assert_eq!(buf.receive_plan(1, retry + PLI_RETRY_INTERVAL), (true, None));
     }
 
     #[test]
@@ -463,11 +516,11 @@ mod tests {
             buf.poll_stall(deadline),
             StallAction { cancel_oldest: true, request_keyframe: true, failed_stream: None }
         );
-        assert_eq!(buf.receive_plan(3, deadline), (true, None));
+        assert_eq!(buf.receive_plan(3, deadline), (true, Some(deadline + PLI_RETRY_INTERVAL)));
         assert!(!buf.receive_plan(4, deadline).0);
         assert_eq!(
             buf.poll_stall(deadline + VIDEO_STALL_TIMEOUT),
-            StallAction { cancel_oldest: true, request_keyframe: false, failed_stream: None }
+            StallAction { cancel_oldest: true, request_keyframe: true, failed_stream: None }
         );
         buf.push(mk_pkt(5, true), 5, 23, deadline + VIDEO_STALL_TIMEOUT);
         assert_eq!(buf.stall_deadline(), None);

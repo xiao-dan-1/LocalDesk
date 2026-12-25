@@ -489,7 +489,7 @@ impl FfmpegH264Encoder {
         )
     }
 
-    /// Shares matching CPU frames with NVENC. Other inputs keep their normal
+    /// Shares matching CPU and pinned frames with NVENC. Other inputs keep their normal
     /// conversion or GPU path, including switches out of a D3D11 session.
     pub fn encode_shared(
         &mut self,
@@ -499,11 +499,12 @@ impl FfmpegH264Encoder {
         if self.input_pix_fmt != ffi::AV_PIX_FMT_BGRA
             || frame.width() != self.width
             || frame.height() != self.height
-            || !matches!(frame.as_ref(), CapturedFrame::Cpu(raw) if raw.format == PixelFormat::Bgra)
         {
             return self.encode_captured(frame, force_keyframe);
         }
-        let mut input = shared_bgra_frame(frame)?;
+        let Some(mut input) = shared_bgra_frame(frame)? else {
+            return self.encode_captured(frame, force_keyframe);
+        };
         Self::encode_avframe_inner(
             self.output_format(),
             &mut self.codec_ctx,
