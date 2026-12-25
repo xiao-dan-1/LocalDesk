@@ -939,24 +939,21 @@ fn encoder_dynamic_bitrate_reconfig_reduces_output_size() {
     let stride = w * 4;
     let make_frame = |seq: u64| {
         let mut data = vec![0u8; (stride * h) as usize];
-        for y in 0..h as usize {
+        let pixel_width = 4usize;
+        for (i, pixel) in data.chunks_exact_mut(pixel_width).enumerate() {
+            let y = i / w as usize;
+            let x = i % w as usize;
             let sy = y.wrapping_add((seq as usize) * 7);
             let by = sy >> 4;
-            for x in 0..w as usize {
-                let idx = y * (stride as usize) + x * 4;
-                let sx = x.wrapping_add((seq as usize) * 11);
-                let bx = sx >> 4;
-                let tile = ((bx.wrapping_mul(37) ^ by.wrapping_mul(73))
-                    .wrapping_add((seq as usize) * 3))
-                    & 0xff;
-                let r = (tile.wrapping_add((sx & 15) * 6)) as u8;
-                let g = ((tile ^ 0x5a).wrapping_add((sy & 15) * 6)) as u8;
-                let b = (((bx.wrapping_add(by)) * 29).wrapping_add((sx ^ sy) & 31)) as u8;
-                data[idx] = b;
-                data[idx + 1] = g;
-                data[idx + 2] = r;
-                data[idx + 3] = 255;
-            }
+            let sx = x.wrapping_add((seq as usize) * 11);
+            let bx = sx >> 4;
+            let tile = ((bx.wrapping_mul(37) ^ by.wrapping_mul(73))
+                .wrapping_add((seq as usize) * 3))
+                & 0xff;
+            let r = (tile.wrapping_add((sx & 15) * 6)) as u8;
+            let g = ((tile ^ 0x5a).wrapping_add((sy & 15) * 6)) as u8;
+            let b = (((bx.wrapping_add(by)) * 29).wrapping_add((sx ^ sy) & 31)) as u8;
+            pixel.copy_from_slice(&[b, g, r, 255]);
         }
         RawFrame {
             seq,
@@ -969,6 +966,7 @@ fn encoder_dynamic_bitrate_reconfig_reduces_output_size() {
             capture_us: seq * 16_667,
         }
     };
+    let frames: Vec<RawFrame> = (0..90).map(make_frame).collect();
 
     for pref in prefs {
         let Ok(mut enc) = FfmpegH264Encoder::new(EncoderConfig {
@@ -985,7 +983,9 @@ fn encoder_dynamic_bitrate_reconfig_reduces_output_size() {
 
         let mut high_bytes = 0usize;
         for seq in 0..30u64 {
-            let pkt = enc.encode(&make_frame(seq), false).expect("encode high bitrate");
+            let pkt = enc
+                .encode(&frames[seq as usize], false)
+                .expect("encode high bitrate");
             if seq > 0 {
                 high_bytes += pkt.payload.len();
             }
@@ -998,7 +998,7 @@ fn encoder_dynamic_bitrate_reconfig_reduces_output_size() {
         let mut low_bytes = 0usize;
         for i in 0..40u64 {
             let pkt = enc
-                .encode(&make_frame(30 + i), false)
+                .encode(&frames[(30 + i) as usize], false)
                 .expect("encode throttled bitrate");
             if i >= 10 {
                 low_bytes += pkt.payload.len();
@@ -1025,7 +1025,7 @@ fn encoder_dynamic_bitrate_reconfig_reduces_output_size() {
         enc.set_bitrate_kbps(12_000);
         for i in 0..20u64 {
             let pkt = enc
-                .encode(&make_frame(70 + i), false)
+                .encode(&frames[(70 + i) as usize], false)
                 .expect("encode recovered bitrate");
             let d = dec.decode(&pkt).expect("decode recovered");
             assert_eq!((d.width, d.height), (w, h));

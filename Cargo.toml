@@ -49,3 +49,10 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev-release]
+inherits = "release"
+incremental = true
