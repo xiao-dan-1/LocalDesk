@@ -32,9 +32,17 @@ cleanup_work() {
     rm -rf -- "$work"
   fi
 }
-trap cleanup_work EXIT
+sccache_enabled=0
+print_sccache_stats() {
+  if (( sccache_enabled )); then
+    echo "[sccache stats]"
+    SCCACHE_DIR="$SCCACHE_DIR" "$sccache_bin" --show-stats || true
+  fi
+}
+trap 'print_sccache_stats; cleanup_work' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+host_tmpdir=${TMPDIR:-/tmp}
 export TMPDIR="$work/tmp"
 export CARGO_TARGET_DIR="$work/target"
 export LOCALDESK_WIN64_OUT_DIR="$work/win64"
@@ -43,12 +51,29 @@ echo "Isolated check directory: $work"
 
 # Encoded flags take precedence over RUSTFLAGS. Keep libtest's default concurrency.
 unset CARGO_ENCODED_RUSTFLAGS RUST_TEST_THREADS
+export CARGO_INCREMENTAL=0
 export RUSTFLAGS="${RUSTFLAGS:-} -D warnings"
 
 # Fail before compiling the workspace if the mandatory lint gate is unavailable.
 if ! cargo clippy --version; then
   echo "ERROR: cargo clippy is required. Run rustup component add clippy." >&2
   exit 1
+fi
+
+if [[ ${LOCALDESK_NO_SCCACHE:-0} != 1 && -z ${RUSTC_WRAPPER+x} ]]; then
+  if sccache_bin=$(command -v sccache 2>/dev/null); then
+    export SCCACHE_DIR="${SCCACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/localdesk-sccache}"
+    export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-3G}"
+    TMPDIR="$host_tmpdir" SCCACHE_DIR="$SCCACHE_DIR" \
+      SCCACHE_CACHE_SIZE="$SCCACHE_CACHE_SIZE" "$sccache_bin" --start-server >/dev/null 2>&1 || true
+    if TMPDIR="$host_tmpdir" "$sccache_bin" --show-stats >/dev/null 2>&1; then
+      export RUSTC_WRAPPER="$sccache_bin"
+      sccache_enabled=1
+      echo "sccache enabled: $sccache_bin (SCCACHE_DIR=$SCCACHE_DIR, size=$SCCACHE_CACHE_SIZE)"
+    else
+      echo "WARNING: sccache is unavailable, continuing with rustc" >&2
+    fi
+  fi
 fi
 
 echo "[check 2/9] tracked Markdown links and heading anchors"

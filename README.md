@@ -159,6 +159,10 @@ localdesk verify --require-hw --width 2560 --height 1440
 
 `verify` runs 10 loopback suites with 33 checks by default or 35 with `--require-hw`. They cover text and color quality, latency and jitter, keyframe recovery, idle capture, input, session takeover, resizing, congestion control, monitor switching and clipboard sync.
 
+For a fast local feedback loop, use `./scripts/dev-check.sh`. The default `--changed` mode selects checks from the files changed from `HEAD`. Use `-p localdesk-app --bin localdesk -- reorder::` for a focused package and test filter, `--all` for the incremental workspace preflight, and `--tune-bin` to build the incremental `dev-release` tuning binary under `/var/tmp/localdesk-dev-inner`. The inner loop keeps its target directory outside the repository and enforces `-D warnings`.
+
+The hermetic outer loop remains `./scripts/check.sh --no-hw` or `./scripts/check.sh --hw-full`. It creates fresh isolated build and bundle directories for every run. When `sccache` is installed, `check.sh` uses the user cache automatically with a 3 GiB default limit. Set `LOCALDESK_NO_SCCACHE=1` to exercise the pure `rustc` fallback.
+
 - **Idle capture**. The idle check starts when the synthetic desktop freezes. Each outstanding warmup frame can arrive once without counting as a new frame. Cursor-only updates must still arrive during the 550 ms observation window.
 - **Input order** checks the full sequence of 200 moves and 50 key, button and wheel events after the Host shuts down. Extra, missing, reordered or mistargeted events fail the check. This uses reliable input and a recording injector. Desktop injection and datagram reordering need separate tests.
 

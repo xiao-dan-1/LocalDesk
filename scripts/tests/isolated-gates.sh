@@ -211,6 +211,186 @@ grep -Fq 'ERROR: cargo clippy is required' "$work/no-clippy.log"
 if grep -q 'SKIP:' "$work/no-clippy.log"; then exit 1; fi
 pass_case 'missing cargo-clippy stops check.sh before builds (rc=1)'
 
+# The sccache daemon must outlive the hermetic check directory. Exercise both
+# automatic setup and the explicit no-cache fallback with a small cargo mock.
+cat > "$MOCK/bin/sccache" <<'SCCACHE'
+#!/usr/bin/env bash
+set -eu
+printf '%s TMPDIR=%s CARGO_TARGET_DIR=%s RUSTC_WRAPPER=%s\n' "$1" "${TMPDIR-}" \
+  "${CARGO_TARGET_DIR-}" "${RUSTC_WRAPPER-}" >> "$MOCK/sccache.log"
+case $1 in
+  --start-server)
+    if [[ -e "$MOCK/sccache-server" ]]; then exit 2; fi
+    touch "$MOCK/sccache-server"
+    ;;
+  --show-stats) exit 0 ;;
+  *) exit 2 ;;
+esac
+SCCACHE
+cat > "$MOCK/bin/cargo" <<'CARGO'
+#!/usr/bin/env bash
+set -eu
+printf 'cargo %s CARGO_INCREMENTAL=%s RUSTFLAGS=%s CARGO_TARGET_DIR=%s RUSTC_WRAPPER=%s\n' "$*" \
+  "${CARGO_INCREMENTAL-}" "${RUSTFLAGS-}" "${CARGO_TARGET_DIR-}" "${RUSTC_WRAPPER-}" >> "$MOCK/cargo.log"
+case "$*" in
+  'clippy --version') exit 0 ;;
+  'test '*) echo 'test result: ok. 1 passed; 0 failed;' ;;
+  *) exit 23 ;;
+esac
+CARGO
+chmod +x "$MOCK/bin/sccache" "$MOCK/bin/cargo"
+: > "$MOCK/sccache.log"; : > "$MOCK/cargo.log"
+rc=0
+env -u RUSTC_WRAPPER LOCALDESK_NO_SCCACHE=0 "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-enabled.log" 2>&1 || rc=$?
+[[ $rc == 23 ]]
+grep -Fq -- '--start-server' "$MOCK/sccache.log"
+start_tmp=$(awk '$1 == "--start-server" {print $2}' "$MOCK/sccache.log")
+check_tmp=$(sed -n 's/.*CARGO_TARGET_DIR=\([^ ]*\).*/\1/p' "$MOCK/cargo.log" | head -1)
+[[ -n $check_tmp && $start_tmp != "TMPDIR=${check_tmp%/target}/tmp" ]]
+grep -q '^cargo test .* CARGO_INCREMENTAL=0 ' "$MOCK/cargo.log"
+grep '^cargo test ' "$MOCK/cargo.log" | grep -Fq " RUSTC_WRAPPER=$MOCK/bin/sccache"
+rc=0
+env -u RUSTC_WRAPPER LOCALDESK_NO_SCCACHE=0 "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-existing.log" 2>&1 || rc=$?
+[[ $rc == 23 ]]
+[[ $(grep -c -- '--start-server' "$MOCK/sccache.log") == 2 ]]
+grep -Fq 'sccache enabled:' "$work/sccache-existing.log"
+rm -f "$MOCK/sccache.log" "$MOCK/cargo.log"
+rc=0
+env -u RUSTC_WRAPPER LOCALDESK_NO_SCCACHE=1 "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-disabled.log" 2>&1 || rc=$?
+[[ $rc == 23 ]]
+[[ ! -s "$MOCK/sccache.log" ]]
+grep -q '^cargo test .* RUSTC_WRAPPER=$' "$MOCK/cargo.log"
+pass_case 'check.sh sccache lifecycle and no-cache fallback are isolated'
+
+# The inner loop must reject an empty test selection and preserve clippy/test
+# failures. The temporary repository keeps these checks independent of Cargo.
+# Never let a mock Cargo build overwrite a developer's tuning binary.
+export LOCALDESK_DEV_TARGET_DIR="$MOCK/dev-target"
+dev_repo="$work/dev-check"
+mkdir -p "$dev_repo/scripts/lib" "$dev_repo/scripts/tests" "$dev_repo/crates/localdesk-app/src"
+cp "$ROOT/scripts/dev-check.sh" "$dev_repo/scripts/dev-check.sh"
+cp "$ROOT/scripts/lib/check-gates.sh" "$dev_repo/scripts/lib/check-gates.sh"
+cat > "$dev_repo/scripts/lib/check-markdown.py" <<'PY'
+from pathlib import Path
+Path('markdown-called').write_text('called')
+PY
+cat > "$dev_repo/scripts/tests/isolated-gates.sh" <<'GATES'
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' called > isolated-called
+GATES
+chmod +x "$dev_repo/scripts/dev-check.sh" "$dev_repo/scripts/tests/isolated-gates.sh"
+git -C "$dev_repo" init -q
+git -C "$dev_repo" add .
+git -C "$dev_repo" -c user.name=test -c user.email=test@example.invalid commit -qm init
+
+cat > "$MOCK/bin/cargo" <<'CARGO'
+#!/usr/bin/env bash
+set -eu
+[[ $CARGO_TARGET_DIR == "$MOCK/dev-target" && -z ${RUSTC_WRAPPER-} ]] || exit 42
+printf 'cargo %s CARGO_INCREMENTAL=%s RUSTFLAGS=%s RUSTC_WRAPPER=%s\n' "$*" \
+  "${CARGO_INCREMENTAL-}" "${RUSTFLAGS-}" "${RUSTC_WRAPPER-}" >> "$MOCK/dev-cargo.log"
+case ${DEV_CARGO_MODE:-ok}:$1 in
+  zero:test)
+    echo 'test result: ok. 0 passed; 0 failed;'
+    ;;
+  clippy-fail:clippy) exit 101 ;;
+  test-fail:test)
+    echo 'test result: ok. 1 passed; 0 failed;'
+    exit 17
+    ;;
+  tune:build)
+    mkdir -p "$CARGO_TARGET_DIR/dev-release"
+    printf '#!/usr/bin/env bash\n' > "$CARGO_TARGET_DIR/dev-release/localdesk"
+    chmod +x "$CARGO_TARGET_DIR/dev-release/localdesk"
+    ;;
+  *)
+    case $1 in
+      clippy) ;;
+      test) echo 'test result: ok. 1 passed; 0 failed;' ;;
+      *) exit 23 ;;
+    esac
+    ;;
+esac
+CARGO
+chmod +x "$MOCK/bin/cargo"
+: > "$MOCK/dev-cargo.log"
+rc=0
+(cd "$dev_repo" && DEV_CARGO_MODE=zero env PATH="$MOCK/bin:$PATH" MOCK="$MOCK" \
+  ./scripts/dev-check.sh -p localdesk-app --bin localdesk -- abr) > "$work/dev-zero.log" 2>&1 || rc=$?
+[[ $rc == 1 ]]
+grep -Fq 'ERROR: localdesk-app passed=0' "$work/dev-zero.log"
+pass_case 'dev-check rejects zero passed tests'
+
+: > "$MOCK/dev-cargo.log"
+rc=0
+(cd "$dev_repo" && DEV_CARGO_MODE=clippy-fail env PATH="$MOCK/bin:$PATH" MOCK="$MOCK" \
+  ./scripts/dev-check.sh -p localdesk-app -- abr) > "$work/dev-clippy-fail.log" 2>&1 || rc=$?
+[[ $rc == 101 ]]
+[[ $(grep -c '^cargo test ' "$MOCK/dev-cargo.log") == 0 ]]
+pass_case 'dev-check clippy failure blocks tests'
+
+: > "$MOCK/dev-cargo.log"
+rc=0
+(cd "$dev_repo" && DEV_CARGO_MODE=test-fail env PATH="$MOCK/bin:$PATH" MOCK="$MOCK" \
+  ./scripts/dev-check.sh -p localdesk-app -- abr) > "$work/dev-test-fail.log" 2>&1 || rc=$?
+[[ $rc == 17 ]]
+grep -q ' test ' "$MOCK/dev-cargo.log"
+pass_case 'dev-check test failure is returned'
+
+: > "$MOCK/dev-cargo.log"
+(cd "$dev_repo" && DEV_CARGO_MODE=ok env RUSTC_WRAPPER=unexpected PATH="$MOCK/bin:$PATH" MOCK="$MOCK" \
+  ./scripts/dev-check.sh -p localdesk-app --lib -- abr) > "$work/dev-flags.log" 2>&1
+for action in clippy test; do
+  grep -q "^cargo $action --locked --offline .* CARGO_INCREMENTAL=1 RUSTFLAGS=.*-D warnings RUSTC_WRAPPER=$" "$MOCK/dev-cargo.log"
+done
+pass_case 'dev-check applies locked offline incremental lint flags'
+
+: > "$MOCK/dev-cargo.log"
+(cd "$dev_repo" && DEV_CARGO_MODE=tune env PATH="$MOCK/bin:$PATH" MOCK="$MOCK" \
+  ./scripts/dev-check.sh --tune-bin) > "$work/dev-tune.log" 2>&1
+grep -Fq -- 'build --profile dev-release --locked --offline --bin localdesk' "$MOCK/dev-cargo.log"
+grep -Fq 'TUNING_BINARY:' "$work/dev-tune.log"
+pass_case 'dev-check tune-bin selects dev-release'
+
+safe_clean_target=$(mktemp -d /var/tmp/localdesk-dev-inner.XXXXXXXX)
+LOCALDESK_DEV_TARGET_DIR="$safe_clean_target" "$dev_repo/scripts/dev-check.sh" --clean > "$work/clean.log" 2>&1
+[[ ! -e $safe_clean_target ]]
+for bad in "$HOME" /var/tmp/other /var/tmp/localdesk-dev-target /var/tmp/localdesk-dev-inner/../bad; do
+  rc=0
+  LOCALDESK_DEV_TARGET_DIR="$bad" "$dev_repo/scripts/dev-check.sh" --clean > "$work/clean-bad.log" 2>&1 || rc=$?
+  [[ $rc == 2 ]]
+done
+pass_case 'dev-check clean path guard rejects unsafe paths'
+
+# Changed-file routing must invoke the matching Markdown, script and Rust
+# checks in a repository that has no real build artifacts.
+changed_repo="$work/changed-repo"
+cp -a "$dev_repo" "$changed_repo"
+git -C "$changed_repo" config user.name test
+git -C "$changed_repo" config user.email test@example.invalid
+printf '%s\n' changed >> "$changed_repo/README.md"
+(cd "$changed_repo" && env PATH="$MOCK/bin:$PATH" MOCK="$MOCK" ./scripts/dev-check.sh --changed) > "$work/changed-md.log" 2>&1
+[[ -e "$changed_repo/markdown-called" ]]
+printf '%s\n' changed >> "$changed_repo/scripts/notes.md"
+(cd "$changed_repo" && env PATH="$MOCK/bin:$PATH" MOCK="$MOCK" ./scripts/dev-check.sh --changed) > "$work/changed-script.log" 2>&1
+[[ -e "$changed_repo/isolated-called" ]]
+printf '%s\n' changed >> "$changed_repo/crates/localdesk-app/src/lib.rs"
+: > "$MOCK/dev-cargo.log"
+(cd "$changed_repo" && DEV_CARGO_MODE=ok env PATH="$MOCK/bin:$PATH" MOCK="$MOCK" \
+  ./scripts/dev-check.sh --changed) > "$work/changed-rust.log" 2>&1
+grep -q 'clippy' "$MOCK/dev-cargo.log"
+grep -q ' test ' "$MOCK/dev-cargo.log"
+pass_case 'dev-check changed mode maps Markdown scripts and Rust'
+
+printf '%s\n' changed >> "$changed_repo/crates/localdesk-app/src/中文.rs"
+git -C "$changed_repo" add crates/localdesk-app/src/lib.rs
+git -C "$changed_repo" -c user.name=test -c user.email=test@example.invalid commit -qm tracked
+: > "$MOCK/dev-cargo.log"
+"$changed_repo/scripts/dev-check.sh" --changed > "$work/changed-untracked.log" 2>&1
+grep -q '^cargo test .* -p localdesk-app ' "$MOCK/dev-cargo.log"
+pass_case 'dev-check detects untracked non-ASCII Rust paths'
+
 # Run the real CLI, verification and result parser. Stub only build tools, the
 # release binary and the recursive script-test step in a throwaway repository.
 hw_repo="$work/hardware"
