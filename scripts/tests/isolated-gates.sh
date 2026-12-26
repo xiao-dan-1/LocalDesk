@@ -4,7 +4,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work=$(mktemp -d /var/tmp/localdesk-script-tests.XXXXXXXX)
+mock_listener_pids=()
 cleanup_work() {
+  if [[ -f ${MOCK:-}/listener.pids ]]; then
+    while read -r pid; do
+      [[ $pid =~ ^[0-9]+$ ]] || continue
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    done < "$MOCK/listener.pids"
+  fi
+  for pid in "${mock_listener_pids[@]}"; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
   if [[ -n ${work:-} && "$work" == /var/tmp/localdesk-script-tests.* && -d "$work" ]]; then
     chmod -R u+w -- "$work" 2>/dev/null || true
     rm -rf -- "$work"
@@ -225,6 +237,30 @@ case $1 in
       /bin/sleep 30 </dev/null >/dev/null 2>&1 &
       echo "$!" > "$MOCK/daemon.pid"
     fi
+    if [[ ${MOCK_UDS_FAIL:-0} != 1 && -n ${SCCACHE_SERVER_UDS:-} ]]; then
+      python3 "$MOCK/bin/uds-listener.py" "$SCCACHE_SERVER_UDS" \
+        </dev/null >/dev/null 2>&1 &
+      echo "$!" >> "$MOCK/listener.pids"
+      for _ in {1..100}; do
+        if python3 - "$SCCACHE_SERVER_UDS" <<'PY'
+import socket
+import sys
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(0.1)
+try:
+    sock.connect(sys.argv[1])
+except OSError:
+    raise SystemExit(1)
+finally:
+    sock.close()
+PY
+        then
+          break
+        fi
+        /bin/sleep 0.01
+      done
+    fi
     if [[ -e "$MOCK/sccache-server" ]]; then exit 2; fi
     touch "$MOCK/sccache-server"
     ;;
@@ -232,6 +268,23 @@ case $1 in
   *) exit 2 ;;
 esac
 SCCACHE
+cat > "$MOCK/bin/uds-listener.py" <<'PY'
+import os
+import socket
+import sys
+
+path = sys.argv[1]
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(path)
+server.listen(8)
+while True:
+    connection, _ = server.accept()
+    connection.close()
+PY
 cat > "$MOCK/bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
 set -eu
@@ -258,11 +311,35 @@ check_tmp=$(sed -n 's/.*CARGO_TARGET_DIR=\([^ ]*\).*/\1/p' "$MOCK/cargo.log" | h
 [[ $check_tmp == "$work/slot-sccache/target" && ! -e "$work/slot-sccache" ]]
 grep -q '^cargo test .* CARGO_INCREMENTAL=0 ' "$MOCK/cargo.log"
 grep '^cargo test ' "$MOCK/cargo.log" | grep -Fq " RUSTC_WRAPPER=$MOCK/bin/sccache"
+read -r _ _ uds_a _ < "$MOCK/endpoints"
+[[ -S $uds_a ]]
+inode_a=$(stat -c '%i' "$uds_a")
 rc=0
 "${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-existing.log" 2>&1 || rc=$?
 [[ $rc == 23 ]]
-[[ $(grep -c -- '--start-server' "$MOCK/sccache.log") == 2 ]]
+[[ $(grep -c -- '--start-server' "$MOCK/sccache.log") == 1 ]]
 grep -Fq 'sccache enabled:' "$work/sccache-existing.log"
+[[ $(stat -c '%i' "$uds_a") == "$inode_a" ]]
+pass_case 'check.sh reuses one live UDS daemon and socket inode'
+listener_pid=$(head -1 "$MOCK/listener.pids")
+kill -9 "$listener_pid"
+[[ -S $uds_a ]]
+rc=0
+"${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-stale.log" 2>&1 || rc=$?
+[[ $rc == 23 ]]
+[[ $(grep -c -- '--start-server' "$MOCK/sccache.log") == 2 ]]
+inode_recovered=$(stat -c '%i' "$uds_a")
+[[ $inode_recovered != "$inode_a" && -S $uds_a ]]
+grep -Fq 'sccache enabled:' "$work/sccache-stale.log"
+pass_case 'check.sh rebuilds a dead UDS socket'
+rm -f "$MOCK/sccache-server"
+rc=0
+"${cache_env[@]}" MOCK_UDS_FAIL=1 LOCALDESK_CHECK_SLOT_DIR="$work/slot-uds-fail" \
+  SCCACHE_DIR="$work/cache-fail" "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-fail.log" 2>&1 || rc=$?
+[[ $rc == 23 ]]
+grep -Fq 'WARNING: sccache is unavailable' "$work/sccache-fail.log"
+grep -q '^cargo test .* RUSTC_WRAPPER=$' "$MOCK/cargo.log"
+pass_case 'UDS bind failure rejects show-stats false green'
 rm -f "$MOCK/sccache.log" "$MOCK/cargo.log"
 rc=0
 "${cache_case[@]}" LOCALDESK_NO_SCCACHE=1 "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-disabled.log" 2>&1 || rc=$?
@@ -275,10 +352,12 @@ pass_case 'check.sh sccache lifecycle and no-cache fallback are isolated'
 read -r action size uds_a tmp < "$MOCK/endpoints"
 [[ $action == --start-server && $size == 2G && $tmp == "$TMPDIR" ]]
 [[ $uds_a == */localdesk-sccache-$(id -u)-*.sock && ${#uds_a} -lt 100 && $uds_a != "$work/"* ]]
-[[ $(wc -l < "$MOCK/endpoints") == 6 ]]
+[[ $(wc -l < "$MOCK/endpoints") == 9 ]]
 while read -r action size uds tmp; do
   [[ $size == 2G && $uds == "$uds_a" && $tmp == "$TMPDIR" ]]
-done < "$MOCK/endpoints"
+done < <(head -n 8 "$MOCK/endpoints")
+read -r action size uds tmp < <(tail -n 1 "$MOCK/endpoints")
+[[ $action == --start-server && $size == 2G && $uds != "$uds_a" && $tmp == "$TMPDIR" ]]
 pass_case 'managed sccache uses 2G and persistent temp and socket paths'
 
 # The inner loop must reject an empty test selection and preserve clippy/test
@@ -466,6 +545,53 @@ CARGO
 chmod +x "$hw_repo/scripts/build-win64.sh" "$MOCK/bin/x86_64-w64-mingw32-objdump"
 
 check=("$hw_repo/scripts/check.sh" --no-hw)
+run_check_in_pty() {
+  local slot=$1 log=$2 rc=0
+  python3 - "$slot" "${check[@]}" > "$log" 2>&1 <<'PY' || rc=$?
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+slot = sys.argv[1]
+command = sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    env = os.environ.copy()
+    env['LOCALDESK_CHECK_SLOT_DIR'] = slot
+    os.execvpe(command[0], command, env)
+
+output = bytearray()
+deadline = time.monotonic() + 10
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        sys.stdout.buffer.write(bytes(output))
+        raise SystemExit(124)
+    ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
+    if not ready:
+        continue
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        chunk = b''
+    if not chunk:
+        break
+    output.extend(chunk)
+
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(bytes(output))
+raise SystemExit(os.waitstatus_to_exitcode(status))
+PY
+  return "$rc"
+}
 # Shield real paths from destructive commands even if validation regresses.
 mkdir "$work/protected" "$work/shield"
 echo intact > "$work/protected/sentinel"
@@ -490,7 +616,7 @@ touch "$dirty"/{tmp/readonly/stale,target/stale.rlib,win64/fake-poison.dll}
 chmod 0444 "$dirty"/{tmp/readonly/stale,target/stale.rlib,win64/fake-poison.dll}
 chmod 0555 "$dirty"/{tmp/readonly,target,win64}
 : > "$MOCK/targets"
-LOCALDESK_CHECK_SLOT_DIR="$dirty" timeout 10 script -qec "${check[*]}" /dev/null > "$work/dirty.log" 2>&1
+run_check_in_pty "$dirty" "$work/dirty.log"
 grep -Fq '8/8 bundled DLLs' "$work/dirty.log"
 grep -Fq "$dirty/target|" "$MOCK/targets"
 [[ ! -e $dirty && -f $dirty.lock && ! -s $dirty.lock ]]

@@ -121,8 +121,39 @@ if (( use_canonical_slot )) && [[ ${LOCALDESK_NO_SCCACHE:-0} != 1 && -z ${RUSTC_
       export SCCACHE_SERVER_UDS="${uds_base%/}/localdesk-sccache-$(id -u)-${sccache_dir_hash}.sock"
     fi
     # The daemon must outlive this TMPDIR without keeping the slot locked.
-    TMPDIR="$host_tmpdir" "$sccache_bin" --start-server 9>&- >/dev/null 2>&1 || true
-    if TMPDIR="$host_tmpdir" "$sccache_bin" --show-stats 9>&- >/dev/null 2>&1; then
+    uds_listening() {
+      local sock=$1
+      [[ -S $sock ]] || return 1
+      python3 - "$sock" <<'PY'
+import socket
+import sys
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(1.0)
+try:
+    sock.connect(sys.argv[1])
+except OSError:
+    raise SystemExit(1)
+finally:
+    sock.close()
+PY
+    }
+    sccache_ready=0
+    if [[ -n ${SCCACHE_SERVER_UDS:-} ]]; then
+      if ! uds_listening "$SCCACHE_SERVER_UDS"; then
+        TMPDIR="$host_tmpdir" "$sccache_bin" --start-server 9>&- >/dev/null 2>&1 || true
+      fi
+      if uds_listening "$SCCACHE_SERVER_UDS" && \
+         TMPDIR="$host_tmpdir" "$sccache_bin" --show-stats 9>&- >/dev/null 2>&1; then
+        sccache_ready=1
+      fi
+    else
+      TMPDIR="$host_tmpdir" "$sccache_bin" --start-server 9>&- >/dev/null 2>&1 || true
+      if TMPDIR="$host_tmpdir" "$sccache_bin" --show-stats 9>&- >/dev/null 2>&1; then
+        sccache_ready=1
+      fi
+    fi
+    if (( sccache_ready )); then
       export RUSTC_WRAPPER="$sccache_bin"
       export LOCALDESK_SCCACHE_MANAGED=1
       sccache_enabled=1
