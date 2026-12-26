@@ -606,7 +606,11 @@ pub(crate) fn spawn_session_workers(
                         }
                     }
                     if action.request_keyframe && !accept_closed && !video_rx.is_closed() {
-                        warn!(target: super::LOG_TARGET, "video stream reorder stall; requesting keyframe");
+                        if action.is_backoff {
+                            debug!(target: super::LOG_TARGET, "video recovery backoff; requesting keyframe");
+                        } else {
+                            warn!(target: super::LOG_TARGET, "video stream reorder stall; requesting keyframe");
+                        }
                         let request = action.failed_stream
                             .map_or(PliRequest::ReorderStall, PliRequest::FailedStream);
                         let _ = ctrl_pli_recv.send(request.message());

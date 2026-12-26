@@ -2295,6 +2295,105 @@ fn viewer_l1_session_and_acyclic_boundary_fitness() {
 }
 
 #[test]
+fn workspace_and_app_layer_boundary_fitness() {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn production(src: &str) -> String {
+        src.split("#[cfg(test)]")
+            .next()
+            .unwrap()
+            .lines()
+            .map(|line| line.split("//").next().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn check_module(path: &Path, forbidden: &str) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                let child = entry.unwrap().path();
+                let stem = child.file_stem().unwrap().to_str().unwrap();
+                if stem != "tests" && !stem.ends_with("_tests") {
+                    check_module(&child, forbidden);
+                }
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let src = production(&fs::read_to_string(path).unwrap());
+            let prefix = format!("{forbidden}::");
+            let nested = format!("::{prefix}");
+            for token in src.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':') {
+                let module = token.strip_prefix("crate::")
+                    .or_else(|| token.strip_prefix("super::super::"));
+                assert!(
+                    module != Some(forbidden) && !token.starts_with(&prefix)
+                        && !token.contains(&nested),
+                    "{} references {token}", path.display()
+                );
+            }
+        }
+    }
+
+    let app = Path::new(env!("CARGO_MANIFEST_DIR"));
+    check_module(&app.join("src/host"), "viewer");
+    check_module(&app.join("src/host.rs"), "viewer");
+    check_module(&app.join("src/viewer"), "host");
+
+    // Let Cargo normalize target-specific tables, renamed packages and workspace inheritance.
+    let crates = app.parent().unwrap();
+    let manifests: BTreeSet<_> = fs::read_dir(crates).unwrap()
+        .map(|entry| entry.unwrap().path().join("Cargo.toml"))
+        .filter(|path| path.is_file())
+        .collect();
+    let output = Command::new(env!("CARGO"))
+        .current_dir(app)
+        .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--locked"])
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let expected = BTreeSet::from([
+        "localdesk-app", "localdesk-proto", "localdesk-core", "localdesk-transport",
+        "localdesk-media", "localdesk-capture-linux", "localdesk-capture-windows",
+    ]);
+    let mut seen = BTreeSet::new();
+    let mut checked = BTreeSet::new();
+    for package in packages {
+        let name = package["name"].as_str().unwrap();
+        assert!(seen.insert(name), "duplicate package {name}");
+        checked.insert(Path::new(package["manifest_path"].as_str().unwrap()).to_owned());
+        for dep in package["dependencies"].as_array().unwrap() {
+            let target = dep["name"].as_str().unwrap();
+            if dep["kind"] == "dev" || !target.starts_with("localdesk-") {
+                continue;
+            }
+            let allowed = match name {
+                "localdesk-app" => target != name && expected.contains(target),
+                "localdesk-proto" => false,
+                "localdesk-core" => target == "localdesk-proto",
+                _ => matches!(target, "localdesk-proto" | "localdesk-core"),
+            };
+            assert!(allowed, "forbidden dependency {name} -> {target}");
+        }
+    }
+    assert_eq!(seen, expected);
+    assert_eq!(checked, manifests);
+
+    let reorder = production(include_str!("reorder.rs"));
+    assert!(reorder.contains("enum RecoveryPhase"));
+    assert!(!reorder.contains("MAX_PLI_ATTEMPTS"));
+    let fields = reorder.split_once("struct VideoReorderBuffer {").unwrap().1
+        .split_once('}').unwrap().0;
+    assert!(fields.contains("recovery: RecoveryPhase"));
+    for field in ["last_pli_at:", "pli_attempts:", "failure_since_pli:", "gap_deadline:", "read_deadline:"] {
+        assert!(!fields.contains(field), "flat recovery field {field}");
+    }
+    assert!(fields.lines().filter(|line| line.contains(':')).count() <= 10);
+}
+
+#[test]
 fn session_phase_transitions_never_expose_torn_connected_or_reconnecting_state() {
     use super::shared::SessionUiSnapshot::*;
     let ui = ViewerUiShared::new(String::new(), String::new());

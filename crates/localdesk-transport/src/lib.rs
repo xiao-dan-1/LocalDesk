@@ -67,10 +67,15 @@ fn supported_protocols() -> Vec<Vec<u8>> {
     ]
 }
 
+const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(3);
+const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+
 #[derive(Clone, Copy)]
 struct EndpointSettings {
     protocols: fn() -> Vec<Vec<u8>>,
     handshake_timeout: Duration,
+    keep_alive_interval: Duration,
+    max_idle_timeout: Duration,
     datagrams: bool,
 }
 
@@ -79,6 +84,8 @@ impl Default for EndpointSettings {
         Self {
             protocols: supported_protocols,
             handshake_timeout: Duration::from_secs(5),
+            keep_alive_interval: QUIC_KEEP_ALIVE_INTERVAL,
+            max_idle_timeout: QUIC_MAX_IDLE_TIMEOUT,
             datagrams: true,
         }
     }
@@ -1934,7 +1941,14 @@ fn transport_config(settings: EndpointSettings) -> Arc<quinn::TransportConfig> {
         cubic.initial_window(CUBIC_INITIAL_WINDOW_BYTES);
         cfg.congestion_controller_factory(Arc::new(cubic));
     }
-    cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+    // Both peers negotiate the shorter timeout, including on a mixed-version link.
+    let idle_ms = settings
+        .max_idle_timeout
+        .as_millis()
+        .clamp(1, u32::MAX as u128) as u32;
+    let idle_timeout = quinn::IdleTimeout::from(quinn::VarInt::from_u32(idle_ms));
+    cfg.max_idle_timeout(Some(idle_timeout));
+    cfg.keep_alive_interval(Some(settings.keep_alive_interval));
     Arc::new(cfg)
 }
 
@@ -2004,6 +2018,10 @@ mod tests {
         // whether the ACK policy was actually attached to the transport.
         let cfg = transport_config(EndpointSettings::default());
         let actual = format!("{cfg:?}");
+        assert!(actual.contains("max_idle_timeout: Some(12000)"), "{actual}");
+        assert!(actual.contains("keep_alive_interval: Some(3s)"), "{actual}");
+        assert!(QUIC_MAX_IDLE_TIMEOUT >= QUIC_KEEP_ALIVE_INTERVAL * 3);
+        assert!(QUIC_MAX_IDLE_TIMEOUT <= Duration::from_secs(15));
         assert!(actual.contains("send_fairness: false"), "{actual}");
         let mut expected = quinn::AckFrequencyConfig::default();
         expected
@@ -2011,6 +2029,78 @@ mod tests {
             .max_ack_delay(Some(Duration::from_millis(2)))
             .reordering_threshold(1u32.into());
         assert!(actual.contains(&format!("ack_frequency_config: Some({expected:?})")), "{actual}");
+    }
+
+    #[tokio::test]
+    async fn quic_blackhole_times_out_both_sides_as_recoverable_and_idle_stays_alive() -> Result<()> {
+        let short = EndpointSettings {
+            keep_alive_interval: Duration::from_millis(150),
+            max_idle_timeout: Duration::from_millis(600),
+            ..EndpointSettings::default()
+        };
+        let legacy = EndpointSettings {
+            keep_alive_interval: Duration::from_secs(5),
+            max_idle_timeout: Duration::from_secs(30),
+            ..EndpointSettings::default()
+        };
+        for (host_settings, check_idle) in [(short, true), (legacy, false)] {
+            let (server, identity, addr) = pointer_test_host(host_settings)?;
+            let verifier = Arc::new(LocalDeskCertVerifier::pinned(&identity.fingerprint_sha256)?);
+            let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let relay = proxy.local_addr()?;
+            let exchange = async {
+                let ((mut client, _), mut host) = tokio::try_join!(
+                    QuicClient::connect_with_verifier(relay, verifier, "246810", "viewer", short),
+                    server.accept()
+                )?;
+                if check_idle {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                assert!(host.conn.close_reason().is_none());
+                assert!(client.conn.close_reason().is_none());
+                let ping = ControlMsg::Ping { client_us: 1 };
+                let pong = ControlMsg::Pong { client_us: 1, host_us: 2 };
+                client.control_tx.send_control(&ping).await?;
+                assert_eq!(host.control_rx.recv_control().await?, ping);
+                host.control_tx.send_control(&pong).await?;
+                assert_eq!(client.control_rx.recv_control().await?, pong);
+                Ok::<_, anyhow::Error>((client, host))
+            };
+            tokio::pin!(exchange);
+            let mut viewer = None;
+            let mut buf = [0; 2048];
+            let (client, host) = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        result = &mut exchange => return result,
+                        datagram = proxy.recv_from(&mut buf) => {
+                            let (n, src) = datagram?;
+                            let dst = if src == addr {
+                                viewer.context("missing viewer address")?
+                            } else {
+                                viewer = Some(src);
+                                addr
+                            };
+                            proxy.send_to(&buf[..n], dst).await?;
+                        }
+                    }
+                }
+            }).await??;
+
+            // Keep the socket bound but stop forwarding in both directions.
+            let limit = Duration::from_millis(1500);
+            let start = std::time::Instant::now();
+            tokio::time::timeout(limit, async {
+                tokio::join!(host.conn.closed(), client.conn.closed())
+            }).await.context("both peers must detect a silent blackhole")?;
+            assert!(start.elapsed() < limit);
+            for conn in [&host.conn, &client.conn] {
+                assert!(matches!(conn.close_reason(), Some(quinn::ConnectionError::TimedOut)));
+            }
+            let kind = client.handle().disconnect_kind();
+            assert!(matches!(kind, DisconnectKind::Recoverable(_)) && kind.is_retryable());
+        }
+        Ok(())
     }
 
     #[tokio::test]
