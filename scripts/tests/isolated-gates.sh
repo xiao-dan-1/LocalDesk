@@ -4,27 +4,91 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work=$(mktemp -d /var/tmp/localdesk-script-tests.XXXXXXXX)
-mock_listener_pids=()
-cleanup_work() {
-  if [[ -f ${MOCK:-}/listener.pids ]]; then
-    while read -r pid; do
-      [[ $pid =~ ^[0-9]+$ ]] || continue
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    done < "$MOCK/listener.pids"
-  fi
-  for pid in "${mock_listener_pids[@]}"; do
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+unset runtime_dir host_runtime_dir
+host_runtime_dir=${XDG_RUNTIME_DIR-}
+
+# A listener started by mock sccache is not our child. wait alone cannot
+# synchronize with its exit, and kill -0 can still see an unreaped zombie.
+mock_running() {
+  local state
+  kill -0 "$1" 2>/dev/null || return 1
+  read -r _ _ state _ 2>/dev/null < "/proc/$1/stat" && [[ $state != Z ]]
+}
+
+stop_mock() {
+  local pid=$1 sig i
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  for sig in TERM KILL; do
+    mock_running "$pid" || break
+    kill -s "$sig" "$pid" 2>/dev/null || break
+    for ((i=0; i<100; i++)); do
+      mock_running "$pid" || break
+      /bin/sleep 0.01
+    done
   done
+  wait "$pid" 2>/dev/null || true
+  if mock_running "$pid"; then
+    echo "ERROR: mock PID $pid survived cleanup" >&2
+    return 1
+  fi
+}
+
+cleanup_work() {
+  local file pid sock rc=0
+  # Only the owner has runtime_dir. The PTY cleanup test imports this
+  # function but must never stop the parent shell's mocks.
+  if [[ ${runtime_dir:-} =~ ^/tmp/localdesk-ig\.[[:alnum:]]{8}$ ]]; then
+    for file in "$MOCK/listener.pids" "$MOCK/daemon.pid"; do
+      [[ -f $file ]] || continue
+      while read -r pid; do
+        stop_mock "$pid" || rc=1
+      done < "$file"
+    done
+    if [[ -f $MOCK/listener.sockets ]]; then
+      while read -r sock; do
+        if [[ ${sock%/*} == "$runtime_dir" && $sock == *.sock && -S $sock ]]; then
+          rm -f -- "$sock"
+        fi
+      done < "$MOCK/listener.sockets"
+    fi
+    chmod -R u+w -- "$runtime_dir" 2>/dev/null || true
+    rm -rf -- "$runtime_dir"
+  fi
   if [[ -n ${work:-} && "$work" == /var/tmp/localdesk-script-tests.* && -d "$work" ]]; then
     chmod -R u+w -- "$work" 2>/dev/null || true
     rm -rf -- "$work"
   fi
+  return "$rc"
 }
 trap cleanup_work EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 export TMPDIR="$work/tmp" CARGO_TARGET_DIR="$work/target" MOCK="$work/mock"
 mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR/release" "$MOCK/bin" "$MOCK/tasks" "$MOCK/temp"
+
+snapshot_host_sockets() {
+  local dir sock
+  for dir in "$host_runtime_dir" "/run/user/$(id -u)" /tmp; do
+    [[ -d $dir ]] || continue
+    for sock in "${dir%/}"/localdesk-sccache-*.sock; do
+      [[ -S $sock ]] || continue
+      stat -c '%i %n' -- "$sock"
+    done
+  done | sort -u > "$work/host-inodes.$1"
+  cut -d' ' -f2- "$work/host-inodes.$1" | sort -u > "$work/host-sockets.$1"
+}
+snapshot_host_sockets before
+# check.sh falls back to bare /tmp if the base exceeds 40 bytes.
+runtime_dir=$(mktemp -d /tmp/localdesk-ig.XXXXXXXX)
+chmod 0700 "$runtime_dir"
+[[ ${#runtime_dir} -le 40 ]] || { echo "ERROR: UDS base too long: $runtime_dir" >&2; exit 1; }
+export XDG_RUNTIME_DIR="$runtime_dir"
+export MOCK_UDS_SANDBOX="$runtime_dir"
+export XDG_CACHE_HOME="$work/xdg-cache"
+export SCCACHE_DIR="$work/cache-default"
+export LOCALDESK_CHECK_SLOT_DIR="$work/slot-default"
+unset SCCACHE_SERVER_UDS SCCACHE_SERVER_PORT
+mkdir -p "$XDG_CACHE_HOME" "$SCCACHE_DIR"
 export LOCALDESK_BIN="$MOCK/bin/localdesk" PATH="$MOCK/bin:$PATH"
 export STIMULUS="$ROOT/scripts/win-bench-stimulus.ps1"
 export XAUTHORITY="$MOCK/Xauthority"
@@ -125,7 +189,7 @@ cat "$MOCK/runs"
 
 # Regression test for cleanup of read-only files in the real PTY path. The
 # child imports the same cleanup function so rm cannot fall back to a prompt.
-export -f cleanup_work
+export -f cleanup_work stop_mock mock_running
 pty_cleanup_case() {
   local readonly_dir="$work/readonly-cleanup" log="$work/pty-cleanup.log" rc=0
   mkdir -p "$readonly_dir/.git/objects/aa"
@@ -233,11 +297,17 @@ printf '%s TMPDIR=%s CARGO_TARGET_DIR=%s RUSTC_WRAPPER=%s\n' "$1" "${TMPDIR-}" \
 printf '%s %s %s %s\n' "$1" "${SCCACHE_CACHE_SIZE-}" "${SCCACHE_SERVER_UDS-}" "$TMPDIR" >> "$MOCK/endpoints"
 case $1 in
   --start-server)
+    if [[ -z ${MOCK_UDS_SANDBOX:-} || -z ${SCCACHE_SERVER_UDS:-} ||
+          ${SCCACHE_SERVER_UDS%/*} != "$MOCK_UDS_SANDBOX" || $SCCACHE_SERVER_UDS != *.sock ]]; then
+      echo "ERROR: refusing mock UDS outside sandbox: ${SCCACHE_SERVER_UDS:-}" >&2
+      exit 99
+    fi
     if [[ ${SPAWN_DAEMON:-0} == 1 ]]; then
       /bin/sleep 30 </dev/null >/dev/null 2>&1 &
       echo "$!" > "$MOCK/daemon.pid"
     fi
     if [[ ${MOCK_UDS_FAIL:-0} != 1 && -n ${SCCACHE_SERVER_UDS:-} ]]; then
+      echo "$SCCACHE_SERVER_UDS" >> "$MOCK/listener.sockets"
       python3 "$MOCK/bin/uds-listener.py" "$SCCACHE_SERVER_UDS" \
         </dev/null >/dev/null 2>&1 &
       echo "$!" >> "$MOCK/listener.pids"
@@ -270,20 +340,40 @@ esac
 SCCACHE
 cat > "$MOCK/bin/uds-listener.py" <<'PY'
 import os
+import signal
 import socket
 import sys
 
+def stop(signum, frame):
+    raise SystemExit(0)
+
+def identity(path):
+    st = os.lstat(path)
+    return st.st_dev, st.st_ino
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
 path = sys.argv[1]
 try:
     os.unlink(path)
 except FileNotFoundError:
     pass
 server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-server.bind(path)
-server.listen(8)
-while True:
-    connection, _ = server.accept()
-    connection.close()
+bound_id = None
+try:
+    server.bind(path)
+    bound_id = identity(path)
+    server.listen(8)
+    while True:
+        connection, _ = server.accept()
+        connection.close()
+finally:
+    server.close()
+    try:
+        if bound_id is not None and identity(path) == bound_id:
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
 PY
 cat > "$MOCK/bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
@@ -351,7 +441,7 @@ pass_case 'check.sh sccache lifecycle and no-cache fallback are isolated'
 # Startup, probe and exit stats must all use the persistent temp directory.
 read -r action size uds_a tmp < "$MOCK/endpoints"
 [[ $action == --start-server && $size == 2G && $tmp == "$TMPDIR" ]]
-[[ $uds_a == */localdesk-sccache-$(id -u)-*.sock && ${#uds_a} -lt 100 && $uds_a != "$work/"* ]]
+[[ $uds_a == "$runtime_dir"/localdesk-sccache-$(id -u)-*.sock && ${#uds_a} -lt 100 && $uds_a != "$work/"* ]]
 [[ $(wc -l < "$MOCK/endpoints") == 9 ]]
 while read -r action size uds tmp; do
   [[ $size == 2G && $uds == "$uds_a" && $tmp == "$TMPDIR" ]]
@@ -359,6 +449,79 @@ done < <(head -n 8 "$MOCK/endpoints")
 read -r action size uds tmp < <(tail -n 1 "$MOCK/endpoints")
 [[ $action == --start-server && $size == 2G && $uds != "$uds_a" && $tmp == "$TMPDIR" ]]
 pass_case 'managed sccache uses 2G and persistent temp and socket paths'
+
+escape="$work/localdesk-sccache-escape-$$.sock"
+rc=0
+SCCACHE_SERVER_UDS="$escape" "$MOCK/bin/sccache" --start-server > "$work/escape.log" 2>&1 || rc=$?
+[[ $rc == 99 && ! -e $escape ]]
+grep -Fq 'refusing mock UDS outside sandbox' "$work/escape.log"
+pass_case 'mock sccache rejects sockets outside the runtime sandbox'
+
+# Start direct children for signal tests. A replacement is ready only when
+# the path points to a different inode, not just when the socket exists.
+start_listener() {
+  local script=$1 path=$2 previous=${3:-} i
+  echo "$path" >> "$MOCK/listener.sockets"
+  python3 "$script" "$path" &
+  listener_pid=$!
+  echo "$listener_pid" >> "$MOCK/listener.pids"
+  for ((i=0; i<100; i++)); do
+    if [[ -S $path && $(stat -c '%i' "$path" 2>/dev/null) != "$previous" ]]; then
+      return 0
+    fi
+    /bin/sleep 0.01
+  done
+  echo "ERROR: listener did not bind $path" >&2
+  return 1
+}
+
+listener_script="$MOCK/bin/uds-listener.py"
+test_sock="$runtime_dir/signal.sock"
+start_listener "$listener_script" "$test_sock"
+kill -TERM "$listener_pid"
+wait "$listener_pid"
+[[ ! -e $test_sock ]]
+pass_case 'listener removes its socket on SIGTERM'
+
+start_listener "$listener_script" "$test_sock"
+first_pid=$listener_pid
+first_inode=$(stat -c '%i' "$test_sock")
+start_listener "$listener_script" "$test_sock" "$first_inode"
+new_inode=$(stat -c '%i' "$test_sock")
+[[ $new_inode != "$first_inode" ]]
+kill -TERM "$first_pid"
+wait "$first_pid"
+[[ -S $test_sock && $(stat -c '%i' "$test_sock") == "$new_inode" ]]
+python3 - "$test_sock" <<'PY'
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(1)
+    client.connect(sys.argv[1])
+PY
+kill -TERM "$listener_pid"
+wait "$listener_pid"
+[[ ! -e $test_sock ]]
+pass_case 'exiting listener preserves the live replacement inode'
+
+export -f start_listener
+mkdir "$MOCK/cleanup-test"
+MOCK="$MOCK/cleanup-test" "$BASH" -euo pipefail -s -- "$listener_script" <<'CLEANUP'
+unset work
+runtime_dir=$(mktemp -d /tmp/localdesk-ig.XXXXXXXX)
+trap cleanup_work EXIT
+start_listener "$1" "$runtime_dir/dead.sock"
+kill -KILL "$listener_pid"
+wait "$listener_pid" 2>/dev/null || true
+[[ -S $runtime_dir/dead.sock ]]
+start_listener "$1" "$runtime_dir/live.sock"
+cleanup_work
+trap - EXIT
+if kill -0 "$listener_pid" 2>/dev/null; then exit 1; fi
+[[ ! -e $runtime_dir/dead.sock && ! -e $runtime_dir ]]
+CLEANUP
+pass_case 'cleanup stops a live listener and removes stale sockets and the runtime directory'
 
 # The inner loop must reject an empty test selection and preserve clippy/test
 # failures. The temporary repository keeps these checks independent of Cargo.
@@ -651,11 +814,12 @@ kill -0 "$daemon"
 rc=0
 flock -n "$work/slot-fd.lock" true || rc=$?
 kill "$daemon"
+wait "$daemon" 2>/dev/null || true
 [[ $rc == 0 && ! -e "$work/slot-fd" ]]
 pass_case 'live sccache daemon does not retain the slot lock'
 read -r action size uds_b tmp < "$MOCK/endpoints"
 [[ $action == --start-server && $size == 2G && $uds_b != "$uds_a" ]]
-[[ $uds_b == */localdesk-sccache-$(id -u)-*.sock && ${#uds_b} -lt 100 && $uds_b != "$work/"* ]]
+[[ $uds_b == "$runtime_dir"/localdesk-sccache-$(id -u)-*.sock && ${#uds_b} -lt 100 && $uds_b != "$work/"* ]]
 pass_case 'distinct cache directories select distinct short sockets'
 
 cat > "$work/expected-hardware" <<'EXPECTED'
@@ -786,4 +950,19 @@ verify_hw 1920 1080 > "$work/failed-verify" || rc=$?
 grep -Fq '[cpu before] package_temp=n/a' "$work/failed-verify"
 grep -Fq 'package_throttle_count_delta=n/a' "$work/failed-verify"
 pass_case 'missing sensors and failed verification preserve rc=19'
+[[ -d $runtime_dir ]]
+snapshot_host_sockets after
+comm -13 "$work/host-sockets.before" "$work/host-sockets.after" > "$work/new-sockets"
+if [[ -s $work/new-sockets ]]; then
+  echo 'ERROR: new host sockets:' >&2
+  cat "$work/new-sockets" >&2
+  exit 1
+fi
+while read -r inode path; do
+  if [[ -e $path && $(stat -c '%i' -- "$path") != "$inode" ]]; then
+    echo "ERROR: replaced host socket: $path" >&2
+    exit 1
+  fi
+done < "$work/host-inodes.before"
+pass_case 'runtime sandbox survives nested cleanup without new or replaced host sockets'
 echo "PASS: isolated-gates passed=$passed"
