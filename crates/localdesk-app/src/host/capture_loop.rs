@@ -6,7 +6,8 @@ use super::input::InputGuard;
 use super::session::{
     spawn_session_task, teardown_active_session, ActiveSession, HostSessionShared,
 };
-use super::telemetry::{EncoderProfile, HostSessionCounters, HostTelemetryMeta, QueuedVideo, RateSnapshot};
+use super::telemetry::HostTelemetryMeta;
+use super::video_link::{EncoderProfile, HostVideoLink, KeyframeCause, QueuedVideo, RateSnapshot};
 use super::unlock::{compute_can_unlock, handle_unlock_session, UnlockCoordinator};
 use super::PreparedHost;
 use anyhow::{bail, Context, Result};
@@ -125,11 +126,9 @@ pub(super) fn frame_pace_anchor(
 
 fn dispatch_encoded_frame(
     permit: mpsc::Permit<'_, QueuedVideo>,
-    counters: &HostSessionCounters,
-    fk_cap: &AtomicBool,
+    link: &HostVideoLink,
     last_emitted_seq: &mut Option<u64>,
     res: Result<QueuedVideo>,
-    key: bool,
 ) {
     match res {
         Ok(mut queued) => {
@@ -137,10 +136,7 @@ fn dispatch_encoded_frame(
             permit.send(queued);
         }
         Err(err) => {
-            counters.encode_errors.fetch_add(1, Ordering::Relaxed);
-            if key {
-                fk_cap.store(true, Ordering::Release);
-            }
+            link.encode_errors.fetch_add(1, Ordering::Relaxed);
             warn!(target: super::LOG_TARGET, error = %err, "frame encode failed");
         }
     }
@@ -217,7 +213,7 @@ pub(super) async fn serve_sessions_inner(
             let mut capture_active = true;
             let mut redraw_pacer = ContinuousRedrawPacer::new(frame_interval);
             let mut encode = |encoder: &mut DesktopEncoder, frame: &Arc<CapturedFrame>,
-                              key: bool, counters: &HostSessionCounters, rates: RateSnapshot| {
+                              key: bool, link: &HostVideoLink, rates: RateSnapshot| {
                 let update = encoder.update_rate(rates.published_kbps)
                     .map(|()| encoder.accepted_bitrate_kbps());
                 let (accepted, packet) = after_rate_update(update, || encoder.encode_shared(frame, key));
@@ -225,7 +221,7 @@ pub(super) async fn serve_sessions_inner(
                     observe(encoder);
                 }
                 let profile = EncoderProfile::current(encoder);
-                if counters.observe_encoder(rates, profile, accepted) {
+                if link.observe_encoder(rates, profile, accepted) {
                     let (w, h) = encoder.output_resolution();
                     quic_host_cap.update_stream_info(w, h, encoder.codec(), profile.name);
                 }
@@ -436,7 +432,7 @@ pub(super) async fn serve_sessions_inner(
                                         encoder.name(),
                                     );
                                     if let Some(s) = &session {
-                                        s.keyframe.store(true, Ordering::Release);
+                                        s.link.request_keyframe(KeyframeCause::InternalReset);
                                     }
                                     redraw_pacer.reset();
                                     info!(target: super::LOG_TARGET,
@@ -476,10 +472,9 @@ pub(super) async fn serve_sessions_inner(
 
                 if let Some(session) = session {
                     let tx = &session.video;
-                    let counters = &session.counters;
-                    let request = counters.frame_request();
-                    let forced = session.keyframe.swap(false, Ordering::AcqRel);
-                    let key = forced || request.needs_keyframe();
+                    let link = &session.link;
+                    let request = link.frame_request();
+                    let key = request.needs_keyframe();
                     let active = capturer.is_available() && !session.paused.load(Ordering::Acquire);
                     let eligible = if fresh {
                         active
@@ -487,11 +482,11 @@ pub(super) async fn serve_sessions_inner(
                         cache.idle_retry(session.sid, key, tx.capacity(), active)
                     };
                     let reserved = if eligible {
-                        let rates = counters.rates();
+                        let rates = link.rates();
                         // Recovery and the final idle update bypass the early
                         // pressure heuristic, but still need a real queue slot.
                         let rate = (fresh && !key).then_some(rates.published_kbps);
-                        counters.reserve_video(tx, rate, retry_waker.as_ref())
+                        link.reserve_video(tx, rate, retry_waker.as_ref())
                             .map(|permit| (permit, rates))
                     } else {
                         None
@@ -500,7 +495,7 @@ pub(super) async fn serve_sessions_inner(
                         if let Some(frame) = cache.frame() {
                             let anchor = frame_pace_anchor(Instant::now(), tick_start, frame_interval);
                             let was_native = encoder.backend().is_native();
-                            let res = encode(&mut encoder, frame, key, counters, rates)
+                            let res = encode(&mut encoder, frame, key, link, rates)
                                 .and_then(|packet| request.complete(packet));
                             // Both reconfiguration and submission can retire the native session.
                             if was_native && !encoder.backend().is_native() {
@@ -510,15 +505,12 @@ pub(super) async fn serve_sessions_inner(
                                 redraw_pacer.mark_encoded(anchor);
                             }
                             cache.encoded(session.sid, res.is_ok());
-                            dispatch_encoded_frame(permit, counters, &session.keyframe, &mut last_emitted_seq, res, forced);
+                            dispatch_encoded_frame(permit, link, &mut last_emitted_seq, res);
                         }
                     } else {
                         if eligible && fresh {
                             cache.defer(session.sid);
-                            counters.queue_backpressure.fetch_add(1, Ordering::Relaxed);
-                        }
-                        if forced {
-                            session.keyframe.store(true, Ordering::Release);
+                            link.queue_backpressure.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }

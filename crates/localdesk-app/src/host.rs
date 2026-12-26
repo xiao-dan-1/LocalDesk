@@ -5,6 +5,7 @@ mod input;
 mod prepare;
 mod session;
 mod telemetry;
+mod video_link;
 #[cfg(test)]
 mod tests;
 mod unlock;
@@ -19,7 +20,6 @@ pub use prepare::{prepare_host, prepare_host_with_capturer};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use telemetry::HostSessionCounters;
 use tracing::info;
 pub(crate) use unlock::PasswordScrub;
 

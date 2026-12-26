@@ -1,5 +1,5 @@
-use super::telemetry::QueuedVideo;
-use super::{build_monitor_list_msg, HostSessionCounters};
+use super::video_link::{HostVideoLink, KeyframeCause, QueuedVideo};
+use super::build_monitor_list_msg;
 use anyhow::Result;
 use localdesk_core::{CapturedFrame, ScreenCapturer};
 use localdesk_proto::ControlMsg;
@@ -96,8 +96,7 @@ pub(super) struct ActiveSessionSnapshot {
     pub sid: u64,
     pub video: mpsc::Sender<QueuedVideo>,
     pub control: mpsc::UnboundedSender<ControlMsg>,
-    pub counters: Arc<HostSessionCounters>,
-    pub keyframe: AtomicBool,
+    pub link: Arc<HostVideoLink>,
     pub paused: AtomicBool,
     pub initial_cursor: AtomicBool,
     pub resolution_request: Mutex<Option<(u32, u32)>>,
@@ -112,14 +111,13 @@ impl ActiveSessionSnapshot {
         sid: u64,
         video: mpsc::Sender<QueuedVideo>,
         control: mpsc::UnboundedSender<ControlMsg>,
-        counters: Arc<HostSessionCounters>,
+        link: Arc<HostVideoLink>,
     ) -> Self {
         Self {
             sid,
             video,
             control,
-            counters,
-            keyframe: AtomicBool::new(true),
+            link,
             paused: AtomicBool::new(false),
             initial_cursor: AtomicBool::new(true),
             resolution_request: Mutex::default(),
@@ -148,14 +146,14 @@ impl ActiveSessions {
 
     pub(super) fn request_keyframe(&self) {
         if let Some(s) = self.slot().as_ref() {
-            s.keyframe.store(true, Ordering::Release);
+            s.link.request_keyframe(KeyframeCause::InternalReset);
         }
     }
 
     pub(super) fn monitor_changed(&self) {
         if let Some(s) = self.slot().as_ref() {
             s.initial_cursor.store(true, Ordering::Release);
-            s.keyframe.store(true, Ordering::Release);
+            s.link.request_keyframe(KeyframeCause::InternalReset);
         }
     }
 
@@ -192,7 +190,7 @@ impl ActiveSessions {
 
     pub(super) fn keyframe_requested(&self) -> bool {
         self.slot().as_ref().is_some_and(|s| {
-            s.keyframe.load(Ordering::Acquire) || s.counters.frame_request().needs_keyframe()
+            s.link.frame_request().needs_keyframe()
         })
     }
 
@@ -324,9 +322,22 @@ mod tests {
         assert!(Arc::ptr_eq(&current, &next));
         assert!(current.video.same_channel(&next.video));
         assert!(current.control.same_channel(&next.control));
-        assert!(Arc::ptr_eq(&current.counters, &next.counters));
-        first.keyframe.store(false, Ordering::Release);
-        assert!(current.keyframe.load(Ordering::Acquire));
+        assert!(Arc::ptr_eq(&current.link, &next.link));
+        first.link.frame_request().complete(localdesk_core::EncodedPacket {
+            header: localdesk_proto::VideoFrameHeader {
+                seq: 0,
+                width: 16,
+                height: 16,
+                codec: localdesk_proto::VideoCodec::H264,
+                chroma: localdesk_proto::ChromaFormat::Yuv420,
+                is_keyframe: true,
+                timestamps: Default::default(),
+                payload_len: 1,
+            },
+            payload: vec![0].into(),
+        }).unwrap();
+        assert!(!first.link.frame_request().needs_keyframe());
+        assert!(current.link.frame_request().needs_keyframe());
         sessions.retire(2);
         assert_eq!(sessions.activity(), None);
     }

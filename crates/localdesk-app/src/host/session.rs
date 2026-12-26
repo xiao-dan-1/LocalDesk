@@ -4,9 +4,8 @@ use super::abr::{HostAbrLoop, PliThrottle, ABR_TICK_INTERVAL};
 use super::delivery::{ActiveSessionSnapshot, ActiveSessions};
 use super::input::InputGuard;
 use super::is_host_control_proto_error;
-use super::telemetry::{
-    spawn_video_send_task, HostSessionCounters, HostTelemetryMeta, HostTelemetryRecorder, RecentRtt,
-};
+use super::telemetry::{HostTelemetryMeta, HostTelemetryRecorder};
+use super::video_link::{spawn_video_send_task, HostVideoLink, KeyframeCause, RecentRtt};
 use super::unlock::{compute_can_unlock, compute_host_status, UnlockCoordinator};
 use crate::observability::TELEMETRY_INTERVAL;
 use crate::pli::{PliOrigin, PLI_MIN_INTERVAL};
@@ -81,7 +80,7 @@ pub(super) fn spawn_session_task(
     let bulk_tx = session.bulk_sender();
     let bulk_rx = session.bulk_receiver();
     let peer = conn.remote_address().to_string();
-    let counters = Arc::new(HostSessionCounters::new(max_bitrate_kbps));
+    let link = Arc::new(HostVideoLink::new(max_bitrate_kbps));
     let v4 = session.resolution_match_enabled();
     let mut control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
@@ -116,7 +115,7 @@ pub(super) fn spawn_session_task(
         sid,
         pkt_tx,
         ctrl_out_tx.clone(),
-        Arc::clone(&counters),
+        Arc::clone(&link),
     ));
     sessions.install(Arc::clone(&active));
     info!(target: super::LOG_TARGET,
@@ -331,7 +330,7 @@ pub(super) fn spawn_session_task(
     let mut ctrl_task = tokio::spawn(async move {
         let mut pli_throttle = PliThrottle::new(PLI_MIN_INTERVAL);
         let request_keyframe = || {
-            active.counters.request_recovery_keyframe();
+            active.link.request_keyframe(KeyframeCause::ExternalPli);
             if let Some(waker) = &capture_waker {
                 waker.wake();
             }
@@ -349,7 +348,7 @@ pub(super) fn spawn_session_task(
                     msg = &mut read => msg,
                     _ = tokio::time::sleep_until(deadline.into()) => {
                         if !stop_ctrl.load(Ordering::Acquire)
-                            && pli_throttle.retry_due(Instant::now(), active.counters.last_idr_index())
+                            && pli_throttle.retry_due(Instant::now(), active.link.last_idr_index())
                         {
                             request_keyframe();
                         }
@@ -362,7 +361,7 @@ pub(super) fn spawn_session_task(
             match message {
                 Ok(ControlMsg::RequestKeyframe { reason }) => {
                     let origin = PliOrigin::from_wire(&reason);
-                    if matches!(origin, PliOrigin::FailedStream(i) if active.counters.last_idr_index() > i) {
+                    if matches!(origin, PliOrigin::FailedStream(i) if active.link.last_idr_index() > i) {
                         continue;
                     }
                     if pli_throttle.allow(origin, Instant::now()) {
@@ -428,7 +427,10 @@ pub(super) fn spawn_session_task(
                     if prev != paused {
                         info!(target: super::LOG_TARGET, paused, "viewer updated streaming pause state");
                         if !paused {
-                            active.keyframe.store(true, Ordering::Release);
+                            active.link.request_keyframe(KeyframeCause::InternalReset);
+                            if let Some(waker) = &capture_waker {
+                                waker.wake();
+                            }
                         }
                     }
                 }
@@ -456,13 +458,13 @@ pub(super) fn spawn_session_task(
             mode,
             peer,
             meta,
-            Arc::clone(&counters),
+            Arc::clone(&link),
             conn_video.stats(),
         );
         let (mut sent_rx, video_send_task) = spawn_video_send_task(
             video_tx,
             pkt_rx,
-            Arc::clone(&counters),
+            Arc::clone(&link),
             Arc::clone(&stop_video),
         );
         let mut abr_tick = tokio::time::interval(ABR_TICK_INTERVAL);
@@ -483,12 +485,12 @@ pub(super) fn spawn_session_task(
                     }
                     if recent_rtt.due(completed) {
                         let rise = recent_rtt.sample(completed, conn_video.stats().rtt_us);
-                        counters.lock_pressure().rtt = Some((completed, rise));
+                        link.lock_pressure().rtt = Some((completed, rise));
                     }
                     telemetry.record_sent_header(&header, payload_len, sent_done_us);
                 }
                 _ = abr_tick.tick() => {
-                    abr_loop.step(conn_video.stats(), &counters);
+                    abr_loop.step(conn_video.stats(), &link);
                 }
                 _ = telemetry_tick.tick() => {
                     telemetry.emit_interval(conn_video.stats());

@@ -3,9 +3,10 @@ use super::abr::{
 };
 use super::capture_loop::{ensure_monotonic_frame_seq, frame_pace_anchor, ContinuousRedrawPacer};
 use super::prepare::ResolvedCaptureSource;
-use super::telemetry::{
-    EncoderProfile, HostCounterSnapshot, HostSessionCounters, HostTelemetryMeta,
-    HostTelemetryRecorder, RecentRtt, SentVideoStats,
+use super::telemetry::{HostTelemetryMeta, HostTelemetryRecorder, SentVideoStats};
+use super::video_link::{
+    spawn_video_send_task, EncoderProfile, HostCounterSnapshot, HostVideoLink, KeyframeCause,
+    RecentRtt,
 };
 use super::unlock::{compute_host_status, UnlockCoordinator, UnlockPrecheck};
 use super::{
@@ -306,12 +307,14 @@ fn recovery_keyframe_failure_or_older_idr_leaves_the_newest_request_pending() ->
         },
         payload: vec![0].into(),
     };
-    let counters = HostSessionCounters::default();
+    let counters = HostVideoLink::default();
+    assert!(counters.frame_request().needs_keyframe());
+    counters.frame_request().complete(packet(true))?;
     assert!(!counters.frame_request().needs_keyframe());
-    counters.request_recovery_keyframe();
+    counters.request_keyframe(KeyframeCause::ExternalPli);
     let in_flight = counters.frame_request();
     assert!(in_flight.needs_keyframe());
-    counters.request_recovery_keyframe();
+    counters.request_keyframe(KeyframeCause::ExternalPli);
     in_flight.complete(packet(true))?;
     assert!(counters.frame_request().needs_keyframe());
     let failed = counters.frame_request();
@@ -325,8 +328,6 @@ fn recovery_keyframe_failure_or_older_idr_leaves_the_newest_request_pending() ->
 
 #[tokio::test]
 async fn recovery_keyframe_rejects_an_idr_queued_before_a_second_pli() -> Result<()> {
-    use super::telemetry::spawn_video_send_task;
-
     let mut host = prepare_host_with_capturer(
         "127.0.0.1:0".parse()?,
         Box::new(SyntheticCapturer::new(160, 96)),
@@ -343,7 +344,7 @@ async fn recovery_keyframe_rejects_an_idr_queued_before_a_second_pli() -> Result
         "pli",
     );
     let (server, (client, _)) = tokio::try_join!(host.quic_host.accept(), connect)?;
-    let counters = Arc::new(HostSessionCounters::default());
+    let counters = Arc::new(HostVideoLink::default());
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let mut encode = |seq, key| {
         let request = counters.frame_request();
@@ -355,10 +356,10 @@ async fn recovery_keyframe_rejects_an_idr_queued_before_a_second_pli() -> Result
         request.complete(packet)
     };
     // Queue an entire old chain before letting the sender observe the next PLI.
-    counters.request_recovery_keyframe();
+    counters.request_keyframe(KeyframeCause::ExternalPli);
     tx.send(encode(0, true)?).await?;
     tx.send(encode(1, false)?).await?;
-    counters.request_recovery_keyframe();
+    counters.request_keyframe(KeyframeCause::ExternalPli);
     // The queue filled before the sender even began its first write. Neither
     // an ordinary picture nor a requested IDR can consume encoder state yet.
     let (wake, signal) = std::sync::mpsc::sync_channel(2);
@@ -392,17 +393,24 @@ async fn recovery_keyframe_rejects_an_idr_queued_before_a_second_pli() -> Result
 
 #[tokio::test]
 async fn repair_interrupts_a_flow_blocked_delta_without_losing_stream_identity() -> Result<()> {
-    check_blocked_repair(false).await
+    check_blocked_repair(false, KeyframeCause::ExternalPli, 1).await
 }
 
 #[tokio::test]
 async fn stopped_delta_before_pli_keeps_session_and_discards_orphans() -> Result<()> {
-    check_blocked_repair(true).await
+    check_blocked_repair(true, KeyframeCause::ExternalPli, 1).await
 }
 
-async fn check_blocked_repair(peer_stop: bool) -> Result<()> {
-    use super::telemetry::spawn_video_send_task;
+#[tokio::test]
+async fn internal_reset_cancels_flow_blocked_delta_without_inflating_pli_telemetry() -> Result<()> {
+    check_blocked_repair(false, KeyframeCause::InternalReset, 0).await
+}
 
+async fn check_blocked_repair(
+    peer_stop: bool,
+    cause: KeyframeCause,
+    expected_pli_requests: u64,
+) -> Result<()> {
     let mut host = prepare_host_with_capturer(
         "127.0.0.1:0".parse()?,
         Box::new(SyntheticCapturer::new(160, 96)),
@@ -419,7 +427,7 @@ async fn check_blocked_repair(peer_stop: bool) -> Result<()> {
         "reset",
     );
     let (server, (client, _)) = tokio::try_join!(host.quic_host.accept(), connect)?;
-    let counters = Arc::new(HostSessionCounters::default());
+    let counters = Arc::new(HostVideoLink::default());
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let (mut sent, sender) =
         spawn_video_send_task(server.video, rx, counters.clone(), Arc::default());
@@ -445,7 +453,7 @@ async fn check_blocked_repair(peer_stop: bool) -> Result<()> {
             // delta to drain before issuing the reliable repair request.
             drop(tx.reserve_many(2).await?);
         }
-        counters.request_recovery_keyframe();
+        counters.request_keyframe(cause);
         tx.send(encode(true)?).await?;
         drop(tx);
         let mut repair = client.video.accept_video_stream().await?;
@@ -460,12 +468,92 @@ async fn check_blocked_repair(peer_stop: bool) -> Result<()> {
         assert_eq!(counters.frames_sent.load(Ordering::Relaxed), 2);
         assert_eq!(counters.last_idr_index(), 2);
         assert_eq!(counters.send_dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.snapshot_counters().pli_requests, expected_pli_requests);
         assert_eq!(sent.recv().await.unwrap().0.seq, 0);
         assert_eq!(sent.recv().await.unwrap().0.seq, 3);
         assert!(sent.recv().await.is_none());
         Ok::<_, anyhow::Error>(())
     })
     .await?
+}
+
+#[test]
+fn internal_reset_frame_request_rejects_non_keyframe_packet() -> Result<()> {
+    let link = HostVideoLink::new(12_000);
+    let packet = |is_keyframe| localdesk_core::EncodedPacket {
+        header: VideoFrameHeader {
+            seq: 1,
+            width: 160,
+            height: 96,
+            codec: localdesk_proto::VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            is_keyframe,
+            timestamps: Default::default(),
+            payload_len: 1,
+        },
+        payload: vec![0].into(),
+    };
+    link.frame_request().complete(packet(true))?;
+    link.request_keyframe(KeyframeCause::InternalReset);
+    assert!(link.frame_request().needs_keyframe());
+    assert!(link.frame_request().complete(packet(false)).is_err());
+    assert!(link.frame_request().needs_keyframe());
+    link.frame_request().complete(packet(true))?;
+    assert!(!link.frame_request().needs_keyframe());
+    assert_eq!(link.snapshot_counters().pli_requests, 0);
+    Ok(())
+}
+
+#[test]
+fn new_host_video_link_demands_initial_idr_with_zero_pli_telemetry() -> Result<()> {
+    let link = HostVideoLink::new(12_000);
+    let packet = |is_keyframe| localdesk_core::EncodedPacket {
+        header: VideoFrameHeader {
+            seq: 1,
+            width: 160,
+            height: 96,
+            codec: localdesk_proto::VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            is_keyframe,
+            timestamps: Default::default(),
+            payload_len: 1,
+        },
+        payload: vec![0].into(),
+    };
+    assert!(link.frame_request().needs_keyframe());
+    assert_eq!(link.snapshot_counters().pli_requests, 0);
+    assert!(link.frame_request().complete(packet(false)).is_err());
+    assert!(link.frame_request().needs_keyframe());
+    link.frame_request().complete(packet(true))?;
+    assert!(!link.frame_request().needs_keyframe());
+    link.request_keyframe(KeyframeCause::InternalReset);
+    assert!(link.frame_request().needs_keyframe());
+    assert_eq!(link.snapshot_counters().pli_requests, 0);
+    assert!(link.frame_request().complete(packet(false)).is_err());
+    assert!(link.frame_request().needs_keyframe());
+    link.frame_request().complete(packet(true))?;
+    assert!(!link.frame_request().needs_keyframe());
+    link.frame_request().complete(packet(false))?;
+    Ok(())
+}
+
+#[test]
+fn host_telemetry_and_delivery_l1_boundary_fitness() {
+    let telemetry = include_str!("telemetry.rs");
+    for forbidden in [
+        "VideoSender",
+        "tokio::spawn",
+        "SendPressure",
+        "FrameRequest",
+        "PendingWrite",
+        "send_video_frame_until",
+        "RateSnapshot",
+    ] {
+        assert!(!telemetry.contains(forbidden), "telemetry.rs contains {forbidden}");
+    }
+    let delivery = include_str!("delivery.rs");
+    assert!(!delivery.contains("pub keyframe:"));
+    assert!(!delivery.contains("keyframe: AtomicBool"));
 }
 
 #[tokio::test]
@@ -616,7 +704,7 @@ impl localdesk_core::CaptureWake for TestCaptureWake {
 
 #[test]
 fn blocked_writer_keeps_last_slot_for_repair_or_final_update_without_rtt() {
-    let counters = HostSessionCounters::new(12_000);
+    let counters = HostVideoLink::new(12_000);
     let (tx, _rx) = tokio::sync::mpsc::channel(2);
     let pending = counters.begin_write(Instant::now() - Duration::from_millis(30), 24_000);
     let first = counters.reserve_video(&tx, Some(12_000), None).unwrap();
@@ -630,7 +718,7 @@ fn blocked_writer_keeps_last_slot_for_repair_or_final_update_without_rtt() {
 
 #[test]
 fn soft_pressure_wakes_once_on_completion_unless_superseded() {
-    let counters = HostSessionCounters::default();
+    let counters = HostVideoLink::default();
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let (wake, signal) = std::sync::mpsc::sync_channel(2);
     let wake: Arc<dyn localdesk_core::CaptureWake> = Arc::new(TestCaptureWake(wake));
@@ -1275,7 +1363,7 @@ fn bug21_stats_truncated_tracks_overflow_accurately() {
         chroma: ChromaFormat::Yuv420,
         encoder: "x264".into(),
     };
-    let counters = Arc::new(HostSessionCounters::default());
+    let counters = Arc::new(HostVideoLink::default());
     let mut rec = HostTelemetryRecorder::new(
         1,
         "persistent",
@@ -2162,7 +2250,7 @@ fn test_encoder_profile(spaced: bool) -> EncoderProfile {
 fn abr_trace_for_encoder(ticks: &[AbrSample], space_drops: bool) -> Vec<(u32, u32)> {
     let mut stats = QuicStatsSnapshot::default();
     let mut host = HostAbrLoop::new(12_000, 60, stats);
-    let counters = HostSessionCounters::new(12_000);
+    let counters = HostVideoLink::new(12_000);
     counters.rates.lock().unwrap().encoder = Some(test_encoder_profile(space_drops));
     let start = Instant::now();
     let mut targets = Vec::new();
@@ -2240,7 +2328,7 @@ fn host_abr_uses_configured_cap_and_actual_elapsed_time() {
     // Only the second rate reaches it with the 15% publication margin.
     for (measured_kbps, expected) in [(3_200_u64, 12_000), (4_800, 8_400)] {
         let mut stats = QuicStatsSnapshot::default();
-        let counters = HostSessionCounters::new(12_000);
+        let counters = HostVideoLink::new(12_000);
         let mut host = HostAbrLoop::new(12_000, 48, stats);
         let start = Instant::now();
         host.step_at(stats, &counters, start);
@@ -2273,7 +2361,7 @@ fn host_abr_idle_and_low_fps_never_falsely_recover() {
 fn abr_deferred_recovery_can_escape_a_low_encoder_cap() {
     let mut stats = QuicStatsSnapshot::default();
     let mut host = HostAbrLoop::new(12_000, 60, stats);
-    let counters = HostSessionCounters::new(12_000);
+    let counters = HostVideoLink::new(12_000);
     counters.rates.lock().unwrap().encoder = Some(test_encoder_profile(true));
     let start = Instant::now();
     for i in 0..=15 {
@@ -2310,7 +2398,7 @@ fn abr_app_limited_tick_blocks_deferred_recovery_at_cap() {
 
 #[test]
 fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
-    let counters = HostSessionCounters::new(12_000);
+    let counters = HostVideoLink::new(12_000);
     let mut stats = QuicStatsSnapshot::default();
     let mut abr = HostAbrLoop::new(12_000, 60, stats);
     let now = Instant::now();
@@ -2367,7 +2455,7 @@ fn abr_failed_update_preserves_accepted_rate_and_refreshes_fallback() {
 
 #[test]
 fn monotonic_send_pressure_distinguishes_idle_zero_and_expiry() {
-    let counters = HostSessionCounters::new(12_000);
+    let counters = HostVideoLink::new(12_000);
     let origin = Instant::now();
     let sample = |at| counters.pressure.lock().unwrap().sample(at, 1, 12_000);
     assert!(sample(origin).is_none());

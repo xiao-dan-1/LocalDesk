@@ -1,6 +1,6 @@
 //! PLI throttling and adaptive bitrate decisions for the active encoder.
 
-use super::telemetry::{EncoderProfile, HostSessionCounters};
+use super::video_link::{EncoderProfile, HostVideoLink};
 use crate::pli::PliOrigin;
 use anyhow::Result;
 use localdesk_core::{AbrAdmission, AbrCadence, AbrController, AbrSample};
@@ -132,11 +132,11 @@ impl HostAbrLoop {
         }
     }
 
-    pub(super) fn step(&mut self, cur_quic: QuicStatsSnapshot, counters: &HostSessionCounters) {
+    pub(super) fn step(&mut self, cur_quic: QuicStatsSnapshot, counters: &HostVideoLink) {
         self.step_at(cur_quic, counters, Instant::now());
     }
 
-    pub(super) fn step_at(&mut self, cur_quic: QuicStatsSnapshot, counters: &HostSessionCounters, now: Instant) {
+    pub(super) fn step_at(&mut self, cur_quic: QuicStatsSnapshot, counters: &HostVideoLink, now: Instant) {
         let qd = cur_quic.delta_since(&self.prev_quic);
         self.prev_quic = cur_quic;
 
