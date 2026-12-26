@@ -2,7 +2,8 @@
 
 #[cfg(target_os = "windows")]
 use super::shared::wake_viewer_latest;
-use super::{shared::ViewerDisplayMeta, LatestFrameSlot};
+use super::shared::{lock_unpoison, ViewerDisplayMeta};
+use super::LatestFrameSlot;
 use localdesk_core::{LatencyReport, LatencyStats};
 use localdesk_proto::keymap::is_gui_key;
 use localdesk_proto::MonitorInfoMsg;
@@ -77,16 +78,14 @@ pub(super) fn refresh_viewer_title(
     last_hud: &mut Instant,
 ) {
     let report = stats.report();
-    let (host_name, encoder_label, monitor_badge) = display_meta
-        .lock()
-        .map(|g| {
-            (
-                g.host_name.clone(),
-                g.encoder_label.clone(),
-                format_monitor_badge(&g.monitors, g.active_monitor),
-            )
-        })
-        .unwrap_or_else(|_| ("host".to_string(), "video".to_string(), None));
+    let (host_name, encoder_label, monitor_badge) = {
+        let g = lock_unpoison(display_meta);
+        (
+            g.host_name.clone(),
+            g.encoder_label.clone(),
+            format_monitor_badge(&g.monitors, g.active_monitor),
+        )
+    };
     let title = format_viewer_title(&ViewerTitleParams {
         host_name: &host_name,
         stream_w: state.stream_w,
@@ -218,10 +217,8 @@ pub(crate) fn format_monitor_badge(
 }
 
 pub(super) fn next_monitor_from_meta(display_meta: &Mutex<ViewerDisplayMeta>) -> Option<u32> {
-    display_meta
-        .lock()
-        .ok()
-        .and_then(|g| next_monitor_index(&g.monitors, g.active_monitor))
+    let g = lock_unpoison(display_meta);
+    next_monitor_index(&g.monitors, g.active_monitor)
 }
 
 /// Formats the Viewer window title, placing `RECONNECTING`, `HOST LOCKED`, or `GRABBED` and

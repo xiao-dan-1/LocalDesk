@@ -23,7 +23,7 @@ use sdl2::pixels::PixelFormatEnum;
 use sdl2::rect::Rect;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -42,7 +42,8 @@ fn probe_clock_does_not_publish_a_missing_or_mismatched_sample() {
 #[test]
 fn clipboard_text_deduplicates_local_changes_and_remote_echoes() {
     let (tx, mut rx) = ControlTx::channel();
-    let ctrl = Arc::new(Mutex::new(Some(tx)));
+    let ctrl = ViewerUiShared::new(String::new(), String::new());
+    assert!(ctrl.enter_connected(tx, String::new(), String::new(), None));
     let mut forwarder = ClipboardForwarder {
         last_local_clip: Some("initial".into()),
         ..Default::default()
@@ -641,9 +642,9 @@ async fn check_recovery_idr(
         QuicClient::connect(addr, &id.fingerprint_sha256, &id.pairing_token, "viewer-test"),
     )?;
     let info = parse_welcome_info(welcome, "libx264")?;
-    let shared = ViewerUiShared::new(info.host_name.clone(), info.encoder_label.clone());
+    let shared = Arc::new(ViewerUiShared::new(info.host_name.clone(), info.encoder_label.clone()));
     let workers =
-        spawn_session_workers(client, &info, FfmpegH264Decoder::new()?, addr, &shared, true);
+        spawn_session_workers(client, &info, FfmpegH264Decoder::new()?, addr, &shared, WorkerMode::Standalone);
     let next_seq = || async {
         loop {
             if let Some((frame, _, _, _)) = shared.latest.take_frame()? {
@@ -912,7 +913,7 @@ async fn supervise_viewer_reconnects_on_host_restart_and_stops_on_takeover_or_au
     );
     expect_frame(&shared_a.latest, 101, 224).await;
 
-    shared_a.ui_closed.store(true, Ordering::Release);
+    shared_a.mark_closed();
     let _ = ui_tx_a.send(true);
     let _ = sup_a.await;
     let (_s2, host2) = host_task_a.await.expect("host_task_a");
@@ -2204,3 +2205,236 @@ fn osd_overlay_present_overhead_ab() {
 
 #[cfg(target_os = "linux")]
 mod input_echo;
+
+#[test]
+fn viewer_l1_session_and_acyclic_boundary_fitness() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    let telemetry = include_str!("telemetry.rs");
+    assert!(!telemetry.contains("struct AtomicConnState"));
+    assert!(!telemetry.contains("enum ConnState"));
+    let fields = include_str!("shared.rs")
+        .split_once("struct ViewerUiShared {")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    for name in [
+        "conn_state",
+        "reconnect_banner",
+        "ctrl_slot",
+        "host_locked",
+        "input_block_reason",
+        "ui_closed",
+    ] {
+        assert!(
+            !fields.contains(&format!("{name}:")),
+            "independent field {name}"
+        );
+    }
+    assert!(fields.lines().filter(|s| s.contains(':')).count() <= 13);
+    let body = include_str!("sdl_loop.rs")
+        .split_once("fn run_sdl_inner(")
+        .unwrap()
+        .1;
+    let lines = body.lines().position(|s| s == "}").unwrap() + 1;
+    assert!(lines <= 400, "run_sdl_inner grew to {lines} lines");
+
+    type Graph = BTreeMap<String, BTreeSet<String>>;
+    fn scan(dir: &Path, parent: Option<&str>, graph: &mut Graph) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            if name == "tests" || name.ends_with("_tests") {
+                continue;
+            }
+            let module = parent.unwrap_or(name);
+            if path.is_dir() {
+                scan(&path, Some(module), graph);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let src = std::fs::read_to_string(&path).unwrap();
+                let production = src.split("#[cfg(test)]").next().unwrap();
+                let deps = graph.entry(module.to_owned()).or_default();
+                for line in production.lines() {
+                    let code = line.split("//").next().unwrap();
+                    for tail in code.split("crate::").skip(1) {
+                        let dep = tail
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap();
+                        if !dep.is_empty() && dep != module {
+                            deps.insert(dep.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut graph = Graph::new();
+    scan(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        None,
+        &mut graph,
+    );
+    let cuda = graph["cuda_gl"].clone();
+    assert!(graph["viewport"].is_empty());
+    // Kahn's algorithm, removing leaves from the dependency side.
+    while !graph.is_empty() {
+        let before = graph.len();
+        let names: BTreeSet<_> = graph.keys().cloned().collect();
+        graph.retain(|_, deps| !deps.is_disjoint(&names));
+        assert!(graph.len() < before, "production module cycle in {graph:?}");
+    }
+    assert!(
+        !cuda.contains("viewer") && !cuda.contains("osd"),
+        "cuda_gl -> {cuda:?}"
+    );
+}
+
+#[test]
+fn session_phase_transitions_never_expose_torn_connected_or_reconnecting_state() {
+    use super::shared::SessionUiSnapshot::*;
+    let ui = ViewerUiShared::new(String::new(), String::new());
+    let connect = |tx| ui.enter_connected(tx, "host".into(), "encoder".into(), None);
+    let rejected = || {
+        assert_eq!(ui.set_host_locked(true), None);
+        assert!(!ui.set_input_block_reason(Some("late".into())));
+        assert!(!ui.send_control_msg(ControlMsg::SetStreaming { paused: true }));
+    };
+    let clean = Connected {
+        host_locked: false,
+        input_block_reason: None,
+    };
+    ui.update_reconnect_banner("stale");
+    assert_eq!(ui.session_snapshot(), Connecting);
+    rejected();
+    let (tx, mut rx) = ControlTx::channel();
+    assert!(connect(tx));
+    ui.update_reconnect_banner("stale");
+    assert_eq!(ui.session_snapshot(), clean);
+    assert!(ui.send_control_msg(ControlMsg::SetStreaming { paused: false }));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        input::QueuedControl::Single(ControlMsg::SetStreaming { paused: false })
+    );
+    assert_eq!(ui.set_host_locked(true), Some(true));
+    assert_eq!(ui.set_host_locked(true), Some(false));
+    assert!(ui.set_input_block_reason(Some("uipi".into())));
+    assert_eq!(
+        ui.session_snapshot(),
+        Connected {
+            host_locked: true,
+            input_block_reason: Some("uipi".into()),
+        }
+    );
+    ui.enter_reconnecting("RECONNECTING #1");
+    rejected();
+    assert!(rx.is_closed());
+    assert_eq!(
+        ui.session_snapshot(),
+        Reconnecting {
+            banner: "RECONNECTING #1".into()
+        }
+    );
+    ui.update_reconnect_banner("RECONNECTING #2");
+    assert_eq!(
+        ui.session_snapshot(),
+        Reconnecting {
+            banner: "RECONNECTING #2".into()
+        }
+    );
+    let (tx, rx) = ControlTx::channel();
+    assert!(connect(tx));
+    assert_eq!(ui.session_snapshot(), clean);
+    ui.mark_closed();
+    assert!(rx.is_closed());
+    rejected();
+    ui.update_reconnect_banner("late");
+    ui.enter_reconnecting("late");
+    assert!(!connect(ControlTx::channel().0));
+    assert!(ui.is_closed());
+    assert_eq!(ui.session_snapshot(), Closed);
+
+    let ui = ViewerUiShared::new(String::new(), String::new());
+    let (tx, _rx) = ControlTx::channel();
+    // Rendezvous keeps both phases observable even on a single-core runner.
+    std::thread::scope(|scope| {
+        let (ready, sample) = std::sync::mpsc::sync_channel(0);
+        let (ack, resume) = std::sync::mpsc::sync_channel(0);
+        let shared = &ui;
+        scope.spawn(move || {
+            for i in 0..2048 {
+                assert!(shared.enter_connected(tx.clone(), String::new(), String::new(), None));
+                if i % 128 == 0 {
+                    ready.send(true).unwrap();
+                    resume.recv().unwrap();
+                }
+                shared.enter_reconnecting("retry");
+                if i % 128 == 0 {
+                    ready.send(false).unwrap();
+                    resume.recv().unwrap();
+                }
+            }
+            shared.mark_closed();
+        });
+        while let Ok(connected) = sample.recv() {
+            assert!(!ui.is_closed());
+            assert_eq!(
+                ui.session_snapshot(),
+                if connected {
+                    clean.clone()
+                } else {
+                    Reconnecting {
+                        banner: "retry".into(),
+                    }
+                }
+            );
+            assert_eq!(
+                ui.send_control_msg(ControlMsg::SetStreaming { paused: false }),
+                connected
+            );
+            ack.send(()).unwrap();
+            for _ in 0..128 {
+                let closed = ui.is_closed();
+                let snap = ui.session_snapshot();
+                assert!(!closed || snap == Closed);
+                match snap {
+                    Connected { .. } => assert_eq!(snap, clean),
+                    Reconnecting { banner } => assert_eq!(banner, "retry"),
+                    Closed => assert!(ui.is_closed()),
+                    Connecting => panic!("regressed to Connecting"),
+                }
+            }
+        }
+    });
+    assert!(ui.is_closed());
+    assert_eq!(ui.session_snapshot(), Closed);
+}
+
+#[test]
+fn viewport_geometry_contracts_work_without_viewer_coupling() {
+    use crate::viewport::{compute_osd_rect, compute_viewport_rect, OverlayPosition};
+    assert_eq!(
+        compute_viewport_rect(2400, 900, 1600, 900),
+        (400, 0, 1600, 900)
+    );
+    assert_eq!(
+        compute_viewport_rect(900, 1600, 900, 600),
+        (0, 500, 900, 600)
+    );
+    for pos in [
+        OverlayPosition::Predicted(0.25, 0.5),
+        OverlayPosition::Reported(25.0 / 99.0, 25.0 / 49.0),
+    ] {
+        assert_eq!(
+            pos.cursor_rect((100, 50), (20, 10, 200, 100), (16, 12), (3, 4)),
+            Rect::new(64, 52, 32, 24)
+        );
+    }
+    assert_eq!(compute_osd_rect(3840, 2160, 960, 480), (16, 16, 960, 480));
+    assert_eq!(compute_osd_rect(252, 160, 960, 480), (6, 6, 240, 120));
+    assert_eq!(compute_osd_rect(0, 0, 0, 0), (0, 0, 1, 1));
+}

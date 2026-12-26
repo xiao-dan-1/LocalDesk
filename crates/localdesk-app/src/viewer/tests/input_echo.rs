@@ -102,8 +102,8 @@ async fn input_pixel_echo() -> Result<()> {
         let info = parse_welcome_info(welcome, "unknown")?;
         let decoder = FfmpegH264Decoder::new_for_codec(info.host_codec)?;
         eprintln!("CODEC {height} {} {}", info.encoder_label, decoder.name());
-        let shared = ViewerUiShared::new(info.host_name.clone(), info.encoder_label.clone());
-        let workers = spawn_session_workers(client, &info, decoder, addr, &shared, true);
+        let shared = Arc::new(ViewerUiShared::new(info.host_name.clone(), info.encoder_label.clone()));
+        let workers = spawn_session_workers(client, &info, decoder, addr, &shared, WorkerMode::Standalone);
         let mut canvas = video
             .window("echo", width, height)
             .hidden()
@@ -155,11 +155,11 @@ async fn input_pixel_echo() -> Result<()> {
                         .checked_sub(start.elapsed())
                         .context("no visible input echo")?;
                     if let Some(item) =
-                        shared.latest.wait_and_take_frame(&shared.ui_closed, left)?
+                        shared.latest.wait_and_take_frame(shared.close_flag(), left)?
                     {
                         break item;
                     }
-                    anyhow::ensure!(!shared.ui_closed.load(Ordering::Acquire), "early close");
+                    anyhow::ensure!(!shared.is_closed(), "early close");
                 };
                 let raw = match frame {
                     DecodedFrame::Cpu(raw) => raw,
@@ -200,6 +200,7 @@ async fn input_pixel_echo() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         }
         .await;
+        shared.mark_closed();
         workers.abort_and_close(b"echo done").await;
         stop.store(true, Ordering::Release);
         tokio::time::timeout(timeout, host).await???;

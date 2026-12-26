@@ -25,40 +25,7 @@ pub fn choose_osd_scale(drawable_w: u32, drawable_h: u32, logical_w: u32, logica
     }
 }
 
-/// Computes top-left placement `(x, y, dst_w, dst_h)` for an OSD texture of size `(osd_w, osd_h)`.
-/// Keeps 1:1 native scale whenever it fits inside `(drawable_w - 2*margin, drawable_h - 2*margin)`,
-/// and proportionally downscales only when the window is smaller than the panel.
-pub fn compute_osd_rect(
-    drawable_w: u32,
-    drawable_h: u32,
-    osd_w: u32,
-    osd_h: u32,
-) -> (i32, i32, u32, u32) {
-    let dw = drawable_w.max(1);
-    let dh = drawable_h.max(1);
-    let ow = osd_w.max(1);
-    let oh = osd_h.max(1);
-
-    let margin = (dw.min(dh) / 40).clamp(6, 16);
-    let avail_w = dw.saturating_sub(margin.saturating_mul(2)).max(1);
-    let avail_h = dh.saturating_sub(margin.saturating_mul(2)).max(1);
-
-    let (dst_w, dst_h) = if ow <= avail_w && oh <= avail_h {
-        (ow, oh)
-    } else {
-        let sx = avail_w as f32 / ow as f32;
-        let sy = avail_h as f32 / oh as f32;
-        let scale = sx.min(sy);
-        (
-            ((ow as f32 * scale).floor() as u32).clamp(1, avail_w),
-            ((oh as f32 * scale).floor() as u32).clamp(1, avail_h),
-        )
-    };
-
-    let x = margin.min(dw.saturating_sub(dst_w)) as i32;
-    let y = margin.min(dh.saturating_sub(dst_h)) as i32;
-    (x, y, dst_w, dst_h)
-}
+pub use crate::viewport::compute_osd_rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RatePoint {

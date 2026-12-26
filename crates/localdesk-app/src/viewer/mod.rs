@@ -19,6 +19,7 @@ mod sdl_loop;
 mod session;
 mod shared;
 mod telemetry;
+mod ui_state;
 mod unlock;
 mod window;
 
@@ -39,13 +40,12 @@ pub(crate) use display::{
     fit_window_size, present_frame, should_hide_local_cursor, SdlTexTarget, ViewCursorOverlay,
     ViewOsdOverlay, ViewerDisplay,
 };
-pub(crate) use input::{
-    compute_viewport_rect, window_pos_to_normalized, ControlTxSlot, MouseCoalescer,
-};
+pub(crate) use crate::viewport::{compute_viewport_rect, OverlayPosition};
+pub(crate) use input::{window_pos_to_normalized, MouseCoalescer};
 use publication::FrameSlot;
 pub(crate) use reorder::VideoReorderBuffer;
 pub(crate) use session::*;
-pub(crate) use shared::{push_recycled_frame_buf, OverlayPosition, RemoteCursorState, ViewerUiShared};
+pub(crate) use shared::{push_recycled_frame_buf, RemoteCursorState, ViewerUiShared};
 pub(crate) use telemetry::*;
 pub(crate) use unlock::connect_client_session;
 pub(crate) use window::*;

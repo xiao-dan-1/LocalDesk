@@ -1,4 +1,4 @@
-//! Connection state, reconnect backoff and per-session telemetry.
+//! Reconnect backoff and per-session telemetry.
 
 use crate::observability::{
     chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
@@ -9,39 +9,12 @@ use crate::osd::OsdSourceSnapshot;
 use localdesk_core::{ClockOffsetEstimator, LatencyStats, StageSummary};
 use localdesk_proto::{ChromaFormat, FrameTimestamps};
 use localdesk_transport::{QuicStatsSnapshot, SessionHandle};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(500);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_millis(5000);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(super) enum ConnState {
-    Connected = 0,
-    Reconnecting = 1,
-}
-
-#[derive(Debug)]
-pub(super) struct AtomicConnState(AtomicU8);
-
-impl AtomicConnState {
-    pub(super) fn new(state: ConnState) -> Self {
-        Self(AtomicU8::new(state as u8))
-    }
-
-    pub(super) fn load(&self, order: Ordering) -> ConnState {
-        match self.0.load(order) {
-            0 => ConnState::Connected,
-            _ => ConnState::Reconnecting,
-        }
-    }
-
-    pub(super) fn store(&self, state: ConnState, order: Ordering) {
-        self.0.store(state as u8, order);
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReconnectPolicy {

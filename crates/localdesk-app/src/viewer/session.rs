@@ -10,8 +10,7 @@ use super::{
     reads::InFlightVideoReads,
     reorder::VIDEO_STALL_TIMEOUT,
     sdl_loop::run_sdl_inner,
-    shared::wake_viewer_latest,
-    telemetry::ConnState,
+    shared::{lock_unpoison, wake_viewer_latest},
     LatestFrameSlot, ReconnectPolicy, RemoteCursorState, VideoReorderBuffer, ViewerLatest,
     ViewerOptions, ViewerTelemetryCounters, ViewerTelemetryMeta, ViewerTelemetryRecorder,
     ViewerUiShared,
@@ -171,7 +170,8 @@ fn apply_remote_cursor_pos(
 ) {
     if let Some(pos) = normalize_cursor_pos(x, y) {
         let mut should_wake = false;
-        if let Ok(mut guard) = remote_cursor.lock() {
+        {
+            let mut guard = lock_unpoison(remote_cursor);
             guard.pos = Some(pos);
             guard.pos_version = guard.pos_version.wrapping_add(1);
             guard.visible = visible;
@@ -186,13 +186,22 @@ fn apply_remote_cursor_pos(
     }
 }
 
+pub(crate) enum WorkerMode {
+    Standalone,
+    Desktop {
+        session_id: u64,
+        telemetry_mode: &'static str,
+        match_resolution: bool,
+    },
+}
+
 pub(crate) fn spawn_session_workers(
     session: ClientSession,
     info: &WelcomeInfo,
     decoder: FfmpegH264Decoder,
     peer_addr: SocketAddr,
-    shared: &ViewerUiShared,
-    wake_ui_on_stop: bool,
+    shared: &Arc<ViewerUiShared>,
+    mode: WorkerMode,
 ) -> SessionWorkers {
     let decoder_name = decoder.name().to_string();
     let conn_handle = session.handle();
@@ -217,11 +226,48 @@ pub(crate) fn spawn_session_workers(
     ));
     let session_stop = Arc::new(AtomicBool::new(false));
 
+    let resolution_v4 = session.resolution_match_enabled();
     let control_tx = session.control_tx;
     let mut control_rx = session.control_rx;
     let video_rx = session.video;
 
     let (ctrl_out_tx, ctrl_out_rx) = ControlTx::channel();
+    // Publish the channel before any worker can receive initial status or cursor packets.
+    let recorder = match mode {
+        WorkerMode::Desktop {
+            session_id,
+            telemetry_mode,
+            match_resolution,
+        } => {
+            lock_unpoison(&shared.resolution).connected(
+                match_resolution,
+                resolution_v4,
+                (info.stream_w, info.stream_h),
+                &ctrl_out_tx,
+            );
+            Some(ViewerTelemetryRecorder::new(
+                session_id,
+                telemetry_mode,
+                telemetry_meta.clone(),
+                conn_handle.clone(),
+                Arc::clone(&telemetry_counters),
+                Arc::clone(&shared.clock_offset_us),
+            ))
+        }
+        WorkerMode::Standalone => None,
+    };
+    let wake_ui_on_stop = matches!(mode, WorkerMode::Standalone);
+    if !shared.enter_connected(
+        ctrl_out_tx.clone(),
+        info.host_name.clone(),
+        info.encoder_label.clone(),
+        recorder,
+    ) {
+        lock_unpoison(&shared.resolution).disconnected();
+        session_stop.store(true, Ordering::Release);
+    } else if shared.stream_paused.load(Ordering::Acquire) {
+        shared.send_control_msg(ControlMsg::SetStreaming { paused: true });
+    }
 
     let stop_dgram_rx = Arc::clone(&session_stop);
     let cursor_dgram_rx = Arc::clone(&shared.remote_cursor);
@@ -234,12 +280,7 @@ pub(crate) fn spawn_session_workers(
                     break;
                 }
                 match rx.recv_datagram().await {
-                    Ok(DatagramMsg::CursorPos {
-                        seq,
-                        x,
-                        y,
-                        visible,
-                    }) => {
+                    Ok(DatagramMsg::CursorPos { seq, x, y, visible }) => {
                         if seq_guard.accept(seq) {
                             apply_remote_cursor_pos(
                                 &cursor_dgram_rx,
@@ -264,44 +305,39 @@ pub(crate) fn spawn_session_workers(
         Arc::clone(&telemetry_counters),
     ));
 
-    let bulk_send_task = tokio::spawn(Arc::clone(&shared.outgoing_clip_png_slot).send_images(
-        bulk_tx,
-        Arc::clone(&session_stop),
-        "viewer->host",
-    ));
+    let bulk_send_task = tokio::spawn(
+        Arc::clone(&shared.clipboard.outgoing_clip_png_slot).send_images(
+            bulk_tx,
+            Arc::clone(&session_stop),
+            "viewer->host",
+        ),
+    );
 
     let stop_bulk_rx = Arc::clone(&session_stop);
-    let in_png_slot = Arc::clone(&shared.incoming_clip_png);
+    let in_png_slot = Arc::clone(&shared.clipboard.incoming_clip_png);
     let latest_bulk_rx = Arc::clone(&shared.latest);
     let bulk_recv_task = tokio::spawn(async move {
         while let Some(png) = crate::bulk::next_image(&bulk_rx, &stop_bulk_rx, "viewer").await {
-            if let Ok(mut guard) = in_png_slot.lock() {
-                *guard = Some(png);
-            }
+            *lock_unpoison(&in_png_slot) = Some(png);
             wake_viewer_latest(&latest_bulk_rx, false);
         }
     });
 
     let stop_ctrl_rx = Arc::clone(&session_stop);
     let offset_ctrl_rx = Arc::clone(&shared.clock_offset_us);
-    let clip_ctrl_rx = Arc::clone(&shared.incoming_clip);
+    let clip_ctrl_rx = Arc::clone(&shared.clipboard.incoming_clip);
     let counters_ctrl_rx = Arc::clone(&telemetry_counters);
-    let locked_ctrl_rx = Arc::clone(&shared.host_locked);
-    let input_block_ctrl_rx = Arc::clone(&shared.input_block_reason);
+    let ctrl_ui = Arc::clone(shared);
     let latest_ctrl_rx = Arc::clone(&shared.latest);
     let cursor_ctrl_rx = Arc::clone(&shared.remote_cursor);
     let resolution = Arc::clone(&shared.resolution);
-    let display_meta_ctrl_rx = Arc::clone(&shared.display_meta);
-    let monitor_dirty_ctrl_rx = Arc::clone(&shared.monitor_meta_dirty);
-    let ui_closed_ctrl_rx = Arc::clone(&shared.ui_closed);
+
     let ctrl_recv_task = tokio::spawn(async move {
         loop {
             let msg = match control_rx.recv_control().await {
                 Ok(msg) => msg,
                 Err(err) => {
-                    if !stop_ctrl_rx.load(Ordering::Acquire)
-                        && !ui_closed_ctrl_rx.load(Ordering::Acquire)
-                    {
+                    if !stop_ctrl_rx.load(Ordering::Acquire) && !ctrl_ui.is_closed() {
                         warn!(target: super::LOG_TARGET, error = %err, "viewer control channel closed; ending session");
                     } else {
                         debug!(target: super::LOG_TARGET, error = %err, "viewer control channel closed");
@@ -312,9 +348,7 @@ pub(crate) fn spawn_session_workers(
             match msg {
                 ControlMsg::Pong { client_us, host_us } => {
                     let t3 = unix_now_us();
-                    let Ok(mut clock) = counters_ctrl_rx.probe_clock.lock() else {
-                        continue;
-                    };
+                    let mut clock = lock_unpoison(&counters_ctrl_rx.probe_clock);
                     let (best_offset, best_rtt) = clock.record_pong(client_us, host_us, t3);
                     offset_ctrl_rx.store(best_offset, Ordering::Release);
                     debug!(target: super::LOG_TARGET,
@@ -324,9 +358,7 @@ pub(crate) fn spawn_session_workers(
                     );
                 }
                 ControlMsg::ClipboardText(text) => {
-                    if let Ok(mut guard) = clip_ctrl_rx.lock() {
-                        *guard = Some(text);
-                    }
+                    *lock_unpoison(&clip_ctrl_rx) = Some(text);
                 }
                 ControlMsg::CursorShape {
                     shape_hash,
@@ -347,7 +379,8 @@ pub(crate) fn spawn_session_workers(
                         && expected <= MAX_CURSOR_IMAGE_BYTES
                         && rgba.len() == expected
                     {
-                        if let Ok(mut guard) = cursor_ctrl_rx.lock() {
+                        {
+                            let mut guard = lock_unpoison(&cursor_ctrl_rx);
                             guard.active = true;
                             guard.visible = visible;
                             guard.shape = Some(Arc::new(CursorBitmap {
@@ -377,8 +410,7 @@ pub(crate) fn spawn_session_workers(
                     apply_remote_cursor_pos(&cursor_ctrl_rx, &latest_ctrl_rx, x, y, visible);
                 }
                 ControlMsg::HostStatus { locked, can_unlock } => {
-                    let prev = locked_ctrl_rx.swap(locked, Ordering::AcqRel);
-                    if locked != prev {
+                    if ctrl_ui.set_host_locked(locked) == Some(true) {
                         if locked {
                             if can_unlock {
                                 warn!(target: super::LOG_TARGET,
@@ -401,17 +433,7 @@ pub(crate) fn spawn_session_workers(
                 }
                 ControlMsg::InputBlockStatus { blocked, reason } => {
                     let next = if blocked { Some(reason) } else { None };
-                    let changed = if let Ok(mut g) = input_block_ctrl_rx.lock() {
-                        if *g != next {
-                            *g = next.clone();
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if changed {
+                    if ctrl_ui.set_input_block_reason(next.clone()) {
                         if let Some(ref why) = next {
                             warn!(target: super::LOG_TARGET,
                                 addr = %peer_addr,
@@ -441,20 +463,23 @@ pub(crate) fn spawn_session_workers(
                     active_index,
                 } => {
                     if let Some(active) = monitors.iter().find(|m| m.index == active_index) {
-                        if let Ok(mut request) = resolution.lock() {
-                            request.initial_monitor((active.width, active.height));
-                        }
+                        lock_unpoison(&resolution).initial_monitor((active.width, active.height));
                     }
                     let count = monitors.len();
-                    if let Ok(mut meta) = display_meta_ctrl_rx.lock() {
+                    {
+                        let mut meta = lock_unpoison(&ctrl_ui.display.display_meta);
                         meta.monitors = monitors;
                         meta.active_monitor = active_index;
                     }
-                    if let Ok(mut guard) = cursor_ctrl_rx.lock() {
+                    {
+                        let mut guard = lock_unpoison(&cursor_ctrl_rx);
                         guard.visible = false;
                         guard.dirty = true;
                     }
-                    monitor_dirty_ctrl_rx.store(true, Ordering::Release);
+                    ctrl_ui
+                        .display
+                        .monitor_meta_dirty
+                        .store(true, Ordering::Release);
                     info!(target: super::LOG_TARGET, count, active_index, "updated remote host monitor list");
                     wake_viewer_latest(&latest_ctrl_rx, false);
                 }
@@ -463,18 +488,19 @@ pub(crate) fn spawn_session_workers(
         }
         stop_ctrl_rx.store(true, Ordering::Release);
         if wake_ui_on_stop {
-            ui_closed_ctrl_rx.store(true, Ordering::Release);
+            ctrl_ui.mark_closed();
+        } else {
+            wake_viewer_latest(&latest_ctrl_rx, true);
         }
-        wake_viewer_latest(&latest_ctrl_rx, true);
     });
 
     let ping_ctrl_tx = ctrl_out_tx.clone();
     let ping_stop = Arc::clone(&session_stop);
-    let ping_ui_closed = Arc::clone(&shared.ui_closed);
+    let ping_ui = Arc::clone(shared);
     let ping_task = tokio::spawn(async move {
         // Send 3 fast initial probes so HUD/headless clock offset converges within ~200ms.
         for i in 0..3u8 {
-            if ping_stop.load(Ordering::Acquire) || ping_ui_closed.load(Ordering::Acquire) {
+            if ping_stop.load(Ordering::Acquire) || ping_ui.is_closed() {
                 return;
             }
             if ping_ctrl_tx
@@ -492,7 +518,7 @@ pub(crate) fn spawn_session_workers(
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
-        while !ping_stop.load(Ordering::Acquire) && !ping_ui_closed.load(Ordering::Acquire) {
+        while !ping_stop.load(Ordering::Acquire) && !ping_ui.is_closed() {
             interval.tick().await;
             if ping_ctrl_tx
                 .send(ControlMsg::Ping {
@@ -617,7 +643,7 @@ pub(crate) fn spawn_session_workers(
 
     let frames = Arc::clone(&publisher);
     let stop_rx = Arc::clone(&session_stop);
-    let ui_closed_rx = Arc::clone(&shared.ui_closed);
+    let decode_ui = Arc::clone(shared);
     let ctrl_pli = ctrl_out_tx.clone();
     let recycle_rx = Arc::clone(&shared.recycle_pool);
     let profile = shared.profile.clone();
@@ -657,7 +683,8 @@ pub(crate) fn spawn_session_workers(
                 }
             }
 
-            if let Ok(mut pool) = recycle_rx.lock() {
+            {
+                let mut pool = lock_unpoison(&recycle_rx);
                 while let Some(buf) = pool.pop() {
                     decoder.recycle_buffer(buf);
                 }
@@ -703,7 +730,7 @@ pub(crate) fn spawn_session_workers(
         }
 
         stop_rx.store(true, Ordering::Release);
-        frames.finish(wake_ui_on_stop.then_some(ui_closed_rx.as_ref()));
+        frames.finish(wake_ui_on_stop.then_some(decode_ui.as_ref()));
     });
 
     SessionWorkers {
@@ -761,58 +788,28 @@ pub(super) async fn supervise_session_lifecycle(
     let (mut cur_session, mut cur_info, mut cur_decoder) = initial;
 
     'supervisor: loop {
-        shared.host_locked.store(false, Ordering::Release);
-        if let Ok(mut g) = shared.input_block_reason.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = shared.remote_cursor.lock() {
-            *g = RemoteCursorState::default();
-        }
-        if let Ok(mut g) = shared.display_meta.lock() {
-            g.host_name = cur_info.host_name.clone();
-            g.encoder_label = cur_info.encoder_label.clone();
-        }
-        if let Ok(mut b) = shared.reconnect_banner.lock() {
-            *b = None;
-        }
-
-        let v4 = cur_session.resolution_match_enabled();
         let mut workers = spawn_session_workers(
             cur_session,
             &cur_info,
             cur_decoder,
             opts.addr,
             &shared,
-            false,
-        );
-        if let Ok(mut slot) = shared.ctrl_slot.lock() {
-            *slot = Some(workers.ctrl_out_tx.clone());
-        }
-        if let Ok(mut request) = shared.resolution.lock() {
-            request.connected(
-                opts.match_resolution,
-                v4,
-                (cur_info.stream_w, cur_info.stream_h),
-                &workers.ctrl_out_tx,
-            );
-        }
-        if shared.stream_paused.load(Ordering::Acquire) {
-            let _ = workers
-                .ctrl_out_tx
-                .send(ControlMsg::SetStreaming { paused: true });
-        }
-        if let Ok(mut rec) = shared.recorder_slot.lock() {
-            *rec = Some(ViewerTelemetryRecorder::new(
+            WorkerMode::Desktop {
                 session_id,
                 telemetry_mode,
-                workers.telemetry_meta.clone(),
-                workers.conn_handle.clone(),
-                Arc::clone(&workers.telemetry_counters),
-                Arc::clone(&shared.clock_offset_us),
-            ));
+                match_resolution: opts.match_resolution,
+            },
+        );
+        if shared.is_closed() || *ui_closed_rx.borrow() {
+            workers
+                .abort_and_close(b"viewer closed during startup")
+                .await;
+            shared.mark_closed();
+            if let Some(ref tx) = event_tx {
+                let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
+            }
+            break;
         }
-        shared.conn_state.store(ConnState::Connected, Ordering::Release);
-        wake_viewer_latest(&shared.latest, true);
         if let Some(ref tx) = event_tx {
             let _ = tx.send(SupervisorEvent::Connected(session_id));
         }
@@ -821,31 +818,27 @@ pub(super) async fn supervise_session_lifecycle(
             _ = &mut workers.decode_task => {}
             _ = &mut workers.ctrl_recv_task => {}
             _ = &mut workers.ctrl_send_task => {}
-            _ = ui_closed_rx.changed(), if !*ui_closed_rx.borrow() => {}
+            _ = ui_closed_rx.changed() => {}
         }
 
         let kind = workers.conn_handle.disconnect_kind();
+        let retry = opts.auto_reconnect && kind.is_retryable();
+        let local_close = shared.is_closed() || *ui_closed_rx.borrow();
+        if retry && !local_close {
+            shared.enter_reconnecting("RECONNECTING...");
+        } else {
+            shared.mark_closed();
+        }
         workers.abort_and_close(b"viewer session ended").await;
-        if let Ok(mut request) = shared.resolution.lock() {
-            request.disconnected();
-        }
-        if let Ok(mut slot) = shared.ctrl_slot.lock() {
-            *slot = None;
-        }
-        if let Ok(mut rec) = shared.recorder_slot.lock() {
-            if let Some(r) = rec.take() {
-                r.emit_session_end();
-            }
-        }
 
-        if shared.ui_closed.load(Ordering::Acquire) {
+        if local_close || (retry && shared.is_closed()) {
             if let Some(ref tx) = event_tx {
                 let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
             }
             break;
         }
 
-        if !opts.auto_reconnect || !kind.is_retryable() {
+        if !retry {
             match &kind {
                 DisconnectKind::EvictedByTakeover => {
                     warn!(target: super::LOG_TARGET, "viewer session evicted by another viewer takeover; not reconnecting");
@@ -860,8 +853,6 @@ pub(super) async fn supervise_session_lifecycle(
                     info!(target: super::LOG_TARGET, %reason, "viewer disconnected (--no-reconnect active)");
                 }
             }
-            shared.ui_closed.store(true, Ordering::Release);
-            wake_viewer_latest(&shared.latest, true);
             if let Some(ref tx) = event_tx {
                 let _ = tx.send(SupervisorEvent::Stopped(kind));
             }
@@ -869,33 +860,18 @@ pub(super) async fn supervise_session_lifecycle(
         }
 
         warn!(target: super::LOG_TARGET, ?kind, "viewer connection lost; starting auto-reconnect");
-        shared.conn_state.store(ConnState::Reconnecting, Ordering::Release);
-        shared.host_locked.store(false, Ordering::Release);
-        if let Ok(mut g) = shared.input_block_reason.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = shared.remote_cursor.lock() {
-            *g = RemoteCursorState::default();
-        }
-        if let Ok(mut b) = shared.reconnect_banner.lock() {
-            *b = Some("RECONNECTING...".to_string());
-        }
-        wake_viewer_latest(&shared.latest, true);
-
         loop {
             let (attempt, delay) = policy.next_delay();
-            if let Ok(mut b) = shared.reconnect_banner.lock() {
-                *b = Some(format!(
-                    "RECONNECTING #{attempt} ({:.1}s)",
-                    delay.as_secs_f64()
-                ));
-            }
-            wake_viewer_latest(&shared.latest, false);
+            shared.update_reconnect_banner(format!(
+                "RECONNECTING #{attempt} ({:.1}s)",
+                delay.as_secs_f64()
+            ));
             if let Some(ref tx) = event_tx {
                 let _ = tx.send(SupervisorEvent::Reconnecting(attempt));
             }
 
-            if wait_ui_abort_or_sleep(delay, &shared.ui_closed, &mut ui_closed_rx).await {
+            if wait_ui_abort_or_sleep(delay, shared.close_flag(), &mut ui_closed_rx).await {
+                shared.mark_closed();
                 if let Some(ref tx) = event_tx {
                     let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
                 }
@@ -912,7 +888,8 @@ pub(super) async fn supervise_session_lifecycle(
                     opts.persist_known_host,
                     "localdesk-viewer",
                 ) => res,
-                _ = ui_closed_rx.changed(), if !*ui_closed_rx.borrow() => {
+                _ = ui_closed_rx.changed() => {
+                    shared.mark_closed();
                     if let Some(ref tx) = event_tx {
                         let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
                     }
@@ -926,12 +903,10 @@ pub(super) async fn supervise_session_lifecycle(
                         Ok(i) => i,
                         Err(err) => {
                             warn!(target: super::LOG_TARGET, error = %err, "unexpected handshake welcome on reconnect; stopping");
-                            shared.ui_closed.store(true, Ordering::Release);
-                            wake_viewer_latest(&shared.latest, true);
+                            shared.mark_closed();
                             if let Some(ref tx) = event_tx {
-                                let _ = tx.send(SupervisorEvent::Stopped(
-                                    DisconnectKind::ProtocolError,
-                                ));
+                                let _ = tx
+                                    .send(SupervisorEvent::Stopped(DisconnectKind::ProtocolError));
                             }
                             break 'supervisor;
                         }
@@ -962,8 +937,7 @@ pub(super) async fn supervise_session_lifecycle(
                 Err(err) => {
                     if is_non_retryable_connect_error(&err) {
                         warn!(target: super::LOG_TARGET, error = %err, "non-retryable reconnect failure; stopping");
-                        shared.ui_closed.store(true, Ordering::Release);
-                        wake_viewer_latest(&shared.latest, true);
+                        shared.mark_closed();
                         if let Some(ref tx) = event_tx {
                             let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::AuthRejected));
                         }
@@ -1010,8 +984,14 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     shared.profile = profile;
     if let Some(target_frames) = opts.headless_frames {
         let shared = Arc::new(shared);
-        let workers =
-            spawn_session_workers(session, &info, decoder, opts.addr, &shared, true);
+        let workers = spawn_session_workers(
+            session,
+            &info,
+            decoder,
+            opts.addr,
+            &shared,
+            WorkerMode::Standalone,
+        );
         let ui_result = run_headless_loop(HeadlessLoopConfig {
             target_frames,
             host_name: info.host_name.clone(),
@@ -1020,13 +1000,14 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             encoder_label: info.encoder_label.clone(),
             latest: Arc::clone(&shared.latest),
             recycle_pool: Arc::clone(&shared.recycle_pool),
-            closed: Arc::clone(&shared.ui_closed),
+            shared: Arc::clone(&shared),
             clock_offset_us: Arc::clone(&shared.clock_offset_us),
             conn_handle: workers.conn_handle.clone(),
             meta: workers.telemetry_meta.clone(),
             counters: Arc::clone(&workers.telemetry_counters),
         })
         .await;
+        shared.mark_closed();
         workers.abort_and_close(b"viewer closed").await;
         return ui_result;
     }
@@ -1051,7 +1032,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
             pref,
             &shared_sdl,
         );
-        shared_sdl.ui_closed.store(true, Ordering::Release);
+        shared_sdl.mark_closed();
         let _ = ui_closed_tx.send(true);
         res
     });
@@ -1067,7 +1048,7 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     ));
 
     let sdl_res = (&mut sdl_handle).await.context("join SDL2 viewer thread")?;
-    shared.ui_closed.store(true, Ordering::Release);
+    shared.mark_closed();
     let _ = (&mut sup_handle).await;
     sdl_res
 }
@@ -1080,7 +1061,7 @@ struct HeadlessLoopConfig {
     encoder_label: String,
     latest: LatestFrameSlot,
     recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
-    closed: Arc<AtomicBool>,
+    shared: Arc<ViewerUiShared>,
     clock_offset_us: Arc<AtomicI64>,
     conn_handle: SessionHandle,
     meta: ViewerTelemetryMeta,
@@ -1096,7 +1077,7 @@ async fn run_headless_loop(cfg: HeadlessLoopConfig) -> Result<()> {
         encoder_label,
         latest,
         recycle_pool,
-        closed,
+        shared,
         clock_offset_us,
         conn_handle,
         meta,
@@ -1122,7 +1103,7 @@ async fn run_headless_loop(cfg: HeadlessLoopConfig) -> Result<()> {
                         "headless loopback timed out after receiving {count}/{target_frames} frames"
                     );
                 }
-                let popped = latest.wait_and_take_frame(&closed, Duration::from_millis(50))?;
+                let popped = latest.wait_and_take_frame(shared.close_flag(), Duration::from_millis(50))?;
                 if let Some((frame, mut ts, decode_start_us, mut sample)) = popped {
                     if let Some(p) = &mut sample {
                         p.take_for_ui();
@@ -1152,7 +1133,7 @@ async fn run_headless_loop(cfg: HeadlessLoopConfig) -> Result<()> {
                     stats.push_timestamps_with_decode_start(ts, offset, decode_start_us);
                     recorder.record_presented(ts, offset, decode_start_us);
                     count += 1;
-                } else if closed.load(Ordering::Acquire) {
+                } else if shared.is_closed() {
                     break;
                 }
                 recorder.maybe_emit_interval();

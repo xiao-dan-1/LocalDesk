@@ -1,5 +1,6 @@
+use super::ViewerUiShared;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use localdesk_proto::{
@@ -9,8 +10,6 @@ use sdl2::mouse::MouseButton as SdlMouseButton;
 use tokio::sync::mpsc;
 
 pub(super) const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(4);
-
-pub(crate) type ControlTxSlot = Arc<Mutex<Option<ControlTx>>>;
 
 #[derive(Clone)]
 pub(crate) struct ControlTx(mpsc::UnboundedSender<QueuedControl>);
@@ -32,6 +31,10 @@ pub(super) enum QueuedControl {
 }
 
 impl ControlTx {
+    pub(super) fn enqueue(&self, item: QueuedControl) -> bool {
+        self.0.send(item).is_ok()
+    }
+
     pub(super) fn channel() -> (Self, mpsc::UnboundedReceiver<QueuedControl>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self(tx), rx)
@@ -170,43 +173,28 @@ async fn write_controls(
     }
 }
 
-pub(super) fn send_control_msg(ctrl_slot: &ControlTxSlot, msg: ControlMsg) {
-    enqueue_control(ctrl_slot, QueuedControl::Single(msg));
-}
-
-fn enqueue_control(ctrl_slot: &ControlTxSlot, item: QueuedControl) {
-    if let Ok(guard) = ctrl_slot.lock() {
-        if let Some(ref tx) = *guard {
-            let _ = tx.0.send(item);
-        }
-    }
-}
-
 pub(super) fn emit_key(
-    ctrl_slot: &ControlTxSlot,
+    shared: &ViewerUiShared,
     tracker: &mut InputStateTracker,
     scancode: u32,
     pressed: bool,
 ) {
     let event = InputEvent::Key { scancode, pressed };
     tracker.apply(&event);
-    send_control_msg(ctrl_slot, ControlMsg::Input(event));
+    shared.send_control_msg(ControlMsg::Input(event));
 }
 
 pub(super) fn emit_ephemeral_mouse_move(
-    ctrl_slot: &ControlTxSlot,
+    shared: &ViewerUiShared,
     tracker: &InputStateTracker,
     x: f32,
     y: f32,
 ) {
-    enqueue_control(
-        ctrl_slot,
-        QueuedControl::Motion {
-            x,
-            y,
-            drag: tracker.has_pressed_buttons(),
-        },
-    );
+    shared.send_control(QueuedControl::Motion {
+        x,
+        y,
+        drag: tracker.has_pressed_buttons(),
+    });
 }
 
 pub(super) fn sdl_mouse_button(btn: SdlMouseButton) -> Option<MouseButton> {
@@ -218,24 +206,6 @@ pub(super) fn sdl_mouse_button(btn: SdlMouseButton) -> Option<MouseButton> {
         SdlMouseButton::X2 => Some(MouseButton::X2),
         SdlMouseButton::Unknown => None,
     }
-}
-
-/// Computes the aspect-ratio-preserving centered viewport `(x, y, w, h)` inside a window.
-pub(crate) fn compute_viewport_rect(
-    win_w: u32,
-    win_h: u32,
-    stream_w: u32,
-    stream_h: u32,
-) -> (i32, i32, u32, u32) {
-    if win_w == 0 || win_h == 0 || stream_w == 0 || stream_h == 0 {
-        return (0, 0, win_w.max(1), win_h.max(1));
-    }
-    let scale = (win_w as f64 / stream_w as f64).min(win_h as f64 / stream_h as f64);
-    let vp_w = ((stream_w as f64 * scale).round() as u32).clamp(1, win_w);
-    let vp_h = ((stream_h as f64 * scale).round() as u32).clamp(1, win_h);
-    let vp_x = ((win_w - vp_w) / 2) as i32;
-    let vp_y = ((win_h - vp_h) / 2) as i32;
-    (vp_x, vp_y, vp_w, vp_h)
 }
 
 /// Maps window mouse coordinates `(mx, my)` into normalized `[0.0, 1.0]` stream
@@ -302,17 +272,17 @@ impl MouseCoalescer {
 
     pub(super) fn emit_release_all(
         &mut self,
-        ctrl: &ControlTxSlot,
+        ctrl: &ViewerUiShared,
         tracker: &mut InputStateTracker,
     ) {
         self.pending = None;
         tracker.apply(&InputEvent::ReleaseAll);
-        enqueue_control(ctrl, QueuedControl::ReleaseAll);
+        ctrl.send_control(QueuedControl::ReleaseAll);
     }
 
     pub(super) fn emit_pointer_action(
         &mut self,
-        ctrl: &ControlTxSlot,
+        ctrl: &ViewerUiShared,
         tracker: &mut InputStateTracker,
         now: Instant,
         position: Option<(f32, f32)>,
@@ -326,14 +296,11 @@ impl MouseCoalescer {
         let pending_drag =
             pending.filter(|p| tracker.has_pressed_buttons() && Some(*p) != position);
         tracker.apply(&action.into());
-        enqueue_control(
-            ctrl,
-            QueuedControl::Action {
-                action,
-                position,
-                pending_drag,
-            },
-        );
+        ctrl.send_control(QueuedControl::Action {
+            action,
+            position,
+            pending_drag,
+        });
     }
 
     pub(crate) fn poll_due(&mut self, now: Instant) -> Option<InputEvent> {
@@ -362,6 +329,12 @@ mod tests {
     use super::*;
     use localdesk_proto::{ChromaFormat, DatagramMsg, PointerMove, VideoCodec};
     use localdesk_transport::QuicClient;
+
+    fn connected(tx: ControlTx) -> ViewerUiShared {
+        let ui = ViewerUiShared::new(String::new(), String::new());
+        assert!(ui.enter_connected(tx, String::new(), String::new(), None));
+        ui
+    }
 
     #[tokio::test]
     async fn writer_keeps_the_last_motion_before_each_control_barrier() {
@@ -506,7 +479,7 @@ mod tests {
     #[test]
     fn pointer_action_queues_one_item_and_releases_outside_the_viewport() {
         let (tx, mut rx) = ControlTx::channel();
-        let ctrl = Arc::new(Mutex::new(Some(tx.clone())));
+        let ctrl = connected(tx.clone());
         let mut tracker = InputStateTracker::new();
         let mut mouse = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
         let now = Instant::now();
@@ -516,13 +489,7 @@ mod tests {
         };
         assert!(mouse.push_move(0.0, 0.0, now).is_some());
         assert!(mouse.push_move(0.1, 0.2, now).is_none());
-        mouse.emit_pointer_action(
-            &ctrl,
-            &mut tracker,
-            now,
-            Some((0.75, 0.5)),
-            button(true),
-        );
+        mouse.emit_pointer_action(&ctrl, &mut tracker, now, Some((0.75, 0.5)), button(true));
         tx.send_motion(0.2, 0.3).unwrap();
         assert_eq!(tracker.active_count(), 1);
         assert_eq!(mouse.next_due_in(now), None);
@@ -561,7 +528,7 @@ mod tests {
     #[test]
     fn wheel_prefers_event_position_and_falls_back_to_pending_motion() {
         let (tx, mut rx) = ControlTx::channel();
-        let ctrl = Arc::new(Mutex::new(Some(tx)));
+        let ctrl = connected(tx);
         let mut tracker = InputStateTracker::new();
         let mut mouse = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
         let now = Instant::now();
@@ -588,7 +555,7 @@ mod tests {
     #[test]
     fn only_a_distinct_move_while_dragging_precedes_an_action() {
         let (tx, mut rx) = ControlTx::channel();
-        let ctrl = Arc::new(Mutex::new(Some(tx)));
+        let ctrl = connected(tx);
         let mut tracker = InputStateTracker::new();
         let mut mouse = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
         let now = Instant::now();
@@ -628,7 +595,7 @@ mod tests {
     #[test]
     fn release_all_clears_pending_motion_and_queues_a_barrier() {
         let (tx, mut rx) = ControlTx::channel();
-        let ctrl = Arc::new(Mutex::new(Some(tx)));
+        let ctrl = connected(tx);
         let mut tracker = InputStateTracker::new();
         let mut mouse = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
         let now = Instant::now();
@@ -646,7 +613,7 @@ mod tests {
 
     #[test]
     fn letterbox_viewport_centers_and_rejects_black_bars() {
-        let vp = compute_viewport_rect(1000, 1000, 1920, 1080);
+        let vp = crate::viewport::compute_viewport_rect(1000, 1000, 1920, 1080);
         assert_eq!(vp, (0, 218, 1000, 563));
 
         assert_eq!(window_pos_to_normalized(500, 100, vp), None);
@@ -670,8 +637,14 @@ mod tests {
             coalescer.push_move(0.1, 0.1, t0),
             Some(InputEvent::MouseMoveAbs { x: 0.1, y: 0.1 })
         );
-        assert_eq!(coalescer.push_move(0.2, 0.2, t0 + Duration::from_millis(2)), None);
-        assert_eq!(coalescer.push_move(0.3, 0.4, t0 + Duration::from_millis(5)), None);
+        assert_eq!(
+            coalescer.push_move(0.2, 0.2, t0 + Duration::from_millis(2)),
+            None
+        );
+        assert_eq!(
+            coalescer.push_move(0.3, 0.4, t0 + Duration::from_millis(5)),
+            None
+        );
         assert_eq!(coalescer.poll_due(t0 + Duration::from_millis(6)), None);
 
         assert_eq!(
@@ -680,7 +653,10 @@ mod tests {
         );
         assert_eq!(coalescer.flush_pending(t0 + Duration::from_millis(6)), None);
 
-        assert_eq!(coalescer.push_move(0.8, 0.9, t0 + Duration::from_millis(9)), None);
+        assert_eq!(
+            coalescer.push_move(0.8, 0.9, t0 + Duration::from_millis(9)),
+            None
+        );
         assert_eq!(
             coalescer.poll_due(t0 + Duration::from_millis(15)),
             Some(InputEvent::MouseMoveAbs { x: 0.8, y: 0.9 })
@@ -730,7 +706,7 @@ mod tests {
     async fn pending_drag_ends_at_the_last_sample_before_the_release_target() {
         let (tx, writer, mut host) = loopback_writer().await;
         let datagrams = host.datagram_receiver().unwrap();
-        let ctrl = Arc::new(Mutex::new(Some(tx)));
+        let ctrl = connected(tx);
         let mut tracker = InputStateTracker::new();
         let button = |pressed| PointerAction::Button {
             button: MouseButton::Left,
@@ -800,7 +776,7 @@ mod tests {
     async fn datagram_cancel_settle_suppresses_18ms_echo_retransmit() {
         let (tx, loop_handle, mut host_sess) = loopback_writer().await;
         let h_rx = host_sess.datagram_receiver().expect("v3 datagram receiver");
-        let ctrl = Arc::new(Mutex::new(Some(tx)));
+        let ctrl = connected(tx);
         let mut tracker = InputStateTracker::new();
         let mut mouse = MouseCoalescer::new(MOUSE_COALESCE_INTERVAL);
 

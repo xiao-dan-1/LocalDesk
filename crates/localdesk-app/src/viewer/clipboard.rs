@@ -1,6 +1,6 @@
 //! Clipboard forwarding, local change detection and remote echo suppression.
 
-use super::{input::send_control_msg, ControlTxSlot};
+use super::{shared::lock_unpoison, ViewerUiShared};
 use crate::bulk::OutgoingPng;
 #[cfg(target_os = "linux")]
 use crate::linux_clipboard::{LinuxClipboard, LinuxClipboardEvent};
@@ -18,12 +18,12 @@ pub(super) struct ClipboardForwarder {
 }
 
 impl ClipboardForwarder {
-    pub(super) fn forward_local_text(&mut self, text: String, ctrl: &ControlTxSlot) {
+    pub(super) fn forward_local_text(&mut self, text: String, ctrl: &ViewerUiShared) {
         if self.last_local_clip.as_ref() == Some(&text) {
             return;
         }
         if let Some(to_send) = self.text.should_send_local(&text) {
-            send_control_msg(ctrl, ControlMsg::ClipboardText(to_send));
+            ctrl.send_control_msg(ControlMsg::ClipboardText(to_send));
         }
         self.last_local_clip = Some(text);
     }
@@ -103,7 +103,7 @@ impl ViewerClipboardSync {
     pub(super) fn poll_local(
         &mut self,
         video: &sdl2::VideoSubsystem,
-        ctrl_slot: &ControlTxSlot,
+        shared: &ViewerUiShared,
         outgoing_png: &OutgoingPng,
     ) {
         #[cfg(target_os = "windows")]
@@ -113,7 +113,7 @@ impl ViewerClipboardSync {
             if let Some(change) = self.win_clip.poll_local_change_item() {
                 match change {
                     WinClipboardChange::Text(text) => {
-                        self.forwarder.forward_local_text(text, ctrl_slot);
+                        self.forwarder.forward_local_text(text, shared);
                     }
                     WinClipboardChange::ImagePng(png) => {
                         self.forwarder.forward_local_png(png, outgoing_png, None);
@@ -134,7 +134,7 @@ impl ViewerClipboardSync {
             for ev in self.linux_clip.poll_local() {
                 match ev {
                     LinuxClipboardEvent::Text(text) => {
-                        self.forwarder.forward_local_text(text, ctrl_slot);
+                        self.forwarder.forward_local_text(text, shared);
                     }
                     LinuxClipboardEvent::ImagePng(png) => self.forwarder.forward_local_png(
                         png,
@@ -151,7 +151,7 @@ impl ViewerClipboardSync {
         let _ = outgoing_png;
         #[cfg(not(target_os = "windows"))]
         if let Ok(text) = video.clipboard().clipboard_text() {
-            self.forwarder.forward_local_text(text, ctrl_slot);
+            self.forwarder.forward_local_text(text, shared);
         }
     }
 
@@ -161,7 +161,8 @@ impl ViewerClipboardSync {
         incoming_text: &Mutex<Option<String>>,
         incoming_png: &Mutex<Option<Vec<u8>>>,
     ) {
-        if let Some(remote_text) = incoming_text.lock().ok().and_then(|mut g| g.take()) {
+        let remote_text = lock_unpoison(incoming_text).take();
+        if let Some(remote_text) = remote_text {
             if let Some(clean_text) = self.forwarder.text.accept_remote(&remote_text) {
                 #[cfg(target_os = "windows")]
                 {
@@ -191,7 +192,8 @@ impl ViewerClipboardSync {
                 }
             }
         }
-        if let Some(remote_png) = incoming_png.lock().ok().and_then(|mut g| g.take()) {
+        let remote_png = lock_unpoison(incoming_png).take();
+        if let Some(remote_png) = remote_png {
             if self.forwarder.image.accept_remote(&remote_png) {
                 #[cfg(target_os = "windows")]
                 {

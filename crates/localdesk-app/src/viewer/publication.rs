@@ -122,13 +122,14 @@ impl SessionFramePublisher {
         true
     }
 
-    pub(super) fn finish(&self, close_ui: Option<&AtomicBool>) {
+    pub(super) fn finish(&self, close_ui: Option<&ViewerUiShared>) {
+        if let Some(ui) = close_ui {
+            ui.mark_closed_if_current(Some(self.generation));
+            return;
+        }
         let slot = self.latest.slot.lock().unwrap_or_else(|e| e.into_inner());
         if slot.generation != self.generation {
             return;
-        }
-        if let Some(closed) = close_ui {
-            closed.store(true, Ordering::Release);
         }
         self.latest.cvar.notify_all();
         drop(slot);
@@ -165,7 +166,7 @@ mod tests {
 
     #[tokio::test]
     async fn late_blocking_decode_cannot_publish_into_new_session() {
-        let ui = ViewerUiShared::new(String::new(), String::new());
+        let ui = Arc::new(ViewerUiShared::new(String::new(), String::new()));
         let decoder = Arc::new(Mutex::new("initial".to_string()));
         let counters = Arc::new(ViewerTelemetryCounters::default());
         let old = Arc::new(SessionFramePublisher::start(
@@ -176,7 +177,7 @@ mod tests {
         let (started, ready) = oneshot::channel();
         let (resume, blocked) = oneshot::channel();
         let late = old.clone();
-        let closed = ui.ui_closed.clone();
+        let closed = ui.clone();
         let task = tokio::task::spawn_blocking(move || {
             let item = frame(11);
             started.send(()).unwrap();
@@ -196,7 +197,7 @@ mod tests {
         old.invalidate();
         assert_eq!(ui.latest.take_frame().unwrap().unwrap().0.seq(), 22);
         assert!(ui.prefer_cuda_zero_copy.load(Ordering::Acquire));
-        assert!(!ui.ui_closed.load(Ordering::Acquire));
+        assert!(!ui.is_closed());
         assert_eq!(*decoder.lock().unwrap(), "new-cuda");
         assert_eq!(counters.decode_errors.load(Ordering::Relaxed), 0);
         assert_eq!(counters.present_overwritten.load(Ordering::Relaxed), 0);

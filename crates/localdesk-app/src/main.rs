@@ -16,6 +16,7 @@ mod telemetry_analyze;
 mod telemetry_check;
 mod verify;
 mod viewer;
+mod viewport;
 #[cfg(target_os = "windows")]
 mod win_console;
 

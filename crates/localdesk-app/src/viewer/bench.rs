@@ -11,7 +11,7 @@ use sdl2::event::Event;
 
 use super::{
     connect_client_session, fit_window_size, parse_welcome_info, present_frame,
-    push_recycled_frame_buf, spawn_session_workers, viewer_sdl_hints, RemoteCursorState,
+    push_recycled_frame_buf, spawn_session_workers, WorkerMode, viewer_sdl_hints, RemoteCursorState,
     SdlTexTarget, ViewerDisplay, ViewerLatest, ViewerTelemetryRecorder, ViewerUiShared,
 };
 use crate::observability::chroma_tag;
@@ -470,7 +470,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
         info.host_name.clone(),
         info.encoder_label.clone(),
     ));
-    let workers = spawn_session_workers(session, &info, decoder, opts.addr, &shared, true);
+    let workers = spawn_session_workers(session, &info, decoder, opts.addr, &shared, WorkerMode::Standalone);
     let ctrl_tx = workers.ctrl_out_tx.clone();
     let datagrams_enabled = workers.datagrams_enabled;
     let conn_handle = workers.conn_handle.clone();
@@ -595,14 +595,14 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
             let warmup_deadline = Instant::now() + Duration::from_secs(3);
             let mut got_first = false;
             while Instant::now() < warmup_deadline && !got_first {
-                if shared_run.ui_closed.load(Ordering::Acquire) {
+                if shared_run.is_closed() {
                     bail!("session closed during warmup");
                 }
                 drain_bench_frames_until(
                     Instant::now() + Duration::from_millis(20),
                     Duration::from_millis(20),
                     &shared_run.latest,
-                    &shared_run.ui_closed,
+                    shared_run.close_flag(),
                     &mut event_pump_opt,
                     |frame, ts, _| {
                         let _ = handle_frame(frame, ts, patch.as_mut())?;
@@ -618,7 +618,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 Instant::now() + Duration::from_millis(500),
                 Duration::from_millis(10),
                 &shared_run.latest,
-                &shared_run.ui_closed,
+                shared_run.close_flag(),
                 &mut event_pump_opt,
                 |frame, ts, _| {
                     let _ = handle_frame(frame, ts, patch.as_mut())?;
@@ -636,7 +636,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                         Instant::now() + Duration::from_millis(120),
                         Duration::from_millis(5),
                         &shared_run.latest,
-                        &shared_run.ui_closed,
+                        shared_run.close_flag(),
                         &mut event_pump_opt,
                         |frame, ts, _| {
                             let _ = handle_frame(frame, ts, patch.as_mut())?;
@@ -660,7 +660,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                     }
                     if let Some((frame, ts, _)) = pop_bench_frame(
                         &shared_run.latest,
-                        &shared_run.ui_closed,
+                        shared_run.close_flag(),
                         Duration::from_millis(1),
                     )? {
                         let _ = handle_frame(frame, ts, patch.as_mut())?;
@@ -679,7 +679,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                     t_send + Duration::from_millis(50),
                     Duration::from_millis(2),
                     &shared_run.latest,
-                    &shared_run.ui_closed,
+                    shared_run.close_flag(),
                     &mut event_pump_opt,
                     |frame, ts, _| {
                         let _ = handle_frame(frame, ts, patch.as_mut())?;
@@ -701,7 +701,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
             let mut mtp_skipped_reason = None;
             for _ in 0..opts_run.mtp_probes {
                 while let Some((frame, ts, _)) =
-                    pop_bench_frame(&shared_run.latest, &shared_run.ui_closed, Duration::ZERO)?
+                    pop_bench_frame(&shared_run.latest, shared_run.close_flag(), Duration::ZERO)?
                 {
                     let _ = handle_frame(frame, ts, patch.as_mut())?;
                 }
@@ -715,7 +715,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                             Instant::now() + Duration::from_millis(15),
                             Duration::from_millis(10),
                             &shared_run.latest,
-                            &shared_run.ui_closed,
+                            shared_run.close_flag(),
                             &mut event_pump_opt,
                             |frame, ts, _| {
                                 let _ = handle_frame(frame, ts, patch.as_mut())?;
@@ -749,7 +749,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                     }
                     if let Some((frame, ts, _)) = pop_bench_frame(
                         &shared_run.latest,
-                        &shared_run.ui_closed,
+                        shared_run.close_flag(),
                         Duration::from_millis(1),
                     )? {
                         let ts_done = handle_frame(frame, ts, patch.as_mut())?;
@@ -792,7 +792,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                     t_send + Duration::from_millis(120),
                     Duration::from_millis(2),
                     &shared_run.latest,
-                    &shared_run.ui_closed,
+                    shared_run.close_flag(),
                     &mut event_pump_opt,
                     |frame, ts, _| {
                         let presented = handle_frame(frame, ts, patch.as_mut())?;
@@ -809,7 +809,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 Instant::now() + Duration::from_millis(600),
                 Duration::from_millis(4),
                 &shared_run.latest,
-                &shared_run.ui_closed,
+                shared_run.close_flag(),
                 &mut event_pump_opt,
                 |frame, ts, _| {
                     let _ = handle_frame(frame, ts, None)?;
@@ -830,7 +830,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                 phase_c_end,
                 Duration::from_millis(2),
                 &shared_run.latest,
-                &shared_run.ui_closed,
+                shared_run.close_flag(),
                 &mut event_pump_opt,
                 |frame, ts, decode_start_us| {
                     let ts_done = handle_frame(frame, ts, None)?;
@@ -842,7 +842,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
                     stats.push_timestamps_with_decode_start(ts_done, offset, decode_start_us);
                     recorder.record_presented(ts_done, offset, decode_start_us);
                     recorder.maybe_emit_interval();
-                    if shared_run.ui_closed.load(Ordering::Acquire) {
+                    if shared_run.is_closed() {
                         return Ok(());
                     }
                     Ok(())
@@ -935,6 +935,7 @@ async fn run_bench_remote_report(opts: BenchRemoteOptions) -> Result<BenchRemote
     .await
     .context("join bench-remote task")?;
 
+    shared.mark_closed();
     workers.abort_and_close(b"bench-remote complete").await;
     report
 }

@@ -2,7 +2,7 @@
 
 use super::{
     compute_viewport_rect, format_monitor_badge, OverlayPosition, ViewerRedrawState,
-    ViewerTelemetryRecorder, ViewerUiShared,
+    ViewerUiShared,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::cuda_gl::CudaGlPresenter;
@@ -432,23 +432,15 @@ pub(super) fn collect_osd_snapshot(
         reconnect_banner,
         input_block_reason,
     } = view;
-    let (host_name, encoder_label, monitor_badge) = shared
-        .display_meta
-        .lock()
-        .map(|g| {
-            (
-                g.host_name.clone(),
-                g.encoder_label.clone(),
-                format_monitor_badge(&g.monitors, g.active_monitor),
-            )
-        })
-        .unwrap_or_else(|_| ("host".to_string(), "video".to_string(), None));
-
-    let src_opt = shared
-        .recorder_slot
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(ViewerTelemetryRecorder::osd_source_snapshot));
+    let (host_name, encoder_label, monitor_badge) = {
+        let g = super::shared::lock_unpoison(&shared.display.display_meta);
+        (
+            g.host_name.clone(),
+            g.encoder_label.clone(),
+            format_monitor_badge(&g.monitors, g.active_monitor),
+        )
+    };
+    let src_opt = shared.with_recorder(|r| r.osd_source_snapshot());
 
     if let Some(src) = src_opt {
         let total_dropped = src.seq_gap_dropped.saturating_add(src.present_overwritten);

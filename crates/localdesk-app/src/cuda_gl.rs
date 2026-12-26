@@ -10,7 +10,7 @@ use localdesk_media::{gpu_driver::Library, CudaSwPixFmt, DecodedCudaFrame};
 use localdesk_proto::PixelFormat;
 use tracing::{debug, info, warn};
 
-use crate::viewer::{compute_viewport_rect, OverlayPosition};
+use crate::viewport::{compute_osd_rect, compute_viewport_rect, OverlayPosition};
 
 use crate::decode_profile::RenderTimes;
 
@@ -1399,7 +1399,7 @@ impl CudaGlPresenter {
                         self.hud_ver = hud.version;
                     }
                     let (hx, hy, dst_w, dst_h) =
-                        crate::osd::compute_osd_rect(dw, dh, hud.width, hud.height);
+                        compute_osd_rect(dw, dh, hud.width, hud.height);
                     let filter = if dst_w == hud.width && dst_h == hud.height {
                         GL_NEAREST
                     } else {
