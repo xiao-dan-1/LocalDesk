@@ -39,127 +39,145 @@ pub struct WinScanCode {
 
 #[derive(Debug, Clone, Copy)]
 struct KeyEntry {
+    web: &'static str,
     hid: u32,
     evdev: u32,
     win_scan: u16,
     win_ext: bool,
 }
 
+/// Physical KeyboardEvent.code names. ISO # shares Backslash on the web.
+/// IntlHash also permits explicitly addressing that HID usage from the CLI.
+pub fn web_code_to_hid(code: &str) -> Option<u32> {
+    KEY_TABLE.iter().find(|key| key.web == code).map(|key| key.hid)
+}
+
+#[test]
+fn all_web_keys_are_unique_and_addressable() {
+    for key in KEY_TABLE {
+        assert_eq!(web_code_to_hid(key.web), Some(key.hid));
+    }
+    for (code, hid) in [("KeyA",4),("ControlLeft",224),("MetaLeft",227),("NumpadEnter",88),("F12",69),("Digit0",39),("ArrowUp",82)] {
+        assert_eq!(web_code_to_hid(code),Some(hid));
+    }
+    assert_eq!(web_code_to_hid("keyA"),None);
+}
+
 const KEY_TABLE: &[KeyEntry] = &[
     // Letters A-Z (USB HID 0x04..=0x1D)
-    KeyEntry { hid: 0x04, evdev: 30, win_scan: 0x1E, win_ext: false }, // A
-    KeyEntry { hid: 0x05, evdev: 48, win_scan: 0x30, win_ext: false }, // B
-    KeyEntry { hid: 0x06, evdev: 46, win_scan: 0x2E, win_ext: false }, // C
-    KeyEntry { hid: 0x07, evdev: 32, win_scan: 0x20, win_ext: false }, // D
-    KeyEntry { hid: 0x08, evdev: 18, win_scan: 0x12, win_ext: false }, // E
-    KeyEntry { hid: 0x09, evdev: 33, win_scan: 0x21, win_ext: false }, // F
-    KeyEntry { hid: 0x0A, evdev: 34, win_scan: 0x22, win_ext: false }, // G
-    KeyEntry { hid: 0x0B, evdev: 35, win_scan: 0x23, win_ext: false }, // H
-    KeyEntry { hid: 0x0C, evdev: 23, win_scan: 0x17, win_ext: false }, // I
-    KeyEntry { hid: 0x0D, evdev: 36, win_scan: 0x24, win_ext: false }, // J
-    KeyEntry { hid: 0x0E, evdev: 37, win_scan: 0x25, win_ext: false }, // K
-    KeyEntry { hid: HID_KEY_L, evdev: 38, win_scan: 0x26, win_ext: false }, // L
-    KeyEntry { hid: 0x10, evdev: 50, win_scan: 0x32, win_ext: false }, // M
-    KeyEntry { hid: 0x11, evdev: 49, win_scan: 0x31, win_ext: false }, // N
-    KeyEntry { hid: 0x12, evdev: 24, win_scan: 0x18, win_ext: false }, // O
-    KeyEntry { hid: 0x13, evdev: 25, win_scan: 0x19, win_ext: false }, // P
-    KeyEntry { hid: 0x14, evdev: 16, win_scan: 0x10, win_ext: false }, // Q
-    KeyEntry { hid: 0x15, evdev: 19, win_scan: 0x13, win_ext: false }, // R
-    KeyEntry { hid: 0x16, evdev: 31, win_scan: 0x1F, win_ext: false }, // S
-    KeyEntry { hid: 0x17, evdev: 20, win_scan: 0x14, win_ext: false }, // T
-    KeyEntry { hid: 0x18, evdev: 22, win_scan: 0x16, win_ext: false }, // U
-    KeyEntry { hid: 0x19, evdev: 47, win_scan: 0x2F, win_ext: false }, // V
-    KeyEntry { hid: 0x1A, evdev: 17, win_scan: 0x11, win_ext: false }, // W
-    KeyEntry { hid: 0x1B, evdev: 45, win_scan: 0x2D, win_ext: false }, // X
-    KeyEntry { hid: 0x1C, evdev: 21, win_scan: 0x15, win_ext: false }, // Y
-    KeyEntry { hid: 0x1D, evdev: 44, win_scan: 0x2C, win_ext: false }, // Z
+    KeyEntry { web: "KeyA", hid: 0x04, evdev: 30, win_scan: 0x1E, win_ext: false }, // A
+    KeyEntry { web: "KeyB", hid: 0x05, evdev: 48, win_scan: 0x30, win_ext: false }, // B
+    KeyEntry { web: "KeyC", hid: 0x06, evdev: 46, win_scan: 0x2E, win_ext: false }, // C
+    KeyEntry { web: "KeyD", hid: 0x07, evdev: 32, win_scan: 0x20, win_ext: false }, // D
+    KeyEntry { web: "KeyE", hid: 0x08, evdev: 18, win_scan: 0x12, win_ext: false }, // E
+    KeyEntry { web: "KeyF", hid: 0x09, evdev: 33, win_scan: 0x21, win_ext: false }, // F
+    KeyEntry { web: "KeyG", hid: 0x0A, evdev: 34, win_scan: 0x22, win_ext: false }, // G
+    KeyEntry { web: "KeyH", hid: 0x0B, evdev: 35, win_scan: 0x23, win_ext: false }, // H
+    KeyEntry { web: "KeyI", hid: 0x0C, evdev: 23, win_scan: 0x17, win_ext: false }, // I
+    KeyEntry { web: "KeyJ", hid: 0x0D, evdev: 36, win_scan: 0x24, win_ext: false }, // J
+    KeyEntry { web: "KeyK", hid: 0x0E, evdev: 37, win_scan: 0x25, win_ext: false }, // K
+    KeyEntry { web: "KeyL", hid: HID_KEY_L, evdev: 38, win_scan: 0x26, win_ext: false }, // L
+    KeyEntry { web: "KeyM", hid: 0x10, evdev: 50, win_scan: 0x32, win_ext: false }, // M
+    KeyEntry { web: "KeyN", hid: 0x11, evdev: 49, win_scan: 0x31, win_ext: false }, // N
+    KeyEntry { web: "KeyO", hid: 0x12, evdev: 24, win_scan: 0x18, win_ext: false }, // O
+    KeyEntry { web: "KeyP", hid: 0x13, evdev: 25, win_scan: 0x19, win_ext: false }, // P
+    KeyEntry { web: "KeyQ", hid: 0x14, evdev: 16, win_scan: 0x10, win_ext: false }, // Q
+    KeyEntry { web: "KeyR", hid: 0x15, evdev: 19, win_scan: 0x13, win_ext: false }, // R
+    KeyEntry { web: "KeyS", hid: 0x16, evdev: 31, win_scan: 0x1F, win_ext: false }, // S
+    KeyEntry { web: "KeyT", hid: 0x17, evdev: 20, win_scan: 0x14, win_ext: false }, // T
+    KeyEntry { web: "KeyU", hid: 0x18, evdev: 22, win_scan: 0x16, win_ext: false }, // U
+    KeyEntry { web: "KeyV", hid: 0x19, evdev: 47, win_scan: 0x2F, win_ext: false }, // V
+    KeyEntry { web: "KeyW", hid: 0x1A, evdev: 17, win_scan: 0x11, win_ext: false }, // W
+    KeyEntry { web: "KeyX", hid: 0x1B, evdev: 45, win_scan: 0x2D, win_ext: false }, // X
+    KeyEntry { web: "KeyY", hid: 0x1C, evdev: 21, win_scan: 0x15, win_ext: false }, // Y
+    KeyEntry { web: "KeyZ", hid: 0x1D, evdev: 44, win_scan: 0x2C, win_ext: false }, // Z
     // Number row 1-9, 0 (USB HID 0x1E..=0x27)
-    KeyEntry { hid: 0x1E, evdev: 2, win_scan: 0x02, win_ext: false },  // 1
-    KeyEntry { hid: 0x1F, evdev: 3, win_scan: 0x03, win_ext: false },  // 2
-    KeyEntry { hid: 0x20, evdev: 4, win_scan: 0x04, win_ext: false },  // 3
-    KeyEntry { hid: 0x21, evdev: 5, win_scan: 0x05, win_ext: false },  // 4
-    KeyEntry { hid: 0x22, evdev: 6, win_scan: 0x06, win_ext: false },  // 5
-    KeyEntry { hid: 0x23, evdev: 7, win_scan: 0x07, win_ext: false },  // 6
-    KeyEntry { hid: 0x24, evdev: 8, win_scan: 0x08, win_ext: false },  // 7
-    KeyEntry { hid: 0x25, evdev: 9, win_scan: 0x09, win_ext: false },  // 8
-    KeyEntry { hid: 0x26, evdev: 10, win_scan: 0x0A, win_ext: false }, // 9
-    KeyEntry { hid: 0x27, evdev: 11, win_scan: 0x0B, win_ext: false }, // 0
+    KeyEntry { web: "Digit1", hid: 0x1E, evdev: 2, win_scan: 0x02, win_ext: false },  // 1
+    KeyEntry { web: "Digit2", hid: 0x1F, evdev: 3, win_scan: 0x03, win_ext: false },  // 2
+    KeyEntry { web: "Digit3", hid: 0x20, evdev: 4, win_scan: 0x04, win_ext: false },  // 3
+    KeyEntry { web: "Digit4", hid: 0x21, evdev: 5, win_scan: 0x05, win_ext: false },  // 4
+    KeyEntry { web: "Digit5", hid: 0x22, evdev: 6, win_scan: 0x06, win_ext: false },  // 5
+    KeyEntry { web: "Digit6", hid: 0x23, evdev: 7, win_scan: 0x07, win_ext: false },  // 6
+    KeyEntry { web: "Digit7", hid: 0x24, evdev: 8, win_scan: 0x08, win_ext: false },  // 7
+    KeyEntry { web: "Digit8", hid: 0x25, evdev: 9, win_scan: 0x09, win_ext: false },  // 8
+    KeyEntry { web: "Digit9", hid: 0x26, evdev: 10, win_scan: 0x0A, win_ext: false }, // 9
+    KeyEntry { web: "Digit0", hid: 0x27, evdev: 11, win_scan: 0x0B, win_ext: false }, // 0
     // Control & punctuation (USB HID 0x28..=0x39)
-    KeyEntry { hid: 0x28, evdev: 28, win_scan: 0x1C, win_ext: false }, // Return
-    KeyEntry { hid: HID_KEY_ESCAPE, evdev: 1, win_scan: 0x01, win_ext: false },  // Escape
-    KeyEntry { hid: 0x2A, evdev: 14, win_scan: 0x0E, win_ext: false }, // Backspace
-    KeyEntry { hid: HID_KEY_TAB, evdev: 15, win_scan: 0x0F, win_ext: false }, // Tab
-    KeyEntry { hid: 0x2C, evdev: 57, win_scan: 0x39, win_ext: false }, // Space
-    KeyEntry { hid: 0x2D, evdev: 12, win_scan: 0x0C, win_ext: false }, // Minus
-    KeyEntry { hid: 0x2E, evdev: 13, win_scan: 0x0D, win_ext: false }, // Equals
-    KeyEntry { hid: 0x2F, evdev: 26, win_scan: 0x1A, win_ext: false }, // LeftBracket
-    KeyEntry { hid: 0x30, evdev: 27, win_scan: 0x1B, win_ext: false }, // RightBracket
-    KeyEntry { hid: 0x31, evdev: 43, win_scan: 0x2B, win_ext: false }, // Backslash
-    KeyEntry { hid: 0x32, evdev: 43, win_scan: 0x2B, win_ext: false }, // NonUsHash (ISO)
-    KeyEntry { hid: 0x33, evdev: 39, win_scan: 0x27, win_ext: false }, // Semicolon
-    KeyEntry { hid: 0x34, evdev: 40, win_scan: 0x28, win_ext: false }, // Apostrophe
-    KeyEntry { hid: 0x35, evdev: 41, win_scan: 0x29, win_ext: false }, // Grave
-    KeyEntry { hid: 0x36, evdev: 51, win_scan: 0x33, win_ext: false }, // Comma
-    KeyEntry { hid: 0x37, evdev: 52, win_scan: 0x34, win_ext: false }, // Period
-    KeyEntry { hid: 0x38, evdev: 53, win_scan: 0x35, win_ext: false }, // Slash
-    KeyEntry { hid: 0x39, evdev: 58, win_scan: 0x3A, win_ext: false }, // CapsLock
+    KeyEntry { web: "Enter", hid: 0x28, evdev: 28, win_scan: 0x1C, win_ext: false }, // Return
+    KeyEntry { web: "Escape", hid: HID_KEY_ESCAPE, evdev: 1, win_scan: 0x01, win_ext: false },  // Escape
+    KeyEntry { web: "Backspace", hid: 0x2A, evdev: 14, win_scan: 0x0E, win_ext: false }, // Backspace
+    KeyEntry { web: "Tab", hid: HID_KEY_TAB, evdev: 15, win_scan: 0x0F, win_ext: false }, // Tab
+    KeyEntry { web: "Space", hid: 0x2C, evdev: 57, win_scan: 0x39, win_ext: false }, // Space
+    KeyEntry { web: "Minus", hid: 0x2D, evdev: 12, win_scan: 0x0C, win_ext: false }, // Minus
+    KeyEntry { web: "Equal", hid: 0x2E, evdev: 13, win_scan: 0x0D, win_ext: false }, // Equals
+    KeyEntry { web: "BracketLeft", hid: 0x2F, evdev: 26, win_scan: 0x1A, win_ext: false }, // LeftBracket
+    KeyEntry { web: "BracketRight", hid: 0x30, evdev: 27, win_scan: 0x1B, win_ext: false }, // RightBracket
+    KeyEntry { web: "Backslash", hid: 0x31, evdev: 43, win_scan: 0x2B, win_ext: false }, // Backslash
+    KeyEntry { web: "IntlHash", hid: 0x32, evdev: 43, win_scan: 0x2B, win_ext: false }, // NonUsHash (ISO)
+    KeyEntry { web: "Semicolon", hid: 0x33, evdev: 39, win_scan: 0x27, win_ext: false }, // Semicolon
+    KeyEntry { web: "Quote", hid: 0x34, evdev: 40, win_scan: 0x28, win_ext: false }, // Apostrophe
+    KeyEntry { web: "Backquote", hid: 0x35, evdev: 41, win_scan: 0x29, win_ext: false }, // Grave
+    KeyEntry { web: "Comma", hid: 0x36, evdev: 51, win_scan: 0x33, win_ext: false }, // Comma
+    KeyEntry { web: "Period", hid: 0x37, evdev: 52, win_scan: 0x34, win_ext: false }, // Period
+    KeyEntry { web: "Slash", hid: 0x38, evdev: 53, win_scan: 0x35, win_ext: false }, // Slash
+    KeyEntry { web: "CapsLock", hid: 0x39, evdev: 58, win_scan: 0x3A, win_ext: false }, // CapsLock
     // Function keys F1-F12 (USB HID 0x3A..=0x45)
-    KeyEntry { hid: 0x3A, evdev: 59, win_scan: 0x3B, win_ext: false }, // F1
-    KeyEntry { hid: 0x3B, evdev: 60, win_scan: 0x3C, win_ext: false }, // F2
-    KeyEntry { hid: 0x3C, evdev: 61, win_scan: 0x3D, win_ext: false }, // F3
-    KeyEntry { hid: 0x3D, evdev: 62, win_scan: 0x3E, win_ext: false }, // F4
-    KeyEntry { hid: 0x3E, evdev: 63, win_scan: 0x3F, win_ext: false }, // F5
-    KeyEntry { hid: 0x3F, evdev: 64, win_scan: 0x40, win_ext: false }, // F6
-    KeyEntry { hid: 0x40, evdev: 65, win_scan: 0x41, win_ext: false }, // F7
-    KeyEntry { hid: 0x41, evdev: 66, win_scan: 0x42, win_ext: false }, // F8
-    KeyEntry { hid: 0x42, evdev: 67, win_scan: 0x43, win_ext: false }, // F9
-    KeyEntry { hid: 0x43, evdev: 68, win_scan: 0x44, win_ext: false }, // F10
-    KeyEntry { hid: 0x44, evdev: 87, win_scan: 0x57, win_ext: false }, // F11
-    KeyEntry { hid: 0x45, evdev: 88, win_scan: 0x58, win_ext: false }, // F12
+    KeyEntry { web: "F1", hid: 0x3A, evdev: 59, win_scan: 0x3B, win_ext: false }, // F1
+    KeyEntry { web: "F2", hid: 0x3B, evdev: 60, win_scan: 0x3C, win_ext: false }, // F2
+    KeyEntry { web: "F3", hid: 0x3C, evdev: 61, win_scan: 0x3D, win_ext: false }, // F3
+    KeyEntry { web: "F4", hid: 0x3D, evdev: 62, win_scan: 0x3E, win_ext: false }, // F4
+    KeyEntry { web: "F5", hid: 0x3E, evdev: 63, win_scan: 0x3F, win_ext: false }, // F5
+    KeyEntry { web: "F6", hid: 0x3F, evdev: 64, win_scan: 0x40, win_ext: false }, // F6
+    KeyEntry { web: "F7", hid: 0x40, evdev: 65, win_scan: 0x41, win_ext: false }, // F7
+    KeyEntry { web: "F8", hid: 0x41, evdev: 66, win_scan: 0x42, win_ext: false }, // F8
+    KeyEntry { web: "F9", hid: 0x42, evdev: 67, win_scan: 0x43, win_ext: false }, // F9
+    KeyEntry { web: "F10", hid: 0x43, evdev: 68, win_scan: 0x44, win_ext: false }, // F10
+    KeyEntry { web: "F11", hid: 0x44, evdev: 87, win_scan: 0x57, win_ext: false }, // F11
+    KeyEntry { web: "F12", hid: 0x45, evdev: 88, win_scan: 0x58, win_ext: false }, // F12
     // System & navigation cluster (USB HID 0x46..=0x52)
-    KeyEntry { hid: 0x46, evdev: 99, win_scan: 0x37, win_ext: true },  // PrintScreen
-    KeyEntry { hid: 0x47, evdev: 70, win_scan: 0x46, win_ext: false }, // ScrollLock
-    KeyEntry { hid: 0x48, evdev: 119, win_scan: 0x45, win_ext: true }, // Pause
-    KeyEntry { hid: 0x49, evdev: 110, win_scan: 0x52, win_ext: true }, // Insert
-    KeyEntry { hid: 0x4A, evdev: 102, win_scan: 0x47, win_ext: true }, // Home
-    KeyEntry { hid: 0x4B, evdev: 104, win_scan: 0x49, win_ext: true }, // PageUp
-    KeyEntry { hid: 0x4C, evdev: 111, win_scan: 0x53, win_ext: true }, // Delete
-    KeyEntry { hid: 0x4D, evdev: 107, win_scan: 0x4F, win_ext: true }, // End
-    KeyEntry { hid: 0x4E, evdev: 109, win_scan: 0x51, win_ext: true }, // PageDown
-    KeyEntry { hid: 0x4F, evdev: 106, win_scan: 0x4D, win_ext: true }, // Right
-    KeyEntry { hid: 0x50, evdev: 105, win_scan: 0x4B, win_ext: true }, // Left
-    KeyEntry { hid: 0x51, evdev: 108, win_scan: 0x50, win_ext: true }, // Down
-    KeyEntry { hid: 0x52, evdev: 103, win_scan: 0x48, win_ext: true }, // Up
+    KeyEntry { web: "PrintScreen", hid: 0x46, evdev: 99, win_scan: 0x37, win_ext: true },  // PrintScreen
+    KeyEntry { web: "ScrollLock", hid: 0x47, evdev: 70, win_scan: 0x46, win_ext: false }, // ScrollLock
+    KeyEntry { web: "Pause", hid: 0x48, evdev: 119, win_scan: 0x45, win_ext: true }, // Pause
+    KeyEntry { web: "Insert", hid: 0x49, evdev: 110, win_scan: 0x52, win_ext: true }, // Insert
+    KeyEntry { web: "Home", hid: 0x4A, evdev: 102, win_scan: 0x47, win_ext: true }, // Home
+    KeyEntry { web: "PageUp", hid: 0x4B, evdev: 104, win_scan: 0x49, win_ext: true }, // PageUp
+    KeyEntry { web: "Delete", hid: 0x4C, evdev: 111, win_scan: 0x53, win_ext: true }, // Delete
+    KeyEntry { web: "End", hid: 0x4D, evdev: 107, win_scan: 0x4F, win_ext: true }, // End
+    KeyEntry { web: "PageDown", hid: 0x4E, evdev: 109, win_scan: 0x51, win_ext: true }, // PageDown
+    KeyEntry { web: "ArrowRight", hid: 0x4F, evdev: 106, win_scan: 0x4D, win_ext: true }, // Right
+    KeyEntry { web: "ArrowLeft", hid: 0x50, evdev: 105, win_scan: 0x4B, win_ext: true }, // Left
+    KeyEntry { web: "ArrowDown", hid: 0x51, evdev: 108, win_scan: 0x50, win_ext: true }, // Down
+    KeyEntry { web: "ArrowUp", hid: 0x52, evdev: 103, win_scan: 0x48, win_ext: true }, // Up
     // Keypad (USB HID 0x53..=0x63)
-    KeyEntry { hid: 0x53, evdev: 69, win_scan: 0x45, win_ext: false }, // NumLock
-    KeyEntry { hid: 0x54, evdev: 98, win_scan: 0x35, win_ext: true },  // KpDivide
-    KeyEntry { hid: 0x55, evdev: 55, win_scan: 0x37, win_ext: false }, // KpMultiply
-    KeyEntry { hid: 0x56, evdev: 74, win_scan: 0x4A, win_ext: false }, // KpMinus
-    KeyEntry { hid: 0x57, evdev: 78, win_scan: 0x4E, win_ext: false }, // KpPlus
-    KeyEntry { hid: 0x58, evdev: 96, win_scan: 0x1C, win_ext: true },  // KpEnter
-    KeyEntry { hid: 0x59, evdev: 79, win_scan: 0x4F, win_ext: false }, // Kp1
-    KeyEntry { hid: 0x5A, evdev: 80, win_scan: 0x50, win_ext: false }, // Kp2
-    KeyEntry { hid: 0x5B, evdev: 81, win_scan: 0x51, win_ext: false }, // Kp3
-    KeyEntry { hid: 0x5C, evdev: 75, win_scan: 0x4B, win_ext: false }, // Kp4
-    KeyEntry { hid: 0x5D, evdev: 76, win_scan: 0x4C, win_ext: false }, // Kp5
-    KeyEntry { hid: 0x5E, evdev: 77, win_scan: 0x4D, win_ext: false }, // Kp6
-    KeyEntry { hid: 0x5F, evdev: 71, win_scan: 0x47, win_ext: false }, // Kp7
-    KeyEntry { hid: 0x60, evdev: 72, win_scan: 0x48, win_ext: false }, // Kp8
-    KeyEntry { hid: 0x61, evdev: 73, win_scan: 0x49, win_ext: false }, // Kp9
-    KeyEntry { hid: 0x62, evdev: 82, win_scan: 0x52, win_ext: false }, // Kp0
-    KeyEntry { hid: 0x63, evdev: 83, win_scan: 0x53, win_ext: false }, // KpPeriod
+    KeyEntry { web: "NumLock", hid: 0x53, evdev: 69, win_scan: 0x45, win_ext: false }, // NumLock
+    KeyEntry { web: "NumpadDivide", hid: 0x54, evdev: 98, win_scan: 0x35, win_ext: true },  // KpDivide
+    KeyEntry { web: "NumpadMultiply", hid: 0x55, evdev: 55, win_scan: 0x37, win_ext: false }, // KpMultiply
+    KeyEntry { web: "NumpadSubtract", hid: 0x56, evdev: 74, win_scan: 0x4A, win_ext: false }, // KpMinus
+    KeyEntry { web: "NumpadAdd", hid: 0x57, evdev: 78, win_scan: 0x4E, win_ext: false }, // KpPlus
+    KeyEntry { web: "NumpadEnter", hid: 0x58, evdev: 96, win_scan: 0x1C, win_ext: true },  // KpEnter
+    KeyEntry { web: "Numpad1", hid: 0x59, evdev: 79, win_scan: 0x4F, win_ext: false }, // Kp1
+    KeyEntry { web: "Numpad2", hid: 0x5A, evdev: 80, win_scan: 0x50, win_ext: false }, // Kp2
+    KeyEntry { web: "Numpad3", hid: 0x5B, evdev: 81, win_scan: 0x51, win_ext: false }, // Kp3
+    KeyEntry { web: "Numpad4", hid: 0x5C, evdev: 75, win_scan: 0x4B, win_ext: false }, // Kp4
+    KeyEntry { web: "Numpad5", hid: 0x5D, evdev: 76, win_scan: 0x4C, win_ext: false }, // Kp5
+    KeyEntry { web: "Numpad6", hid: 0x5E, evdev: 77, win_scan: 0x4D, win_ext: false }, // Kp6
+    KeyEntry { web: "Numpad7", hid: 0x5F, evdev: 71, win_scan: 0x47, win_ext: false }, // Kp7
+    KeyEntry { web: "Numpad8", hid: 0x60, evdev: 72, win_scan: 0x48, win_ext: false }, // Kp8
+    KeyEntry { web: "Numpad9", hid: 0x61, evdev: 73, win_scan: 0x49, win_ext: false }, // Kp9
+    KeyEntry { web: "Numpad0", hid: 0x62, evdev: 82, win_scan: 0x52, win_ext: false }, // Kp0
+    KeyEntry { web: "NumpadDecimal", hid: 0x63, evdev: 83, win_scan: 0x53, win_ext: false }, // KpPeriod
     // ISO / Application (USB HID 0x64..=0x65)
-    KeyEntry { hid: 0x64, evdev: 86, win_scan: 0x56, win_ext: false },  // NonUsBackslash
-    KeyEntry { hid: 0x65, evdev: 127, win_scan: 0x5D, win_ext: true },  // Application (Menu)
+    KeyEntry { web: "IntlBackslash", hid: 0x64, evdev: 86, win_scan: 0x56, win_ext: false },  // NonUsBackslash
+    KeyEntry { web: "ContextMenu", hid: 0x65, evdev: 127, win_scan: 0x5D, win_ext: true },  // Application (Menu)
     // Modifiers (USB HID 0xE0..=0xE7)
-    KeyEntry { hid: HID_KEY_LEFT_CTRL, evdev: 29, win_scan: 0x1D, win_ext: false },  // LCtrl
-    KeyEntry { hid: HID_KEY_LEFT_SHIFT, evdev: 42, win_scan: 0x2A, win_ext: false }, // LShift
-    KeyEntry { hid: HID_KEY_LEFT_ALT, evdev: 56, win_scan: 0x38, win_ext: false },    // LAlt
-    KeyEntry { hid: HID_KEY_LEFT_GUI, evdev: 125, win_scan: 0x5B, win_ext: true },    // LGui
-    KeyEntry { hid: HID_KEY_RIGHT_CTRL, evdev: 97, win_scan: 0x1D, win_ext: true },   // RCtrl
-    KeyEntry { hid: HID_KEY_RIGHT_SHIFT, evdev: 54, win_scan: 0x36, win_ext: false }, // RShift
-    KeyEntry { hid: HID_KEY_RIGHT_ALT, evdev: 100, win_scan: 0x38, win_ext: true },   // RAlt
-    KeyEntry { hid: HID_KEY_RIGHT_GUI, evdev: 126, win_scan: 0x5C, win_ext: true },   // RGui
+    KeyEntry { web: "ControlLeft", hid: HID_KEY_LEFT_CTRL, evdev: 29, win_scan: 0x1D, win_ext: false },  // LCtrl
+    KeyEntry { web: "ShiftLeft", hid: HID_KEY_LEFT_SHIFT, evdev: 42, win_scan: 0x2A, win_ext: false }, // LShift
+    KeyEntry { web: "AltLeft", hid: HID_KEY_LEFT_ALT, evdev: 56, win_scan: 0x38, win_ext: false },    // LAlt
+    KeyEntry { web: "MetaLeft", hid: HID_KEY_LEFT_GUI, evdev: 125, win_scan: 0x5B, win_ext: true },    // LGui
+    KeyEntry { web: "ControlRight", hid: HID_KEY_RIGHT_CTRL, evdev: 97, win_scan: 0x1D, win_ext: true },   // RCtrl
+    KeyEntry { web: "ShiftRight", hid: HID_KEY_RIGHT_SHIFT, evdev: 54, win_scan: 0x36, win_ext: false }, // RShift
+    KeyEntry { web: "AltRight", hid: HID_KEY_RIGHT_ALT, evdev: 100, win_scan: 0x38, win_ext: true },   // RAlt
+    KeyEntry { web: "MetaRight", hid: HID_KEY_RIGHT_GUI, evdev: 126, win_scan: 0x5C, win_ext: true },   // RGui
 ];
 
 const EVDEV_LUT: [u16; 256] = {

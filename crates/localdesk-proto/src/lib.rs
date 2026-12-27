@@ -139,17 +139,71 @@ pub struct FrameTimestamps {
 }
 
 /// Video codec identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VideoCodec {
     H264,
     Hevc,
 }
 
 /// Chroma subsampling format negotiated or tagged per frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChromaFormat {
     Yuv420,
     Yuv444,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StreamProfile {
+    pub codec: VideoCodec,
+    pub chroma: ChromaFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionRole {
+    Control,
+    ObserveOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    /// 按客户端解码偏好从高到低排序
+    pub preferred_profiles: Vec<StreamProfile>,
+    /// true 表示纯控制/状态会话，Host 跳过视频采集与编码
+    pub video_disabled: bool,
+    /// 是否接受编码器开启 Intra-Refresh（Desktop=true；Web/Mobile 探针通过前默认 false）
+    pub allow_intra_refresh: bool,
+    /// 关键帧是否必须内联 Annex-B SPS/PPS/VPS
+    pub require_inline_headers: bool,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+    pub max_fps: Option<u32>,
+    pub role: SessionRole,
+    /// 预留字段，当前须为空
+    pub audio_codecs: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NegotiatedVideo {
+    Disabled,
+    Stream {
+        codec: VideoCodec,
+        chroma: ChromaFormat,
+        intra_refresh: bool,
+    },
+}
+
+impl ClientCapabilities {
+    pub fn desktop() -> Self {
+        use ChromaFormat::*;
+        use VideoCodec::*;
+        Self {
+            preferred_profiles: [(Hevc,Yuv444),(H264,Yuv444),(H264,Yuv420),(Hevc,Yuv420)]
+                .map(|(codec,chroma)| StreamProfile { codec, chroma }).into(),
+            video_disabled: false, allow_intra_refresh: true, require_inline_headers: true,
+            max_width: None, max_height: None, max_fps: None,
+            role: SessionRole::Control, audio_codecs: Vec::new(),
+        }
+    }
 }
 
 /// Raw pixel layout used between capturer, encoder, decoder, and renderer.
@@ -333,9 +387,26 @@ pub enum ControlMsg {
         height: u32,
         reason: String,
     },
+    HelloV5 {
+        pairing_token: String,
+        client_name: String,
+        capabilities: ClientCapabilities,
+    },
+    WelcomeV5 {
+        host_name: String,
+        width: u32,
+        height: u32,
+        video: NegotiatedVideo,
+        encoder_name: String,
+        supported_profiles: Vec<StreamProfile>,
+    },
 }
 
 impl ControlMsg {
+    pub fn is_v5_only(&self) -> bool {
+        matches!(self, Self::HelloV5 { .. } | Self::WelcomeV5 { .. })
+    }
+
     pub fn is_v4_only(&self) -> bool {
         matches!(
             self,
@@ -364,6 +435,14 @@ impl std::fmt::Debug for ControlMsg {
                 .field("height", height)
                 .field("reason", reason)
                 .finish(),
+            Self::HelloV5 { client_name, capabilities, .. } => f.debug_struct("HelloV5")
+                .field("pairing_token", &"<redacted>")
+                .field("client_name", client_name)
+                .field("capabilities", capabilities).finish(),
+            Self::WelcomeV5 { host_name, width, height, video, encoder_name, supported_profiles } =>
+                f.debug_struct("WelcomeV5").field("host_name", host_name)
+                .field("width", width).field("height", height).field("video", video)
+                .field("encoder_name", encoder_name).field("supported_profiles", supported_profiles).finish(),
             Self::Hello { client_name, .. } => f
                 .debug_struct("Hello")
                 .field("pairing_token", &"<redacted>")
@@ -1301,6 +1380,7 @@ mod tests {
                     panic!("v4 variant in legacy fixtures")
                 }
                 ControlMsg::Pointer { .. } => 17,
+                ControlMsg::HelloV5 { .. } | ControlMsg::WelcomeV5 { .. } => panic!("v5 in legacy fixtures"),
             };
             assert!(!msg.is_v4_only());
             assert_eq!(
@@ -1309,6 +1389,21 @@ mod tests {
             );
             assert_eq!(canonical_idx, expected_idx);
             assert_wire_tag(msg, 4, expected_idx as u32);
+        }
+    }
+
+    #[test]
+    fn v5_tags_and_redaction() {
+        let hello = ControlMsg::HelloV5 { pairing_token: "secret-987".into(), client_name:"cli".into(), capabilities:ClientCapabilities::desktop() };
+        let debug = format!("{hello:?}");
+        assert!(debug.contains("<redacted>") && !debug.contains("secret-987"));
+        let welcome = ControlMsg::WelcomeV5 { host_name:"host".into(), width:640,height:360,
+            video:NegotiatedVideo::Disabled,encoder_name:String::new(),supported_profiles:vec![] };
+        for (msg, tag) in [(hello,20),(welcome,21)] {
+            assert!(msg.is_v5_only());
+            assert_wire_tag(&msg,4,tag);
+            let frame=encode_framed(&msg,MAX_CONTROL_MSG_LEN).unwrap();
+            assert_eq!(decode_framed::<ControlMsg>(&frame,MAX_CONTROL_MSG_LEN).unwrap(),msg);
         }
     }
 
@@ -1335,6 +1430,13 @@ mod tests {
             assert!(msg.is_v4_only());
             assert_wire_tag(&msg, 4, tag);
             let bytes = encode_framed(&msg, MAX_CONTROL_MSG_LEN).expect("encode");
+            // Complete frames from 3346b24, including length and v4 tag.
+            let golden: &[u8] = match tag {
+                18 => &[12, 0, 0, 0, 18, 0, 0, 0, 128, 7, 0, 0, 56, 4, 0, 0],
+                19 => &[28, 0, 0, 0, 19, 0, 0, 0, 1, 128, 7, 0, 0, 56, 4, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 109, 97, 116, 99, 104, 101, 100],
+                _ => panic!("unexpected v4 tag"),
+            };
+            assert_eq!(bytes, golden, "v4 wire drift for tag {tag}");
             assert_eq!(
                 decode_framed::<ControlMsg>(&bytes, MAX_CONTROL_MSG_LEN).expect("decode"),
                 msg

@@ -110,7 +110,10 @@ pub(super) fn spawn_session_task(
     });
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let failed = conn.clone();
     let active = Arc::new(ActiveSessionSnapshot::new(
+        session.negotiated_video,
+        move || failed.close(CLOSE_CODE_PROTOCOL_ERROR, b"encoder profile unavailable"),
         v4,
         sid,
         pkt_tx,

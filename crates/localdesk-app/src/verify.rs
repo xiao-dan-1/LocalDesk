@@ -2175,6 +2175,7 @@ async fn measure_congestion_and_abr(
 
     // 2. In-place dynamic bitrate reconfiguration + post-recovery SSIM check.
     let mut enc = DesktopEncoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width,
         height,
         fps: 60,

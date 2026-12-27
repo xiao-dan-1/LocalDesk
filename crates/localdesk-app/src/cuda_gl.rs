@@ -1689,6 +1689,7 @@ mod tests {
         ] {
             let mut cap = SyntheticCapturer::new(width, height);
             let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+                allow_intra_refresh: true,
                 width, height, fps: 60, bitrate_kbps: 20_000, chroma,
                 preference: EncoderPreference::HevcNvenc,
             })?;

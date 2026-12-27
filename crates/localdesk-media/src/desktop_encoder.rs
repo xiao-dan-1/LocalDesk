@@ -99,14 +99,14 @@ impl DesktopEncoder {
         }
     }
     pub fn rebuild(&mut self, config: EncoderConfig) -> Result<()> {
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(all(any(target_os = "linux", windows), target_pointer_width = "64"))]
         if let ActiveEncoder::Native(old) = &self.active {
             // Overlapping sessions on one context can crash the Linux driver
             // hundreds of submissions after resize, even with pageable input.
-            let open = old.cuda_reopener();
+            let open = old.reopener();
             let codec = old.codec();
+            self.active = ActiveEncoder::Retired(codec);
             let next = Self::select(config, self.choice, None, || {
-                self.active = ActiveEncoder::Retired(codec);
                 open(config).map(|n| ActiveEncoder::Native(Box::new(n)))
             });
             if next.is_err() && matches!(self.active, ActiveEncoder::Retired(_)) {
@@ -131,6 +131,10 @@ impl DesktopEncoder {
             return n.pinned_frame_pool();
         }
         None
+    }
+
+    pub fn chroma(&self) -> localdesk_proto::ChromaFormat {
+        self.config.chroma
     }
 
     pub fn codec(&self) -> VideoCodec {
@@ -299,6 +303,7 @@ mod tests {
     #[test]
     fn update_rate_is_idempotent_and_clamps_accepted_bitrate() -> Result<()> {
         let config = EncoderConfig {
+            allow_intra_refresh: true,
             width: 640,
             height: 360,
             fps: 60,

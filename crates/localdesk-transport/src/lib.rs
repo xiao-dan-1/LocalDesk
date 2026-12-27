@@ -1,3 +1,34 @@
+pub mod bulk;
+pub mod deadline;
+pub mod pli;
+use localdesk_proto::{ClientCapabilities, SessionRole, NegotiatedVideo, StreamProfile, UNLOCK_CLIENT_NAME};
+
+#[derive(Debug, Clone, Default)]
+pub struct HostCapabilities {
+    pub supported_profiles: Vec<StreamProfile>,
+    pub supports_intra_refresh: bool,
+    pub allow_observe_only: bool,
+}
+
+pub fn negotiate_stream_profile(host: &HostCapabilities, client: &ClientCapabilities) -> Result<NegotiatedVideo, String> {
+    if client.role == SessionRole::ObserveOnly && !host.allow_observe_only {
+        return Err("observe-only role is not enabled on this host".into());
+    }
+    if client.video_disabled {
+        return Ok(NegotiatedVideo::Disabled);
+    }
+    if client.preferred_profiles.is_empty() {
+        return Err("no video profiles offered by client".into());
+    }
+    let profile = client.preferred_profiles.iter().find(|p| host.supported_profiles.contains(p))
+        .ok_or("no common video profile")?;
+    Ok(NegotiatedVideo::Stream {
+        codec: profile.codec, chroma: profile.chroma,
+        intra_refresh: host.supports_intra_refresh && client.allow_intra_refresh,
+    })
+}
+
+pub const ALPN_LOCALDESK_V5: &[u8] = b"localdesk-v5";
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -34,6 +65,7 @@ enum NegotiatedProtocol {
     V1,
     V3,
     V4,
+    V5,
 }
 
 impl NegotiatedProtocol {
@@ -44,6 +76,7 @@ impl NegotiatedProtocol {
             .and_then(|hs| hs.protocol)
             .as_deref()
         {
+            Some(ALPN_LOCALDESK_V5) => Self::V5,
             Some(ALPN_LOCALDESK_V4) => Self::V4,
             Some(ALPN_LOCALDESK_V3) => Self::V3,
             _ => Self::V1,
@@ -51,7 +84,10 @@ impl NegotiatedProtocol {
     }
 
     fn check(self, msg: &ControlMsg) -> Result<()> {
-        if self != Self::V4 && msg.is_v4_only() {
+        if self != Self::V5 && msg.is_v5_only() {
+            bail!("capability negotiation requires localdesk-v5");
+        }
+        if !matches!(self, Self::V4 | Self::V5) && msg.is_v4_only() {
             bail!("resolution matching requires localdesk-v4");
         }
         Ok(())
@@ -61,6 +97,7 @@ impl NegotiatedProtocol {
 // v2 motion cannot be ordered against a click. Mixed peers use reliable v1.
 fn supported_protocols() -> Vec<Vec<u8>> {
     vec![
+        ALPN_LOCALDESK_V5.to_vec(),
         ALPN_LOCALDESK_V4.to_vec(),
         ALPN_LOCALDESK_V3.to_vec(),
         ALPN_LOCALDESK_V1.to_vec(),
@@ -1357,6 +1394,7 @@ impl SessionHandle {
 
 /// Authenticated QUIC session on the Host (screen-sharing) side.
 pub struct HostSession {
+    pub negotiated_video: NegotiatedVideo,
     pub client_name: String,
     pointer_protocol: PointerProtocol,
     next_cursor_seq: Arc<AtomicU32>,
@@ -1368,7 +1406,7 @@ pub struct HostSession {
 
 impl HostSession {
     pub fn resolution_match_enabled(&self) -> bool {
-        self.control_tx.protocol == NegotiatedProtocol::V4
+        matches!(self.control_tx.protocol, NegotiatedProtocol::V4 | NegotiatedProtocol::V5)
     }
 
     pub fn handle(&self) -> SessionHandle {
@@ -1436,7 +1474,7 @@ impl ClientSession {
     }
 
     pub fn resolution_match_enabled(&self) -> bool {
-        self.control_tx.reliable.protocol == NegotiatedProtocol::V4
+        matches!(self.control_tx.reliable.protocol, NegotiatedProtocol::V4 | NegotiatedProtocol::V5)
     }
 
     pub fn handle(&self) -> SessionHandle {
@@ -1555,6 +1593,7 @@ fn quic_endpoint(addr: SocketAddr, server: Option<quinn::ServerConfig>) -> Resul
 
 /// QUIC server listening for incoming viewer sessions.
 pub struct QuicHost {
+    capabilities: HostCapabilities,
     endpoint: quinn::Endpoint,
     settings: EndpointSettings,
     identity: HostIdentity,
@@ -1564,6 +1603,12 @@ pub struct QuicHost {
 impl QuicHost {
     pub fn bind(addr: SocketAddr, identity: HostIdentity, host_info: HostInfo) -> Result<Self> {
         Self::bind_with_settings(addr, identity, host_info, EndpointSettings::default())
+    }
+
+    pub fn bind_with_capabilities(addr: SocketAddr, identity: HostIdentity, info: HostInfo, capabilities: HostCapabilities) -> Result<Self> {
+        let mut host = Self::bind(addr, identity, info)?;
+        host.capabilities = capabilities;
+        Ok(host)
     }
 
     fn bind_with_settings(
@@ -1593,6 +1638,10 @@ impl QuicHost {
             endpoint,
             settings,
             identity,
+            capabilities: HostCapabilities {
+                supported_profiles: vec![StreamProfile { codec: host_info.codec, chroma: host_info.chroma }],
+                supports_intra_refresh: true, allow_observe_only: false,
+            },
             host_info: RwLock::new(host_info),
         })
     }
@@ -1619,6 +1668,7 @@ impl QuicHost {
         width: u32,
         height: u32,
         codec: VideoCodec,
+        chroma: ChromaFormat,
         encoder_name: &str,
     ) {
         let mut guard = match self.host_info.write() {
@@ -1628,6 +1678,7 @@ impl QuicHost {
         guard.width = width;
         guard.height = height;
         guard.codec = codec;
+        guard.chroma = chroma;
         guard.encoder_name = encoder_name.to_string();
     }
 
@@ -1656,53 +1707,61 @@ impl QuicHost {
             };
             let mut control_rx = ControlReceiver { recv };
 
-            match control_rx.recv_control().await? {
-                ControlMsg::Hello {
-                    pairing_token,
-                    client_name,
-                } => {
-                    if pairing_token != self.identity.pairing_token {
-                        control_tx
-                            .send_control(&ControlMsg::Reject {
-                                reason: "invalid pairing token".to_string(),
-                            })
-                            .await?;
-                        control_tx.send.finish()?;
-                        // A connection close can discard queued stream data. Wait for an
-                        // ACK or peer close within the existing handshake deadline.
-                        let _ = control_tx.send.stopped().await;
-                        conn.close(CLOSE_CODE_AUTH_REJECTED.into(), b"invalid pairing token");
-                        bail!("rejected client '{client_name}': invalid pairing token");
-                    }
-
-                    let info = self.host_info();
-                    control_tx
-                        .send_control(&ControlMsg::Welcome {
-                            host_name: info.host_name,
-                            width: info.width,
-                            height: info.height,
-                            codec: info.codec,
-                            encoder_name: info.encoder_name,
-                            chroma: info.chroma,
-                        })
-                        .await
-                        .context("send Welcome control message")?;
-
-                    Ok(HostSession {
-                        client_name,
-                        pointer_protocol: self.settings.pointer_protocol(&conn),
-                        next_cursor_seq: Arc::new(AtomicU32::new(0)),
-                        video: VideoSender { conn: conn.clone() },
-                        control_tx,
-                        control_rx,
-                        conn,
-                    })
+            let v5 = control_tx.protocol == NegotiatedProtocol::V5;
+            let (token, client_name, capabilities) = match control_rx.recv_control().await? {
+                ControlMsg::HelloV5 { pairing_token, client_name, capabilities } if v5 =>
+                    (pairing_token, client_name, Some(capabilities)),
+                ControlMsg::Hello { pairing_token, client_name } if !v5 =>
+                    (pairing_token, client_name, None),
+                _ => {
+                    conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"unexpected Hello version");
+                    bail!("unexpected Hello version");
                 }
-                other => {
-                    conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"expected Hello");
-                    bail!("expected ControlMsg::Hello, got {other:?}");
+            };
+            let info = self.host_info();
+            let result = if token != self.identity.pairing_token {
+                Err("invalid pairing token".to_owned())
+            } else if let Some(caps) = capabilities {
+                if client_name == UNLOCK_CLIENT_NAME {
+                    Ok(NegotiatedVideo::Disabled)
+                } else {
+                    negotiate_stream_profile(&self.capabilities, &caps)
                 }
-            }
+            } else {
+                Ok(NegotiatedVideo::Stream { codec: info.codec, chroma: info.chroma,
+                    intra_refresh: self.capabilities.supports_intra_refresh })
+            };
+            let negotiated_video = match result {
+                Ok(video) => video,
+                Err(reason) => {
+                    control_tx.send_control(&ControlMsg::Reject { reason: reason.clone() }).await?;
+                    control_tx.send.finish()?;
+                    // Closing before the ACK can discard the rejection.
+                    let _ = control_tx.send.stopped().await;
+                    conn.close(CLOSE_CODE_AUTH_REJECTED.into(), reason.as_bytes());
+                    bail!("rejected client: {reason}");
+                }
+            };
+            let welcome = if v5 {
+                ControlMsg::WelcomeV5 {
+                    host_name: info.host_name, width: info.width, height: info.height,
+                    video: negotiated_video, encoder_name: info.encoder_name,
+                    supported_profiles: self.capabilities.supported_profiles.clone(),
+                }
+            } else {
+                ControlMsg::Welcome {
+                    host_name: info.host_name, width: info.width, height: info.height,
+                    codec: info.codec, encoder_name: info.encoder_name, chroma: info.chroma,
+                }
+            };
+            control_tx.send_control(&welcome).await.context("send Welcome control message")?;
+            Ok(HostSession {
+                negotiated_video, client_name,
+                pointer_protocol: self.settings.pointer_protocol(&conn),
+                next_cursor_seq: Arc::new(AtomicU32::new(0)),
+                video: VideoSender { conn: conn.clone() },
+                control_tx, control_rx, conn,
+            })
         })
         .await
         .context("pairing handshake timed out")?
@@ -1751,6 +1810,15 @@ impl ConnectFailure {
 /// QUIC client connector for the Viewer.
 pub struct QuicClient;
 
+// Preserve the original desktop API while capability-aware consumers see the wire reply.
+fn desktop_welcome(reply: ControlMsg) -> ControlMsg {
+    match reply {
+        ControlMsg::WelcomeV5 { host_name, width, height, video: NegotiatedVideo::Stream {codec,chroma,..}, encoder_name,.. } =>
+            ControlMsg::Welcome { host_name, width, height, codec, chroma, encoder_name },
+        other => other,
+    }
+}
+
 impl QuicClient {
     /// Connects to `addr`, pins the host's SHA-256 certificate fingerprint, and
     /// completes the `Hello`/`Welcome` pairing handshake.
@@ -1760,16 +1828,28 @@ impl QuicClient {
         pairing_token: &str,
         client_name: &str,
     ) -> Result<(ClientSession, ControlMsg)> {
+        let (session, welcome) = Self::connect_with_capabilities(addr, expected_fingerprint, pairing_token, client_name, ClientCapabilities::desktop()).await?;
+        Ok((session, desktop_welcome(welcome)))
+    }
+
+    pub async fn connect_with_capabilities(
+        addr: SocketAddr,
+        expected_fingerprint: &str,
+        pairing_token: &str,
+        client_name: &str,
+        capabilities: ClientCapabilities,
+    ) -> Result<(ClientSession, ControlMsg)> {
         ensure_crypto_provider();
         let verifier = Arc::new(
             LocalDeskCertVerifier::pinned(expected_fingerprint)
                 .context(ConnectFailure::Fingerprint)?,
         );
-        Self::connect_with_verifier(
+        Self::handshake(
             addr,
             verifier,
             pairing_token,
             client_name,
+            capabilities,
             EndpointSettings::default(),
         )
         .await
@@ -1783,13 +1863,24 @@ impl QuicClient {
         pairing_token: &str,
         client_name: &str,
     ) -> Result<(ClientSession, ControlMsg, String)> {
+        let (session, welcome, fp) = Self::connect_tofu_with_capabilities(addr, pairing_token, client_name, ClientCapabilities::desktop()).await?;
+        Ok((session, desktop_welcome(welcome), fp))
+    }
+
+    pub async fn connect_tofu_with_capabilities(
+        addr: SocketAddr,
+        pairing_token: &str,
+        client_name: &str,
+        capabilities: ClientCapabilities,
+    ) -> Result<(ClientSession, ControlMsg, String)> {
         ensure_crypto_provider();
         let verifier = Arc::new(LocalDeskCertVerifier::tofu());
-        let (session, welcome) = Self::connect_with_verifier(
+        let (session, welcome) = Self::handshake(
             addr,
             Arc::clone(&verifier),
             pairing_token,
             client_name,
+            capabilities,
             EndpointSettings::default(),
         )
         .await?;
@@ -1800,11 +1891,23 @@ impl QuicClient {
         Ok((session, welcome, fp))
     }
 
+    #[cfg(test)]
     async fn connect_with_verifier(
         addr: SocketAddr,
         verifier: Arc<LocalDeskCertVerifier>,
         pairing_token: &str,
         client_name: &str,
+        settings: EndpointSettings,
+    ) -> Result<(ClientSession, ControlMsg)> {
+        Self::handshake(addr, verifier, pairing_token, client_name, ClientCapabilities::desktop(), settings).await
+    }
+
+    async fn handshake(
+        addr: SocketAddr,
+        verifier: Arc<LocalDeskCertVerifier>,
+        pairing_token: &str,
+        client_name: &str,
+        capabilities: ClientCapabilities,
         settings: EndpointSettings,
     ) -> Result<(ClientSession, ControlMsg)> {
         let cert_status = Arc::clone(&verifier);
@@ -1848,11 +1951,16 @@ impl QuicClient {
             };
             let mut control_rx = ControlReceiver { recv };
 
-            if let Err(err) = control_tx
-                .send_control(&ControlMsg::Hello {
-                    pairing_token: pairing_token.to_string(),
-                    client_name: client_name.to_string(),
-                })
+            let v5 = control_tx.protocol == NegotiatedProtocol::V5;
+            let hello = if v5 {
+                ControlMsg::HelloV5 { pairing_token: pairing_token.into(), client_name: client_name.into(), capabilities: capabilities.clone() }
+            } else {
+                if capabilities.role == SessionRole::ObserveOnly {
+                    return Err(ConnectFailure::Protocol.into());
+                }
+                ControlMsg::Hello { pairing_token: pairing_token.into(), client_name: client_name.into() }
+            };
+            if let Err(err) = control_tx.send_control(&hello)
                 .await
             {
                 conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"send Hello failed");
@@ -1868,7 +1976,16 @@ impl QuicClient {
             };
 
             match &reply {
-                ControlMsg::Welcome { .. } => Ok((
+                ControlMsg::Welcome {codec,chroma,..} if !v5 && !capabilities.video_disabled &&
+                    !capabilities.preferred_profiles.contains(&StreamProfile {codec:*codec,chroma:*chroma}) =>
+                    Err(anyhow!("unsupported legacy video profile").context(ConnectFailure::Protocol)),
+                ControlMsg::WelcomeV5 {video,..} if v5 && client_name != UNLOCK_CLIENT_NAME && match video {
+                    NegotiatedVideo::Disabled => !capabilities.video_disabled,
+                    NegotiatedVideo::Stream {codec,chroma,intra_refresh} => capabilities.video_disabled ||
+                        (*intra_refresh && !capabilities.allow_intra_refresh) ||
+                        !capabilities.preferred_profiles.contains(&StreamProfile {codec:*codec,chroma:*chroma}),
+                } => Err(ConnectFailure::Protocol.into()),
+                ControlMsg::Welcome { .. } | ControlMsg::WelcomeV5 { .. } if reply.is_v5_only() == v5 => Ok((
                     ClientSession {
                         video: VideoReceiver { conn: conn.clone() },
                         control_tx: ClientControlSender::new(control_tx, &conn, settings),
@@ -2678,6 +2795,7 @@ mod tests {
             protocols: match version {
                 1 => || vec![ALPN_LOCALDESK_V1.to_vec()],
                 3 => || vec![ALPN_LOCALDESK_V3.to_vec()],
+                4 => || supported_protocols().into_iter().skip(1).collect(),
                 _ => supported_protocols,
             },
             ..EndpointSettings::default()
@@ -2705,7 +2823,24 @@ mod tests {
             ] {
                 assert_eq!(enabled, expected != NegotiatedProtocol::V1);
             }
-            let v4 = expected == NegotiatedProtocol::V4;
+            if expected == NegotiatedProtocol::V4 {
+                assert!(c.control_tx.send_control(&ControlMsg::HelloV5 {
+                    pairing_token: String::new(),client_name:String::new(),capabilities:ClientCapabilities::desktop(),
+                }).await.is_err());
+                assert!(h.control_tx.send_control(&ControlMsg::WelcomeV5 {
+                    host_name:String::new(),width:1,height:1,video:NegotiatedVideo::Disabled,encoder_name:String::new(),supported_profiles:vec![],
+                }).await.is_err());
+            }
+            let packet = EncodedPacket {
+                header: localdesk_proto::VideoFrameHeader {
+                    seq: 0, width:640,height:360,codec:VideoCodec::Hevc,chroma:ChromaFormat::Yuv444,
+                    is_keyframe:true,timestamps:Default::default(),payload_len:3,
+                },
+                payload:Bytes::from_static(b"abc"),
+            };
+            h.video.send_video_frame(&packet).await?;
+            assert_eq!(c.video.recv_video_frame().await?.payload,packet.payload);
+            let v4 = matches!(expected,NegotiatedProtocol::V4 | NegotiatedProtocol::V5);
             assert_eq!(c.resolution_match_enabled(), v4);
             assert_eq!(h.resolution_match_enabled(), v4);
             let request = ControlMsg::MatchResolution {
@@ -2741,6 +2876,13 @@ mod tests {
             Ok(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn alpn_v5_compatibility() -> Result<()> {
+        resolution_pair(4,5,NegotiatedProtocol::V4).await?;
+        resolution_pair(5,4,NegotiatedProtocol::V4).await?;
+        resolution_pair(5,5,NegotiatedProtocol::V5).await
     }
 
     #[tokio::test]

@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use tokio::time::{sleep_until, Instant};
 
-pub(crate) const SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
+pub const SETTLE_ECHO_DELAY: Duration = Duration::from_millis(18);
 
-pub(crate) async fn wait_until(deadline: Option<Instant>) {
+pub async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         // A confirmed failure is already due. Keep select's branch priority
         // without waiting for the next timer tick.

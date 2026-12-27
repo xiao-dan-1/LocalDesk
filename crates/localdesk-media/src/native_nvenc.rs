@@ -645,9 +645,9 @@ impl Native {
             "invalid NVENC dimensions or fps"
         );
         let mut retry = false;
-        let first = Self::attempt(cfg, codec, device, true, &mut retry);
+        let first = Self::attempt(cfg, codec, device, cfg.allow_intra_refresh, &mut retry);
         match first {
-            Err(err) if retry => {
+            Err(err) if retry && cfg.allow_intra_refresh => {
                 warn!(%err,"NVENC intra-refresh rejected, retrying VBR on a fresh session");
                 Self::attempt(cfg, codec, device, false, &mut retry)
             }
@@ -768,15 +768,22 @@ impl Native {
         self.init.cfg = from_mut(&mut *self.config);
         Ok(())
     }
-    // Keep the CUDA context and staging pool identity across a Linux resize
-    // without keeping the old NVENC session alive while its successor opens.
-    #[cfg(target_os = "linux")]
-    pub fn cuda_reopener(&self) -> impl Fn(EncoderConfig) -> Result<Self> + 'static {
-        let Resources::Cuda(session) = &*self.ready;
-        let cu = session.backing.cu.clone();
+    // Retain only device ownership. The old session must die before reopen.
+    pub fn reopener(&self) -> impl Fn(EncoderConfig) -> Result<Self> + 'static {
+        let cu = self.ready.cuda().cloned();
+        #[cfg(windows)]
+        let lease = match &*self.ready {
+            Resources::Direct(session) => Some(session.backing.clone()),
+            Resources::Cuda(_) => None,
+        };
         move |cfg| {
+            #[cfg(windows)]
+            if let Some(lease) = &lease {
+                return Self::direct(cfg, lease);
+            }
+            let cu = cu.as_ref().context("missing CUDA device")?;
             let _bound = cu.enter()?;
-            Self::open(cfg, Device::Cuda(&cu))
+            Self::open(cfg, Device::Cuda(cu))
         }
     }
 
@@ -975,6 +982,7 @@ mod tests {
     use crate::{BackendChoice, DesktopEncoder, VideoEncoder};
     pub(super) fn config() -> EncoderConfig {
         EncoderConfig {
+            allow_intra_refresh: true,
             width: 1920,
             height: 1080,
             fps: 60,
@@ -1150,6 +1158,7 @@ fn capped_cq_round_trip_preserves_policy_across_frame_sizes() {
         (3840, 2160, 120),
     ] {
         let spec = EncoderConfig {
+            allow_intra_refresh: true,
             width,
             height,
             fps,

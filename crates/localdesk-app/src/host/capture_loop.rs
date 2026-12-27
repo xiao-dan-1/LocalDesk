@@ -12,7 +12,8 @@ use super::unlock::{compute_can_unlock, handle_unlock_session, UnlockCoordinator
 use super::PreparedHost;
 use anyhow::{bail, Context, Result};
 use localdesk_core::{CapturedFrame, CursorUpdate, ScreenCapturer, VideoEncoder};
-use localdesk_media::DesktopEncoder;
+use localdesk_media::{DesktopEncoder, preference_for_profile};
+use localdesk_proto::{NegotiatedVideo, StreamProfile};
 use localdesk_proto::{ControlMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME};
 use localdesk_transport::{HostSession, CLOSE_CODE_EVICTED_TAKEOVER, CLOSE_CODE_NORMAL};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -124,6 +125,30 @@ pub(super) fn frame_pace_anchor(
     encode_start - elapsed
 }
 
+fn validate_frame_profile(header: &VideoFrameHeader, expected: StreamProfile, link: &HostVideoLink) -> Result<()> {
+    if header.codec != expected.codec || header.chroma != expected.chroma {
+        link.request_keyframe(KeyframeCause::InternalReset);
+        bail!("encoded frame violates negotiated profile");
+    }
+    Ok(())
+}
+
+#[test]
+fn v5_mismatched_packet_requires_reset() {
+    use localdesk_proto::{ChromaFormat::*, VideoCodec::*};
+    let link = HostVideoLink::default();
+    let expected = StreamProfile {codec:H264,chroma:Yuv420};
+    for (codec,chroma) in [(Hevc,Yuv420),(H264,Yuv444)] {
+        let header = VideoFrameHeader {
+            seq:1,width:640,height:360,codec,chroma,is_keyframe:true,
+            timestamps:Default::default(),payload_len:1,
+        };
+        link.frame_request().complete(localdesk_core::EncodedPacket {header,payload:vec![1].into()}).unwrap();
+        assert!(validate_frame_profile(&header,expected,&link).is_err());
+        assert!(link.frame_request().needs_keyframe());
+    }
+}
+
 fn dispatch_encoded_frame(
     permit: mpsc::Permit<'_, QueuedVideo>,
     link: &HostVideoLink,
@@ -191,6 +216,7 @@ pub(super) async fn serve_sessions_inner(
     let capture_waker = capturer.capture_waker();
     let retry_waker = capture_waker.clone();
     let capture_dead = Arc::new(AtomicBool::new(false));
+    let base_preference = encoder_cfg.preference;
     let max_bitrate_kbps = encoder_cfg.bitrate_kbps;
 
     let stop_cap = Arc::clone(&stop);
@@ -223,7 +249,7 @@ pub(super) async fn serve_sessions_inner(
                 let profile = EncoderProfile::current(encoder);
                 if link.observe_encoder(rates, profile, accepted) {
                     let (w, h) = encoder.output_resolution();
-                    quic_host_cap.update_stream_info(w, h, encoder.codec(), profile.name);
+                    quic_host_cap.update_stream_info(w, h, encoder.codec(), encoder.chroma(), profile.name);
                 }
                 packet
             };
@@ -244,7 +270,7 @@ pub(super) async fn serve_sessions_inner(
                     sessions_cap.monitor_changed();
                     sessions_cap.notify_monitors(&*capturer, true);
                     let (w, h) = capturer.resolution();
-                    quic_host_cap.update_stream_info(w, h, encoder.codec(), encoder.name());
+                    quic_host_cap.update_stream_info(w, h, encoder.codec(), encoder.chroma(), encoder.name());
                 }
                 let avail = capturer.is_available();
                 let cur_state = capturer.availability_state();
@@ -299,13 +325,7 @@ pub(super) async fn serve_sessions_inner(
                     }
                 }
 
-                if !want_capture {
-                    redraw_pacer.reset();
-                    thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-
-                if let Some(owner) = active {
+                if let Some(owner) = &active {
                     let pending = owner.resolution_request.lock().unwrap_or_else(|e| e.into_inner()).take();
                     if let Some((width, height)) = pending {
                         if sessions_cap.current().is_none_or(|s| s.sid != owner.sid) {
@@ -388,6 +408,36 @@ pub(super) async fn serve_sessions_inner(
                     sessions_cap.notify_monitors(&*capturer, true);
                 }
 
+                if !want_capture {
+                    redraw_pacer.reset();
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                let Some(owner) = active else { continue };
+                let NegotiatedVideo::Stream { codec, chroma, intra_refresh } = owner.negotiated_video else { continue };
+                if encoder.codec() != codec || encoder_cfg.chroma != chroma ||
+                    encoder_cfg.allow_intra_refresh != intra_refresh {
+                    let mut next = encoder_cfg;
+                    next.preference = preference_for_profile(base_preference, StreamProfile {codec, chroma});
+                    next.chroma = chroma;
+                    next.allow_intra_refresh = intra_refresh;
+                    let rebuilt = encoder.rebuild(next);
+                    capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());
+                    if rebuilt.is_ok() {
+                        encoder_cfg = next;
+                    }
+                    if rebuilt.is_err() || encoder.codec() != codec {
+                        warn!(?rebuilt, ?codec, ?chroma, "negotiated encoder unavailable");
+                        (owner.close_on_error)();
+                        sessions_cap.retire(owner.sid);
+                        continue;
+                    }
+                    let (w, h) = encoder.output_resolution();
+                    quic_host_cap.update_stream_info(w, h, codec, chroma, encoder.name());
+                    owner.link.request_keyframe(KeyframeCause::InternalReset);
+                    redraw_pacer.reset();
+                }
+
                 // Cap continuous damage-driven redraws (e.g. 144Hz compositor) to
                 // the configured `--fps` before pulling the freshest captured frame,
                 // while keeping the first frame after an idle period at 0ms delay.
@@ -429,6 +479,7 @@ pub(super) async fn serve_sessions_inner(
                                         enc_w,
                                         enc_h,
                                         encoder.codec(),
+                                        encoder.chroma(),
                                         encoder.name(),
                                     );
                                     if let Some(s) = &session {
@@ -471,6 +522,10 @@ pub(super) async fn serve_sessions_inner(
                 };
 
                 if let Some(session) = session {
+                    // A takeover during blocking capture can change the profile.
+                    if session.negotiated_video != owner.negotiated_video {
+                        continue;
+                    }
                     let tx = &session.video;
                     let link = &session.link;
                     let request = link.frame_request();
@@ -496,7 +551,10 @@ pub(super) async fn serve_sessions_inner(
                             let anchor = frame_pace_anchor(Instant::now(), tick_start, frame_interval);
                             let was_native = encoder.backend().is_native();
                             let res = encode(&mut encoder, frame, key, link, rates)
-                                .and_then(|packet| request.complete(packet));
+                                .and_then(|packet| {
+                                    validate_frame_profile(&packet.header, StreamProfile {codec, chroma}, link)?;
+                                    request.complete(packet)
+                                });
                             // Both reconfiguration and submission can retire the native session.
                             if was_native && !encoder.backend().is_native() {
                                 capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());

@@ -216,12 +216,18 @@ fn prepare_host_with_capturer_identity(params: PrepareHostParams) -> Result<Prep
     } = params;
     let (cap_w, cap_h) = capturer.resolution();
     let encoder_cfg = EncoderConfig {
+        allow_intra_refresh: true,
         width: cap_w,
         height: cap_h,
         fps,
         bitrate_kbps,
         preference: encoder_pref,
         chroma,
+    };
+    let capabilities = localdesk_transport::HostCapabilities {
+        supported_profiles: localdesk_media::probe_supported_profiles(encoder_pref, chroma),
+        supports_intra_refresh: encoder_pref != EncoderPreference::X264,
+        allow_observe_only: false,
     };
     let encoder = DesktopEncoder::new(encoder_cfg).context("initialize video encoder")?;
 
@@ -236,7 +242,7 @@ fn prepare_host_with_capturer_identity(params: PrepareHostParams) -> Result<Prep
         chroma,
     };
 
-    let quic_host = QuicHost::bind(bind, identity, host_info)?;
+    let quic_host = QuicHost::bind_with_capabilities(bind, identity, host_info, capabilities)?;
     Ok(PreparedHost {
         quic_host,
         capturer,

@@ -26,6 +26,7 @@ use std::time::Instant;
 fn auto_without_cuda_uses_software() -> Result<()> {
     assert_eq!(std::env::var("CUDA_VISIBLE_DEVICES")?, "-1");
     let mut enc = DesktopEncoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 320,
         height: 180,
         fps: 60,
@@ -146,6 +147,7 @@ fn vfr_trace(fixture: &HardwareDecoders, dynamic_idr: bool) -> Result<()> {
     }
 
     let cfg = EncoderConfig {
+        allow_intra_refresh: true,
         width: 2560,
         height: 1440,
         fps: 60,
@@ -306,6 +308,7 @@ fn native_hardware() -> Result<()> {
     let mut quality = Vec::new();
     for chroma in [ChromaFormat::Yuv444, ChromaFormat::Yuv420] {
         let cfg = EncoderConfig {
+            allow_intra_refresh: true,
             width: 1920,
             height: 1080,
             fps: 60,
@@ -495,6 +498,7 @@ fn decode_profile_software_reports_real_conversion_and_preserves_pixels() -> Res
     for chroma in [ChromaFormat::Yuv420, ChromaFormat::Yuv444] {
         let mut capture = SyntheticCapturer::new(320, 192);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            allow_intra_refresh: true,
             width: 320,
             height: 192,
             fps: 60,
@@ -543,6 +547,7 @@ fn x264_encode_decode_30_frames() {
     let fixture = HardwareDecoders::acquire();
     let mut cap = SyntheticCapturer::new(640, 360);
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 640,
         height: 360,
         fps: 60,
@@ -594,6 +599,7 @@ fn auto_encoder_smoke_test() {
     let fixture = HardwareDecoders::acquire();
     let mut cap = SyntheticCapturer::new(640, 360);
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 640,
         height: 360,
         fps: 60,
@@ -620,6 +626,7 @@ fn nvenc_and_x264_yuv444_roundtrip() {
     for pref in [EncoderPreference::Auto, EncoderPreference::X264] {
         let mut cap = SyntheticCapturer::new(640, 360);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            allow_intra_refresh: true,
             width: 640,
             height: 360,
             fps: 60,
@@ -677,6 +684,7 @@ fn periodic_gop_avoids_one_second_idr_churn() {
     assert_eq!(periodic_gop_frames(60), 600);
     let mut cap = SyntheticCapturer::new(640, 360);
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 640,
         height: 360,
         fps: 60,
@@ -743,6 +751,7 @@ fn hevc_nvenc_444_roundtrip_and_decode_latency() {
     }
     let mut cap = SyntheticCapturer::new(1920, 1080);
     let Ok(mut enc) = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 1920,
         height: 1080,
         fps: 60,
@@ -781,6 +790,7 @@ fn hevc_and_h264_decoder_handles_midstream_resolution_change() {
         for (w, h) in [(640u32, 360u32), (960u32, 540u32), (640u32, 360u32)] {
             let mut cap = SyntheticCapturer::new(w, h);
             let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+                allow_intra_refresh: true,
                 width: w,
                 height: h,
                 fps: 60,
@@ -808,6 +818,7 @@ fn hevc_and_h264_decoder_handles_midstream_resolution_change() {
 fn encoder_open_returns_ffmpeg_error_when_options_were_consumed() {
     // Odd width in 4:2:0 reaches libx264's validation after FFmpeg parses options.
     let spec = EncoderOpenSpec {
+        allow_intra_refresh: true,
         kind: FfmpegEncoderKind::X264,
         width: 641,
         height: 360,
@@ -832,6 +843,7 @@ fn encoder_open_returns_ffmpeg_error_when_options_were_consumed() {
 #[test]
 fn failed_rebuild_preserves_the_running_encoder() {
     let config = EncoderConfig {
+        allow_intra_refresh: true,
         width: 640,
         height: 360,
         fps: 60,
@@ -875,6 +887,7 @@ fn nvenc_rebuild_reuses_only_its_own_cuda_device() {
         (EncoderPreference::HevcNvenc, ChromaFormat::Yuv444),
     ] {
         let config = EncoderConfig {
+            allow_intra_refresh: true,
             width: 640,
             height: 360,
             fps: 60,
@@ -970,6 +983,7 @@ fn encoder_dynamic_bitrate_reconfig_reduces_output_size() {
 
     for pref in prefs {
         let Ok(mut enc) = FfmpegH264Encoder::new(EncoderConfig {
+            allow_intra_refresh: true,
             width: w,
             height: h,
             fps: 60,
@@ -1072,6 +1086,7 @@ fn bench_nvenc_idr_and_csc_honest() {
 
     if available_h264_encoders().iter().any(|n| n == "hevc_nvenc") {
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            allow_intra_refresh: true,
             width: w,
             height: h,
             fps: 60,
@@ -1155,6 +1170,7 @@ fn bug3_fine_text_yuv444_beats_yuv420_chroma_and_retains_1px_strokes() {
     let eval_chroma = |chroma: ChromaFormat| {
         let mut cap = FineTextCapturer::new(1280, 720);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            allow_intra_refresh: true,
             width: 1280,
             height: 720,
             fps: 60,
@@ -1193,6 +1209,7 @@ fn bug6_reencoding_same_static_frame_seq_uses_monotonic_pts() {
     let mut cap = SyntheticCapturer::new(320, 180);
     let raw = cap.next_frame().unwrap().unwrap();
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 320,
         height: 180,
         fps: 60,
@@ -1300,6 +1317,7 @@ fn counterexamples_invalid_stride_odd_i420_and_extreme_bitrate_rejected_cleanly(
     assert!(raw_frame_to_bgra(&bad_bgra).is_err());
 
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 64,
         height: 64,
         fps: 60,
@@ -1369,6 +1387,7 @@ fn shared_and_copied_input_encode_the_same_pixels() {
         (EncoderPreference::HevcNvenc, ChromaFormat::Yuv444),
     ] {
         let config = EncoderConfig {
+            allow_intra_refresh: true,
             width: 640,
             height: 360,
             fps: 60,
@@ -1419,6 +1438,7 @@ fn encode_captured_supports_cpu_and_gpu_fallback_on_x264() {
     let h = 64u32;
     let pixels = vec![120u8; (w * h * 4) as usize];
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: w,
         height: h,
         fps: 60,
@@ -1503,6 +1523,7 @@ fn prop_yuv444p_to_bgra_avx2_matches_scalar_200_random_dims() {
 fn counterexamples_decoder_codec_mismatch_spoofed_resize_and_nopts_seq() {
     let mut cap = SyntheticCapturer::new(128, 128);
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 128,
         height: 128,
         fps: 60,
@@ -1647,6 +1668,7 @@ fn nvenc_color_accuracy_and_cuda_zerocopy_probe() {
             capture_us: 100,
         };
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            allow_intra_refresh: true,
             width: w,
             height: h,
             fps: 60,
@@ -1813,6 +1835,7 @@ fn nvenc_intra_refresh_suppresses_periodic_idr_and_honors_forced_idr() {
     }
     let mut cap = SyntheticCapturer::new(640, 360);
     let Ok(mut enc) = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 640,
         height: 360,
         fps: 60,
@@ -1856,6 +1879,7 @@ fn profile_1440p_copy_and_codec_breakdown() {
     let fixture = HardwareDecoders::acquire();
     let mut cap = SyntheticCapturer::new(2560, 1440);
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 2560,
         height: 1440,
         fps: 60,

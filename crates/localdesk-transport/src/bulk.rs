@@ -2,25 +2,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use localdesk_transport::{BulkMessage, BulkReceiveError, BulkReceiver, BulkSender};
+use crate::{BulkMessage, BulkReceiveError, BulkReceiver, BulkSender};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
 #[derive(Default)]
-pub(crate) struct OutgoingPng {
+pub struct OutgoingPng {
     latest: Mutex<Option<Vec<u8>>>,
     ready: Notify,
 }
 
 impl OutgoingPng {
-    pub(crate) fn enqueue(&self, png: Vec<u8>) {
+    pub fn enqueue(&self, png: Vec<u8>) {
         if let Ok(mut slot) = self.latest.lock() {
             *slot = Some(png);
         }
         self.ready.notify_one();
     }
 
-    pub(crate) fn take(&self) -> Option<Vec<u8>> {
+    pub fn take(&self) -> Option<Vec<u8>> {
         self.latest.lock().ok()?.take()
     }
 
@@ -50,7 +50,7 @@ impl OutgoingPng {
         }
     }
 
-    pub(crate) async fn send_images(
+    pub async fn send_images(
         self: Arc<Self>,
         sender: BulkSender,
         stop: Arc<AtomicBool>,
@@ -62,7 +62,7 @@ impl OutgoingPng {
     }
 }
 
-pub(crate) async fn next_image(
+pub async fn next_image(
     receiver: &BulkReceiver,
     stop: &AtomicBool,
     side: &'static str,

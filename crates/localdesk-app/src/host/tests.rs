@@ -2529,6 +2529,7 @@ fn abr_nvenc_spaces_drops_and_rechecks_sustained_congestion_at_floor() {
 #[ignore = "requires HEVC NVENC 4:4:4"]
 fn abr_nvenc_drop_trace_limits_reconfiguration_keyframes() -> Result<()> {
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 1280,
         height: 720,
         fps: 60,
@@ -2648,6 +2649,7 @@ fn abr_nvenc_recovery_preserves_1440p_text() -> Result<()> {
 
     let (width, height) = (2560, 1440);
     let mut encoder = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width,
         height,
         fps: 60,
@@ -2738,4 +2740,98 @@ fn abr_reconfig_gate_skips_redundant_and_oscillating_steps() {
         &sample(5_000, 0),
         Some(Duration::from_millis(3000))
     ));
+}
+
+#[tokio::test]
+async fn v5_switch_profiles_and_reject_without_takeover() -> Result<()> {
+    use localdesk_proto::{ClientCapabilities, SessionRole, StreamProfile, VideoCodec::*};
+    use ChromaFormat::*;
+    let prepared = prepare_host_with_capturer(
+        "127.0.0.1:0".parse()?, Box::new(SyntheticCapturer::new(320, 180)),
+        EncoderPreference::X264, Yuv444, 2000, 30, true,
+    )?;
+    let addr = prepared.local_addr()?;
+    let fp = prepared.fingerprint().to_owned();
+    let token = prepared.pairing_token().to_owned();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host = tokio::spawn(serve_sessions(prepared, stop.clone()));
+    let connect = |codec, chroma, role| QuicClient::connect_with_capabilities(
+        addr, &fp, &token, "probe", ClientCapabilities {
+            preferred_profiles: vec![StreamProfile { codec, chroma }],
+            allow_intra_refresh: false, role, ..ClientCapabilities::desktop()
+        });
+    let mut previous = None;
+    for chroma in [Yuv420, Yuv444] {
+        let (client, welcome) = connect(H264, chroma, SessionRole::Control).await?;
+        assert!(matches!(welcome, ControlMsg::WelcomeV5 {
+            video:localdesk_proto::NegotiatedVideo::Stream { intra_refresh:false,.. }, ..
+        }));
+        drop(previous.take());
+        for (codec, role, expected) in [
+            (Hevc, SessionRole::Control, "no common video profile"),
+            (H264, SessionRole::ObserveOnly, "observe-only role is not enabled on this host"),
+        ] {
+            let err = connect(codec, Yuv444, role).await.err().context("must reject before takeover")?;
+            assert_eq!(err.downcast_ref::<localdesk_transport::PairingRejectedError>().unwrap().reason, expected);
+        }
+        for n in 0..6 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame()).await??;
+            assert_eq!((frame.header.codec, frame.header.chroma), (H264, chroma));
+            if n == 0 {
+                assert!(frame.header.is_keyframe && localdesk_media::annex_b_has_idr(&frame));
+            }
+        }
+        previous = Some(client);
+    }
+    stop.store(true, Ordering::Release);
+    host.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn v5_disabled_keeps_input_and_clipboard_without_capture() -> Result<()> {
+    struct Clip(Arc<Mutex<String>>);
+    impl localdesk_core::ClipboardBackend for Clip {
+        fn set_text(&mut self, text:&str) -> Result<()> {
+            *self.0.lock().unwrap() = text.to_owned();
+            Ok(())
+        }
+        fn poll_local_change(&mut self) -> Option<String> { None }
+    }
+    let count = Arc::new(AtomicU64::new(0));
+    let captures = Arc::new(AtomicU64::new(0));
+    let clip = Arc::new(Mutex::new(String::new()));
+    let state = Arc::new(Mutex::new(MockInjectorState { tracker:InputStateTracker::new(), release_all_calls:0 }));
+    let mut prepared = prepare_host_with_capturer(
+        "127.0.0.1:0".parse()?, Box::new(ToggleCapturer {
+            width:320, height:180, available:Arc::new(AtomicBool::new(true)),
+            seq:Arc::default(), emitted_while_available:captures.clone(),
+        }), EncoderPreference::X264, ChromaFormat::Yuv420, 2000, 30, true,
+    )?.with_injector(Some(Box::new(MockInjector { state: state.clone() })))
+        .with_clipboard(Some(Box::new(Clip(clip.clone()))));
+    let encoded = count.clone();
+    prepared.encoder_observer = Some(Box::new(move |_| {encoded.fetch_add(1, Ordering::Relaxed);}));
+    let addr = prepared.local_addr()?;
+    let fp = prepared.fingerprint().to_owned();
+    let token = prepared.pairing_token().to_owned();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host = tokio::spawn(serve_sessions(prepared, stop.clone()));
+    let (mut client, _) = QuicClient::connect_with_capabilities(addr, &fp, &token, "ctl",
+        localdesk_proto::ClientCapabilities { video_disabled:true, preferred_profiles:vec![],
+            ..localdesk_proto::ClientCapabilities::desktop() }).await?;
+    client.control_tx.send_control(&ControlMsg::Input(InputEvent::Key {scancode:4,pressed:true})).await?;
+    client.control_tx.send_control(&ControlMsg::ClipboardText("sample".into())).await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while clip.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(*clip.lock().unwrap(),"sample");
+    assert_eq!(state.lock().unwrap().tracker.active_count(),1);
+    assert_eq!(count.load(Ordering::Acquire),0);
+    assert_eq!(captures.load(Ordering::Acquire),0);
+    stop.store(true, Ordering::Release);
+    host.await??;
+    Ok(())
 }

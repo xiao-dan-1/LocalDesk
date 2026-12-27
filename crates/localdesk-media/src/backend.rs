@@ -19,6 +19,7 @@ pub enum EncoderPreference {
 /// Configuration shared by the desktop and FFmpeg encoders.
 #[derive(Debug, Clone, Copy)]
 pub struct EncoderConfig {
+    pub allow_intra_refresh: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -166,4 +167,108 @@ pub fn available_h264_encoders() -> Vec<String> {
             AVCodec::find_encoder_by_name(&cname as &CStr).map(|_| name.to_string())
         })
         .collect()
+}
+
+pub fn preference_for_profile(base: EncoderPreference, target: localdesk_proto::StreamProfile) -> EncoderPreference {
+    match target.codec {
+        VideoCodec::Hevc => EncoderPreference::HevcNvenc,
+        VideoCodec::H264 if base == EncoderPreference::X264 => EncoderPreference::X264,
+        VideoCodec::H264 => EncoderPreference::Nvenc,
+    }
+}
+
+// Capability checks are process-local. Only the result is shared, never an
+// encoder or GPU context. Session setup and rebuild still verify the codec.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Probe {
+    backend: BackendChoice,
+    preference: EncoderPreference,
+    profile: localdesk_proto::StreamProfile,
+}
+
+type ProbeCache = std::sync::Mutex<Vec<(Probe, bool)>>;
+
+fn supported_profiles(
+    base: EncoderPreference,
+    default_chroma: ChromaFormat,
+    backend: BackendChoice,
+    cache: &ProbeCache,
+    mut open: impl FnMut(Probe) -> bool,
+) -> Vec<localdesk_proto::StreamProfile> {
+    use ChromaFormat::*;
+    use VideoCodec::*;
+    [(Hevc, Yuv444), (H264, Yuv420), (Hevc, Yuv420), (H264, Yuv444)]
+        .into_iter()
+        .filter(|&(codec, chroma)| {
+            (default_chroma == Yuv444 || chroma == Yuv420)
+                && (codec != Hevc || !matches!(base, EncoderPreference::X264 | EncoderPreference::Nvenc))
+        })
+        .map(|(codec, chroma)| localdesk_proto::StreamProfile { codec, chroma })
+        .filter(|&profile| {
+            let probe = Probe {
+                backend,
+                preference: preference_for_profile(base, profile),
+                profile,
+            };
+            // Serialize cold probes to avoid concurrent NVENC allocations.
+            // This lock is never taken by the capture or delivery loop.
+            let mut results = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, supported)) = results.iter().find(|(key, _)| *key == probe) {
+                return *supported;
+            }
+            let supported = open(probe);
+            results.push((probe, supported));
+            supported
+        })
+        .collect()
+}
+
+pub fn probe_supported_profiles(
+    base: EncoderPreference,
+    default_chroma: ChromaFormat,
+) -> Vec<localdesk_proto::StreamProfile> {
+    static CACHE: ProbeCache = std::sync::Mutex::new(Vec::new());
+    let backend = BackendChoice::parse(&std::env::var("LOCALDESK_NVENC_BACKEND").unwrap_or_default());
+    supported_profiles(base, default_chroma, backend, &CACHE, |probe| {
+        let config = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_kbps: 2000,
+            preference: probe.preference,
+            chroma: probe.profile.chroma,
+            allow_intra_refresh: false,
+        };
+        // Opening may silently fall back to x264. Never advertise that as HEVC.
+        crate::DesktopEncoder::open(config, probe.backend, None)
+            .is_ok_and(|enc| enc.codec() == probe.profile.codec)
+    })
+}
+
+#[test]
+fn repeated_hosts_probe_each_backend_and_profile_only_once() {
+    use ChromaFormat::*;
+    use EncoderPreference::*;
+    use VideoCodec::*;
+    let cache = ProbeCache::default();
+    let mut opens = Vec::new();
+    for _ in 0..2 {
+        for (backend, pref, chroma, expected) in [
+            (BackendChoice::Auto, Auto, Yuv420, 1),
+            (BackendChoice::Auto, Auto, Yuv444, 3),
+            (BackendChoice::Auto, X264, Yuv444, 2),
+            (BackendChoice::Ffmpeg, Nvenc, Yuv420, 1),
+        ] {
+            let profiles = supported_profiles(pref, chroma, backend, &cache, |probe| {
+                opens.push(probe);
+                (probe.profile.codec, probe.profile.chroma) != (Hevc, Yuv420)
+            });
+            assert_eq!(profiles.len(), expected);
+            if chroma == Yuv420 {
+                assert_eq!((profiles[0].codec, profiles[0].chroma), (H264, Yuv420));
+            }
+        }
+    }
+    // Four Auto profiles (including the unavailable one), two x264, one FFmpeg.
+    assert_eq!(opens.len(), 7);
 }

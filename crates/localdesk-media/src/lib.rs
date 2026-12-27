@@ -13,7 +13,7 @@ mod image;
 mod native_nvenc;
 
 pub use backend::{
-    annex_b_has_idr, available_h264_encoders, CodecBackend, EncoderConfig, EncoderPreference,
+    probe_supported_profiles, preference_for_profile, annex_b_has_idr, available_h264_encoders, CodecBackend, EncoderConfig, EncoderPreference,
 };
 pub use csc::raw_frame_to_bgra;
 pub use decode_output::DecodedFrame;

@@ -287,6 +287,7 @@ fn gpu_ns(p: &mut CudaGlPresenter) -> Result<[u64; 3]> {
 
 fn benchmark(p: &mut CudaGlPresenter) -> Result<()> {
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 2560,
         height: 1440,
         fps: 60,

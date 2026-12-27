@@ -160,6 +160,7 @@ fn desktop_open_failure_recovers_in_flight_frame_for_sdl() -> Result<()> {
     let worker = Arc::clone(&shared.prefer_cuda_zero_copy);
     let mut cap = SyntheticCapturer::new(320, 192);
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 320,
         height: 192,
         fps: 60,
@@ -254,6 +255,7 @@ fn decode_profile_switch_overwrite_sdl_and_drop() -> Result<()> {
     let profile = Profile::from_env()?;
     let mut cap = SyntheticCapturer::new(320, 192);
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 320, height: 192, fps: 60, bitrate_kbps: 1200,
         preference: EncoderPreference::X264, chroma: ChromaFormat::Yuv444,
     })?;
@@ -607,6 +609,7 @@ async fn check_recovery_idr(
 
     let mut capture = SyntheticCapturer::new(320, 192);
     let mut encoder = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 320,
         height: 192,
         fps: 60,
@@ -758,6 +761,7 @@ async fn supervise_viewer_reconnects_on_host_restart_and_stops_on_takeover_or_au
     use std::net::{IpAddr, Ipv4Addr};
 
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: 320,
         height: 240,
         fps: 60,
@@ -1399,6 +1403,7 @@ fn bench_decode_render_variants_1440p() {
     for (chroma_name, chroma) in [("4:4:4", ChromaFormat::Yuv444), ("4:2:0", ChromaFormat::Yuv420)] {
         let mut cap = SyntheticCapturer::new(w, h);
         let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            allow_intra_refresh: true,
             width: w,
             height: h,
             fps: 60,
@@ -1655,6 +1660,7 @@ fn bench_honest_ab_1440p_444_interleaved_5x() {
     let stride = (w * 4) as usize;
 
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: w,
         height: h,
         fps: 60,
@@ -1924,6 +1930,7 @@ fn osd_overlay_present_overhead_ab() {
     let base_bytes = base.base_bgra();
     let stride = (w * 4) as usize;
     let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+        allow_intra_refresh: true,
         width: w,
         height: h,
         fps: 60,

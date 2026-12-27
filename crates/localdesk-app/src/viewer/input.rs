@@ -43,16 +43,16 @@ impl ControlTx {
     pub(super) fn send(
         &self,
         msg: ControlMsg,
-    ) -> Result<(), mpsc::error::SendError<QueuedControl>> {
-        self.0.send(QueuedControl::Single(msg))
+    ) -> Result<(), Box<mpsc::error::SendError<QueuedControl>>> {
+        self.0.send(QueuedControl::Single(msg)).map_err(Box::new)
     }
 
     pub(super) fn send_motion(
         &self,
         x: f32,
         y: f32,
-    ) -> Result<(), mpsc::error::SendError<QueuedControl>> {
-        self.0.send(QueuedControl::Motion { x, y, drag: false })
+    ) -> Result<(), Box<mpsc::error::SendError<QueuedControl>>> {
+        self.0.send(QueuedControl::Motion { x, y, drag: false }).map_err(Box::new)
     }
 }
 

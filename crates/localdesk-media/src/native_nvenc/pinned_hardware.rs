@@ -31,6 +31,7 @@ fn verify_packet(enc: &DesktopEncoder, packet: &EncodedPacket, seq: u64) {
 #[ignore = "requires Linux CUDA and HEVC 4:4:4 NVENC"]
 fn cached_idr_reuses_only_the_current_pinned_input() -> Result<()> {
     let cfg = EncoderConfig {
+        allow_intra_refresh: true,
         width: 2560, height: 1440, fps: 60, bitrate_kbps: 12_000,
         preference: EncoderPreference::HevcNvenc, chroma: ChromaFormat::Yuv444,
     };
@@ -206,6 +207,7 @@ fn benchmark(enc: &mut DesktopEncoder, pool: &dyn PinnedFramePool) -> Result<boo
 fn native_pinned_staging_hardware() -> Result<()> {
     let fixture = HardwareDecoders::acquire();
     let cfg = EncoderConfig {
+        allow_intra_refresh: true,
         width: 1920, height: 1080, fps: 60, bitrate_kbps: 12_000,
         preference: EncoderPreference::HevcNvenc, chroma: ChromaFormat::Yuv444,
     };

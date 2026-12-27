@@ -128,6 +128,7 @@ fn pinned_surface_fallback_to_ffmpeg_and_cpu_frame_matches_bytes() -> Result<()>
     // With sliced threads, two CPU encodes of the very same input can
     // differ under VBV, which would obscure buffer conversion errors.
     let cfg = EncoderConfig {
+        allow_intra_refresh: true,
         width: 960, height: 60, fps: 60, bitrate_kbps: 4000,
         preference: EncoderPreference::X264, chroma: ChromaFormat::Yuv444,
     };
@@ -197,6 +198,7 @@ fn measured_shared_pinned_fallback() -> Result<()> {
 
     for (width, height) in [(1920, 1080), (2560, 1440)] {
         let cfg = EncoderConfig {
+            allow_intra_refresh: true,
             width,
             height,
             fps: 60,

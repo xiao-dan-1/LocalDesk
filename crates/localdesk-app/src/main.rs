@@ -1,8 +1,8 @@
 mod bench_suite;
-mod bulk;
+use localdesk_transport::bulk;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod cuda_gl;
-mod deadline;
+use localdesk_transport::deadline;
 mod decode_profile;
 mod host;
 #[cfg(target_os = "linux")]
@@ -10,7 +10,7 @@ mod linux_clipboard;
 mod observability;
 mod osd;
 mod osd_font;
-mod pli;
+use localdesk_transport::pli;
 mod sys_metrics;
 mod telemetry_analyze;
 mod telemetry_check;

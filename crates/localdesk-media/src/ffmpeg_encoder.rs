@@ -123,6 +123,8 @@ pub struct FfmpegH264Encoder {
     pub(super) codec_ctx: DropOrder<AVCodecContext, EncoderDevice>,
     #[cfg(target_os = "windows")]
     d3d11_disabled: bool,
+    #[cfg(windows)]
+    allow_intra_refresh: bool,
     pub(super) input_frame: AVFrame,
     pub(super) next_pts: i64,
     sws: Option<SwsContext>,
@@ -185,6 +187,7 @@ impl FfmpegH264Encoder {
                 fps,
                 bitrate_kbps,
                 chroma,
+                allow_intra_refresh: config.allow_intra_refresh,
                 hw_frames_ctx: None,
             };
             match device.open(spec) {
@@ -239,6 +242,8 @@ impl FfmpegH264Encoder {
             fps,
             chroma,
             bitrate_kbps,
+            #[cfg(windows)]
+            allow_intra_refresh: config.allow_intra_refresh,
             max_bitrate_kbps: bitrate_kbps,
             input_pix_fmt,
             codec_ctx,
@@ -408,15 +413,11 @@ impl FfmpegH264Encoder {
             }
         }
 
-        let mut new_ctx = try_open_encoder_with_hw(
-            self.kind,
-            self.width,
-            self.height,
-            self.fps,
-            self.bitrate_kbps,
-            self.chroma,
-            Some(state.hw_frames_ctx),
-        )?;
+        let mut new_ctx = EncoderOpenSpec {
+            kind:self.kind, width:self.width, height:self.height, fps:self.fps,
+            bitrate_kbps:self.bitrate_kbps, chroma:self.chroma,
+            allow_intra_refresh:self.allow_intra_refresh, hw_frames_ctx:Some(state.hw_frames_ctx),
+        }.open(None)?;
         apply_bitrate_to_ctx(&mut new_ctx, self.bitrate_kbps, self.max_bitrate_kbps);
 
         // FFmpeg owns the AddRef transferred above. Replace the entire pair
@@ -444,15 +445,11 @@ impl FfmpegH264Encoder {
         if self.codec_ctx.backing().d3d11.is_none() {
             return Ok(());
         }
-        let mut new_ctx = try_open_encoder_with_hw(
-            self.kind,
-            self.width,
-            self.height,
-            self.fps,
-            self.bitrate_kbps,
-            self.chroma,
-            None,
-        )?;
+        let mut new_ctx = EncoderOpenSpec {
+            kind:self.kind, width:self.width, height:self.height, fps:self.fps,
+            bitrate_kbps:self.bitrate_kbps, chroma:self.chroma,
+            allow_intra_refresh:self.allow_intra_refresh, hw_frames_ctx:None,
+        }.open(None)?;
         apply_bitrate_to_ctx(&mut new_ctx, self.bitrate_kbps, self.max_bitrate_kbps);
         self.codec_ctx = DropOrder::new(new_ctx, EncoderDevice::default());
         self.input_pix_fmt = ffi::AV_PIX_FMT_BGRA;
@@ -806,30 +803,9 @@ impl EncoderDevice {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn try_open_encoder_with_hw(
-    kind: FfmpegEncoderKind,
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate_kbps: u32,
-    chroma: ChromaFormat,
-    hw_frames_ctx: Option<*mut ffi::AVBufferRef>,
-) -> Result<AVCodecContext> {
-    EncoderOpenSpec {
-        kind,
-        width,
-        height,
-        fps,
-        bitrate_kbps,
-        chroma,
-        hw_frames_ctx,
-    }
-    .open(None)
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct EncoderOpenSpec {
+    pub(super) allow_intra_refresh: bool,
     pub(super) kind: FfmpegEncoderKind,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -841,7 +817,7 @@ pub(super) struct EncoderOpenSpec {
 
 impl EncoderOpenSpec {
     pub(super) fn open(self, device: Option<&AVHWDeviceContext>) -> Result<AVCodecContext> {
-        if self.kind.is_nvenc() {
+        if self.allow_intra_refresh && self.kind.is_nvenc() {
             match try_open_encoder_with_hw_opts(self, device, true) {
                 Ok(ctx) => return Ok(ctx),
                 Err(err) => {
@@ -870,6 +846,7 @@ fn try_open_encoder_with_hw_opts(
         bitrate_kbps,
         chroma,
         hw_frames_ctx,
+        ..
     } = spec;
     let name = kind.name();
     let cname = CString::new(name)?;

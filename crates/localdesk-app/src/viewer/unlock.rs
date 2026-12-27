@@ -36,7 +36,7 @@ fn resolve_entry_alias(
     if existing_alias.is_some() {
         return Ok(existing_alias);
     }
-    if let ControlMsg::Welcome { host_name, .. } = welcome {
+    if let ControlMsg::Welcome { host_name, .. } | ControlMsg::WelcomeV5 {host_name,..} = welcome {
         if let Some(candidate) = sanitize_host_alias(host_name) {
             let taken_by_other = kh
                 .find_by_alias(&candidate)
@@ -188,7 +188,7 @@ pub async fn run_unlock(opts: UnlockOptions) -> Result<()> {
     .await?;
 
     let host_name = match welcome {
-        ControlMsg::Welcome { host_name, .. } => host_name,
+        ControlMsg::Welcome { host_name, .. } | ControlMsg::WelcomeV5 {host_name,..} => host_name,
         other => bail!("unexpected welcome message: {other:?}"),
     };
 
