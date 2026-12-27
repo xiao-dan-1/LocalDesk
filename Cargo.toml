@@ -8,6 +8,7 @@ members = [
     "crates/localdesk-capture-linux",
     "crates/localdesk-capture-windows",
     "crates/localdesk-session",
+    "crates/localdesk-cli",
     "crates/localdesk-app",
 ]
 

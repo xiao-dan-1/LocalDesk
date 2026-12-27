@@ -2371,7 +2371,7 @@ fn workspace_and_app_layer_boundary_fitness() {
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let packages = metadata["packages"].as_array().unwrap();
     let expected = BTreeSet::from([
-        "localdesk-session", "localdesk-app", "localdesk-proto", "localdesk-core", "localdesk-transport",
+        "localdesk-cli", "localdesk-session", "localdesk-app", "localdesk-proto", "localdesk-core", "localdesk-transport",
         "localdesk-media", "localdesk-capture-linux", "localdesk-capture-windows",
     ]);
     let mut seen = BTreeSet::new();
@@ -2382,6 +2382,16 @@ fn workspace_and_app_layer_boundary_fitness() {
         checked.insert(Path::new(package["manifest_path"].as_str().unwrap()).to_owned());
         for dep in package["dependencies"].as_array().unwrap() {
             let target = dep["name"].as_str().unwrap();
+            if name == "localdesk-cli" {
+                let permitted = match target {
+                    "localdesk-core" | "localdesk-proto" | "localdesk-transport" | "localdesk-session"
+                    | "anyhow" | "clap" | "serde" | "serde_json" | "tokio" | "tracing" | "tracing-subscriber" => true,
+                    "localdesk-media" => dep["optional"] == true,
+                    _ => false,
+                };
+                assert!(permitted, "forbidden dependency {name} -> {target}");
+                continue;
+            }
             if name == "localdesk-session" {
                 assert!(matches!(target, "localdesk-proto" | "localdesk-core" | "localdesk-transport"
                     | "anyhow" | "bytes" | "tokio" | "tracing"), "forbidden dependency {name} -> {target}");
@@ -2391,7 +2401,7 @@ fn workspace_and_app_layer_boundary_fitness() {
                 continue;
             }
             let allowed = match name {
-                "localdesk-app" => target != name && expected.contains(target),
+                "localdesk-app" => target != name && target != "localdesk-cli" && expected.contains(target),
                 "localdesk-proto" => false,
                 "localdesk-core" => target == "localdesk-proto",
                 _ => matches!(target, "localdesk-proto" | "localdesk-core"),

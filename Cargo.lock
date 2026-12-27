@@ -791,6 +791,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "localdesk-cli"
+version = "1.15.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "localdesk-core",
+ "localdesk-media",
+ "localdesk-proto",
+ "localdesk-session",
+ "localdesk-transport",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "localdesk-core"
 version = "1.15.1"
 dependencies = [

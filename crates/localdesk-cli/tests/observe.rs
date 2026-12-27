@@ -1,0 +1,130 @@
+use anyhow::{Context, Result};
+use localdesk_core::InputInjector;
+use localdesk_proto::{ChromaFormat, ControlMsg, InputEvent, NegotiatedVideo, VideoCodec};
+use localdesk_transport::{HostIdentity, HostInfo, QuicHost};
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+#[derive(Default)]
+struct Recorder(Vec<InputEvent>);
+impl InputInjector for Recorder {
+    fn inject(&mut self, event: &InputEvent) -> Result<()> {
+        self.0.push(event.clone());
+        Ok(())
+    }
+    fn release_all(&mut self) -> Result<()> {
+        self.0.push(InputEvent::ReleaseAll);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observe_has_no_host_writes_or_token_output() -> Result<()> {
+    let token = "dummy-private-778899";
+    let host = QuicHost::bind(
+        "127.0.0.1:0".parse()?,
+        HostIdentity::generate()?.with_token(token.into()),
+        HostInfo {
+            host_name: "test-host".into(),
+            width: 320,
+            height: 180,
+            codec: VideoCodec::H264,
+            encoder_name: "test".into(),
+            chroma: ChromaFormat::Yuv420,
+        },
+    )?;
+    let addr = host.local_addr()?;
+    let cfg = std::env::temp_dir().join(format!(
+        "localdesk-cli-test-{}-{}",
+        std::process::id(),
+        addr.port()
+    ));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_localdesk-ctl"))
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("APPDATA", &cfg)
+        .env("LOCALDESK_TOKEN", token)
+        .args(["agent", &addr.to_string(), "--tofu", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("stdin")?;
+    let commands = [
+        json!({"cmd":"key","code":"KeyA"}),
+        json!({"cmd":"click","x":0.2,"y":0.7}),
+        json!({"cmd":"clipboard_set","text":"sample"}),
+        json!({"cmd":"mouse_move","x":0.1,"y":0.2}),
+        json!({"cmd":"mouse_button","pressed":true}),
+        json!({"cmd":"mouse_wheel","dx":1,"dy":0}),
+        json!({"cmd":"release_all"}),
+        json!({"cmd":"switch_monitor","index":1}),
+    ];
+    let count = commands.len();
+    for (id, mut request) in commands.into_iter().enumerate() {
+        request["id"] = json!(id);
+        writeln!(stdin, "{request}")?;
+    }
+    writeln!(stdin, "{}", json!({"id":9,"cmd":"clipboard_get"}))?;
+    drop(stdin);
+    let mut session = tokio::time::timeout(Duration::from_secs(8), host.accept()).await??;
+    assert_eq!(session.negotiated_video, NegotiatedVideo::Disabled);
+    for msg in [
+        ControlMsg::HostStatus {
+            locked: false,
+            can_unlock: false,
+        },
+        ControlMsg::ClipboardText("remote".into()),
+        ControlMsg::MonitorList {
+            monitors: vec![],
+            active_index: 0,
+        },
+    ] {
+        session.control_tx.send_control(&msg).await?;
+    }
+    let datagrams = session.datagram_receiver().context("v5 datagrams")?;
+    let mut recorder = Recorder::default();
+    let mut other_writes = 0;
+    tokio::time::timeout(Duration::from_secs(10),async{
+        loop {
+            tokio::select!{
+                msg=session.control_rx.recv_control()=>match msg{
+                    Ok(ControlMsg::Ping{client_us})=>{let _=session.control_tx.send_control(&ControlMsg::Pong{client_us,host_us:localdesk_proto::unix_now_us()}).await;}
+                    Ok(ControlMsg::Input(event))=>recorder.inject(&event)?,
+                    Ok(_)=>other_writes+=1,
+                    Err(_)=>break,
+                },
+                msg=datagrams.recv_datagram()=>if msg.is_ok(){other_writes+=1}else{break},
+            }
+        }
+        Ok::<_,anyhow::Error>(())
+    }).await??;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(!stdout.contains(token) && !String::from_utf8_lossy(&output.stderr).contains(token));
+    assert_eq!(
+        (recorder.0.len(), other_writes),
+        (0, 0),
+        "unexpected host writes"
+    );
+    let rows = stdout
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), count + 2);
+    assert_eq!(rows[0]["mode"], "observe");
+    assert_eq!(rows[0]["protocol"], "automation/1");
+    assert_eq!(rows[count + 1]["result"]["text"], "remote");
+    for (id, row) in rows[1..=count].iter().enumerate() {
+        assert_eq!(row["id"], id);
+        assert_eq!(row["code"], "ERR_MODE_READONLY");
+        for key in ["ok", "side_effect_possible", "retryable"] {
+            assert_eq!(row[key], false);
+        }
+    }
+    Ok(())
+}
