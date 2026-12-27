@@ -6,55 +6,14 @@ use crate::observability::{
     TELEMETRY_INTERVAL,
 };
 use crate::osd::OsdSourceSnapshot;
-use localdesk_core::{ClockOffsetEstimator, LatencyStats, StageSummary};
+use localdesk_core::{LatencyStats, StageSummary};
 use localdesk_proto::{ChromaFormat, FrameTimestamps};
 use localdesk_transport::{QuicStatsSnapshot, SessionHandle};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(500);
-const RECONNECT_MAX_DELAY: Duration = Duration::from_millis(5000);
-
-#[derive(Clone, Debug)]
-pub(crate) struct ReconnectPolicy {
-    initial: Duration,
-    max: Duration,
-    current: Duration,
-    attempt: u32,
-}
-
-impl ReconnectPolicy {
-    pub(crate) fn new(initial: Duration, max: Duration) -> Self {
-        let initial = initial.max(Duration::from_millis(10));
-        let max = max.max(initial);
-        Self {
-            initial,
-            max,
-            current: initial,
-            attempt: 0,
-        }
-    }
-
-    pub(crate) fn next_delay(&mut self) -> (u32, Duration) {
-        self.attempt = self.attempt.saturating_add(1);
-        let delay = self.current.min(self.max);
-        self.current = self.current.saturating_mul(2).min(self.max);
-        (self.attempt, delay)
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.attempt = 0;
-        self.current = self.initial;
-    }
-}
-
-impl Default for ReconnectPolicy {
-    fn default() -> Self {
-        Self::new(RECONNECT_INITIAL_DELAY, RECONNECT_MAX_DELAY)
-    }
-}
-
+pub(crate) use localdesk_session::{ReconnectPolicy,SessionTelemetryCounters as ViewerTelemetryCounters, SessionCounterSnapshot as ViewerCounterSnapshot};
 #[derive(Clone)]
 pub(crate) struct ViewerTelemetryMeta {
     pub(super) peer: String,
@@ -63,65 +22,6 @@ pub(crate) struct ViewerTelemetryMeta {
     pub(crate) chroma: ChromaFormat,
     pub(crate) encoder: String,
     pub(crate) decoder: Arc<Mutex<String>>,
-}
-
-pub(crate) struct ViewerTelemetryCounters {
-    pub(super) video_bytes: AtomicU64,
-    pub(super) frames_received: AtomicU64,
-    pub(super) idr_frames: AtomicU64,
-    pub(super) seq_gap_dropped: AtomicU64,
-    pub(super) decode_errors: AtomicU64,
-    pub(super) present_overwritten: AtomicU64,
-    pub(super) pli_requests: AtomicU64,
-    pub(super) probe_clock: Mutex<ClockOffsetEstimator>,
-}
-
-impl Default for ViewerTelemetryCounters {
-    fn default() -> Self {
-        Self {
-            video_bytes: AtomicU64::new(0),
-            frames_received: AtomicU64::new(0),
-            idr_frames: AtomicU64::new(0),
-            seq_gap_dropped: AtomicU64::new(0),
-            decode_errors: AtomicU64::new(0),
-            present_overwritten: AtomicU64::new(0),
-            pli_requests: AtomicU64::new(0),
-            probe_clock: Mutex::default(),
-        }
-    }
-}
-
-#[derive(Default, Clone, Copy)]
-pub(crate) struct ViewerCounterSnapshot {
-    pub(crate) video_bytes: u64,
-    pub(crate) frames_received: u64,
-    idr_frames: u64,
-    pub(crate) seq_gap_dropped: u64,
-    pub(crate) decode_errors: u64,
-    pub(crate) present_overwritten: u64,
-    pli_requests: u64,
-}
-
-impl ViewerTelemetryCounters {
-    pub(super) fn probe_clock(&self) -> Option<(i64, u64)> {
-        self.probe_clock.lock().ok()?.best()
-    }
-
-    pub(super) fn ping_min_rtt_ms(&self) -> Option<f64> {
-        self.probe_clock().map(|(_, rtt)| rtt as f64 / 1000.0)
-    }
-
-    pub(crate) fn snapshot(&self) -> ViewerCounterSnapshot {
-        ViewerCounterSnapshot {
-            video_bytes: self.video_bytes.load(Ordering::Relaxed),
-            frames_received: self.frames_received.load(Ordering::Relaxed),
-            idr_frames: self.idr_frames.load(Ordering::Relaxed),
-            seq_gap_dropped: self.seq_gap_dropped.load(Ordering::Relaxed),
-            decode_errors: self.decode_errors.load(Ordering::Relaxed),
-            present_overwritten: self.present_overwritten.load(Ordering::Relaxed),
-            pli_requests: self.pli_requests.load(Ordering::Relaxed),
-        }
-    }
 }
 
 pub(crate) struct ViewerTelemetryRecorder {

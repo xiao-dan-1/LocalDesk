@@ -1947,7 +1947,7 @@ async fn host_suspends_capture_when_idle_or_paused_and_resumes_with_cached_idr()
 
 #[test]
 fn prop_cec4b85_monotonic_seq_and_reorder_buffer_500_seeds() {
-    use crate::viewer::VideoReorderBuffer;
+    use localdesk_session::reorder::VideoReorderBuffer;
     use localdesk_core::EncodedPacket;
     use localdesk_proto::{ChromaFormat, FrameTimestamps, VideoCodec, VideoFrameHeader};
 

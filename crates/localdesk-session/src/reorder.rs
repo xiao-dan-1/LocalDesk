@@ -20,10 +20,10 @@ const GAP_TIMEOUT_MAX: Duration = Duration::from_millis(250);
 const MAX_CADENCE_SAMPLE: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
-pub(crate) struct ReorderOutput {
-    pub(crate) ready: Vec<EncodedPacket>,
-    pub(crate) dropped: u64,
-    pub(crate) supersede_below_stream_id: Option<u64>,
+pub struct ReorderOutput {
+    pub ready: Vec<EncodedPacket>,
+    pub dropped: u64,
+    pub supersede_below_stream_id: Option<u64>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -57,7 +57,7 @@ enum RecoveryPhase {
 /// Recovers brief out-of-order P-frame completions without requesting an IDR, triggers
 /// a PLI on timeout or reference eviction, and lets a newer IDR supersede older streams.
 #[derive(Debug)]
-pub(crate) struct VideoReorderBuffer {
+pub struct VideoReorderBuffer {
     next_expected: Option<u64>,
     // A read that ended early cannot complete later. Only an IDR beyond the
     // last such stream repairs the whole chain, even if older reads finish.
@@ -73,7 +73,7 @@ pub(crate) struct VideoReorderBuffer {
 }
 
 impl VideoReorderBuffer {
-    pub(crate) fn new(stall_timeout: Duration) -> Self {
+    pub fn new(stall_timeout: Duration) -> Self {
         Self {
             next_expected: None,
             failed_through: None,
@@ -250,7 +250,7 @@ impl VideoReorderBuffer {
         start_idx
     }
 
-    pub(crate) fn push(
+    pub fn push(
         &mut self,
         pkt: EncodedPacket,
         stream_idx: u64,
@@ -842,4 +842,22 @@ mod tests {
         assert!(buf.pending.is_empty());
         assert!(!buf.is_recovering());
     }
+}
+
+#[test]
+fn recovery_phase_structure() {
+    fn production(src:&str) -> String {
+        src.split("#[cfg(test)]").next().unwrap().lines()
+            .map(|line|line.split("//").next().unwrap()).collect::<Vec<_>>().join("\n")
+    }
+    let reorder = production(include_str!("reorder.rs"));
+    assert!(reorder.contains("enum RecoveryPhase"));
+    assert!(!reorder.contains("MAX_PLI_ATTEMPTS"));
+    let fields = reorder.split_once("struct VideoReorderBuffer {").unwrap().1
+        .split_once('}').unwrap().0;
+    assert!(fields.contains("recovery: RecoveryPhase"));
+    for field in ["last_pli_at:", "pli_attempts:", "failure_since_pli:", "gap_deadline:", "read_deadline:"] {
+        assert!(!fields.contains(field), "flat recovery field {field}");
+    }
+    assert!(fields.lines().filter(|line| line.contains(':')).count() <= 10);
 }

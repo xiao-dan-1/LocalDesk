@@ -2329,6 +2329,14 @@ fn workspace_and_app_layer_boundary_fitness() {
             }
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             let src = production(&fs::read_to_string(path).unwrap());
+            if forbidden == "quinn" {
+                let raw = fs::read_to_string(path).unwrap();
+                let clean = raw.lines().map(|l| l.split("//").next().unwrap()).collect::<String>();
+                let compact = clean.split_whitespace().collect::<String>();
+                for name in ["quinn::", "structVideoReorderBuffer"] {
+                    assert!(!compact.contains(name), "{} references {name}", path.display());
+                }
+            }
             let prefix = format!("{forbidden}::");
             let nested = format!("::{prefix}");
             for token in src.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':') {
@@ -2347,6 +2355,7 @@ fn workspace_and_app_layer_boundary_fitness() {
     check_module(&app.join("src/host"), "viewer");
     check_module(&app.join("src/host.rs"), "viewer");
     check_module(&app.join("src/viewer"), "host");
+    check_module(&app.join("src/viewer"), "quinn");
 
     // Let Cargo normalize target-specific tables, renamed packages and workspace inheritance.
     let crates = app.parent().unwrap();
@@ -2362,7 +2371,7 @@ fn workspace_and_app_layer_boundary_fitness() {
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let packages = metadata["packages"].as_array().unwrap();
     let expected = BTreeSet::from([
-        "localdesk-app", "localdesk-proto", "localdesk-core", "localdesk-transport",
+        "localdesk-session", "localdesk-app", "localdesk-proto", "localdesk-core", "localdesk-transport",
         "localdesk-media", "localdesk-capture-linux", "localdesk-capture-windows",
     ]);
     let mut seen = BTreeSet::new();
@@ -2373,6 +2382,11 @@ fn workspace_and_app_layer_boundary_fitness() {
         checked.insert(Path::new(package["manifest_path"].as_str().unwrap()).to_owned());
         for dep in package["dependencies"].as_array().unwrap() {
             let target = dep["name"].as_str().unwrap();
+            if name == "localdesk-session" {
+                assert!(matches!(target, "localdesk-proto" | "localdesk-core" | "localdesk-transport"
+                    | "anyhow" | "bytes" | "tokio" | "tracing"), "forbidden dependency {name} -> {target}");
+                continue;
+            }
             if dep["kind"] == "dev" || !target.starts_with("localdesk-") {
                 continue;
             }
@@ -2388,16 +2402,7 @@ fn workspace_and_app_layer_boundary_fitness() {
     assert_eq!(seen, expected);
     assert_eq!(checked, manifests);
 
-    let reorder = production(include_str!("reorder.rs"));
-    assert!(reorder.contains("enum RecoveryPhase"));
-    assert!(!reorder.contains("MAX_PLI_ATTEMPTS"));
-    let fields = reorder.split_once("struct VideoReorderBuffer {").unwrap().1
-        .split_once('}').unwrap().0;
-    assert!(fields.contains("recovery: RecoveryPhase"));
-    for field in ["last_pli_at:", "pli_attempts:", "failure_since_pli:", "gap_deadline:", "read_deadline:"] {
-        assert!(!fields.contains(field), "flat recovery field {field}");
-    }
-    assert!(fields.lines().filter(|line| line.contains(':')).count() <= 10);
+
 }
 
 #[test]

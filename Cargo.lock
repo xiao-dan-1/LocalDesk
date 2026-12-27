@@ -752,6 +752,7 @@ dependencies = [
  "localdesk-core",
  "localdesk-media",
  "localdesk-proto",
+ "localdesk-session",
  "localdesk-transport",
  "sdl2",
  "serde",
@@ -818,6 +819,19 @@ dependencies = [
  "bincode",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "localdesk-session"
+version = "1.15.1"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "localdesk-core",
+ "localdesk-proto",
+ "localdesk-transport",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -46,9 +46,9 @@
 
 1. [传输配置](../../crates/localdesk-transport/src/lib.rs#L1491)允许 6 条并发单向流，但 [Viewer 的接收预算](../../crates/localdesk-app/src/viewer/mod.rs#L1486)是 3。未发恢复请求时，正在读取的流和已收齐但排队等前帧的流共同占用预算。这里不能用 [README 的 8](../../README.md#L12) 建模，也不能把 QUIC 并发额度当成应用同时在读的数量。
 2. P2 不完整时，P1 可以放行，腾出一个位置去读 K4。P1 不完整时，P2、P3 虽已收齐却在等 P1，形成 `1 条在读 + 2 条待重排 = 3`。这时应用不再接纳下一条流，尚不知道它是能替代旧帧的 K4。给发送端再加优先级不能打开这扇门。
-3. 有待重排帧时，[重排器](../../crates/localdesk-app/src/viewer/reorder.rs#L52)启动等待；约 500 ms 后 [请求关键帧](../../crates/localdesk-app/src/viewer/mod.rs#L1570)，`pli_sent()` 同时放宽接纳条件。测试端没有补发，取到的是本来就存在的 K4。若三条都没读完，待重排集合为空，计时器反而没有启动；650 ms 是实验主动补齐的时刻，**不是系统超时上限**。
+3. 有待重排帧时，[重排器](../../crates/localdesk-session/src/reorder.rs#L60)启动等待；约 500 ms 后 [请求关键帧](../../crates/localdesk-app/src/viewer/mod.rs#L1570)，`pli_sent()` 同时放宽接纳条件。测试端没有补发，取到的是本来就存在的 K4。若三条都没读完，待重排集合为空，计时器反而没有启动；650 ms 是实验主动补齐的时刻，**不是系统超时上限**。
 
-这里的关键是**接纳规则和恢复规则必须一起验证**。[重排单元测试](../../crates/localdesk-app/src/viewer/reorder.rs#L249)直接把关键帧交给重排器；[verify 第 3 组](../../crates/localdesk-app/src/verify.rs#L809)在应用已收齐帧后跳过几个包，从主动发请求开始测到关键帧解码。它们分别有效，但都绕开了“是否有机会读到下一条流”。所以原有 [200 ms 门槛](../../crates/localdesk-app/src/verify.rs#L558)通过也不矛盾。
+这里的关键是**接纳规则和恢复规则必须一起验证**。[重排单元测试](../../crates/localdesk-session/src/reorder.rs#L729)直接把关键帧交给重排器；[verify 第 3 组](../../crates/localdesk-app/src/verify.rs#L809)在应用已收齐帧后跳过几个包，从主动发请求开始测到关键帧解码。它们分别有效，但都绕开了“是否有机会读到下一条流”。所以原有 [200 ms 门槛](../../crates/localdesk-app/src/verify.rs#L558)通过也不矛盾。
 
 **证据边界。** 这是合成的流完成顺序，不是对生产 Host 发包、Wi-Fi 丢包和重传概率的模拟。发送端为了制造缺口，直接使用 Quinn 分段写，不是原 Host 的串行发送任务。Linux、320×192、H.264 4:2:0、libx264、初始解码后端 `h264-cuda`、无 SDL 窗口、未启用 CUDA-GL 呈现。没有测 1440p HEVC、Windows、物理显示或现场发生率。不能把这半秒套在截图或既有无线扫描调查（已归档至 `/var/tmp/localdesk-docs-archive-20261216/FRAME_STALL_ROOT_CAUSE_ANALYSIS.md`，第 5 行）上。现场若要归因，至少要同帧对齐接纳受阻、在读/待重排数量、最老等待年龄、请求原因及下一帧实际放行时刻。
 
@@ -78,7 +78,7 @@
 | [桌面 Viewer](../../crates/localdesk-app/src/viewer/mod.rs#L1713) | 会话任务、重排、解码、最新帧交付 | 监督器还负责连接横幅、显示信息、输入通道换代和遥测记录器 |
 | [无窗口 Viewer](../../crates/localdesk-app/src/viewer/mod.rs#L1976) 与 [远程 bench](../../crates/localdesk-app/src/viewer/bench.rs#L404) | 都复用 `spawn_session_workers`，无需再造接收器 | 仍构造 `ViewerUiShared`，不等于独立构建；也没有走完整 GUI 重连生命周期 |
 | [本地 bench](../../crates/localdesk-app/src/bench_suite.rs#L566) 和 [verify 延迟测试](../../crates/localdesk-app/src/verify.rs#L701) | 调用原 Host、传输和编解码实现 | 另起接收循环、顺序取流，解码后即打 `present_us`，不覆盖上述并发接纳和显示路径 |
-| [重排测试](../../crates/localdesk-app/src/viewer/reorder.rs#L249) 与 [Host 属性测试](../../crates/localdesk-app/src/host.rs#L3821) | 已能传入 `Instant`，不需要窗口或真实网络 | Host 测试反向引用 Viewer 模块；时间可控的是重排器，不是外围 `select!` 的接纳决策 |
+| [重排测试](../../crates/localdesk-session/src/reorder.rs#L729) 与 [Host 属性测试](../../crates/localdesk-app/src/host.rs#L3821) | 已能传入 `Instant`，不需要窗口或真实网络 | Host 测试反向引用 Viewer 模块；时间可控的是重排器，不是外围 `select!` 的接纳决策 |
 
 区分三个层次：**不打开窗口**已做到；**不构造 UI 状态即可测试关键策略**部分做到；**机器不装 SDL 也能单独构建完整接收器**尚未做到。前两项可以在现有工程完成。实验驱动仍要编译 Viewer 关联模块，所以它并不证明第三项免费。若第三项成为真实交付条件，独立库的价值会立刻上升。
 
@@ -210,8 +210,8 @@ cargo test --offline --locked -p localdesk-app --bin localdesk -- \
 
 **决定不变：保留七个 crate。** 在基线逻辑上先运行新增测试，分别重现了 P1 缺尾字节时多发 PLI、三条流都未完成时 3 秒看门狗超时、3 秒冷却结束时发布目标仍为 10,200 kbps。还有一个原接纳规则通常挡住的分支：重排区收齐 P2～P5 时，即使 P1 缺失也会放行。单独的策略测试先确认了这个反例。
 
-- [Viewer 接纳和超时](../../crates/localdesk-app/src/viewer/reorder.rs#L58)：保留常规 3 帧窗口，窗口满后留 1 ms 给在读任务完成，仍未推进才开放额外读取机会。这个设定是调度宽限，不是精确唤醒保证。最多同时读 4 条流，待重排至多 4 帧，两者合计至多 7（原来发出 PLI 后的上限）。这不是总内存不变的证明。读取位置持续占满 500 ms 时，取消最老的一条以腾出位置；同一个缺口只请求一次关键帧。无流、无待重排帧时没有超时。四条 P 流都卡住时，排在后面的 K5 仍可能等满 500 ms。
-- [参考帧保护](../../crates/localdesk-app/src/viewer/reorder.rs#L111)：窗口刚满仍可按序补齐；一旦溢出淘汰了参考帧，立即安排恢复，不跨缺口放行 P 帧。代价是持续乱序时可能比原来更早请求关键帧。[接收循环](../../crates/localdesk-app/src/viewer/mod.rs#L1479)优先处理已读完的帧，避免把已被 IDR 取代的旧流重复计算为丢帧。未改 QUIC 配置、解码通道、线程拓扑或 GPU 帧交接。
+- [Viewer 接纳和超时](../../crates/localdesk-session/src/reorder.rs#L92)：保留常规 3 帧窗口，窗口满后留 1 ms 给在读任务完成，仍未推进才开放额外读取机会。这个设定是调度宽限，不是精确唤醒保证。最多同时读 4 条流，待重排至多 4 帧，两者合计至多 7（原来发出 PLI 后的上限）。这不是总内存不变的证明。读取位置持续占满 500 ms 时，取消最老的一条以腾出位置；同一个缺口只请求一次关键帧。无流、无待重排帧时没有超时。四条 P 流都卡住时，排在后面的 K5 仍可能等满 500 ms。
+- [参考帧保护](../../crates/localdesk-session/src/reorder.rs#L253)：窗口刚满仍可按序补齐；一旦溢出淘汰了参考帧，立即安排恢复，不跨缺口放行 P 帧。代价是持续乱序时可能比原来更早请求关键帧。[接收循环](../../crates/localdesk-app/src/viewer/mod.rs#L1479)优先处理已读完的帧，避免把已被 IDR 取代的旧流重复计算为丢帧。未改 QUIC 配置、解码通道、线程拓扑或 GPU 帧交接。
 - [Host 发布](../../crates/localdesk-app/src/host.rs#L572)：控制器[标明本次采样是否允许恢复](../../crates/localdesk-core/src/lib.rs#L389)，Host 在合格周期重新检查当前目标，不重放历史决定。原 3 秒门槛和低流量降档保护保留。真实计时复测中，连续活跃组在 2.5 秒仍发布 10,200，在 3.0 秒发布 12,000；插入两次空闲时仍在 3.5 秒恢复。这里没有测硬件实际输出码率。
 
 **按第 2.1 节复跑，每格 5 次，单位 ms，列中为中位数。** 重新编译同一探针；仅在计划补写尾字节时，若 K4 已被取到，则不再写已取消的旧流。原始复核包未修改。匀速组起点是准备 K4，突发组起点是准备 P1，终点都是取到解码后的 K4。

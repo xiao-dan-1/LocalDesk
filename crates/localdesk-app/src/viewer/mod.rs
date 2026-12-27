@@ -3,7 +3,7 @@
 use crate::decode_profile::FrameProfile;
 use localdesk_media::DecodedFrame;
 use localdesk_proto::FrameTimestamps;
-use localdesk_transport::{ConnectFailure, PairingRejectedError};
+
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,8 +13,7 @@ mod clipboard;
 mod display;
 mod input;
 mod publication;
-mod reads;
-mod reorder;
+
 mod sdl_loop;
 mod session;
 mod shared;
@@ -43,46 +42,19 @@ pub(crate) use display::{
 pub(crate) use crate::viewport::{compute_viewport_rect, OverlayPosition};
 pub(crate) use input::{window_pos_to_normalized, MouseCoalescer};
 use publication::FrameSlot;
-pub(crate) use reorder::VideoReorderBuffer;
+
 pub(crate) use session::*;
 pub(crate) use shared::{push_recycled_frame_buf, RemoteCursorState, ViewerUiShared};
 pub(crate) use telemetry::*;
-pub(crate) use unlock::connect_client_session;
+
 pub(crate) use window::*;
 
 // Preserve the original tracing target for viewer log filters.
 const LOG_TARGET: &str = module_path!();
 
-#[derive(Debug)]
-pub(crate) enum ViewerConfigError {
-    MissingToken(SocketAddr),
-    UnknownHost(String),
-    FingerprintConflict(SocketAddr),
-    InvalidAlias,
-    InvalidTarget,
-}
-
-impl std::fmt::Display for ViewerConfigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingToken(addr) => write!(f, "missing --token for {addr}"),
-            Self::UnknownHost(name) => write!(f, "unknown host {name}"),
-            Self::FingerprintConflict(addr) => write!(f, "fingerprint mismatch for {addr}"),
-            Self::InvalidAlias => f.write_str("invalid host alias"),
-            Self::InvalidTarget => f.write_str("invalid host target"),
-        }
-    }
-}
-
-impl std::error::Error for ViewerConfigError {}
-
-pub(crate) fn is_non_retryable_connect_error(err: &anyhow::Error) -> bool {
-    err.is::<ViewerConfigError>()
-        || err.is::<PairingRejectedError>()
-        || err
-            .downcast_ref::<ConnectFailure>()
-            .is_some_and(|kind| !kind.is_retryable())
-}
+pub(crate) use localdesk_session::{SessionConfigError as ViewerConfigError,connect_client_session};
+#[cfg(test)]
+pub(crate) use localdesk_session::is_non_retryable_connect_error;
 
 #[derive(Clone)]
 pub struct ViewerOptions {

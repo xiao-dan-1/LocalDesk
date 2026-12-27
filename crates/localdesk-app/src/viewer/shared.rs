@@ -1,15 +1,15 @@
 //! State exchanged between session workers and the UI, including frame wakeups.
 
 use super::{
-    input::{ControlTx, QueuedControl},
+    input::{ControlTx},
     LatestFrameSlot, ViewerFrame, ViewerLatest, ViewerTelemetryRecorder,
 };
-use crate::bulk::OutgoingPng;
+
 use crate::decode_profile::Profile;
 use anyhow::{anyhow, Result};
-use localdesk_core::{push_recycled_frame_buffer, CursorBitmap};
-use localdesk_proto::{ControlMsg, MonitorInfoMsg};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use localdesk_core::push_recycled_frame_buffer;
+use localdesk_proto::{MonitorInfoMsg};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -182,171 +182,37 @@ pub(crate) fn push_recycled_frame_buf(pool: &Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) 
     }
 }
 
-#[derive(Default)]
-pub(crate) struct RemoteCursorState {
-    pub(super) active: bool,
-    pub(super) visible: bool,
-    pub(crate) pos: Option<(f32, f32)>,
-    pub(crate) pos_version: u64,
-    pub(super) shape: Option<Arc<CursorBitmap>>,
-    pub(super) shape_version: u64,
-    pub(super) dirty: bool,
-}
-
-#[derive(Clone)]
-pub(super) struct CursorSnapshot {
-    pub(super) active: bool,
-    pub(super) visible: bool,
-    pub(super) pos: Option<(f32, f32)>,
-    pub(super) shape: Option<Arc<CursorBitmap>>,
-    pub(super) shape_version: u64,
-}
-
-impl RemoteCursorState {
-    pub(super) fn snapshot_and_clear_dirty(&mut self) -> (CursorSnapshot, bool) {
-        let was_dirty = self.dirty;
-        self.dirty = false;
-        let snap = CursorSnapshot {
-            active: self.active,
-            visible: self.visible,
-            pos: self.pos,
-            shape: self.shape.clone(),
-            shape_version: self.shape_version,
-        };
-        (snap, was_dirty)
-    }
-}
-
-// Either the SDL window or the authenticated session can become ready first.
-// A pending sender belongs to exactly one connection and is consumed once.
-#[derive(Default)]
-pub(super) struct ResolutionRequest {
-    // During takeover Welcome can still describe the departing session's override.
-    initial_mode: Option<(u32, u32)>,
-    target: Option<(u32, u32)>,
-    pending: Option<((u32, u32), super::input::ControlTx)>,
-}
-
-impl ResolutionRequest {
-    pub(super) fn display_ready(&mut self, target: (u32, u32)) {
-        self.target = Some(target);
-        self.try_send();
-    }
-
-    pub(super) fn connected(
-        &mut self,
-        enabled: bool,
-        v4: bool,
-        stream: (u32, u32),
-        tx: &super::input::ControlTx,
-    ) {
-        self.pending = None;
-        if enabled && !v4 {
-            tracing::warn!("host lacks localdesk-v4, keeping current resolution");
-        } else if enabled {
-            self.pending = Some((stream, tx.clone()));
-            self.try_send();
-        }
-    }
-
-    pub(super) fn initial_monitor(&mut self, mode: (u32, u32)) {
-        if self.initial_mode.is_none() {
-            self.initial_mode = Some(mode);
-            self.try_send();
-        }
-    }
-
-    pub(super) fn disconnected(&mut self) {
-        self.initial_mode = None;
-        self.pending = None;
-    }
-
-    fn try_send(&mut self) {
-        let Some((width, height)) = self.target else {
-            return;
-        };
-        if let Some((stream, tx)) = self.pending.take() {
-            if self.initial_mode.unwrap_or(stream) != (width, height) {
-                let _ = tx.send(localdesk_proto::ControlMsg::MatchResolution { width, height });
-            } else if self.initial_mode.is_none() {
-                self.pending = Some((stream, tx));
-            }
-        }
-    }
-}
-
-pub(super) fn lock_unpoison<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    lock.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[derive(Default)]
-pub(super) struct ClipboardSlots {
-    pub(super) incoming_clip: Arc<Mutex<Option<String>>>,
-    pub(super) incoming_clip_png: Arc<Mutex<Option<Vec<u8>>>>,
-    pub(super) outgoing_clip_png_slot: Arc<OutgoingPng>,
-}
-
+pub(crate) use localdesk_session::state::{lock_unpoison, CursorSnapshot, RemoteCursorState, SessionPhaseSnapshot as SessionUiSnapshot};
+#[cfg(test)]
+pub(super) use localdesk_session::state::ResolutionRequest;
+use localdesk_session::state::{SessionState,SessionPhase,ConnectedSession};
 pub(super) struct DisplayState {
     pub(super) display_meta: Mutex<ViewerDisplayMeta>,
     pub(super) monitor_meta_dirty: AtomicBool,
 }
 
-pub(super) struct ConnectedSession {
-    ctrl_tx: ControlTx,
-    host_locked: bool,
-    input_block_reason: Option<String>,
-}
-
-pub(super) enum SessionPhase {
-    Connecting,
-    Connected(ConnectedSession),
-    Reconnecting { banner: String },
-    Closed,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SessionUiSnapshot {
-    Connecting,
-    Connected {
-        host_locked: bool,
-        input_block_reason: Option<String>,
-    },
-    Reconnecting {
-        banner: String,
-    },
-    Closed,
-}
-
 pub(crate) struct ViewerUiShared {
-    session_phase: Mutex<SessionPhase>,
-    closed_flag: Arc<AtomicBool>,
-    pub(super) resolution: Arc<Mutex<ResolutionRequest>>,
+    pub(super) state: Arc<SessionState>,
     pub(super) profile: Profile,
     pub(crate) latest: LatestFrameSlot,
     pub(crate) recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     pub(crate) prefer_cuda_zero_copy: Arc<AtomicBool>,
-    pub(super) stream_paused: Arc<AtomicBool>,
-    pub(crate) clock_offset_us: Arc<AtomicI64>,
-    pub(super) clipboard: ClipboardSlots,
-    pub(crate) remote_cursor: Arc<Mutex<RemoteCursorState>>,
     pub(super) display: DisplayState,
     recorder_slot: Mutex<Option<ViewerTelemetryRecorder>>,
 }
 
+impl std::ops::Deref for ViewerUiShared {
+    type Target = SessionState;
+    fn deref(&self) -> &SessionState { &self.state }
+}
 impl ViewerUiShared {
     pub(crate) fn new(host_name: String, encoder_label: String) -> Self {
         Self {
-            session_phase: Mutex::new(SessionPhase::Connecting),
-            closed_flag: Arc::default(),
-            resolution: Arc::default(),
+            state:Arc::default(),
             profile: Profile::default(),
             latest: Arc::new(ViewerLatest::new()),
             recycle_pool: Arc::new(Mutex::new(Vec::with_capacity(2))),
             prefer_cuda_zero_copy: Arc::default(),
-            stream_paused: Arc::default(),
-            clock_offset_us: Arc::default(),
-            clipboard: ClipboardSlots::default(),
-            remote_cursor: Arc::default(),
             display: DisplayState {
                 display_meta: Mutex::new(ViewerDisplayMeta {
                     host_name,
@@ -357,28 +223,6 @@ impl ViewerUiShared {
                 monitor_meta_dirty: AtomicBool::new(false),
             },
             recorder_slot: Mutex::new(None),
-        }
-    }
-
-    pub(super) fn close_flag(&self) -> &AtomicBool {
-        &self.closed_flag
-    }
-
-    pub(super) fn is_closed(&self) -> bool {
-        self.closed_flag.load(Ordering::Acquire)
-    }
-
-    pub(super) fn session_snapshot(&self) -> SessionUiSnapshot {
-        match &*lock_unpoison(&self.session_phase) {
-            SessionPhase::Connecting => SessionUiSnapshot::Connecting,
-            SessionPhase::Connected(c) => SessionUiSnapshot::Connected {
-                host_locked: c.host_locked,
-                input_block_reason: c.input_block_reason.clone(),
-            },
-            SessionPhase::Reconnecting { banner } => SessionUiSnapshot::Reconnecting {
-                banner: banner.clone(),
-            },
-            SessionPhase::Closed => SessionUiSnapshot::Closed,
         }
     }
 
@@ -473,35 +317,6 @@ impl ViewerUiShared {
             r.emit_session_end();
         }
         self.latest.notify(true);
-    }
-
-    pub(super) fn set_host_locked(&self, locked: bool) -> Option<bool> {
-        let mut phase = lock_unpoison(&self.session_phase);
-        let SessionPhase::Connected(c) = &mut *phase else {
-            return None;
-        };
-        Some(std::mem::replace(&mut c.host_locked, locked) != locked)
-    }
-
-    pub(super) fn set_input_block_reason(&self, next: Option<String>) -> bool {
-        let mut phase = lock_unpoison(&self.session_phase);
-        let SessionPhase::Connected(c) = &mut *phase else {
-            return false;
-        };
-        let changed = c.input_block_reason != next;
-        c.input_block_reason = next;
-        changed
-    }
-
-    pub(super) fn send_control(&self, item: QueuedControl) -> bool {
-        match &*lock_unpoison(&self.session_phase) {
-            SessionPhase::Connected(c) => c.ctrl_tx.enqueue(item),
-            _ => false,
-        }
-    }
-
-    pub(super) fn send_control_msg(&self, msg: ControlMsg) -> bool {
-        self.send_control(QueuedControl::Single(msg))
     }
 
     pub(super) fn with_recorder<T>(

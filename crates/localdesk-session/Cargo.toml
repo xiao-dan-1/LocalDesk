@@ -1,0 +1,17 @@
+[package]
+name = "localdesk-session"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+localdesk-proto = { path = "../localdesk-proto" }
+localdesk-core = { path = "../localdesk-core" }
+localdesk-transport = { path = "../localdesk-transport" }
+anyhow.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
