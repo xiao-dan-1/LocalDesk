@@ -410,3 +410,14 @@ impl recovery_sim::Consumer for FfiVideoSink {
 fn recovery_simulation() {
     recovery_sim::campaign::<FfiVideoSink>();
 }
+
+#[tokio::test]
+async fn mailbox_release_bursts() { recovery_sim::release_bursts::<FfiVideoSink>().await; }
+#[tokio::test]
+async fn mailbox_same_config() { recovery_sim::configs::<FfiVideoSink>(true,false,false).await; }
+#[tokio::test]
+async fn mailbox_pending_config() { recovery_sim::configs::<FfiVideoSink>(false,false,false).await; }
+#[tokio::test]
+async fn mailbox_changed_config() { recovery_sim::configs::<FfiVideoSink>(true,true,false).await; }
+#[tokio::test]
+async fn mailbox_overflow_idr() { recovery_sim::configs::<FfiVideoSink>(true,false,true).await; }

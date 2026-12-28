@@ -323,3 +323,53 @@ pub fn campaign<S: Consumer>() {
         }
     }
 }
+
+pub async fn release_bursts<S: Consumer>() {
+    use localdesk_session::PacketConsumeOutcome::Consumed;
+    let now=Instant::now();
+    for n in 2..=9 {
+        let mut sink=S::create();
+        let mut rx=VideoReceiver::default();
+        for idx in (0..n).rev() {
+            let out=rx.complete(idx*4+3, idx,packet(idx,idx==0),now);
+            assert_eq!(out.dropped,0);
+            let mut count=0;
+            for (receipt,pkt) in out.packets() {
+                let result=sink.on_packet(1,pkt).await;
+                assert!(matches!(result,Consumed),"release={n} offset={count}");
+                assert!(rx.feedback(receipt,result,now));
+                count+=1;
+            }
+            assert_eq!(count,if idx==0 {n} else {0});
+        }
+        assert!(rx.timeout(now).request.is_none());
+        for idx in 0..n {
+            assert_eq!(sink.pop(),Some((101+idx*3,idx==0)));
+        }
+        assert_eq!(sink.pop(),None);
+        println!("release={n} dropped=0 pli=0 ordered=true");
+    }
+}
+
+pub async fn configs<S:Consumer>(delivered:bool,changed:bool,inline_idr:bool) {
+    use localdesk_session::PacketConsumeOutcome::{Consumed,NeedsRecovery};
+    let mut sink=S::create();
+    assert!(matches!(sink.on_packet(1,packet(0,true)).await,Consumed));
+    if delivered {assert_eq!(sink.pop(),Some((101,true)));}
+    for idx in 1..=if delivered {4} else {3} {
+        assert!(matches!(sink.on_packet(1,packet(idx,false)).await,Consumed));
+    }
+    if !inline_idr {
+        assert!(matches!(sink.on_packet(1,packet(5,false)).await,NeedsRecovery));
+        assert_eq!(sink.pop(),None);
+    }
+    let mut key=packet(6,true);
+    if changed {
+        let mut bytes=key.payload.to_vec();
+        bytes[11]=2;
+        key.payload=bytes.into();
+    }
+    assert!(matches!(sink.on_packet(1,key).await,Consumed),"IDR on overflow");
+    assert_eq!(sink.pop(),Some((119,changed || !delivered)));
+    assert_eq!(sink.pop(),None);
+}

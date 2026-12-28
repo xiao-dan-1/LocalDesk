@@ -134,3 +134,14 @@ impl recovery_sim::Consumer for VideoSink {
 fn recovery_simulation() {
     recovery_sim::campaign::<VideoSink>();
 }
+
+#[tokio::test]
+async fn mailbox_release_bursts() { recovery_sim::release_bursts::<VideoSink>().await; }
+#[tokio::test]
+async fn mailbox_same_config() { recovery_sim::configs::<VideoSink>(true,false,false).await; }
+#[tokio::test]
+async fn mailbox_pending_config() { recovery_sim::configs::<VideoSink>(false,false,false).await; }
+#[tokio::test]
+async fn mailbox_changed_config() { recovery_sim::configs::<VideoSink>(true,true,false).await; }
+#[tokio::test]
+async fn mailbox_overflow_idr() { recovery_sim::configs::<VideoSink>(true,false,true).await; }

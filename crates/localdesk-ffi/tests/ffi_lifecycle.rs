@@ -305,7 +305,10 @@ async fn slow_consumer_isolation() {
     eprintln!("blocked=400ms frames=40 Pong={elapsed:?} drops={dropped} PLI=true");
     release.join().unwrap();
     send(&s, 42, true).await;
-    picture(&mut rx, FfiEncapsulation::AnnexB, 42).await;
+    let Item::Frame(frame) = next(&mut rx).await else { panic!("redundant config on recovery") };
+    assert!(frame.is_keyframe);
+    assert_eq!(frame.seq, 42);
+    assert_eq!(frame.payload, KEY);
     stop(&c);
 }
 

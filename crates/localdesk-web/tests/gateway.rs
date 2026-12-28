@@ -416,3 +416,122 @@ async fn recovery_browser_protocol() -> Result<()> {
     }
     Ok(())
 }
+
+async fn stalled_gateway() -> Result<(QuicHost, Gateway, TcpStream, HostSession, tokio::time::Instant)> {
+    let host = fixture()?;
+    let gateway = Gateway::new(&host, &[]).await?;
+    let mut s = gateway.tab().await?;
+    let peer = timeout(WAIT, host.accept()).await??;
+    event(&mut s, "welcome").await?;
+    let mut data = vec![0,0,1,103,100,0,42,0,0,1,104,1,0,0,1,101];
+    data.resize(7_000_000, 2);
+    let start = tokio::time::Instant::now();
+    for seq in 1..=2 {
+        peer.video.send_video_frame(&EncodedPacket {
+            header: VideoFrameHeader {
+                seq, width:320, height:180, is_keyframe:true, codec:VideoCodec::H264,
+                chroma:ChromaFormat::Yuv420, timestamps:Default::default(), payload_len:data.len() as u32,
+            }, payload:data.clone().into()
+        }).await?;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    Ok((host,gateway,s,peer,start))
+}
+
+async fn read_backlog(s:&mut TcpStream) -> Result<(u8,Vec<u8>)> {
+    let op=s.read_u8().await?;
+    let len=match s.read_u8().await? {
+        126=>s.read_u16().await? as usize,127=>s.read_u64().await? as usize,n=>n as usize
+    };
+    assert!(len<=7_000_032);
+    let mut data=vec![0;len];
+    s.read_exact(&mut data).await?;
+    Ok((op,data))
+}
+
+async fn key_up(s:&mut TcpStream, peer:&mut HostSession) -> Result<Duration> {
+    let start=tokio::time::Instant::now();
+    send(s,129,r#"{"type":"key","code":"KeyA","pressed":false}"#).await?;
+    timeout(Duration::from_millis(150), async {
+        loop {
+            if matches!(peer.control_rx.recv_control().await?,
+                ControlMsg::Input(localdesk_proto::InputEvent::Key{scancode:4,pressed:false})) {
+                return Ok::<_,anyhow::Error>(start.elapsed())
+            }
+        }
+    }).await?
+}
+
+#[tokio::test]
+async fn mailbox_ping_backlog_allows_release() -> Result<()> {
+    let (_host,_gateway,mut s,mut peer,_)=stalled_gateway().await?;
+    for _ in 0..100 { send(&mut s,137,"ping").await?; }
+    println!("key_up={:?}",key_up(&mut s,&mut peer).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_cursor_stall() -> Result<()> {
+    let (_host,_gateway,mut s,mut peer,_)=stalled_gateway().await?;
+    let start=tokio::time::Instant::now();
+    peer.control_tx.send_control(&ControlMsg::CursorShape{shape_hash:31,width:1,height:1,
+        hotspot_x:0,hotspot_y:0,rgba:vec![255;4],visible:true}).await?;
+    peer.control_tx.send_control(&ControlMsg::HostStatus{locked:true,can_unlock:true}).await?;
+    peer.control_tx.send_control(&ControlMsg::ClipboardText("during stall".into())).await?;
+    let mut moves=0;
+    while start.elapsed()<Duration::from_millis(1200) {
+        peer.control_tx.send_control(&ControlMsg::CursorPos{x:(moves%100) as f32/100.,y:0.5,visible:true}).await?;
+        moves+=1;
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    assert!(moves>100);
+    peer.control_tx.send_control(&ControlMsg::CursorPos{x:0.875,y:0.25,visible:true}).await?;
+    let elapsed=key_up(&mut s,&mut peer).await;
+    send(&mut s,137,"alive").await?;
+    let mut seen=[false;5];
+    timeout(WAIT,async{
+        loop {
+            let (op,b)=read_backlog(&mut s).await?;
+            match op {
+                130=>continue,
+                138=>seen[0]=b==b"alive",
+                129=>{
+                    let v:Value=serde_json::from_slice(&b)?;
+                    match v["type"].as_str(){
+                        Some("cursor_shape")=>seen[1]=v["shape_hash"]=="31",
+                        Some("cursor_pos")=>seen[2]=v["x"]==0.875 && v["y"]==0.25,
+                        Some("host_status")=>seen[3]=v["locked"]==true && v["can_unlock"]==true,
+                        Some("clipboard_text")=>seen[4]=v["text"]=="during stall",
+                        _=>()
+                    }
+                }
+                _=>bail!("unexpected opcode {op} {b:?}"),
+            }
+            if seen.iter().all(|&v|v) {return Ok::<_,anyhow::Error>(())}
+        }
+    }).await??;
+    println!("moves={moves} key_up_us={} pong shape final_pos=(0.875,0.25) locked clipboard OK",elapsed?.as_micros());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mailbox_slow_client_timeout() -> Result<()> {
+    let (_host,_gateway,mut s,mut peer,start)=stalled_gateway().await?;
+    timeout(Duration::from_secs(6).saturating_sub(start.elapsed()),async {
+        while peer.control_rx.recv_control().await.is_ok() {}
+    }).await?;
+    let elapsed=start.elapsed();
+    println!("QUIC closed {elapsed:?}");
+    assert!((WAIT..=Duration::from_secs(6)).contains(&elapsed));
+    timeout(Duration::from_secs(1),async{
+        loop {
+            let (op,b)=read_backlog(&mut s).await?;
+            if op==136 {
+                assert_eq!(&b[..2],&1013u16.to_be_bytes());
+                assert_eq!(&b[2..],b"slow client");
+                return Ok::<_,anyhow::Error>(())
+            }
+        }
+    }).await??;
+    Ok(())
+}
