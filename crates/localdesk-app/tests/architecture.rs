@@ -112,11 +112,32 @@ const FLAT: &[&str] = &[
     "gap_deadline",
     "read_deadline",
 ];
-const REQUIRED: &[(&str, &str)] = &[
-    ("app::viewer::shared", "ViewerUiShared"),
-    ("app::viewer::sdl_loop", "run_sdl_inner"),
-    ("session::reorder", "RecoveryPhase"),
-    ("session::reorder", "VideoReorderBuffer"),
+#[derive(Clone, Copy)]
+enum Definition {
+    Struct,
+    Enum,
+    Function,
+}
+impl Definition {
+    fn matches(self, item: &Item, name: &str) -> bool {
+        match (self, item) {
+            (Self::Struct, Item::Struct(s)) => s.ident == name,
+            (Self::Enum, Item::Enum(e)) => e.ident == name,
+            (Self::Function, Item::Fn(f)) => f.sig.ident == name,
+            _ => false,
+        }
+    }
+}
+
+const REQUIRED: &[(&str, &str, Definition)] = &[
+    ("app::viewer::shared", "ViewerUiShared", Definition::Struct),
+    (
+        "app::viewer::sdl_loop",
+        "run_sdl_inner",
+        Definition::Function,
+    ),
+    ("session::reorder", "RecoveryPhase", Definition::Enum),
+    ("session::reorder", "VideoReorderBuffer", Definition::Struct),
 ];
 
 #[derive(Default)]
@@ -206,8 +227,12 @@ impl Report {
                 self.file(&file, &child, &nested);
             }
         }
-        for &(owner, required) in REQUIRED {
-            if module == owner && !scan.found.contains(required) {
+        for &(owner, required, kind) in REQUIRED {
+            if module == owner
+                && !items
+                    .iter()
+                    .any(|item| kind.matches(item, required) && !test_only(item.attrs()))
+            {
                 scan.fail(&format!("missing {required}"))
             }
         }
@@ -264,7 +289,6 @@ fn analyze(root: &Path) -> Report {
 struct Scan<'a> {
     module: &'a str,
     deps: BTreeSet<String>,
-    found: BTreeSet<String>,
     bad: Vec<String>,
     manual: bool,
 }
@@ -273,7 +297,6 @@ impl<'a> Scan<'a> {
         Self {
             module,
             deps: BTreeSet::new(),
-            found: BTreeSet::new(),
             bad: vec![],
             manual: false,
         }
@@ -409,7 +432,6 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         match item {
             Item::Struct(s) => {
                 let name = s.ident.to_string();
-                self.found.insert(name.clone());
                 if self.inside("app::viewer") && name == "VideoReorderBuffer" {
                     self.fail("duplicate VideoReorderBuffer")
                 }
@@ -442,15 +464,11 @@ impl<'ast> Visit<'ast> for Scan<'_> {
                 }
             }
             Item::Enum(e) => {
-                if e.ident == "RecoveryPhase" {
-                    self.found.insert(e.ident.to_string());
-                }
                 if self.inside("app::viewer::telemetry") && e.ident == "ConnState" {
                     self.fail("ConnState")
                 }
             }
             Item::Fn(f) if self.inside("app::viewer") && f.sig.ident == "run_sdl_inner" => {
-                self.found.insert(f.sig.ident.to_string());
                 if f.block.span().end().line - f.sig.fn_token.span.start().line >= 400 {
                     self.fail("run_sdl_inner length")
                 }
@@ -750,7 +768,7 @@ fn workspace_contract() {
 #[test]
 fn architecture_rules_are_clean() {
     let r = analyze(repo());
-    for &(module, _) in REQUIRED {
+    for &(module, _, _) in REQUIRED {
         assert!(
             r.files.values().any(|(m, _, _)| m == module),
             "missing {module}"
@@ -907,7 +925,16 @@ fn structure_controls() {
         "enum RecoveryPhase{} struct VideoReorderBuffer{recovery:RecoveryPhase}"
     )
     .is_empty());
-    for &(owner, _) in REQUIRED {
+    for wrong_kind in [
+        "struct RecoveryPhase; struct VideoReorderBuffer{recovery: RecoveryPhase}",
+        "enum RecoveryPhase{} fn f(){struct VideoReorderBuffer{recovery: RecoveryPhase}}",
+    ] {
+        assert!(
+            !fixture("session::reorder", wrong_kind).is_empty(),
+            "{wrong_kind}"
+        );
+    }
+    for &(owner, _, _) in REQUIRED {
         assert!(!fixture(owner, "").is_empty())
     }
 }
