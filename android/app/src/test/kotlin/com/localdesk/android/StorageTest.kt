@@ -18,7 +18,7 @@ class StorageTest {
     private val box = JvmAesGcmSecretBox()
     private val disk by lazy { AtomicFileByteStore(File(temp.root, "known_hosts.enc")) }
     private val store by lazy { EncryptedKnownHostStore(disk, box) }
-    private val entry = FfiKnownHostEntry("192.0.2.1:9876", "AB".repeat(32), "test-only", "桌面")
+    private val entry = FfiKnownHostEntry("192.0.2.1:9443", "AB".repeat(32), "test-only", "桌面")
 
     @Test fun roundTripAndFreshIv() {
         assertTrue(store.load().isEmpty())

@@ -231,7 +231,7 @@ class Desktop(
     }
 
     override fun move(point: Point) { if (!closed) client.move(point) }
-    override fun wheel(dy: Int) { if (!closed) client.wheel(dy) }
+    override fun wheel(dx: Int, dy: Int) { if (!closed) client.wheel(dx, dy) }
     override fun button(button: FfiMouseButton, down: Boolean, point: Point) {
         if (!closed) client.button(button, down, point)
     }

@@ -1,37 +1,38 @@
 package com.localdesk.android
 
+import android.os.SystemClock
 import android.view.*
-import com.localdesk.android.input.Point
-import com.localdesk.android.input.TouchGestureController
+import com.localdesk.android.input.*
 
 class AndroidTouchAdapter(
     private val touch: TouchGestureController,
     private val changed: () -> Unit,
 ) : View.OnTouchListener {
-    private val hold = Runnable { touch.longPress() }
+    private val hold = Runnable { touch.longPress(SystemClock.uptimeMillis()) }
 
     override fun onTouch(view: View, event: MotionEvent): Boolean {
-        val points = List(event.pointerCount) { Point(event.getX(it), event.getY(it)) }
+        val pointers = List(event.pointerCount) { i ->
+            TouchPointer(event.getPointerId(i), Point(event.getX(i), event.getY(i)))
+        }
+        if (event.actionMasked != MotionEvent.ACTION_MOVE) view.removeCallbacks(hold)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                view.removeCallbacks(hold)
-                touch.down(points, event.eventTime)
-                if (points.size == 1) view.postDelayed(hold, ViewConfiguration.getLongPressTimeout().toLong())
+                touch.pointerDown(pointers, event.eventTime)
+                if (pointers.size == 1) view.postDelayed(hold, 450L)
             }
             MotionEvent.ACTION_MOVE -> {
-                touch.move(points)
+                touch.pointerMove(pointers, event.eventTime)
                 changed()
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val lifted = event.getPointerId(event.actionIndex)
+                touch.pointerUp(pointers.filterNot { it.id == lifted }, event.eventTime)
+            }
             MotionEvent.ACTION_UP -> {
-                view.removeCallbacks(hold)
-                touch.move(points)
-                touch.up(event.eventTime)
+                touch.allUp(event.eventTime)
                 view.performClick()
             }
-            MotionEvent.ACTION_CANCEL -> {
-                view.removeCallbacks(hold)
-                touch.cancelAndRelease()
-            }
+            MotionEvent.ACTION_CANCEL -> touch.cancelAndRelease()
         }
         return true
     }

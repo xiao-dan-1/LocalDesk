@@ -1,19 +1,25 @@
 package com.localdesk.android
 
 import com.localdesk.android.video.*
+import java.util.concurrent.*
 import org.junit.*
 import org.junit.Assert.*
 import uniffi.localdesk_ffi.*
 
 class RecordingCodec : HardwareDecoderAdapter {
-    var stopped = false
+    @Volatile var stopped = false
     var fail = false
     var input = 0
     var csd = emptyList<ByteArray>()
     val calls = mutableListOf<String>()
     val flags = mutableListOf<Int>()
-    val outputs = ArrayDeque<Int>()
-    val rendered = mutableListOf<Pair<Int, Boolean>>()
+    val pts = mutableListOf<Long>()
+    val outputs = LinkedBlockingQueue<DequeuedOutput>()
+    val waiting = CountDownLatch(1)
+    val released = CountDownLatch(1)
+    @Volatile var outputFailure = false
+    @Volatile var draining = false
+    val rendered = CopyOnWriteArrayList<Pair<Int, Boolean>>()
     override fun configure(config: FfiVideoConfig, surface: OutputSurface) {
         check(surface.valid())
         csd = codecSpecificData(config)
@@ -26,18 +32,27 @@ class RecordingCodec : HardwareDecoderAdapter {
     override fun queueInputBuffer(index: Int, data: ByteArray, ptsUs: Long, flags: Int) {
         check(!stopped && data.isNotEmpty())
         calls += "queue"
+        check(index >= 0)
+        pts += ptsUs
         this.flags += flags
     }
-    override fun dequeueOutputBuffer(timeoutUs: Long): Int {
-        calls += "output($timeoutUs)"
-        check(timeoutUs == 0L)
-        return outputs.removeFirstOrNull() ?: -1
+    override fun dequeueOutputBuffer(timeoutUs: Long): DequeuedOutput? {
+        check(!stopped && !outputFailure)
+        check(timeoutUs == 0L || timeoutUs == 10_000L)
+        draining = true
+        return try {
+            if (timeoutUs > 0L) waiting.countDown()
+            outputs.poll(timeoutUs, TimeUnit.MICROSECONDS)
+        } finally {
+            draining = false
+        }
     }
     override fun releaseOutputBuffer(index: Int, render: Boolean) {
-        calls += "release($index)"
+        check(!stopped)
         rendered += index to render
+        if (render) released.countDown()
     }
-    override fun stopAndRelease() { check(!stopped); stopped = true }
+    override fun stopAndRelease() { check(!stopped && !draining); stopped = true }
 }
 
 class VideoTest {
@@ -45,10 +60,10 @@ class VideoTest {
     private val config = FfiVideoConfig(1u, FfiCodec.H264, FfiChroma.YUV420, 1920u, 1080u,
         false, FfiEncapsulation.ANNEX_B, "", byteArrayOf(), FfiParameterSets(null, byteArrayOf(7), byteArrayOf(8)))
     private val key = FfiEncodedFrame(1u, 0u, 1920u, 1080u, FfiCodec.H264, FfiChroma.YUV420, true, 1u, byteArrayOf(5))
-    private var time = 0L
+    @Volatile private var time = 0L
     private val codecs = mutableListOf<RecordingCodec>()
     private var requests = 0
-    private val engine = VideoDecoderEngine({ RecordingCodec().also(codecs::add) }, { time }) { requests++ }
+    private val engine = VideoDecoderEngine({ RecordingCodec().also(codecs::add) }, { time * 1_000_000L }) { requests++ }
 
     @Before fun prepare() {
         engine.onVideoConfig(config)
@@ -57,11 +72,80 @@ class VideoTest {
         assertEquals(1, requests)
     }
 
-    @Test fun drainBeforeBoundedInputWait() {
+    @After fun close() = engine.close()
+
+    @Test fun delayedStaticFrameNeedsNoFurtherInput() {
         val codec = codecs.single()
-        codec.outputs.addLast(4)
         engine.onFrame(key)
-        assertEquals(listOf("output(0)", "output(0)", "release(4)", "input(10000)", "queue", "output(0)"), codec.calls)
+        assertEquals(listOf("input(10000)", "queue"), codec.calls)
+        time = 8
+        codec.outputs.add(DequeuedOutput(4, codec.pts.single()))
+        assertTrue(codec.released.await(1, TimeUnit.SECONDS))
+        engine.surfaceDestroyed(surface)
+        assertEquals(listOf(4 to true), codec.rendered)
+        val metrics = engine.snapshotMetrics()
+        assertEquals(1L, metrics.renderedFrames)
+        assertEquals(8000L, metrics.lastDecodeLatencyUs)
+        assertEquals(1f, metrics.renderedFps)
+        time = 1008
+        assertEquals(0f, engine.snapshotMetrics().renderedFps)
+    }
+
+    @Test fun ptsStrictlyIncreaseEvenInOneMicrosecond() {
+        engine.onFrame(key.copy(captureUs = 1800000000000000uL))
+        engine.onFrame(key)
+        time = 7
+        engine.onFrame(key)
+        assertEquals(listOf(0L, 1L, 7000L), codecs.single().pts)
+    }
+
+    @Test(timeout = 2000) fun destroyJoinsBeforeReconfiguration() {
+        repeat(10) {
+            val codec = codecs.last()
+            assertTrue(codec.waiting.await(1, TimeUnit.SECONDS))
+            engine.surfaceDestroyed(surface)
+            assertTrue(codec.stopped)
+            engine.surfaceCreated(surface)
+        }
+    }
+
+    @Test fun outputFailureRebuildsAndRequestsFreshIdr() {
+        val recovered = CountDownLatch(1)
+        val first = RecordingCodec()
+        val second = RecordingCodec()
+        val test = VideoDecoderEngine({ if (first.stopped) second else first }) { recovered.countDown() }
+        try {
+            test.surfaceCreated(surface)
+            test.onVideoConfig(config)
+            first.outputFailure = true
+            assertTrue(recovered.await(1, TimeUnit.SECONDS))
+            assertTrue(first.stopped)
+            assertEquals(1L, test.decoderResets)
+            test.onFrame(key)
+            assertEquals(listOf(1), second.flags)
+        } finally { test.close() }
+    }
+
+    @Test fun explicitRecoveryOnlyWhileAwaiting() {
+        engine.onVideoConfig(config)
+        engine.requestKeyframeIfAwaiting()
+        assertEquals(2, requests)
+        engine.onFrame(key)
+        time = 500
+        engine.requestKeyframeIfAwaiting()
+        assertEquals(2, requests)
+    }
+
+    @Test fun decoderSelectionFiltersMimeAndSoftware() {
+        val mime = "video/avc"
+        val unknown = DecoderCandidate("unknown", mime, false, false, false)
+        val software = unknown.copy(name = "software", softwareOnly = true)
+        val hw = unknown.copy(name = "hardware", hardwareAccelerated = true)
+        val low = hw.copy(name = "fast", lowLatency = true)
+        assertNull(selectPreferredDecoderName(listOf(software, low.copy(mime = "video/hevc")), mime))
+        assertEquals("unknown", selectPreferredDecoderName(listOf(software, unknown), mime))
+        assertEquals("hardware", selectPreferredDecoderName(listOf(unknown, hw), mime))
+        assertEquals("fast", selectPreferredDecoderName(listOf(unknown, hw, low), mime))
     }
 
     @Test fun runningDropBlocksDependentFramesUntilNextIdr() {
@@ -175,9 +259,16 @@ class VideoTest {
     }
 
     @Test fun drainLatest() {
-        codecs.single().outputs.addAll(listOf(-2, 0, 3, 4))
-        engine.onFrame(key)
-        assertEquals(listOf(0 to false, 3 to false, 4 to true), codecs.single().rendered)
+        val codec = RecordingCodec()
+        codec.outputs.addAll(listOf(0, 3, 4).map { DequeuedOutput(it, it.toLong()) })
+        val test = VideoDecoderEngine({ codec }) {}
+        try {
+            test.surfaceCreated(surface)
+            test.onVideoConfig(config)
+            assertTrue(codec.released.await(1, TimeUnit.SECONDS))
+            assertEquals(listOf(0 to false, 3 to false, 4 to true), codec.rendered)
+            assertEquals(2L, test.snapshotMetrics().droppedLateOutputs)
+        } finally { test.close() }
     }
 
     @Test fun h264AndHevc() {

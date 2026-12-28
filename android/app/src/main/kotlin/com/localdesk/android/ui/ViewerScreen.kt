@@ -126,7 +126,7 @@ private fun VideoSurface(desktop: Desktop, state: Viewer) {
         }
         val context = LocalContext.current
         val touch = remember(viewport) {
-            TouchGestureController(viewport, desktop, ViewConfiguration.get(context).scaledTouchSlop.toFloat(), desktop::tools)
+            TouchGestureController(viewport, desktop, ViewConfiguration.get(context).scaledTouchSlop.toFloat(), toggleBar = desktop::tools)
                 .also { it.mode = state.mode }
         }
         DisposableEffect(touch) {

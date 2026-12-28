@@ -8,7 +8,6 @@ data class Point(val x: Float, val y: Float) {
 }
 
 private fun Float.finite(default: Float = 0f) = if (isFinite()) this else default
-private fun unit(value: Float) = value.finite().coerceIn(0f, 1f)
 
 class ViewportTransform(viewW: Int, viewH: Int, videoW: Int, videoH: Int) {
     private val w = viewW.coerceAtLeast(1).toFloat()
@@ -16,6 +15,8 @@ class ViewportTransform(viewW: Int, viewH: Int, videoW: Int, videoH: Int) {
     private val vw = videoW.coerceAtLeast(1).toFloat()
     private val vh = videoH.coerceAtLeast(1).toFloat()
     private val fit = min(w / vw, h / vh)
+    private val maxNormX = ((vw - 1f) / vw).coerceIn(0f, 1f)
+    private val maxNormY = ((vh - 1f) / vh).coerceIn(0f, 1f)
     var scale = 1f
         private set
     private var pan = Point(0f, 0f)
@@ -23,7 +24,11 @@ class ViewportTransform(viewW: Int, viewH: Int, videoW: Int, videoH: Int) {
     val height get() = vh * fit * scale
     val left get() = (w - width) / 2 + pan.x
     val top get() = (h - height) / 2 + pan.y
-
+    private fun clampPan(value: Point): Point {
+        val xLimit = max(0f, (width - w) / 2)
+        val yLimit = max(0f, (height - h) / 2)
+        return Point(value.x.coerceIn(-xLimit, xLimit), value.y.coerceIn(-yLimit, yLimit))
+    }
     fun zoom(factor: Float, previous: Point, next: Point) {
         val old = scale
         scale = (old * factor.finite(1f)).finite(1f).coerceIn(1f, 4f)
@@ -31,11 +36,26 @@ class ViewportTransform(viewW: Int, viewH: Int, videoW: Int, videoH: Int) {
             val limit = max(0f, (video - view) / 2)
             return (to - view / 2 - (from - view / 2 - p) * scale / old).finite().coerceIn(-limit, limit)
         }
-        pan = Point(axis(pan.x, previous.x, next.x, w, width), axis(pan.y, previous.y, next.y, h, height))
+        pan = clampPan(Point(axis(pan.x, previous.x, next.x, w, width), axis(pan.y, previous.y, next.y, h, height)))
     }
-
-    fun directTouchToNormalized(px: Float, py: Float) = Point(unit((px - left) / width), unit((py - top) / height))
-    fun project(point: Point) = Point(left + unit(point.x) * width, top + unit(point.y) * height)
-    fun applyTrackpadDelta(cursorX: Float, cursorY: Float, dxPx: Float, dyPx: Float, sensitivity: Float) =
-        Point(unit(cursorX + dxPx * sensitivity / width), unit(cursorY + dyPx * sensitivity / height))
+    fun directTouchToNormalized(px: Float, py: Float) = Point(
+        ((px - left) / width).finite().coerceIn(0f, maxNormX),
+        ((py - top) / height).finite().coerceIn(0f, maxNormY),
+    )
+    fun project(point: Point) = Point(
+        left + point.x.finite().coerceIn(0f, maxNormX) * width,
+        top + point.y.finite().coerceIn(0f, maxNormY) * height,
+    )
+    fun applyTrackpadDelta(cursorX: Float, cursorY: Float, dxPx: Float, dyPx: Float, sensitivity: Float) = Point(
+        (cursorX + dxPx.finite() * sensitivity.finite() / width).finite().coerceIn(0f, maxNormX),
+        (cursorY + dyPx.finite() * sensitivity.finite() / height).finite().coerceIn(0f, maxNormY),
+    )
+    fun ensureVisible(normalized: Point) {
+        if (scale <= 1f) return
+        val p = project(normalized)
+        val margin = min(w, h) * .08f
+        val dx = when { p.x < margin -> margin - p.x; p.x > w - margin -> w - margin - p.x; else -> 0f }
+        val dy = when { p.y < margin -> margin - p.y; p.y > h - margin -> h - margin - p.y; else -> 0f }
+        pan = clampPan(Point(pan.x + dx, pan.y + dy))
+    }
 }

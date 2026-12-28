@@ -22,6 +22,7 @@ class ViewModelTest {
         override fun releaseAllInputs() = calls.add("release")
         override fun enterBackground() = calls.add("pause")
         override fun enterForeground() = calls.add("resume")
+        override fun reconnectNow() = calls.add("reconnect")
         override fun closeSession() { calls += "close" }
         override fun waitStopped(timeoutMs: ULong) = calls.add("wait")
         override fun destroy() { calls += "destroy" }
@@ -33,7 +34,7 @@ class ViewModelTest {
             native
         }
     }
-    private val config = FfiConnectConfig("192.0.2.1:9876", null, null, null, false, true, FfiEncapsulation.ANNEX_B)
+    private val config = FfiConnectConfig("192.0.2.1:9443", null, null, null, false, true, FfiEncapsulation.ANNEX_B)
     @Before fun setup() = Dispatchers.setMain(main)
     @After fun reset() = Dispatchers.resetMain()
 

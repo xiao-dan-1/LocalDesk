@@ -7,6 +7,7 @@ import uniffi.localdesk_ffi.*
 interface NativeSessionClient {
     fun enterBackground(): Boolean
     fun enterForeground(): Boolean
+    fun reconnectNow(): Boolean
     fun closeSession()
     fun waitStopped(timeoutMs: ULong): Boolean
     fun destroy()
@@ -15,6 +16,7 @@ interface NativeSessionClient {
 class RustClient(val ffi: FfiSessionClient) : NativeSessionClient, InputDispatcher {
     override fun enterBackground() = ffi.enterBackground()
     override fun enterForeground() = ffi.enterForeground()
+    override fun reconnectNow() = ffi.reconnectNow()
     override fun closeSession() = ffi.closeSession()
     override fun waitStopped(timeoutMs: ULong) = ffi.waitStopped(timeoutMs)
     override fun destroy() = ffi.destroy()
@@ -22,7 +24,7 @@ class RustClient(val ffi: FfiSessionClient) : NativeSessionClient, InputDispatch
     override fun button(button: FfiMouseButton, down: Boolean, point: Point) {
         ffi.sendMouseButton(button, down, point.x, point.y)
     }
-    override fun wheel(dy: Int) { ffi.sendMouseWheel(0, dy) }
+    override fun wheel(dx: Int, dy: Int) { ffi.sendMouseWheel(dx, dy) }
     override fun key(hid: UInt, down: Boolean) { ffi.sendKey(hid, down) }
     override fun clipboard(text: String) { ffi.sendClipboardText(text) }
     override fun releaseAllInputs() { ffi.releaseAllInputs() }
@@ -34,8 +36,10 @@ class SessionController(
     private val clearInputs: () -> Unit,
     private val releaseVideo: () -> Unit,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val ensureVideoFrame: () -> Unit = {},
 ) {
     private var background = false
+    private var surfaceReady = false
     private var closing: Job? = null
 
     fun onStop(isChangingConfigurations: Boolean) {
@@ -50,8 +54,16 @@ class SessionController(
         if (closing == null && background) {
             native.enterForeground()
             background = false
+            if (surfaceReady) ensureVideoFrame()
         }
     }
+
+    fun onSurfaceReady() {
+        surfaceReady = true
+        if (!background && closing == null) ensureVideoFrame()
+    }
+    fun onSurfaceLost() { surfaceReady = false }
+    fun reconnectNow(): Boolean = closing == null && !background && native.reconnectNow()
 
     fun onEnded(kind: FfiDisconnectKind): Job {
         // All Ended events are terminal. Rust owns recoverable reconnects.
