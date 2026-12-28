@@ -27,10 +27,10 @@ pub struct ReorderOutput {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct StallAction {
-    pub cancel_oldest: bool,
-    pub request_keyframe: bool,
-    pub failed_stream: Option<u64>,
+pub(super) struct StallAction {
+    pub(super) cancel_oldest: bool,
+    pub(super) request_keyframe: bool,
+    pub(super) failed_stream: Option<u64>,
     pub(super) is_backoff: bool,
 }
 
@@ -52,6 +52,12 @@ enum RecoveryPhase {
     },
 }
 
+#[derive(Debug, Copy, Clone)]
+struct Demand {
+    through: u64,
+    consumer: bool,
+}
+
 /// Short-window sequence reorder buffer for concurrent QUIC unidirectional frame streams.
 ///
 /// Recovers brief out-of-order P-frame completions without requesting an IDR, triggers
@@ -59,9 +65,8 @@ enum RecoveryPhase {
 #[derive(Debug)]
 pub struct VideoReorderBuffer {
     next_expected: Option<u64>,
-    // A read that ended early cannot complete later. Only an IDR beyond the
-    // last such stream repairs the whole chain, even if older reads finish.
-    failed_through: Option<u64>,
+    // Once a request is due, only a newer accepted IDR can retire it.
+    demand: Option<Demand>,
     pending: BTreeMap<u64, EncodedPacket>,
     evicted_in_gap: u64,
     stall_timeout: Duration,
@@ -76,7 +81,7 @@ impl VideoReorderBuffer {
     pub fn new(stall_timeout: Duration) -> Self {
         Self {
             next_expected: None,
-            failed_through: None,
+            demand: None,
             pending: BTreeMap::new(),
             evicted_in_gap: 0,
             stall_timeout,
@@ -89,7 +94,7 @@ impl VideoReorderBuffer {
     }
 
     /// Decide admission and its next wakeup using the same clock sample.
-    pub fn receive_plan(&mut self, reading: usize, now: Instant) -> (bool, Option<Instant>) {
+    pub(super) fn receive_plan(&mut self, reading: usize, now: Instant) -> (bool, Option<Instant>) {
         let total = reading + self.pending.len();
         // A lone unfinished stream can be the last change on a VFR desktop.
         // Once we have evidence of a gap, its shorter deadline takes over.
@@ -146,12 +151,26 @@ impl VideoReorderBuffer {
     }
 
     pub(super) fn read_failed(&mut self, stream_idx: u64, now: Instant) {
-        if self.next_expected.is_some_and(|next| stream_idx < next)
-            || self.failed_through.is_some_and(|i| stream_idx <= i)
-        {
+        if self.next_expected.is_some_and(|next| stream_idx < next) {
             return;
         }
-        self.failed_through = Some(stream_idx);
+        self.require(stream_idx, false, now);
+    }
+
+    pub(super) fn consumer_lost(&mut self, through: u64, now: Instant) {
+        self.require(through, true, now);
+    }
+
+    fn require(&mut self, through: u64, consumer: bool, now: Instant) {
+        if self.demand.is_some_and(|old| old.through >= through) {
+            return;
+        }
+        self.demand = Some(Demand { through, consumer });
+        // Repeated sink rejections advance the watermark without restarting
+        // the retry budget or turning a timeout probe into a numbered PLI.
+        if consumer && self.is_recovering() {
+            return;
+        }
         match &mut self.recovery {
             RecoveryPhase::Idle { gap_deadline, read_deadline } => {
                 *gap_deadline = Some(now);
@@ -184,7 +203,7 @@ impl VideoReorderBuffer {
         self.full_deadline.into_iter().chain(self.recovery_deadline()).min()
     }
 
-    pub fn poll_stall(&mut self, now: Instant) -> StallAction {
+    pub(super) fn poll_stall(&mut self, now: Instant) -> StallAction {
         let full_due = self.full_deadline.is_some_and(|t| now >= t);
         let recovery_due = self.recovery_deadline().is_some_and(|t| now >= t);
         if !full_due && !recovery_due {
@@ -205,12 +224,16 @@ impl VideoReorderBuffer {
         // A plain timeout can mean a repair IDR was lost. Only tag new failures.
         self.recovery = match self.recovery {
             RecoveryPhase::Idle { .. } => {
-                action.failed_stream = self.failed_through;
+                let demand = self.demand.get_or_insert(Demand {
+                    through: self.next_expected.unwrap_or(0),
+                    consumer: false,
+                });
+                action.failed_stream = Some(demand.through);
                 RecoveryPhase::FastRetry { last_pli_at: now, attempts: 1, failure_since_pli: false }
             }
             RecoveryPhase::FastRetry { attempts, failure_since_pli, .. } => {
                 if failure_since_pli {
-                    action.failed_stream = self.failed_through;
+                    action.failed_stream = self.demand.map(|d| d.through);
                 }
                 if attempts + 1 < FAST_PLI_ATTEMPTS {
                     RecoveryPhase::FastRetry {
@@ -229,7 +252,7 @@ impl VideoReorderBuffer {
             RecoveryPhase::Backoff { delay, failure_since_pli, .. } => {
                 action.is_backoff = true;
                 if failure_since_pli {
-                    action.failed_stream = self.failed_through;
+                    action.failed_stream = self.demand.map(|d| d.through);
                 }
                 let next_delay = (delay * 2).min(BACKOFF_MAX_DELAY);
                 RecoveryPhase::Backoff {
@@ -240,6 +263,20 @@ impl VideoReorderBuffer {
             }
         };
         action
+    }
+
+    pub(super) fn consumer_demand(&self) -> bool {
+        self.demand.is_some_and(|d| d.consumer)
+    }
+
+    pub(super) fn accepted_idr(&mut self, index: u64, now: Instant) {
+        if self.demand.is_some_and(|d| index > d.through) {
+            self.demand = None;
+            self.recovery = RecoveryPhase::Idle {
+                gap_deadline: (!self.pending.is_empty()).then(|| now + self.gap_timeout()),
+                read_deadline: None,
+            };
+        }
     }
 
     fn drain_contiguous_from(&mut self, mut start_idx: u64, out: &mut Vec<EncodedPacket>) -> u64 {
@@ -285,19 +322,16 @@ impl VideoReorderBuffer {
                 // Evictions are reported immediately, not again when the IDR skips this gap.
                 dropped = match self.next_expected {
                     Some(n) => (stream_idx - n).saturating_sub(self.evicted_in_gap),
-                    None if self.failed_through.is_some() => stream_idx.saturating_sub(self.evicted_in_gap),
+                    None if self.demand.is_some() => stream_idx.saturating_sub(self.evicted_in_gap),
                     None => (before - self.pending.len()) as u64,
                 };
                 self.evicted_in_gap = 0;
-                if self.failed_through.is_some_and(|i| stream_idx > i) {
-                    self.failed_through = None;
-                }
             }
             let mut ready = vec![pkt];
             let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
             self.next_expected = Some(next);
             self.lookahead_at = None;
-            if self.failed_through.is_none() {
+            if self.demand.is_none() {
                 self.recovery = RecoveryPhase::Idle {
                     gap_deadline: (!self.pending.is_empty()).then(|| now + self.gap_timeout()),
                     read_deadline: None,
@@ -391,9 +425,10 @@ mod tests {
         );
         assert!(!buf.poll_stall(retry + PLI_RETRY_INTERVAL).request_keyframe);
         let out = buf.push(mk_pkt(20, true), 6, 27, retry + PLI_RETRY_INTERVAL);
+        buf.accepted_idr(6, retry + PLI_RETRY_INTERVAL);
         assert_eq!(out.dropped, 4);
         assert_eq!(out.ready.len(), 1);
-        assert!(buf.failed_through.is_none());
+        assert!(buf.demand.is_none());
         assert_eq!(buf.receive_plan(0, retry + PLI_RETRY_INTERVAL), (true, None));
     }
 
@@ -407,6 +442,7 @@ mod tests {
         assert_eq!(buf.receive_plan(0, now), (true, Some(retry)));
         assert!(buf.poll_stall(retry).request_keyframe);
         let out = buf.push(mk_pkt(13, true), 1, 7, retry);
+        buf.accepted_idr(1, retry);
         assert_eq!(out.dropped, 1);
         assert_eq!(buf.receive_plan(0, retry), (true, None));
     }
@@ -421,6 +457,7 @@ mod tests {
         assert_eq!(buf.receive_plan(0, now).1, Some(now));
         assert!(buf.push(mk_pkt(3, false), 3, 15, now).ready.is_empty());
         let out = buf.push(mk_pkt(4, true), 4, 19, now);
+        buf.accepted_idr(4, now);
         assert_eq!(out.dropped, 2);
         buf.read_failed(1, now); // A superseded read lost the cancellation race.
         assert_eq!(buf.poll_stall(now), StallAction::default());
@@ -542,6 +579,9 @@ mod tests {
         assert_eq!(buf.receive_plan(2, due), (true, Some(due + PLI_RETRY_INTERVAL)));
         assert_eq!(buf.push(mk_pkt(1, false), 1, 7, due).ready.len(), 1);
         assert_eq!(buf.push(mk_pkt(2, false), 2, 11, due).ready.len(), 1);
+        assert_eq!(buf.receive_plan(0, due), (true, Some(due + PLI_RETRY_INTERVAL)));
+        buf.push(mk_pkt(3, true), 3, 15, due);
+        buf.accepted_idr(3, due);
         assert_eq!(buf.receive_plan(0, due), (true, None));
         assert_eq!(buf.poll_stall(due + PLI_RETRY_INTERVAL), StallAction::default());
     }
@@ -585,7 +625,7 @@ mod tests {
         );
         assert_eq!(
             buf.poll_stall(deadline),
-            StallAction { cancel_oldest: true, request_keyframe: true, failed_stream: None, is_backoff: false }
+            StallAction { cancel_oldest: true, request_keyframe: true, failed_stream: Some(0), is_backoff: false }
         );
         assert_eq!(buf.receive_plan(3, deadline), (true, Some(deadline + PLI_RETRY_INTERVAL)));
         assert!(!buf.receive_plan(4, deadline).0);
@@ -594,12 +634,13 @@ mod tests {
             StallAction { cancel_oldest: true, request_keyframe: true, failed_stream: None, is_backoff: false }
         );
         buf.push(mk_pkt(5, true), 5, 23, deadline + VIDEO_STALL_TIMEOUT);
+        buf.accepted_idr(5, deadline + VIDEO_STALL_TIMEOUT);
         assert_eq!(buf.wake_deadline(), None);
         assert!(!buf.is_recovering());
     }
 
     #[test]
-    fn stalled_pli_retries_until_progress_or_keyframe() {
+    fn stalled_pli_retries_until_accepted_keyframe() {
         let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
         let t0 = Instant::now();
         let idr = buf.push(mk_pkt(0, true), 0, 3, t0);
@@ -631,10 +672,13 @@ mod tests {
             sent = due;
         }
 
-        // Progress resets the retry state.
+        // Late deltas restore ordering but do not acknowledge an outstanding PLI.
         let out = buf.push(mk_pkt(1, false), 1, 7, sent + Duration::from_millis(10));
         let ready: Vec<_> = out.ready.iter().map(|pkt| pkt.header.seq).collect();
         assert_eq!(ready, [1, 2]);
+        assert_eq!(buf.receive_plan(0, sent + Duration::from_millis(20)).1, Some(sent + Duration::from_secs(8)));
+        buf.push(mk_pkt(3, true), 3, 15, sent + Duration::from_millis(20));
+        buf.accepted_idr(3, sent + Duration::from_millis(20));
         assert_eq!(buf.receive_plan(0, sent + Duration::from_millis(20)), (true, None));
     }
 
@@ -676,6 +720,7 @@ mod tests {
         }
 
         let out = buf.push(mk_pkt(6, true), 6, 27, now);
+        buf.accepted_idr(6, now);
         assert_eq!(out.ready.len(), 1);
         assert_eq!(out.ready[0].header.seq, 6);
         assert!(!buf.is_recovering());
@@ -716,6 +761,7 @@ mod tests {
         assert_eq!(buf.full_deadline, None);
         assert_eq!(buf.wake_deadline(), Some(now + PLI_RETRY_INTERVAL));
         let idr = buf.push(mk_pkt(13, true), 13, 55, now);
+        buf.accepted_idr(13, now);
         assert_eq!(idr.ready.len(), 1);
         assert_eq!(idr.ready[0].header.seq, 13);
         assert_eq!(idr.dropped, 8);
@@ -762,6 +808,7 @@ mod tests {
         assert!(!buf.poll_stall(t_gap + Duration::from_millis(200)).request_keyframe);
 
         let o16 = buf.push(mk_pkt(16, true), 16, 64, t_gap + Duration::from_millis(130));
+        buf.accepted_idr(16, t_gap + Duration::from_millis(130));
         assert_eq!(o16.ready.len(), 1);
         assert_eq!(o16.ready[0].header.seq, 16);
         assert_eq!(o16.dropped, 3);
@@ -836,6 +883,7 @@ mod tests {
             idr_sid,
             t0 + Duration::from_millis(540),
         );
+        buf.accepted_idr(idr_idx, t0 + Duration::from_millis(540));
         assert_eq!(rec.ready.len(), 1);
         assert_eq!(rec.ready[0].header.seq, idr_idx);
         assert_eq!(rec.supersede_below_stream_id, Some(idr_sid));
@@ -875,5 +923,16 @@ fn recovery_manual_entry_points() {
     assert!(!decoder.contains("requestKeyframe"));
     assert_eq!(app.matches("requestKeyframe").count(), 2);
     assert!(!desktop.contains("PliRequest::"));
-    assert!(!include_str!("engine.rs").contains("PliRequest::DecoderError"));
+    let engine = include_str!("engine.rs");
+    assert_eq!(engine.matches("PliRequest::User").count(), 1);
+    assert!(!include_str!("receive.rs").contains("PliRequest::User"));
+    let input = include_str!("../../localdesk-web/src/bridge/input.rs");
+    assert_eq!(input.matches(".request_keyframe(").count(), 1);
+    assert!(input.contains("handle.request_recovery(seq)"));
+    assert!(app.contains("after_seq: seq?.toString()"));
+    assert!(android.contains("client.ffi.requestRecovery(seq)"));
+    let codec = include_str!("../../../android/app/src/main/kotlin/com/localdesk/android/video/VideoDecoderEngine.kt");
+    for legacy in ["requestIfDue", "lastRequest", "requestKeyframe", "250_000_000"] {
+        assert!(!codec.contains(legacy), "Android decoder retained {legacy}");
+    }
 }

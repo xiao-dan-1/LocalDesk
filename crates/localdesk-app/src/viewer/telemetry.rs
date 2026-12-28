@@ -172,7 +172,12 @@ impl ViewerTelemetryRecorder {
                 seq_gap_dropped: d_gap,
                 codec_errors: d_dec_err,
             },
-            transport: TransportSummary::from_quic(&quic_delta, d_bytes, window_ms, d_idr, d_pli),
+            transport: TransportSummary {
+                pli_user: cur.pli_user.saturating_sub(self.prev_counters.pli_user),
+                pli_network: cur.pli_network.saturating_sub(self.prev_counters.pli_network),
+                pli_consumer: cur.pli_consumer.saturating_sub(self.prev_counters.pli_consumer),
+                ..TransportSummary::from_quic(&quic_delta, d_bytes, window_ms, d_idr, d_pli)
+            },
         });
         emit_telemetry(&summary);
 
@@ -212,13 +217,18 @@ impl ViewerTelemetryRecorder {
                 seq_gap_dropped: cur.seq_gap_dropped,
                 codec_errors: cur.decode_errors,
             },
-            transport: TransportSummary::from_quic(
-                &quic_tot,
-                cur.video_bytes,
-                elapsed_ms,
-                cur.idr_frames,
-                cur.pli_requests,
-            ),
+            transport: TransportSummary {
+                pli_user: cur.pli_user,
+                pli_network: cur.pli_network,
+                pli_consumer: cur.pli_consumer,
+                ..TransportSummary::from_quic(
+                    &quic_tot,
+                    cur.video_bytes,
+                    elapsed_ms,
+                    cur.idr_frames,
+                    cur.pli_requests,
+                )
+            },
         });
         emit_telemetry(&summary);
     }

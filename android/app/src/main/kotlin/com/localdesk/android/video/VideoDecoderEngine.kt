@@ -60,7 +60,7 @@ class VideoDecoderEngine(
     private val clockNs: () -> Long = System::nanoTime,
     private val scheduler: OutputDrainScheduler = outputThread,
     private val onFailure: () -> Unit = {},
-    private val requestKeyframe: () -> Unit,
+    private val requestRecovery: (ULong?) -> Unit,
 ) {
     private enum class Phase { AwaitingKeyframe, Running }
     private enum class Action { NONE, REQUEST, FAILED }
@@ -81,7 +81,6 @@ class VideoDecoderEngine(
     private var surface: OutputSurface? = null
     private var config: FfiVideoConfig? = null
     private var closed = false
-    private var lastRequest: Long? = null
     private var firstNs: Long? = null
     private var lastPts = -1L
     private var recoveringOutput = false
@@ -151,9 +150,9 @@ class VideoDecoderEngine(
         }
     }
 
-    private inline fun change(block: () -> Action) {
+    private inline fun change(afterSeq: ULong? = null, block: () -> Action) {
         when (synchronized(codecLifecycleLock) { if (closed) return else block() }) {
-            Action.REQUEST -> requestKeyframe()
+            Action.REQUEST -> requestRecovery(afterSeq)
             Action.FAILED -> onFailure()
             Action.NONE -> Unit
         }
@@ -170,13 +169,6 @@ class VideoDecoderEngine(
         old.codec.stopAndRelease()
     }
 
-    private fun requestIfDue(force: Boolean = false): Action {
-        val now = clockNs()
-        if (!force && lastRequest?.let { now - it < 250_000_000L } == true) return Action.NONE
-        lastRequest = now
-        return Action.REQUEST
-    }
-
     private fun rebuild(idrFollows: Boolean = false): Action {
         release()
         val output = surface?.takeIf { it.valid() } ?: return Action.NONE
@@ -191,8 +183,7 @@ class VideoDecoderEngine(
             return Action.FAILED
         }
         synchronized(lock) { state = next }
-        lastRequest = null
-        return if (idrFollows) Action.NONE else requestIfDue()
+        return if (idrFollows) Action.NONE else Action.REQUEST
     }
 
     fun onVideoConfig(config: FfiVideoConfig) = change {
@@ -228,11 +219,11 @@ class VideoDecoderEngine(
         Action.NONE
     }
 
-    fun requestKeyframeIfAwaiting() = change {
-        if (state?.phase == Phase.AwaitingKeyframe) requestIfDue() else Action.NONE
+    fun reportIfAwaiting() = change {
+        if (state?.phase == Phase.AwaitingKeyframe) Action.REQUEST else Action.NONE
     }
 
-    fun onFrame(frame: FfiEncodedFrame) = change {
+    fun onFrame(frame: FfiEncodedFrame) = change(frame.seq) {
         if (config?.generation != frame.generation) {
             droppedStaleGeneration++
             return@change Action.NONE
@@ -245,7 +236,7 @@ class VideoDecoderEngine(
         }
         if (current.phase == Phase.AwaitingKeyframe && !frame.isKeyframe) {
             droppedAwaitingKeyframe++
-            return@change requestIfDue()
+            return@change Action.REQUEST
         }
         try {
             val slot = current.codec.dequeueInputBuffer(10_000L)
@@ -267,9 +258,8 @@ class VideoDecoderEngine(
                 return@change Action.NONE
             }
             if (++current.starvation < 3) {
-                val running = current.phase == Phase.Running
                 current.phase = Phase.AwaitingKeyframe
-                return@change requestIfDue(force = running)
+                return@change Action.REQUEST
             }
         } catch (_: IllegalStateException) {
             // Recover a failed input port through the same serialized lifecycle.

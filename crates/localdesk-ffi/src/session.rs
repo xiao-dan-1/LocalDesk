@@ -405,6 +405,9 @@ impl FfiSessionClient {
         self.with_handle(|h| h.set_streaming_paused(paused))
     }
 
+    pub fn request_recovery(&self, after_seq: Option<u64>) -> bool {
+        self.with_handle(|h| h.request_recovery(after_seq))
+    }
     pub fn request_keyframe(&self) -> bool {
         self.with_handle(|h| h.request_keyframe())
     }
@@ -447,6 +450,9 @@ impl FfiSessionClient {
             stats.idr_frames = s.counters.idr_frames;
             stats.video_bytes = s.counters.video_bytes;
             stats.pli_requests = s.counters.pli_requests;
+            stats.pli_user = s.counters.pli_user;
+            stats.pli_network = s.counters.pli_network;
+            stats.pli_consumer = s.counters.pli_consumer;
             stats.seq_gap_dropped = s.counters.seq_gap_dropped;
             stats.rtt_us = s.transport.rtt_us;
             stats.lost_packets = s.transport.lost_packets;
@@ -480,7 +486,7 @@ impl FfiSessionClient {
             self.shared.reconnect_wake.notify_one();
         }
         c.handle.as_ref().is_none_or(|h| {
-            let resumed = h.set_streaming_paused(false) && h.request_keyframe();
+            let resumed = h.set_streaming_paused(false);
             let _ = h.ping(unix_now_us());
             resumed
         })

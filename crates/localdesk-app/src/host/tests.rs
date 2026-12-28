@@ -1,5 +1,5 @@
 use super::abr::{
-    after_rate_update, should_apply_abr_reconfig, HostAbrLoop, PliThrottle, ABR_TICK_INTERVAL,
+    after_rate_update, should_apply_abr_reconfig, HostAbrLoop, ABR_TICK_INTERVAL,
 };
 use super::capture_loop::{ensure_monotonic_frame_seq, frame_pace_anchor, ContinuousRedrawPacer};
 use super::prepare::ResolvedCaptureSource;
@@ -13,7 +13,7 @@ use super::{
     is_host_control_proto_error, prepare_host_with_capturer, serve_sessions, serve_single_session,
     CaptureSource, PasswordScrub,
 };
-use crate::pli::PliOrigin;
+use crate::pli::{Admission, PliOrigin, PliThrottle};
 use anyhow::{bail, Context, Result};
 use localdesk_core::{
     AbrSample, CaptureAvailabilityState, InputBlockStatus, InputInjector, RawFrame, ScreenCapturer,
@@ -601,43 +601,43 @@ async fn recovery_keyframe_replays_static_capture_after_each_accepted_request() 
 }
 
 #[test]
-fn throttle_only_defers_confirmed_failures_and_coalesces_to_the_latest() {
-    let mut throttle = PliThrottle::new(Duration::from_millis(250));
+fn throttle_coalesces_numbered_and_legacy_requests_to_the_latest() {
+    let mut throttle = PliThrottle::default();
     let t = Instant::now();
     let due = t + Duration::from_millis(250);
-    assert!(throttle.allow(PliOrigin::Recovery, t));
-    assert!(!throttle.allow(PliOrigin::Recovery, t));
-    assert!(throttle.deadline().is_none());
+    assert_eq!(throttle.admit(PliOrigin::Recovery, t, 0), Admission::Send);
+    assert_eq!(throttle.admit(PliOrigin::Recovery, t, 0), Admission::Deferred);
+    assert_eq!(throttle.deadline(), Some(due));
     for i in [3, 8, 6] {
-        assert!(!throttle.allow(PliOrigin::FailedStream(i), t));
+        assert_eq!(throttle.admit(PliOrigin::FailedStream(i), t, 0), Admission::Deferred);
     }
     assert_eq!(throttle.deadline(), Some(due));
     assert!(!throttle.retry_due(due - Duration::from_millis(1), 8));
     assert!(throttle.retry_due(due, 8));
     assert!(!throttle.retry_due(due, 8));
     assert!(throttle.deadline().is_none());
-    assert!(!throttle.allow(PliOrigin::FailedStream(9), due));
+    assert_eq!(throttle.admit(PliOrigin::FailedStream(9), due, 0), Admission::Deferred);
     let next = due + Duration::from_millis(250);
     assert!(!throttle.retry_due(next, 10), "already repaired");
     assert!(throttle.deadline().is_none());
-    assert!(throttle.allow(PliOrigin::Recovery, next));
-    assert!(!throttle.allow(PliOrigin::FailedStream(11), next));
-    assert!(throttle.allow(PliOrigin::User, next));
+    assert_eq!(throttle.admit(PliOrigin::Recovery, next, 0), Admission::Send);
+    assert_eq!(throttle.admit(PliOrigin::FailedStream(11), next, 0), Admission::Deferred);
+    assert_eq!(throttle.admit(PliOrigin::User, next, 0), Admission::Send);
     assert!(throttle.deadline().is_none());
 }
 
 #[test]
 fn pli_throttle_limits_bursts_and_allows_user_override() {
-    let mut throttle = PliThrottle::new(Duration::from_millis(250));
+    let mut throttle = PliThrottle::default();
     let t0 = Instant::now();
-    assert!(throttle.allow(PliOrigin::Recovery, t0));
-    assert!(!throttle.allow(PliOrigin::Recovery, t0 + Duration::from_millis(50)));
-    assert!(!throttle.allow(PliOrigin::Recovery, t0 + Duration::from_millis(200)));
+    assert_eq!(throttle.admit(PliOrigin::Recovery, t0, 0), Admission::Send);
+    assert_eq!(throttle.admit(PliOrigin::Recovery, t0 + Duration::from_millis(50), 0), Admission::Deferred);
+    assert_eq!(throttle.admit(PliOrigin::Recovery, t0 + Duration::from_millis(200), 0), Admission::Deferred);
     // Manual user request (`user ...`) always bypasses throttle.
-    assert!(throttle.allow(PliOrigin::User, t0 + Duration::from_millis(210)));
+    assert_eq!(throttle.admit(PliOrigin::User, t0 + Duration::from_millis(210), 0), Admission::Send);
     // Cooldown window restarts from the accepted user request.
-    assert!(!throttle.allow(PliOrigin::Recovery, t0 + Duration::from_millis(300)));
-    assert!(throttle.allow(PliOrigin::Recovery, t0 + Duration::from_millis(470)));
+    assert_eq!(throttle.admit(PliOrigin::Recovery, t0 + Duration::from_millis(300), 0), Admission::Deferred);
+    assert_eq!(throttle.admit(PliOrigin::Recovery, t0 + Duration::from_millis(470), 0), Admission::Send);
 }
 
 #[tokio::test]
@@ -2903,27 +2903,55 @@ async fn mobile_first_frame_is_inline_idr() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_static_second_pli() -> Result<()> {
     if let Ok(addr) = std::env::var("LOCALDESK_TEST_ADDR") {
-        return static_client(addr.parse()?, &std::env::var("LOCALDESK_TEST_FP")?,
-            &std::env::var("LOCALDESK_TEST_TOKEN")?).await;
+        return session_client(
+            addr.parse()?,
+            &std::env::var("LOCALDESK_TEST_FP")?,
+            &std::env::var("LOCALDESK_TEST_TOKEN")?,
+        )
+        .await;
     }
+    static_recovery_host(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_session_coalesces_consumer_reports() -> Result<()> {
+    static_recovery_host(true).await
+}
+
+async fn static_recovery_host(session: bool) -> Result<()> {
     let prepared = prepare_host_with_capturer(
         "127.0.0.1:0".parse()?,
         Box::new(MockSuspendCapturer {
-            active_transitions: Arc::default(), frames_emitted_while_paused: Arc::default(),
-            paused_flag: Arc::default(), static_after_first: true, emitted: 0,
+            active_transitions: Arc::default(),
+            frames_emitted_while_paused: Arc::default(),
+            paused_flag: Arc::default(),
+            static_after_first: true,
+            emitted: 0,
         }),
-        EncoderPreference::X264, ChromaFormat::Yuv420, 2000, 60, true,
+        EncoderPreference::X264,
+        ChromaFormat::Yuv420,
+        2000,
+        60,
+        true,
     )?;
     let addr = prepared.local_addr()?;
     let fp = prepared.fingerprint().to_owned();
     let token = prepared.pairing_token().to_owned();
     let stop = Arc::new(AtomicBool::new(false));
     let host = tokio::spawn(serve_single_session(prepared, stop.clone()));
-    let result = if let Ok(bin) = std::env::var("LOCALDESK_RECOVERY_CLIENT") {
+    let result = if session {
+        session_client(addr, &fp, &token).await
+    } else if let Ok(bin) = std::env::var("LOCALDESK_RECOVERY_CLIENT") {
         let status = std::process::Command::new(bin)
-            .args(["--exact", "host::tests::recovery_static_second_pli", "--nocapture"])
+            .args([
+                "--exact",
+                "host::tests::recovery_static_second_pli",
+                "--nocapture",
+            ])
             .env("LOCALDESK_TEST_ADDR", addr.to_string())
-            .env("LOCALDESK_TEST_FP", fp).env("LOCALDESK_TEST_TOKEN", token).status()?;
+            .env("LOCALDESK_TEST_FP", fp)
+            .env("LOCALDESK_TEST_TOKEN", token)
+            .status()?;
         anyhow::ensure!(status.success());
         Ok(())
     } else {
@@ -2938,22 +2966,32 @@ async fn static_client(addr: SocketAddr, fp: &str, token: &str) -> Result<()> {
     let (mut client, _) = QuicClient::connect(addr, fp, token, "static-recovery").await?;
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         let initial = client.video.recv_video_frame().await?.header;
-        let legacy = ControlMsg::RequestKeyframe { reason: "decoder error".into() };
+        let legacy = ControlMsg::RequestKeyframe {
+            reason: "decoder error".into(),
+        };
         client.control_tx.send_control(&legacy).await?;
         let first = client.video.recv_video_frame().await?.header;
         assert!(first.is_keyframe && first.seq > initial.seq);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let start = Instant::now();
         client.control_tx.send_control(&legacy).await?;
-        let replay = tokio::time::timeout_at((start + Duration::from_millis(300)).into(),
-            client.video.recv_video_frame()).await.context("missing second IDR within 300 ms")??;
+        let replay = tokio::time::timeout_at(
+            (start + Duration::from_millis(300)).into(),
+            client.video.recv_video_frame(),
+        )
+        .await
+        .context("missing second IDR within 300 ms")??;
         let elapsed = start.elapsed();
         println!("static_recovery_us={}", elapsed.as_micros());
         assert!(elapsed <= Duration::from_millis(300));
         assert!(replay.header.is_keyframe && replay.header.seq > first.seq);
-        assert_eq!(replay.header.timestamps.capture_us, initial.timestamps.capture_us);
+        assert_eq!(
+            replay.header.timestamps.capture_us,
+            initial.timestamps.capture_us
+        );
         Ok::<_, anyhow::Error>(())
-    }).await;
+    })
+    .await;
     client.close("done");
     result?
 }
@@ -2962,10 +3000,99 @@ async fn static_client(addr: SocketAddr, fp: &str, token: &str) -> Result<()> {
 fn recovery_virtual_window() {
     let t = Instant::now();
     for seed in 0..500 {
-        let mut throttle = PliThrottle::new(Duration::from_millis(250));
-        assert!(throttle.allow(PliOrigin::Recovery, t));
+        let mut throttle = PliThrottle::default();
+        assert_eq!(throttle.admit(PliOrigin::Recovery, t, 0), Admission::Send);
         let offset = Duration::from_millis(1 + seed * 37 % 249);
-        assert!(!throttle.allow(PliOrigin::Recovery, t + offset));
-        assert!(throttle.retry_due(t + Duration::from_millis(250), 0), "seed={seed}");
+        assert_eq!(
+            throttle.admit(PliOrigin::Recovery, t + offset, 0),
+            Admission::Deferred
+        );
+        assert!(
+            throttle.retry_due(t + Duration::from_millis(250), 0),
+            "seed={seed}"
+        );
     }
+}
+
+async fn session_client(addr: SocketAddr, fp: &str, token: &str) -> Result<()> {
+    use localdesk_session::{
+        parse_welcome_info, ClientSessionEngine, PacketConsumeOutcome, SessionEvent,
+        SessionEventSink, VideoPacketSink,
+    };
+    struct Pictures(tokio::sync::mpsc::Sender<VideoFrameHeader>);
+    impl VideoPacketSink for Pictures {
+        async fn on_packet(
+            &mut self,
+            _: u64,
+            p: localdesk_core::EncodedPacket,
+        ) -> PacketConsumeOutcome {
+            self.0.send(p.header).await.unwrap();
+            PacketConsumeOutcome::Consumed
+        }
+    }
+    struct Events;
+    impl SessionEventSink for Events {
+        fn on_event(&self, _: SessionEvent) {}
+    }
+    let (client, welcome) = QuicClient::connect(addr, fp, token, "session-recovery").await?;
+    let info = parse_welcome_info(welcome, "x264")?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (engine, ()) = ClientSessionEngine::connect_once(client, &info, Arc::default(), 1, |_| {
+        (Pictures(tx), Events, ())
+    });
+    let mut previous = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await?
+        .context("no initial IDR")?;
+    for delay in [0, 100] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let start = Instant::now();
+        for _ in 0..32 {
+            assert!(engine.handle.request_recovery(Some(previous.seq)));
+        }
+        let next = tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await?
+            .context("no IDR")?;
+        println!(
+            "session_recovery_us={} delay_ms={delay}",
+            start.elapsed().as_micros()
+        );
+        assert!(next.is_keyframe && next.seq > previous.seq);
+        assert_eq!(next.timestamps.capture_us, previous.timestamps.capture_us);
+        previous = next;
+    }
+    let stats = engine.handle.snapshot_stats().counters;
+    assert_eq!(
+        (stats.pli_consumer, stats.pli_network, stats.pli_user),
+        (2, 0, 0)
+    );
+    engine.abort_and_close(b"done").await;
+    Ok(())
+}
+
+#[test]
+fn recovery_host_counts_deferred_and_manual_requests_separately() {
+    let link = HostVideoLink::new(2000);
+    let mut throttle = PliThrottle::default();
+    let now = Instant::now();
+    for origin in [
+        PliOrigin::Recovery,
+        PliOrigin::FailedStream(7),
+        PliOrigin::User,
+    ] {
+        let action = throttle.admit(origin, now, 6);
+        link.record_pli(origin, action);
+        if action == Admission::Send {
+            link.request_keyframe(KeyframeCause::ExternalPli);
+        }
+    }
+    let counters = link.snapshot_counters();
+    assert_eq!(
+        (
+            counters.pli_requests,
+            counters.pli_user,
+            counters.pli_auto,
+            counters.pli_deferred
+        ),
+        (2, 1, 2, 1)
+    );
 }

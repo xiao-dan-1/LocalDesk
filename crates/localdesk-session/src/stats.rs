@@ -60,6 +60,9 @@ pub struct SessionTelemetryCounters {
     pub decode_errors: AtomicU64,
     pub present_overwritten: AtomicU64,
     pub pli_requests: AtomicU64,
+    pub pli_user: AtomicU64,
+    pub pli_network: AtomicU64,
+    pub pli_consumer: AtomicU64,
     pub probe_clock: Mutex<ClockOffsetEstimator>,
 }
 
@@ -73,6 +76,9 @@ impl Default for SessionTelemetryCounters {
             decode_errors: AtomicU64::new(0),
             present_overwritten: AtomicU64::new(0),
             pli_requests: AtomicU64::new(0),
+            pli_user: AtomicU64::new(0),
+            pli_network: AtomicU64::new(0),
+            pli_consumer: AtomicU64::new(0),
             probe_clock: Mutex::default(),
         }
     }
@@ -87,6 +93,9 @@ pub struct SessionCounterSnapshot {
     pub decode_errors: u64,
     pub present_overwritten: u64,
     pub pli_requests: u64,
+    pub pli_user: u64,
+    pub pli_network: u64,
+    pub pli_consumer: u64,
 }
 
 impl SessionTelemetryCounters {
@@ -107,6 +116,9 @@ impl SessionTelemetryCounters {
             decode_errors: self.decode_errors.load(Ordering::Relaxed),
             present_overwritten: self.present_overwritten.load(Ordering::Relaxed),
             pli_requests: self.pli_requests.load(Ordering::Relaxed),
+            pli_user: self.pli_user.load(Ordering::Relaxed),
+            pli_network: self.pli_network.load(Ordering::Relaxed),
+            pli_consumer: self.pli_consumer.load(Ordering::Relaxed),
         }
     }
 }

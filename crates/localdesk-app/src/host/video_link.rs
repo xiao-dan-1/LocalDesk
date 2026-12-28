@@ -235,6 +235,14 @@ impl HostVideoLink {
         self.last_idr_index.load(Ordering::Acquire)
     }
 
+    pub(super) fn record_pli(&self, origin: crate::pli::PliOrigin, decision: crate::pli::Admission) {
+        let source = if origin == crate::pli::PliOrigin::User { &self.pli_user } else { &self.pli_auto };
+        source.fetch_add(1, Ordering::Relaxed);
+        if decision == crate::pli::Admission::Deferred {
+            self.pli_deferred.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn request_keyframe(&self, cause: KeyframeCause) {
         if matches!(cause, KeyframeCause::ExternalPli) {
             self.pli_requests.fetch_add(1, Ordering::Relaxed);
@@ -270,6 +278,9 @@ impl HostVideoLink {
             video_epoch: AtomicU64::new(1),
             recovered_epoch: AtomicU64::new(0),
             pli_requests: AtomicU64::new(0),
+            pli_user: AtomicU64::new(0),
+            pli_auto: AtomicU64::new(0),
+            pli_deferred: AtomicU64::new(0),
         }
     }
 
@@ -355,6 +366,9 @@ pub(super) struct HostVideoLink {
     pub(super) queue_backpressure: AtomicU64,
     pub(super) send_dropped: AtomicU64,
     pli_requests: AtomicU64,
+    pli_user: AtomicU64,
+    pli_auto: AtomicU64,
+    pli_deferred: AtomicU64,
     repair: tokio::sync::Notify,
     pub(super) frames_sent: AtomicU64,
     last_idr_index: AtomicU64,
@@ -374,6 +388,9 @@ pub(super) struct HostCounterSnapshot {
     pub(super) queue_backpressure: u64,
     pub(super) send_dropped: u64,
     pub(super) pli_requests: u64,
+    pub(super) pli_user: u64,
+    pub(super) pli_auto: u64,
+    pub(super) pli_deferred: u64,
 }
 
 impl HostVideoLink {
@@ -385,6 +402,9 @@ impl HostVideoLink {
             queue_backpressure: self.queue_backpressure.load(Ordering::Relaxed),
             send_dropped: self.send_dropped.load(Ordering::Relaxed),
             pli_requests: self.pli_requests.load(Ordering::Relaxed),
+            pli_user: self.pli_user.load(Ordering::Relaxed),
+            pli_auto: self.pli_auto.load(Ordering::Relaxed),
+            pli_deferred: self.pli_deferred.load(Ordering::Relaxed),
         }
     }
 }

@@ -1,7 +1,6 @@
-//! PLI throttling and adaptive bitrate decisions for the active encoder.
+//! Adaptive bitrate decisions for the active encoder.
 
 use super::video_link::{EncoderProfile, HostVideoLink};
-use crate::pli::PliOrigin;
 use anyhow::Result;
 use localdesk_core::{AbrAdmission, AbrCadence, AbrController, AbrSample};
 use localdesk_transport::QuicStatsSnapshot;
@@ -13,8 +12,6 @@ pub(super) const ABR_TICK_INTERVAL: Duration = Duration::from_millis(500);
 // FFmpeg HEVC NVENC emits an IDR on each rate change. Keep the first drop immediate,
 // then re-evaluate against the published cap when the encoder can change again.
 const NVENC_DROP_INTERVAL: Duration = Duration::from_secs(2);
-
-include!("throttle.rs");
 
 pub(super) fn should_apply_abr_reconfig(
     published_kbps: u32,

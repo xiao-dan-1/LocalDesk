@@ -1,13 +1,16 @@
 // Shared by the real FFI and gateway queues. Only the wire, desktop, encoder
 // and consumer service time are modelled. All times below are microseconds.
 use localdesk_core::EncodedPacket;
-use localdesk_proto::{ChromaFormat,ControlMsg,VideoCodec,VideoFrameHeader};
-use localdesk_session::{PacketConsumeOutcome, VideoPacketSink};
-use localdesk_transport::pli::{PliOrigin,PliRequest,PLI_MIN_INTERVAL};
-use std::{collections::{BTreeMap, VecDeque},future::Future, pin::pin, task::{Context,Poll,Waker},time::{Duration,Instant}};
-
-include!("localdesk-app/src/host/throttle.rs");
-use localdesk_session::reorder::VideoReorderBuffer;
+use localdesk_proto::{ChromaFormat, ControlMsg, VideoCodec, VideoFrameHeader};
+use localdesk_session::{receive::VideoReceiver, VideoPacketSink};
+use localdesk_transport::pli::{Admission, PliOrigin, PliThrottle};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
+};
 
 pub trait Consumer: VideoPacketSink + Sized {
     fn create() -> Self;
@@ -15,194 +18,308 @@ pub trait Consumer: VideoPacketSink + Sized {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Scenario { Clean, Retransmit, Stall, Combined, Rebuild, All, LostIdr, Pause }
+enum Scenario {
+    Clean,
+    Retransmit,
+    Stall,
+    Combined,
+    Rebuild,
+    All,
+    Legacy,
+    LostIdr,
+    Pause,
+}
 
 struct Random(u64);
 impl Random {
-    fn range(&mut self, lo:u64, hi:u64)->u64 {
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
-        lo + self.0 % (hi-lo)
+        lo + self.0 % (hi - lo)
     }
 }
 
 enum Event {
-    Damage(u64), Open(u64,u64,EncodedPacket), Finish(u64,EncodedPacket),
-    Control(PliOrigin), Consume, Reject, Pause(bool),
+    Damage(u64),
+    Open(u64, u64, EncodedPacket),
+    Finish(u64, EncodedPacket),
+    Control(PliOrigin),
+    Consume,
+    Reject,
+    Pause(bool),
 }
 
 #[derive(Default)]
 struct Clock {
-    order:u64,
-    events:BTreeMap<(u64,u64),Event>,
+    order: u64,
+    events: BTreeMap<(u64, u64), Event>,
 }
 impl Clock {
-    fn schedule(&mut self, at:u64,event:Event){
-        self.order+=1;
-        self.events.insert((at,self.order),event);
+    fn schedule(&mut self, at: u64, event: Event) {
+        self.order += 1;
+        self.events.insert((at, self.order), event);
     }
 }
 
-fn packet(idx:u64,key:bool)->EncodedPacket{
-    let payload = if key {vec![0,0,1,103,100,0,42,0,0,1,104,1,0,0,1,101,3]}
-        else {vec![0,0,1,65,3]};
+fn packet(idx: u64, key: bool) -> EncodedPacket {
+    let payload = if key {
+        vec![0, 0, 1, 103, 100, 0, 42, 0, 0, 1, 104, 1, 0, 0, 1, 101, 3]
+    } else {
+        vec![0, 0, 1, 65, 3]
+    };
     // Deliberately distinct capture and QUIC numbering.
-    EncodedPacket{header:VideoFrameHeader{seq:101+3*idx,width:1280,height:720,
-        codec:VideoCodec::H264,chroma:ChromaFormat::Yuv420,is_keyframe:key,
-        timestamps:Default::default(),payload_len:payload.len() as u32},payload:payload.into()}
+    EncodedPacket {
+        header: VideoFrameHeader {
+            seq: 101 + 3 * idx,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            is_keyframe: key,
+            timestamps: Default::default(),
+            payload_len: payload.len() as u32,
+        },
+        payload: payload.into(),
+    }
 }
 
-fn trial<S:Consumer>(case:Scenario,seed:u64,tails:&mut Vec<u64>)->u64 {
+fn trial<S: Consumer>(case: Scenario, seed: u64, tails: &mut Vec<u64>) -> u64 {
     use Scenario::*;
-    let label=format!("{case:?} seed={seed}");
-    let mut rng=Random((seed+1).wrapping_mul(0x9e3779b97f4a7c15)|1);
-    let mut clock=Clock::default();
-    let mut bursts=Vec::new();
-    let mut time=0;
-    let mut content=0;
-    let scripted=matches!(case,LostIdr|Pause);
-    for _ in 0..if scripted {1} else {6} {
-        for _ in 0..if scripted {2} else {rng.range(3,60)} {
-            content+=1;
-            clock.schedule(time,Event::Damage(content));
-            time+=16_667;
+    let label = format!("{case:?} seed={seed}");
+    let mut rng = Random((seed + 1).wrapping_mul(0x9e3779b97f4a7c15) | 1);
+    let mut clock = Clock::default();
+    let mut bursts = Vec::new();
+    let mut time = 0;
+    let mut content = 0;
+    let scripted = matches!(case, LostIdr | Pause | Legacy);
+    for _ in 0..if scripted { 1 } else { 6 } {
+        for _ in 0..if scripted { 2 } else { rng.range(3, 60) } {
+            content += 1;
+            clock.schedule(time, Event::Damage(content));
+            time += 16_667;
         }
-        bursts.push((time-16_667,content));
-        time+=rng.range(400_000,2_500_000);
+        bursts.push((time - 16_667, content));
+        time += rng.range(400_000, 2_500_000);
     }
     // A decoder loses the last picture, recovers, then loses it again
     // inside the host cooldown. Drop the second repair AFTER host send.
     if scripted {
-        clock.schedule(50_000,Event::Reject);
-        clock.schedule(150_000,Event::Reject);
-        if case==Pause {
-            clock.schedule(180_000,Event::Pause(true));
-            clock.schedule(800_000,Event::Reject);
-            clock.schedule(1_000_000,Event::Pause(false));
+        clock.schedule(50_000, Event::Reject);
+        clock.schedule(150_000, Event::Reject);
+        if case == Pause {
+            clock.schedule(180_000, Event::Pause(true));
+            clock.schedule(800_000, Event::Reject);
+            clock.schedule(1_000_000, Event::Pause(false));
         }
     }
-    let latency=rng.range(500,8_000);
-    let start=Instant::now();
-    let us=|i:Instant|i.duration_since(start).as_micros() as u64;
-    let mut host=PliThrottle::new(PLI_MIN_INTERVAL);
-    let mut receiver=VideoReorderBuffer::new(Duration::from_millis(500));
-    let mut sink=S::create();
-    let mut waiting=VecDeque::new();
-    let mut reading=std::collections::BTreeSet::new();
-    let mut last_auto=None;
-    let mut last_idr=0;
-    let mut latest=0;
-    let mut tx_free=0;
-    let mut pictures=Vec::new();
-    let mut requests=0;
-    let mut repairs=0;
-    let mut paused=false;
-    let mut busy=false;
-    let mut shown=Vec::new();
-    let mut now=0;
+    let latency = rng.range(500, 8_000);
+    let start = Instant::now();
+    let us = |i: Instant| i.duration_since(start).as_micros() as u64;
+    let mut host = PliThrottle::default();
+    let mut receiver = VideoReceiver::default();
+    let mut sink = S::create();
+    let mut waiting = VecDeque::new();
+    let mut reading = std::collections::BTreeSet::new();
+    let mut last_auto = None;
+    let mut last_idr = 0;
+    let mut latest = 0;
+    let mut tx_free = 0;
+    let mut pictures = Vec::new();
+    let mut requests = 0;
+    let mut repairs = 0;
+    let mut paused = false;
+    let mut busy = false;
+    let mut shown = Vec::new();
+    let mut now = 0;
     loop {
-        let (allow,wake)=receiver.receive_plan(reading.len(),start+Duration::from_micros(now));
+        let (allow, wake) = receiver.plan(reading.len(), start + Duration::from_micros(now));
         if allow {
-            if let Some((idx,finish,p))=waiting.pop_front() {
+            if let Some((idx, finish, p)) = waiting.pop_front() {
+                if !receiver.accept(idx * 4 + 3, idx) {
+                    continue;
+                }
                 reading.insert(idx);
-                clock.schedule(now.max(finish),Event::Finish(idx,p));
+                clock.schedule(now.max(finish), Event::Finish(idx, p));
                 continue;
             }
         }
-        let event_at=clock.events.first_key_value().map(|(&(at,_),_)|at);
-        let Some(next)=event_at.into_iter().chain(wake.map(us)).chain(host.deadline().map(us)).min() else {break};
-        if next>time+20_000_000 {break}
-        now=next.max(now);
-        let at=start+Duration::from_micros(now);
-        let mut encode=None;
-        let mut pli=None;
-        if host.deadline().is_some_and(|d|d<=at) {
-            if host.retry_due(at,last_idr){encode=Some(true)}
-        } else if wake.is_some_and(|d|d<=at) {
-            let action=receiver.poll_stall(at);
-            if action.cancel_oldest {reading.pop_first();}
-            if action.request_keyframe {pli=Some(action.failed_stream.map_or(PliRequest::ReorderStall,PliRequest::FailedStream));}
+        let event_at = clock.events.first_key_value().map(|(&(at, _), _)| at);
+        let Some(next) = event_at
+            .into_iter()
+            .chain(wake.map(us))
+            .chain(host.deadline().map(us))
+            .min()
+        else {
+            break;
+        };
+        if next > time + 20_000_000 {
+            break;
+        }
+        now = next.max(now);
+        let at = start + Duration::from_micros(now);
+        let mut encode = None;
+        let mut pli = None;
+        if host.deadline().is_some_and(|d| d <= at) {
+            if host.retry_due(at, last_idr) {
+                encode = Some(true)
+            }
+        } else if wake.is_some_and(|d| d <= at) {
+            let action = receiver.timeout(at);
+            if action.cancel_oldest {
+                reading.pop_first();
+            }
+            pli = action.request;
         } else {
             match clock.events.pop_first().unwrap().1 {
-                Event::Damage(c)=>{latest=c;encode=Some(pictures.is_empty());}
-                Event::Control(origin)=>{
-                    if !matches!(origin,PliOrigin::FailedStream(i) if i<last_idr) && host.allow(origin,at){encode=Some(true)}
+                Event::Damage(c) => {
+                    latest = c;
+                    encode = Some(pictures.is_empty());
                 }
-                Event::Open(idx,finish,p)=>waiting.push_back((idx,finish,p)),
-                Event::Finish(idx,p)=>{
-                    if !reading.remove(&idx){continue}
-                    let out=receiver.push(p,idx,idx*4+3,at);
-                    if out.supersede_below_stream_id.is_some(){reading.retain(|i|*i>=idx);}
-                    for pkt in out.ready {
-                        let mut cx=Context::from_waker(Waker::noop());
-                        let Poll::Ready(result)=pin!(sink.on_packet(1,pkt)).poll(&mut cx) else {panic!("{label}: blocking sink")};
-                        if matches!(result,PacketConsumeOutcome::RequestKeyframe){pli=Some(PliRequest::DecoderError);}
+                Event::Control(origin) => {
+                    if host.admit(origin, at, last_idr) == Admission::Send {
+                        encode = Some(true)
                     }
-                    if !busy {busy=true;clock.schedule(now,Event::Consume);}
                 }
-                Event::Consume=>{
-                    if let Some((seq,config))=sink.pop(){
-                        let mut cost=rng.range(1500,7000);
-                        if config && matches!(case,Rebuild|All){cost+=90_000;}
-                        if matches!(case,Stall|Combined|All) && rng.range(0,100)<3 {cost+=rng.range(40_000,250_000);}
-                        shown.push((now+cost,pictures[((seq-101)/3) as usize]));
-                        clock.schedule(now+cost,Event::Consume);
-                    } else {busy=false;}
+                Event::Open(idx, finish, p) => waiting.push_back((idx, finish, p)),
+                Event::Finish(idx, p) => {
+                    if !reading.remove(&idx) {
+                        continue;
+                    }
+                    let out = receiver.complete(idx * 4 + 3, idx, p, at);
+                    if let Some(bound) = out.cancel_below {
+                        reading.retain(|i| *i * 4 + 3 >= bound);
+                    }
+                    for (receipt, pkt) in out.packets() {
+                        let mut cx = Context::from_waker(Waker::noop());
+                        let Poll::Ready(result) = pin!(sink.on_packet(1, pkt)).poll(&mut cx) else {
+                            panic!("{label}: blocking sink")
+                        };
+                        assert!(receiver.feedback(receipt, result, at), "{label}");
+                    }
+                    if !busy {
+                        busy = true;
+                        clock.schedule(now, Event::Consume);
+                    }
                 }
-                Event::Reject=>{shown.clear();pli=Some(PliRequest::DecoderError);}
-                Event::Pause(value)=>{paused=value;if !paused {pli=Some(PliRequest::UserKey);}}
+                Event::Consume => {
+                    if let Some((seq, config)) = sink.pop() {
+                        let mut cost = rng.range(1500, 7000);
+                        if config && matches!(case, Rebuild | All) {
+                            cost += 90_000;
+                        }
+                        if matches!(case, Stall | Combined | All) && rng.range(0, 100) < 3 {
+                            cost += rng.range(40_000, 250_000);
+                        }
+                        shown.push((now + cost, pictures[((seq - 101) / 3) as usize]));
+                        clock.schedule(now + cost, Event::Consume);
+                    } else {
+                        busy = false;
+                    }
+                }
+                Event::Reject => {
+                    shown.clear();
+                    if case == Legacy {
+                        requests += 1;
+                        clock.schedule(
+                            now + latency,
+                            Event::Control(PliOrigin::from_wire("decoder error")),
+                        );
+                    } else {
+                        receiver.consumer_lost(None, at);
+                    }
+                }
+                Event::Pause(value) => {
+                    paused = value;
+                    let bound = receiver.streaming(value, at);
+                    reading.retain(|i| *i * 4 + 3 >= bound);
+                }
             }
         }
-        if let Some(request)=pli {
-            requests+=1;
-            assert!(!paused && case!=Clean,"{label}: unexpected PLI at {now}");
-            let ControlMsg::RequestKeyframe{reason}=request.message() else {panic!("{label}")};
-            let origin=PliOrigin::from_wire(&reason);
-            assert_ne!(origin,PliOrigin::User,"{label}");
-            clock.schedule(now+latency,Event::Control(origin));
+        if let Some(request) = pli {
+            requests += 1;
+            assert!(!paused && case != Clean, "{label}: unexpected PLI at {now}");
+            let ControlMsg::RequestKeyframe { reason } = request.message() else {
+                panic!("{label}")
+            };
+            let origin = PliOrigin::from_wire(&reason);
+            assert_ne!(origin, PliOrigin::User, "{label}");
+            clock.schedule(now + latency, Event::Control(origin));
         }
-        if let Some(key)=encode {
-            let idx=pictures.len() as u64;
+        if let Some(key) = encode {
+            let idx = pictures.len() as u64;
             pictures.push(latest);
             if key {
-                last_idr=idx;
-                if idx>0 {
-                    repairs+=1;
-                    if let Some(prev)=last_auto {assert!(now-prev>=250_000,"{label}: IDR gap {}us",now-prev);}
-                    last_auto=Some(now);
-                    if scripted && repairs==2 {
-                        assert!(now<=450_000,"{label}: missing deferred repair at {now}");
+                last_idr = idx;
+                if idx > 0 {
+                    repairs += 1;
+                    if let Some(prev) = last_auto {
+                        assert!(now - prev >= 250_000, "{label}: IDR gap {}us", now - prev);
+                    }
+                    last_auto = Some(now);
+                    if scripted && case != Legacy && repairs == 2 {
+                        assert!(now <= 450_000, "{label}: missing deferred repair at {now}");
                         continue;
                     }
                 }
             }
-            tx_free=tx_free.max(now+3000)+if key {4000} else {400};
-            let mut finish=tx_free+latency;
-            if matches!(case,Retransmit|Combined|All) && rng.range(0,100)<4 {finish+=2*latency+rng.range(5000,180_000);}
-            clock.schedule(tx_free+latency,Event::Open(idx,finish,packet(idx,key)));
+            tx_free = tx_free.max(now + 3000) + if key { 4000 } else { 400 };
+            let mut finish = tx_free + latency;
+            if matches!(case, Retransmit | Combined | All) && rng.range(0, 100) < 4 {
+                finish += 2 * latency + rng.range(5000, 180_000);
+            }
+            clock.schedule(
+                tx_free + latency,
+                Event::Open(idx, finish, packet(idx, key)),
+            );
         }
     }
-    assert_eq!(shown.last().map(|s|s.1),Some(content),"{label}: stale final picture");
-    if scripted {assert_eq!(repairs,3,"{label}");}
-    for (end,c) in bursts {
-        tails.push(shown.iter().find(|s|s.1>=c).unwrap().0.saturating_sub(end));
+    assert_eq!(
+        shown.last().map(|s| s.1),
+        Some(content),
+        "{label}: stale final picture"
+    );
+    if scripted {
+        assert_eq!(repairs, if case == Legacy { 2 } else { 3 }, "{label}");
+    }
+    for (end, c) in bursts {
+        tails.push(
+            shown
+                .iter()
+                .find(|s| s.1 >= c)
+                .unwrap()
+                .0
+                .saturating_sub(end),
+        );
     }
     requests
 }
 
-pub fn campaign<S:Consumer>() {
+pub fn campaign<S: Consumer>() {
     use Scenario::*;
-    let count=std::env::var("LOCALDESK_SEEDS").map_or(500,|n|n.parse::<u64>().unwrap());
-    let single=std::env::var("LOCALDESK_SEED").ok().map(|n|n.parse::<u64>().unwrap());
-    let seeds=single.map_or(0..count,|s|s..s+1);
+    let count = std::env::var("LOCALDESK_SEEDS").map_or(500, |n| n.parse::<u64>().unwrap());
+    let single = std::env::var("LOCALDESK_SEED")
+        .ok()
+        .map(|n| n.parse::<u64>().unwrap());
+    let seeds = single.map_or(0..count, |s| s..s + 1);
     assert!(!seeds.is_empty());
-    for case in [Clean,Retransmit,Stall,Combined,Rebuild,All,LostIdr,Pause] {
-        let mut tails=Vec::new();
-        let requests:u64=seeds.clone().map(|seed|trial::<S>(case,seed,&mut tails)).sum();
+    for case in [
+        Clean, Retransmit, Stall, Combined, Rebuild, All, LostIdr, Pause, Legacy,
+    ] {
+        let mut tails = Vec::new();
+        let requests: u64 = seeds
+            .clone()
+            .map(|seed| trial::<S>(case, seed, &mut tails))
+            .sum();
         tails.sort_unstable();
-        let p99=tails[(tails.len()*99).div_ceil(100)-1];
-        println!("{} {case:?} seeds={seeds:?} stale=0 tails={} p99_us={p99} pli={requests}",std::any::type_name::<S>(),tails.len());
-        if case==Combined && single.is_none() {assert!(p99<=500_000,"{case:?} seeds={seeds:?} p99_us={p99}");}
+        let p99 = tails[(tails.len() * 99).div_ceil(100) - 1];
+        println!(
+            "{} {case:?} seeds={seeds:?} stale=0 tails={} p99_us={p99} pli={requests}",
+            std::any::type_name::<S>(),
+            tails.len()
+        );
+        if case == Combined && single.is_none() {
+            assert!(p99 <= 500_000, "{case:?} seeds={seeds:?} p99_us={p99}");
+        }
     }
 }

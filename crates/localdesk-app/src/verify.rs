@@ -620,12 +620,15 @@ pub(crate) async fn run_verify_report(
             tracing::warn!(chroma = chroma_tag, %path, "verify Suite 2 hardware path not sustained");
         }
         codec_notes.push(format!(
-            "{chroma_tag} [{enc_name} -> {dec_name}] {hw_tag}: dec P50/P95={:.2}/{:.2}ms, enc P50/P95={:.2}/{:.2}ms, jitter P95={:.2}ms, {path}",
+            "{chroma_tag} [{enc_name} -> {dec_name}] {hw_tag}: dec P50/P95={:.2}/{:.2}ms, enc P50/P95={:.2}/{:.2}ms, jitter P95={:.2}ms, total P50/P95/P99={:.4}/{:.4}/{:.4}ms, {path}",
             rep.decode.p50_ms,
             rep.decode.p95_ms,
             rep.encode.p50_ms,
             rep.encode.p95_ms,
             rep.jitter.p95_ms,
+            rep.total.p50_ms,
+            rep.total.p95_ms,
+            rep.total.p99_ms,
         ));
         let snap = VerifyLatencySnapshot {
             chroma: chroma_tag.to_string(),

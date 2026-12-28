@@ -69,6 +69,19 @@ fn dispatch(data: &[u8], output: &Output, current: &Current) -> Result<()> {
             output.video_tx.invalidate();
             handle.request_keyframe();
         }
+        "request_recovery" => {
+            // JS BigInt must not pass through a lossy JSON number. A stale
+            // report must not invalidate a newer IDR already in the queue.
+            let seq = match &msg["after_seq"] {
+                Value::Null => None,
+                Value::String(seq) => Some(seq.parse::<u64>()?),
+                _ => bail!("expected decimal after_seq"),
+            };
+            if seq.is_none() {
+                output.video_tx.invalidate();
+            }
+            handle.request_recovery(seq);
+        }
         "set_streaming" => { handle.set_streaming_paused(msg["paused"].as_bool().context("paused")?); }
         "switch_monitor" => { handle.switch_monitor(u32::try_from(msg["index"].as_u64().context("index")?)?); }
         "clipboard_text" => {

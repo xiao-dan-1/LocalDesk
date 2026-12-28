@@ -23,7 +23,7 @@ class ViewModelTest {
     private var bytes = 0uL
     private val native = object : FfiSessionClient(NoHandle) {
         override fun phase() = FfiSessionPhase.Connected(false, null)
-        override fun snapshotStats() = FfiSessionStats(0u, bytes, 0u, 0u, 0u, 0u, 0u, 0u)
+        override fun snapshotStats() = FfiSessionStats(0u, bytes, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)
         override fun sendMouseMove(x: Float, y: Float) = calls.add("move $x")
         override fun sendMouseWheel(dx: Int, dy: Int) = calls.add("wheel $dx $dy")
         override fun sendMouseButton(button: FfiMouseButton, pressed: Boolean, x: Float?, y: Float?) =

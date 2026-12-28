@@ -1,8 +1,8 @@
 use crate::{
-    input::{run_control_writer, ControlTx, QueuedControl},
+    input::{run_control_writer, ControlTx, QueuedControl, VideoSignal},
     is_non_retryable_connect_error,
     reads::InFlightVideoReads,
-    reorder::{VideoReorderBuffer, VIDEO_STALL_TIMEOUT},
+    receive::VideoReceiver,
     state::{lock_unpoison, ConnectedSession, RemoteCursorState, SessionState},
     ReconnectPolicy, SessionPhase, SessionPhaseSnapshot, SessionStatsSnapshot,
     SessionTelemetryCounters,
@@ -107,7 +107,7 @@ pub enum SupervisorEvent {
 pub enum PacketConsumeOutcome {
     Consumed,
     Stop,
-    RequestKeyframe,
+    NeedsRecovery,
 }
 
 pub trait VideoPacketSink: Send + 'static {
@@ -191,6 +191,11 @@ impl ClientSessionHandle {
     pub fn set_streaming_paused(&self, paused: bool) -> bool {
         self.send(ControlMsg::SetStreaming { paused })
     }
+    /// Report a decoder loss. Capture sequence numbers never go on the PLI wire.
+    pub fn request_recovery(&self, after_seq: Option<u64>) -> bool {
+        self.ctrl_out_tx.recover(after_seq)
+    }
+    /// Explicit user gesture only.
     pub fn request_keyframe(&self) -> bool {
         self.send(PliRequest::UserKey.message())
     }
@@ -634,20 +639,27 @@ impl ClientSessionEngine {
         let ctrl_pli_recv = ctrl_out_tx.clone();
         let video_recv_task = tokio::spawn(async move {
             let stream = &mut stream;
-            let mut reorder = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+            let mut receiver = VideoReceiver::default();
             let mut in_flight = InFlightVideoReads::new();
-            let mut min_idr_stream_id: Option<u64> = None;
             let mut accept_closed = false;
 
             loop {
                 if stop_recv.load(Ordering::Acquire) || (accept_closed && in_flight.is_empty()) {
                     break;
                 }
-                let (allow_accept, wakeup) = reorder.receive_plan(in_flight.len(), Instant::now());
+                let (allow_accept, wakeup) = receiver.plan(in_flight.len(), Instant::now());
                 // Drain already completed reads before timing out or opening another stream.
                 // This branch can run at most MAX_CONCURRENT_VIDEO_RECV times without an accept.
                 tokio::select! {
                     biased;
+                    signal = ctrl_pli_recv.video_signal() => {
+                        match signal {
+                            VideoSignal::Streaming(paused) => {
+                                in_flight.cancel_below(receiver.streaming(paused, Instant::now()));
+                            }
+                            VideoSignal::Recovery(seq) => receiver.consumer_lost(seq, Instant::now()),
+                        }
+                    }
                     Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
                         let (sid, sidx, res) = match joined {
                             Ok(triple) => triple,
@@ -656,25 +668,18 @@ impl ClientSessionEngine {
                                 continue;
                             }
                         };
-                        // The IDR already accounted for these streams, even if read won the cancel race.
-                        if min_idr_stream_id.is_some_and(|idr_sid| sid < idr_sid) {
-                            continue;
-                        }
                         match res {
                             Ok(Some(pkt)) => {
-                                let out = reorder.push(pkt, sidx, sid, Instant::now());
+                                let out = receiver.complete(sid, sidx, pkt, Instant::now());
                                 if out.dropped > 0 {
                                     counters_recv
                                         .seq_gap_dropped
                                         .fetch_add(out.dropped, Ordering::Relaxed);
                                 }
-                                if let Some(idr_sid) = out.supersede_below_stream_id {
-                                    min_idr_stream_id = Some(
-                                        min_idr_stream_id.map_or(idr_sid, |prev| prev.max(idr_sid)),
-                                    );
+                                if let Some(idr_sid) = out.cancel_below {
                                     in_flight.cancel_below(idr_sid);
                                 }
-                                for ready_pkt in out.ready {
+                                for (receipt, ready_pkt) in out.packets() {
                                     counters_recv
                                         .video_bytes
                                         .fetch_add(ready_pkt.payload.len() as u64, Ordering::Relaxed);
@@ -682,10 +687,9 @@ impl ClientSessionEngine {
                                     if ready_pkt.header.is_keyframe {
                                         counters_recv.idr_frames.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    match stream.0.on_packet(generation,ready_pkt).await {
-                                        PacketConsumeOutcome::Consumed => {}
-                                        PacketConsumeOutcome::Stop => return,
-                                        PacketConsumeOutcome::RequestKeyframe => {let _=ctrl_pli_recv.send(PliRequest::DecoderError.message());}
+                                    let result = stream.0.on_packet(generation, ready_pkt).await;
+                                    if !receiver.feedback(receipt, result, Instant::now()) {
+                                        return;
                                     }
                                 }
                             }
@@ -693,27 +697,23 @@ impl ClientSessionEngine {
                             Err(err) => {
                                 debug!(target: super::LOG_TARGET, stream_id = sid, error = %err, "video stream read ended");
                                 if !accept_closed && !video_rx.is_closed() {
-                                    reorder.read_failed(sidx, Instant::now());
+                                    receiver.failed(sid, sidx, Instant::now());
                                 }
                             }
                         }
                     }
                     _ = crate::deadline::wait_until(wakeup.map(tokio::time::Instant::from_std)) => {
-                        let action = reorder.poll_stall(Instant::now());
+                        let action = receiver.timeout(Instant::now());
                         if action.cancel_oldest {
                             if let Some(sid) = in_flight.cancel_oldest() {
                                 debug!(target: super::LOG_TARGET, stream_id = sid, "releasing stalled video reader");
                             }
                         }
-                        if action.request_keyframe && !accept_closed && !video_rx.is_closed() {
-                            if action.is_backoff {
-                                debug!(target: super::LOG_TARGET, "video recovery backoff; requesting keyframe");
-                            } else {
-                                warn!(target: super::LOG_TARGET, "video stream reorder stall; requesting keyframe");
+                        if let Some(request) = action.request {
+                            if !accept_closed && !video_rx.is_closed() {
+                                debug!(target: super::LOG_TARGET, ?request, "requesting video recovery");
+                                ctrl_pli_recv.repair(request);
                             }
-                            let request = action.failed_stream
-                                .map_or(PliRequest::ReorderStall, PliRequest::FailedStream);
-                            let _ = ctrl_pli_recv.send(request.message());
                         }
                     }
                     accepted = video_rx.accept_video_stream(), if !accept_closed && allow_accept => {
@@ -721,7 +721,7 @@ impl ClientSessionEngine {
                             Ok(mut incoming) => {
                                 let sid = incoming.stream_id();
                                 let sidx = incoming.stream_index();
-                                if min_idr_stream_id.is_some_and(|idr_sid| sid < idr_sid) {
+                                if !receiver.accept(sid, sidx) {
                                     incoming.stop(0);
                                     continue;
                                 }

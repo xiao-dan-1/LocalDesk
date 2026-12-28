@@ -11,11 +11,31 @@ use tokio::sync::mpsc;
 pub const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(4);
 
 #[derive(Clone)]
-pub struct ControlTx(mpsc::UnboundedSender<QueuedControl>);
+pub struct ControlTx(mpsc::UnboundedSender<QueuedControl>, Arc<VideoSignals>);
+
+#[derive(Default)]
+struct VideoSignals {
+    pending: std::sync::Mutex<Pending>,
+    ready: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct Pending {
+    streaming: Option<bool>,
+    // No pending report / unknown frame / greatest known failed capture seq.
+    recovery: Option<Option<u64>>,
+    paused: bool,
+}
+
+pub(super) enum VideoSignal {
+    Streaming(bool),
+    Recovery(Option<u64>),
+}
 
 #[derive(Debug, PartialEq)]
 pub enum QueuedControl {
     Single(ControlMsg),
+    Repair(crate::receive::Repair),
     Motion {
         x: f32,
         y: f32,
@@ -31,16 +51,67 @@ pub enum QueuedControl {
 
 impl ControlTx {
     pub fn enqueue(&self, item: QueuedControl) -> bool {
-        self.0.send(item).is_ok()
+        self.queue(item).is_ok()
+    }
+
+    fn queue(&self, item: QueuedControl) -> Result<(), Box<mpsc::error::SendError<QueuedControl>>> {
+        if let QueuedControl::Single(ControlMsg::SetStreaming { paused }) = item {
+            let mut state = super::state::lock_unpoison(&self.1.pending);
+            self.0.send(item).map_err(Box::new)?;
+            state.paused = paused;
+            state.streaming = Some(paused);
+            state.recovery = None;
+            self.1.ready.notify_one();
+            return Ok(());
+        }
+        self.0.send(item).map_err(Box::new)
+    }
+
+    pub(super) fn repair(&self, request: crate::receive::Repair) {
+        // Serialize with SetStreaming even when it originates in desktop UI.
+        let state = super::state::lock_unpoison(&self.1.pending);
+        if !state.paused && state.streaming.is_none() {
+            let _ = self.0.send(QueuedControl::Repair(request));
+        }
+    }
+
+    pub(super) fn recover(&self, seq: Option<u64>) -> bool {
+        if self.0.is_closed() {
+            return false;
+        }
+        let mut state = super::state::lock_unpoison(&self.1.pending);
+        if !state.paused {
+            state.recovery = Some(match state.recovery {
+                Some(prior) => prior.zip(seq).map(|(a, b)| a.max(b)),
+                None => seq,
+            });
+            self.1.ready.notify_one();
+        }
+        true
+    }
+
+    pub(super) async fn video_signal(&self) -> VideoSignal {
+        loop {
+            {
+                let mut state = super::state::lock_unpoison(&self.1.pending);
+                if let Some(paused) = state.streaming.take() {
+                    return VideoSignal::Streaming(paused);
+                }
+                if let Some(seq) = state.recovery.take() {
+                    return VideoSignal::Recovery(seq);
+                }
+            }
+            self.1.ready.notified().await;
+        }
     }
 
     pub fn channel() -> (Self, mpsc::UnboundedReceiver<QueuedControl>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self(tx), rx)
+        (Self(tx, Arc::default()), rx)
     }
 
     pub fn send(&self, msg: ControlMsg) -> Result<(), Box<mpsc::error::SendError<QueuedControl>>> {
-        self.0.send(QueuedControl::Single(msg)).map_err(Box::new)
+        self.queue(QueuedControl::Single(msg))
     }
 
     pub fn send_motion(
@@ -88,6 +159,10 @@ impl ControlSink for localdesk_transport::ClientControlSender {
             QueuedControl::ReleaseAll => {
                 self.send_pointer(PointerCommand::ReleaseAll).await?;
                 Ok(Echo::Clear)
+            }
+            QueuedControl::Repair(request) => {
+                self.send_control(&request.message()).await?;
+                Ok(Echo::Preserve)
             }
             QueuedControl::Single(msg) => {
                 self.send_control(&msg).await?;
@@ -150,10 +225,14 @@ async fn write_controls(
                 }
             }
         }
-        if matches!(
-            item,
-            QueuedControl::Single(ControlMsg::RequestKeyframe { .. })
-        ) {
+        let origin = match &item {
+            QueuedControl::Single(ControlMsg::RequestKeyframe { .. }) => Some(&counters.pli_user),
+            QueuedControl::Repair(request) if request.consumer => Some(&counters.pli_consumer),
+            QueuedControl::Repair(_) => Some(&counters.pli_network),
+            _ => None,
+        };
+        if let Some(source) = origin {
+            source.fetch_add(1, Ordering::Relaxed);
             counters.pli_requests.fetch_add(1, Ordering::Relaxed);
         }
         // The timer only races dequeue, never a partially written reliable frame.
@@ -849,4 +928,38 @@ mod tests {
         loop_handle.await.unwrap();
         host_sess.close("done");
     }
+}
+
+#[tokio::test]
+async fn recovery_signal_is_bounded_and_pause_orders_controls() {
+    let (tx, mut rx) = ControlTx::channel();
+    for seq in (0..1_000).rev() {
+        assert!(tx.recover(Some(seq)));
+    }
+    assert!(matches!(
+        tx.video_signal().await,
+        VideoSignal::Recovery(Some(999))
+    ));
+    assert!(tx.recover(None) && tx.recover(Some(1)));
+    assert!(matches!(
+        tx.video_signal().await,
+        VideoSignal::Recovery(None)
+    ));
+    tx.send(ControlMsg::SetStreaming { paused: true }).unwrap();
+    assert!(tx.recover(Some(4)));
+    tx.send(ControlMsg::SetStreaming { paused: false }).unwrap();
+    assert!(matches!(
+        tx.video_signal().await,
+        VideoSignal::Streaming(false)
+    ));
+    assert!(super::state::lock_unpoison(&tx.1.pending)
+        .recovery
+        .is_none());
+    for expected in [true, false] {
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            QueuedControl::Single(ControlMsg::SetStreaming { paused: expected })
+        );
+    }
+    assert!(rx.is_empty());
 }

@@ -1,6 +1,6 @@
 //! Per-viewer control, input, clipboard and video tasks, including teardown.
 
-use super::abr::{HostAbrLoop, PliThrottle, ABR_TICK_INTERVAL};
+use super::abr::{HostAbrLoop, ABR_TICK_INTERVAL};
 use super::delivery::{ActiveSessionSnapshot, ActiveSessions};
 use super::input::InputGuard;
 use super::is_host_control_proto_error;
@@ -8,7 +8,7 @@ use super::telemetry::{HostTelemetryMeta, HostTelemetryRecorder};
 use super::video_link::{spawn_video_send_task, HostVideoLink, KeyframeCause, RecentRtt};
 use super::unlock::{compute_can_unlock, compute_host_status, UnlockCoordinator};
 use crate::observability::TELEMETRY_INTERVAL;
-use crate::pli::{PliOrigin, PLI_MIN_INTERVAL};
+use crate::pli::{Admission, PliOrigin, PliThrottle};
 use localdesk_core::{CaptureAvailabilityState, ClipboardBackend, InputBlockStatus};
 use localdesk_proto::{unix_now_us, ClipboardGuard, ClipboardImageGuard, ControlMsg, DatagramMsg};
 use localdesk_transport::{
@@ -331,7 +331,7 @@ pub(super) fn spawn_session_task(
     let pong_tx = ctrl_out_tx;
     let uc_ctrl = Arc::clone(unlock_coord);
     let mut ctrl_task = tokio::spawn(async move {
-        let mut pli_throttle = PliThrottle::new(PLI_MIN_INTERVAL);
+        let mut pli_throttle = PliThrottle::default();
         let request_keyframe = || {
             active.link.request_keyframe(KeyframeCause::ExternalPli);
             if let Some(waker) = &capture_waker {
@@ -364,14 +364,11 @@ pub(super) fn spawn_session_task(
             match message {
                 Ok(ControlMsg::RequestKeyframe { reason }) => {
                     let origin = PliOrigin::from_wire(&reason);
-                    if matches!(origin, PliOrigin::FailedStream(i) if active.link.last_idr_index() > i) {
-                        continue;
-                    }
-                    if pli_throttle.allow(origin, Instant::now()) {
-                        debug!(target: super::LOG_TARGET, %reason, "viewer requested keyframe");
+                    let decision = pli_throttle.admit(origin, Instant::now(), active.link.last_idr_index());
+                    active.link.record_pli(origin, decision);
+                    debug!(target: super::LOG_TARGET, %reason, ?decision, "viewer keyframe request");
+                    if decision == Admission::Send {
                         request_keyframe();
-                    } else {
-                        debug!(target: super::LOG_TARGET, %reason, "throttled burst keyframe request (PLI)");
                     }
                 }
                 Ok(msg @ (ControlMsg::Input(_) | ControlMsg::Pointer { .. })) => {

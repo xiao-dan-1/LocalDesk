@@ -5,6 +5,8 @@ export class Decoder {
   /** @type {VideoDecoder|null} */ decoder = null;
   /** @type {VideoDecoderConfig|null} */ config = null;
   /** @type {VideoFrame|null} */ pending = null;
+  /** @type {bigint|null} */ lastSubmitted = null;
+  // WebCodecs requires a key chunk after configure/flush.
   awaitingKeyFrame = true;
   raf = 0;
   metrics = {
@@ -13,10 +15,10 @@ export class Decoder {
     displayWidth: 0, displayHeight: 0, codedWidth: 0, codedHeight: 0, keys: 0, flushes: 0
   };
 
-  /** @param {HTMLCanvasElement} canvas @param {()=>void} requestKeyframe @param {(error:string)=>void} reportError */
-  constructor(canvas, requestKeyframe, reportError) {
+  /** @param {HTMLCanvasElement} canvas @param {(seq:bigint|null)=>void} requestRecovery @param {(error:string)=>void} reportError */
+  constructor(canvas, requestRecovery, reportError) {
     this.canvas = canvas;
-    this.requestKeyframe = requestKeyframe;
+    this.requestRecovery = requestRecovery;
     this.reportError = reportError;
     const ctx = canvas.getContext("2d", {alpha: false});
     if (!ctx) throw new Error("Canvas 2D unavailable");
@@ -53,17 +55,19 @@ export class Decoder {
   recover(error) {
     this.metrics.decodeErrors++;
     this.reportError(String(error));
+    const seq = this.lastSubmitted;
     this.reset();
     try { this.open(); }
-    finally { this.requestKeyframe(); }
+    finally { this.requestRecovery(seq); }
   }
 
   /** @param {import("./protocol.js").WireHeader} header @param {Uint8Array} payload */
   decode(header, payload) {
     this.metrics.framesReceived++;
     if (!this.decoder || (this.awaitingKeyFrame && !header.isKeyframe)) return;
-    if (header.isAvcc !== !!this.config?.description) throw new Error("Framing mismatch");
+    this.lastSubmitted = header.seq;
     try {
+      if (header.isAvcc !== !!this.config?.description) throw new Error("Framing mismatch");
       this.decoder.decode(new EncodedVideoChunk({
         type: header.isKeyframe ? "key" : "delta", timestamp: Number(header.captureUs), data: payload
       }));
@@ -116,10 +120,11 @@ export class Decoder {
     await decoder.flush();
     this.metrics.flushes++;
     await new Promise(resolve => requestAnimationFrame(resolve));
-    if (this.awaitingKeyFrame && this.decoder === decoder) this.requestKeyframe();
+    if (this.awaitingKeyFrame && this.decoder === decoder) this.requestRecovery(this.lastSubmitted);
   }
 
   reset() {
+    this.lastSubmitted = null;
     this.awaitingKeyFrame = true;
     cancelAnimationFrame(this.raf);
     this.raf = 0;

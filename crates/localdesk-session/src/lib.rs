@@ -3,6 +3,7 @@ pub mod auth;
 mod engine;
 pub mod input;
 mod reads;
+pub mod receive;
 pub mod reorder;
 pub mod state;
 pub mod stats;

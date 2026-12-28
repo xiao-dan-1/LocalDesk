@@ -62,8 +62,9 @@ class VideoTest {
     private val key = FfiEncodedFrame(1u, 0u, 1920u, 1080u, FfiCodec.H264, FfiChroma.YUV420, true, 1u, byteArrayOf(5))
     @Volatile private var time = 0L
     private val codecs = mutableListOf<RecordingCodec>()
-    private var requests = 0
-    private val engine = VideoDecoderEngine({ RecordingCodec().also(codecs::add) }, { time * 1_000_000L }) { requests++ }
+    private val reports = mutableListOf<ULong?>()
+    private val requests get() = reports.size
+    private val engine = VideoDecoderEngine({ RecordingCodec().also(codecs::add) }, { time * 1_000_000L }) { reports += it }
 
     @Before fun prepare() {
         engine.onVideoConfig(config)
@@ -128,11 +129,11 @@ class VideoTest {
 
     @Test fun explicitRecoveryOnlyWhileAwaiting() {
         engine.onVideoConfig(config)
-        engine.requestKeyframeIfAwaiting()
+        engine.reportIfAwaiting()
         assertEquals(2, requests)
         engine.onFrame(key)
         time = 500
-        engine.requestKeyframeIfAwaiting()
+        engine.reportIfAwaiting()
         assertEquals(2, requests)
     }
 
@@ -154,16 +155,16 @@ class VideoTest {
         engine.onFrame(key)
         codec.input = -1
         engine.onFrame(delta)
-        assertEquals(2, requests) // Immediate even within the previous request window.
+        assertEquals(2, requests)
         codec.input = 0
         time = 249L
         engine.onFrame(delta)
         assertEquals(listOf(1), codec.flags)
         assertEquals(1L, engine.droppedAwaitingKeyframe)
-        assertEquals(2, requests)
+        assertEquals(3, requests)
         time = 250L
         engine.onFrame(delta)
-        assertEquals(3, requests)
+        assertEquals(4, requests)
         engine.onFrame(key)
         engine.onFrame(delta)
         assertEquals(listOf(1, 1, 0), codec.flags)
@@ -181,7 +182,7 @@ class VideoTest {
         assertEquals(1, requests)
     }
 
-    @Test fun lostInlineIdrRequestsImmediatelyThenThrottlesUntilRebuild() {
+    @Test fun lostInlineIdrReportsEachFailureUntilRebuild() {
         engine.onVideoConfig(config)
         assertEquals(1, requests)
         val codec = codecs.last()
@@ -190,19 +191,25 @@ class VideoTest {
         assertEquals(2, requests)
         time = 249L
         engine.onFrame(key)
-        assertEquals(2, requests)
+        assertEquals(3, requests)
         assertFalse(codec.stopped)
         engine.onFrame(key)
         assertTrue(codec.stopped)
         assertEquals(1L, engine.decoderResets)
-        assertEquals(3, requests)
+        assertEquals(4, requests)
+    }
+
+    @Test fun recoveryReportsPreserveFrameNumberAndUnknownSurfaceLoss() {
+        codecs.single().input = -1
+        engine.onFrame(key.copy(seq = ULong.MAX_VALUE))
+        assertEquals(listOf(null, ULong.MAX_VALUE), reports)
     }
 
     @Test fun deltaBeforeIdr() {
         val delta = key.copy(isKeyframe = false)
         listOf(0L, 249L, 250L).forEach { time = it; engine.onFrame(delta) }
         assertTrue(codecs.single().flags.isEmpty())
-        assertEquals(2, requests)
+        assertEquals(4, requests)
         assertEquals(3L, engine.droppedAwaitingKeyframe)
         engine.onFrame(key)
         engine.onFrame(delta)
@@ -255,7 +262,7 @@ class VideoTest {
         codecs.single().input = -1
         repeat(3) { engine.onFrame(key) }
         assertTrue(codecs.first().stopped)
-        assertEquals(2, requests)
+        assertEquals(4, requests)
     }
 
     @Test fun drainLatest() {

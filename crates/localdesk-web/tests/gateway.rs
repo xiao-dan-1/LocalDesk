@@ -379,18 +379,39 @@ async fn recovery_browser_protocol() -> Result<()> {
     let mut socket = gateway.tab().await?;
     let mut peer = timeout(WAIT, host.accept()).await??;
     video(&mut socket, &peer, 1).await?;
+    send(
+        &mut socket,
+        129,
+        r#"{"type":"request_recovery","after_seq":9007199254740993}"#,
+    )
+    .await?;
+    event(&mut socket, "error").await?;
+    // The first IDR (seq=1) covers this stale report. Fence it with the button.
+    send(
+        &mut socket,
+        129,
+        r#"{"type":"request_recovery","after_seq":"0"}"#,
+    )
+    .await?;
     for (msg, expected) in [
-        (r#"{"type":"request_recovery","after_seq":"9007199254740993"}"#, "failed video stream 0"),
+        (r#"{"type":"request_keyframe"}"#, "user key K"),
+        (
+            r#"{"type":"request_recovery","after_seq":"9007199254740993"}"#,
+            "failed video stream 0",
+        ),
         (r#"{"type":"request_keyframe"}"#, "user key K"),
     ] {
         send(&mut socket, 129, msg).await?;
         let reason = timeout(WAIT, async {
             loop {
-                if let ControlMsg::RequestKeyframe { reason } = peer.control_rx.recv_control().await? {
+                if let ControlMsg::RequestKeyframe { reason } =
+                    peer.control_rx.recv_control().await?
+                {
                     return Ok::<_, anyhow::Error>(reason);
                 }
             }
-        }).await??;
+        })
+        .await??;
         assert_eq!(reason, expected);
     }
     Ok(())

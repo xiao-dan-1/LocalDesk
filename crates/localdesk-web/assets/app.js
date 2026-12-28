@@ -40,11 +40,15 @@ const lockWeb = /** @type {HTMLButtonElement} */ (element("lock-web"));
 /** @type {import("./protocol.js").VideoConfig|null} */ let videoConfig = null;
 /** @type {()=>void} */ let detach = () => {};
 let paused = false, lastError = "", rtt = 0;
-let decoder = new Decoder(canvas, requestKeyframe, report);
+let decoder = new Decoder(canvas, requestRecovery, report);
 
 /** @param {import("./protocol.js").Command} command */
 function send(command) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(command));
+}
+/** @param {bigint|null} seq */
+function requestRecovery(seq) {
+  if (!paused) send({type: "request_recovery", after_seq: seq?.toString() ?? null});
 }
 function requestKeyframe() { if (!paused) send({type: "request_keyframe"}); }
 /** @param {string} message */
@@ -140,7 +144,7 @@ function setLocked(locked) {
   socket?.close();
   socket = null;
   decoder.reset();
-  decoder = new Decoder(canvas, requestKeyframe, report);
+  decoder = new Decoder(canvas, requestRecovery, report);
   cursor.reset();
   welcome = ended = stats = videoConfig = null;
   canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
@@ -205,7 +209,7 @@ function connect() {
   detach();
   socket?.close();
   decoder.reset();
-  decoder = new Decoder(canvas, requestKeyframe, report);
+  decoder = new Decoder(canvas, requestRecovery, report);
   ended = null;
   welcome = null;
   stats = null;
@@ -240,7 +244,7 @@ function connect() {
     } catch (error) {
       report(String(error));
       decoder.reset();
-      requestKeyframe();
+      requestRecovery(null);
     }
   };
   ws.onclose = async event => {
@@ -261,7 +265,6 @@ element("pause").onclick = () => {
   paused = !paused;
   send({type: "set_streaming", paused});
   element("pause").textContent = paused ? "Resume" : "Pause";
-  requestKeyframe();
 };
 element("keyframe").onclick = requestKeyframe;
 element("reconnect").onclick = connect;

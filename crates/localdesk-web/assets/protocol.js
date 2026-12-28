@@ -8,7 +8,7 @@
  * {type:"monitors",monitors:{index:number,name:string,width:number,height:number}[],active_index:number}|
  * {type:"host_status",locked:boolean,can_unlock:boolean,input_block_reason:string|null}|
  * {type:"clipboard_text",text:string}|{type:"clipboard_png",png_b64:string}|
- * {type:"stats",frames_received:number,idr_frames:number,video_bytes:number,clock_offset_us:number,quic_rtt_ms:number}|
+ * {type:"stats",frames_received:number,idr_frames:number,pli_user:number,pli_network:number,pli_consumer:number,video_bytes:number,clock_offset_us:number,quic_rtt_ms:number}|
  * {type:"status",phase:string,banner:string}|{type:"pong",client_ms:number,gateway_us:number}|
  * {type:"session_ended",reason:string,retryable:boolean,message:string}|{type:"error",message:string}} Control */
 

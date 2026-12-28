@@ -134,10 +134,10 @@ class Desktop(
     private var sample: Pair<Long, ULong>? = null
     private var pendingMotion: Job? = null
     val state = screen.asStateFlow()
-    private lateinit var client: RustClient
+    @Volatile private lateinit var client: RustClient
     private lateinit var session: SessionController
     private var polling: Job? = null
-    private var closed = false
+    @Volatile private var closed = false
     private var paused = false
     private val keyboard = KeyboardInputMapper(this)
     private val cursorReconciler = CursorReconciler { point -> gestures?.cursor = point }
@@ -151,12 +151,14 @@ class Desktop(
 
     val video = VideoDecoderEngine(::AndroidMediaCodecAdapter,
         onFailure = { post { ended(this, FfiDisconnectKind.PROTOCOL_ERROR) } },
-        requestKeyframe = { post { refreshFrame() } })
+        requestRecovery = { seq ->
+            if (!closed && ::client.isInitialized) client.ffi.requestRecovery(seq)
+        })
 
     fun open(config: FfiConnectConfig, store: FfiKnownHostStore, connector: Connector, io: CoroutineDispatcher) {
         client = RustClient(connector(config, store, this))
         motion = MotionCoalescer { point -> if (!closed) client.move(point) }
-        session = SessionController(client, ::clearInputs, video::close, io, video::requestKeyframeIfAwaiting)
+        session = SessionController(client, ::clearInputs, video::close, io, video::reportIfAwaiting)
         polling = scope.launch {
             while (isActive) {
                 delay(1000)
@@ -194,7 +196,7 @@ class Desktop(
             is FfiSessionEvent.Connected -> {
                 sample = null
                 screen.update { it.copy(status = "已连接", reconnecting = false, blocked = null) }
-                video.requestKeyframeIfAwaiting()
+                video.reportIfAwaiting()
             }
             is FfiSessionEvent.Reconnecting -> {
                 clearInputs()

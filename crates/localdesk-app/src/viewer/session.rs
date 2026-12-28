@@ -9,7 +9,7 @@ use super::{
     LatestFrameSlot, ReconnectPolicy, ViewerOptions, ViewerTelemetryCounters, ViewerTelemetryMeta,
     ViewerTelemetryRecorder, ViewerUiShared,
 };
-use crate::{decode_profile::Profile, pli::PliRequest};
+use crate::decode_profile::Profile;
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{EncodedPacket, LatencyStats, VideoDecoder};
 use localdesk_media::{DecodedFrame, FfmpegH264Decoder};
@@ -193,7 +193,7 @@ pub(crate) fn spawn_session_workers(
             let frames = Arc::clone(&publisher);
             let stop_rx = Arc::clone(&session_stop);
             let decode_ui = Arc::clone(shared);
-            let ctrl_pli = ctrl_out_tx.clone();
+            let recovery = handle.clone();
             let recycle_rx = Arc::clone(&shared.recycle_pool);
             let profile = shared.profile.clone();
             let prefer_cuda_rx = Arc::clone(&shared.prefer_cuda_zero_copy);
@@ -273,7 +273,7 @@ pub(crate) fn spawn_session_workers(
                                 error = %err,
                                 "video decode failed; requesting keyframe"
                             );
-                            let _ = ctrl_pli.send(PliRequest::DecoderError.message());
+                            let _ = recovery.request_recovery(Some(pkt.header.seq));
                         }
                     }
                 }

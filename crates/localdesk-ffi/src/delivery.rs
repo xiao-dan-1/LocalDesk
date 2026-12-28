@@ -154,7 +154,7 @@ impl VideoPacketSink for FfiVideoSink {
                     .fetch_add(q.pictures.len() as u64 + 1, Ordering::Relaxed);
                 q.invalidate();
                 self.gate.reset();
-                return RequestKeyframe;
+                return NeedsRecovery;
             }
             if q.epoch != self.epoch {
                 self.gate.reset();
@@ -181,7 +181,7 @@ impl VideoPacketSink for FfiVideoSink {
                 parameter_sets: parsed.parameter_sets().into(),
             }),
             Ok(Some(GateOutput::Frame)) => None,
-            _ => return RequestKeyframe,
+            _ => return NeedsRecovery,
         };
         let payload = match self.format {
             FfiEncapsulation::AnnexB => packet.payload.to_vec(),
@@ -189,7 +189,7 @@ impl VideoPacketSink for FfiVideoSink {
                 Ok(data) => data,
                 Err(_) => {
                     self.gate.reset();
-                    return RequestKeyframe;
+                    return NeedsRecovery;
                 }
             },
         };

@@ -225,6 +225,8 @@ pub(crate) async fn run(args:GatewayArgs,opts:UnlockOptions,mut reader:Reader,
                     let stats = handle.snapshot_stats();
                     output.emit(json!({"type":"stats","quic_rtt_ms":stats.transport.rtt_us as f64/1000.,
                         "frames_received":stats.counters.frames_received,"idr_frames":stats.counters.idr_frames,
+                        "pli_user":stats.counters.pli_user,"pli_network":stats.counters.pli_network,
+                        "pli_consumer":stats.counters.pli_consumer,
                         "video_bytes":stats.counters.video_bytes,"clock_offset_us":state.clock_offset_us.load(Ordering::Acquire)}));
                 }
             }

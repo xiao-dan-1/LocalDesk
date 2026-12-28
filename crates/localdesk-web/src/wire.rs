@@ -81,11 +81,9 @@ pub struct VideoConfig {
 
 #[derive(Debug, Clone)]
 pub struct KeyframeGate {
-    pub awaiting_keyframe: bool,
     generation: u64,
     gate: FrameGate,
     format: Option<(bool, bool, ChromaFormat)>,
-    pub request_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -96,9 +94,9 @@ pub struct GateResult {
 
 impl Default for KeyframeGate { fn default() -> Self { Self::new() } }
 impl KeyframeGate {
-    pub fn new() -> Self { Self { awaiting_keyframe: true, generation: 0, gate: FrameGate::default(), format: None, request_count: 0 } }
-    pub fn reset(&mut self, generation: u64) { self.awaiting_keyframe = true; self.generation = generation; self.gate.reset(); self.format = None; }
-    pub fn request_keyframe(&mut self) { self.awaiting_keyframe = true; self.gate.reset(); self.request_count = self.request_count.saturating_add(1); }
+    pub fn new() -> Self { Self { generation: 0, gate: FrameGate::default(), format: None } }
+    pub fn reset(&mut self, generation: u64) { self.generation = generation; self.gate.reset(); self.format = None; }
+    pub fn invalidate(&mut self) { self.gate.reset(); }
     pub fn accept(&mut self, packet: &EncodedPacket, avcc: bool, intra_refresh: bool) -> Result<Option<GateResult>> {
         if packet.header.codec != VideoCodec::H264 { bail!("WebCodecs gateway only accepts H264") }
         let format = (avcc, intra_refresh, packet.header.chroma);
@@ -108,10 +106,8 @@ impl KeyframeGate {
         }
         let parsed = AnnexBFrame::parse(&packet.payload, packet.header.codec);
         let Some(output) = self.gate.accept(&parsed, &packet.header)? else {
-            self.request_keyframe();
             return Ok(None);
         };
-        self.awaiting_keyframe = false;
         let config = match output {
             GateOutput::Frame => None,
             GateOutput::Config { codec_string, description } => Some(VideoConfig {
@@ -144,7 +140,7 @@ mod tests {
         let mut gate = KeyframeGate::new();
         assert!(gate.accept(&delta, false, true).unwrap().is_none());
         assert!(gate.accept(&key, false, true).unwrap().is_some_and(|result| result.config.is_some()));
-        assert!(!gate.awaiting_keyframe);
+        assert!(!gate.gate.awaiting_keyframe());
         assert!(gate.accept(&key, false, true).unwrap().unwrap().config.is_none());
         let same_level = packet(&[0,0,1,103,100,0,42,1,0,0,1,104,1,0,0,1,101,8],true,1920);
         assert!(gate.accept(&same_level,false,true).unwrap().unwrap().config.is_some());

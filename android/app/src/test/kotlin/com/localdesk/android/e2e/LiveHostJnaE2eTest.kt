@@ -200,7 +200,7 @@ class LiveHostJnaE2eTest {
         val consumer = Consumer()
         val client = FfiSessionClient.connect(cfg, store, consumer)
         val codecs = mutableListOf<RecordingCodec>()
-        val engine = VideoDecoderEngine({ RecordingCodec().also(codecs::add) }) { client.requestKeyframe() }
+        val engine = VideoDecoderEngine({ RecordingCodec().also(codecs::add) }) { client.requestRecovery(it) }
         engine.surfaceCreated(OutputSurface { true })
         var connected = false
         var negotiated = false

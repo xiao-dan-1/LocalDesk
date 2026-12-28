@@ -25,7 +25,7 @@ impl VideoQueue {
     pub fn invalidate(&self) {
         let mut queue = lock_unpoison(&self.pending);
         queue.frames.clear();
-        queue.gate.request_keyframe();
+        queue.gate.invalidate();
     }
 
     pub async fn next(&self) -> GateResult {
@@ -55,8 +55,8 @@ impl VideoPacketSink for VideoSink {
         let mut queue = lock_unpoison(&self.video_tx.pending);
         if queue.frames.len() == CAPACITY {
             queue.frames.clear();
-            queue.gate.request_keyframe();
-            return PacketConsumeOutcome::RequestKeyframe;
+            queue.gate.invalidate();
+            return PacketConsumeOutcome::NeedsRecovery;
         }
         match queue.gate.accept(&packet,self.avcc,self.intra_refresh) {
             Ok(Some(item)) => {
@@ -65,8 +65,8 @@ impl VideoPacketSink for VideoSink {
                 PacketConsumeOutcome::Consumed
             }
             _ => {
-                queue.gate.request_keyframe();
-                PacketConsumeOutcome::RequestKeyframe
+                queue.gate.invalidate();
+                PacketConsumeOutcome::NeedsRecovery
             }
         }
     }
@@ -76,7 +76,7 @@ impl VideoPacketSink for VideoSink {
 mod tests {
     use super::*;
     use localdesk_proto::{VideoCodec,ChromaFormat,VideoFrameHeader};
-    use PacketConsumeOutcome::{Consumed,RequestKeyframe};
+    use PacketConsumeOutcome::{Consumed,NeedsRecovery};
 
     fn packet(key:bool,inline:bool,width:u32) -> EncodedPacket {
         let mut data = Vec::new();
@@ -92,7 +92,7 @@ mod tests {
         let q = Arc::new(VideoQueue::default());
         let mut sink = VideoSink {video_tx:q.clone(),avcc:false,intra_refresh:false};
         for p in [packet(false,false,1280),packet(true,false,1280)] {
-            assert!(matches!(sink.on_packet(1,p).await,RequestKeyframe));
+            assert!(matches!(sink.on_packet(1,p).await,NeedsRecovery));
         }
         assert!(lock_unpoison(&q.pending).frames.is_empty());
         assert!(matches!(sink.on_packet(1,packet(true,true,1280)).await,Consumed));
@@ -100,15 +100,15 @@ mod tests {
         for _ in 0..4 {
             assert!(matches!(sink.on_packet(1,packet(false,false,1280)).await,Consumed));
         }
-        assert!(matches!(sink.on_packet(1,packet(false,false,1280)).await,RequestKeyframe));
+        assert!(matches!(sink.on_packet(1,packet(false,false,1280)).await,NeedsRecovery));
         assert!(lock_unpoison(&q.pending).frames.is_empty());
-        assert!(matches!(sink.on_packet(1,packet(false,false,1280)).await,RequestKeyframe));
+        assert!(matches!(sink.on_packet(1,packet(false,false,1280)).await,NeedsRecovery));
         for width in [1280,1920] {
             assert!(matches!(sink.on_packet(1,packet(true,true,width)).await,Consumed));
             assert_eq!(q.next().await.config.unwrap().width,width);
         }
         q.invalidate();
-        assert!(matches!(sink.on_packet(1,packet(false,false,1920)).await,RequestKeyframe));
+        assert!(matches!(sink.on_packet(1,packet(false,false,1920)).await,NeedsRecovery));
     }
 }
 

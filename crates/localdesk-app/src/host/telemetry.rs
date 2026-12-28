@@ -175,13 +175,18 @@ impl HostTelemetryRecorder {
                 seq_gap_dropped: 0,
                 codec_errors: counters.encode_errors,
             },
-            transport: TransportSummary::from_quic(
-                &quic_delta,
-                bytes,
-                window_ms,
-                idr,
-                counters.pli_requests,
-            ),
+            transport: TransportSummary {
+                pli_user: counters.pli_user,
+                pli_auto: counters.pli_auto,
+                pli_deferred: counters.pli_deferred,
+                ..TransportSummary::from_quic(
+                    &quic_delta,
+                    bytes,
+                    window_ms,
+                    idr,
+                    counters.pli_requests,
+                )
+            },
             log_dropped_events: log_dropped_events(),
         }
     }
@@ -197,6 +202,9 @@ impl HostTelemetryRecorder {
                 .saturating_sub(self.prev_counters.queue_backpressure),
             send_dropped: cur_counters.send_dropped.saturating_sub(self.prev_counters.send_dropped),
             pli_requests: cur_counters.pli_requests.saturating_sub(self.prev_counters.pli_requests),
+            pli_user: cur_counters.pli_user.saturating_sub(self.prev_counters.pli_user),
+            pli_auto: cur_counters.pli_auto.saturating_sub(self.prev_counters.pli_auto),
+            pli_deferred: cur_counters.pli_deferred.saturating_sub(self.prev_counters.pli_deferred),
         };
         let quic_delta = cur_quic.delta_since(&self.prev_quic);
 
