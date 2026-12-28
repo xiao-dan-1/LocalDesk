@@ -10,6 +10,7 @@ members = [
     "crates/localdesk-session",
     "crates/localdesk-cli",
     "crates/localdesk-app",
+    "crates/localdesk-web",
 ]
 
 [workspace.package]

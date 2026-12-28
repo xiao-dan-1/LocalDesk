@@ -1,0 +1,242 @@
+//! One authenticated WebSocket owns one supervised QUIC client at a time.
+mod events;
+mod video;
+mod input;
+
+use crate::{cli::GatewayArgs,http::{Reader,Writer},ws::{self,Frame}};
+use anyhow::{Context,Result,bail};
+use base64::{engine::general_purpose::STANDARD,Engine as _};
+use localdesk_proto::{ClientCapabilities,ControlMsg,NegotiatedVideo,MAX_CLIPBOARD_TEXT_BYTES,
+    is_valid_png_header,unix_now_us};
+use localdesk_session::{ClientSessionEngine,ClientSessionHandle,FileKnownHostStore,
+    SupervisedSession,Supervision,SupervisorEvent,UnlockOptions,WelcomeInfo,
+    connect_with_store,parse_welcome_info,state::{SessionState,lock_unpoison}};
+use localdesk_transport::{ClientSession,DisconnectKind,SessionHandle};
+use serde_json::{Value,json};
+use std::{sync::{Arc,Mutex,atomic::Ordering},time::Duration};
+use tokio::{sync::{mpsc,oneshot,watch,Notify},time::timeout};
+use video::{VideoQueue,VideoSink};
+
+const IO_LIMIT:Duration = Duration::from_secs(5);
+type Current = Arc<Mutex<Option<(ClientSessionHandle,Arc<SessionState>)>>>;
+
+fn text(value:Value) -> Frame { Frame::Text(value.to_string().into_bytes()) }
+
+struct Output {
+    ctrl_tx:mpsc::Sender<Frame>,
+    video_tx:Arc<VideoQueue>,
+    barrier:Mutex<Option<(u64,oneshot::Sender<()>)>>,
+    overloaded:Notify,
+}
+
+impl Output {
+    fn emit(&self,value:Value) {
+        // A saturated control channel signals a stalled peer. Never silently
+        // lose a state transition or let video occupy any control slots.
+        if self.ctrl_tx.try_send(text(value)).is_err() { self.overloaded.notify_one(); }
+    }
+
+    async fn release(&self,handle:ClientSessionHandle) {
+        if !handle.release_all_inputs() { return }
+        // The pong is ordered after ReleaseAll on the same reliable stream.
+        let stamp = unix_now_us();
+        let (tx,rx) = oneshot::channel();
+        *lock_unpoison(&self.barrier) = Some((stamp,tx));
+        if handle.ping(stamp) {
+            let _ = timeout(Duration::from_millis(350),rx).await;
+        }
+    }
+}
+
+async fn writer_loop(mut writer:Writer,mut ctrl:mpsc::Receiver<Frame>,video:Arc<VideoQueue>) -> Result<()> {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            msg = ctrl.recv() => match msg {Some(f)=>f,None=>return Ok(())},
+            item = video.next() => {
+                if let Some(config) = item.config {
+                    let frame = Frame::Text(serde_json::to_vec(&config)?);
+                    timeout(IO_LIMIT,ws::write_frame(&mut writer,&frame)).await??;
+                }
+                Frame::Binary(item.frame)
+            }
+        };
+        timeout(IO_LIMIT,ws::write_frame(&mut writer,&frame)).await??;
+        if matches!(frame,Frame::Close(_)) {return Ok(())}
+    }
+}
+
+struct Supervisor {
+    lifecycle:SessionState,
+    current:Current,
+    output:Arc<Output>,
+    opts:UnlockOptions,
+    name:String,
+    caps:ClientCapabilities,
+    avcc:bool,
+}
+
+impl SupervisedSession for Supervisor {
+    type Decoder = ();
+    type Workers = ClientSessionEngine;
+
+    fn state(&self) -> &SessionState { &self.lifecycle }
+
+    fn start(&self,generation:u64,session:ClientSession,info:&WelcomeInfo,_:()) -> Self::Workers {
+        let state = Arc::new(SessionState::default());
+        let ir = matches!(info.video,NegotiatedVideo::Stream {intra_refresh:true,..});
+        self.output.emit(json!({"type":"welcome","generation":generation,
+            "host_name":info.host_name,"width":info.stream_w,"height":info.stream_h,
+            "codec":"h264","chroma":"4:2:0","intra_refresh":ir,
+            "encapsulation":if self.avcc {"avcc"} else {"annexb"},"encoder":info.raw_encoder_name}));
+        ClientSessionEngine::connect_once(session,info,state.clone(),generation,|handle| {
+            *lock_unpoison(&self.current) = Some((handle.clone(),state.clone()));
+            (VideoSink {video_tx:self.output.video_tx.clone(),avcc:self.avcc,intra_refresh:ir},
+                events::Events::new(state,self.output.clone()),())
+        }).0
+    }
+
+    async fn wait(engine:&mut Self::Workers) { engine.wait().await; }
+    fn connection(engine:&Self::Workers) -> &SessionHandle { &engine.handle.conn_handle }
+    async fn finish(engine:Self::Workers,reason:&'static [u8]) { engine.abort_and_close(reason).await; }
+    fn mark_closed(&self) {
+        self.lifecycle.close_flag().store(true,Ordering::Release);
+        lock_unpoison(&self.current).take();
+        self.output.video_tx.invalidate();
+    }
+    fn enter_reconnecting(&self,_:&str) {
+        lock_unpoison(&self.current).take();
+        self.output.video_tx.invalidate();
+    }
+    fn update_reconnect_banner(&self,_:String) {}
+    async fn reconnect(&self) -> Result<(ClientSession,ControlMsg)> {
+        connect_with_store(&self.opts,&self.name,self.caps.clone(),&FileKnownHostStore).await
+    }
+    fn decoder(&self,_:&WelcomeInfo) -> Result<()> { Ok(()) }
+}
+
+fn ended(kind:DisconnectKind) -> Frame {
+    let reason = match kind {
+        DisconnectKind::EvictedByTakeover => "evicted_by_takeover",
+        DisconnectKind::AuthRejected => "auth_rejected",
+        DisconnectKind::ProtocolError => "protocol_error",
+        DisconnectKind::LocalClose => "local_close",
+        DisconnectKind::Recoverable(_) => "recoverable",
+    };
+    text(json!({"type":"session_ended","reason":reason,"retryable":false,"message":reason.replace('_'," ")}))
+}
+
+#[derive(serde::Deserialize)]
+struct Hello {
+    #[serde(rename="type")]
+    kind:String,
+    codecs:Vec<String>,
+    allow_intra_refresh:bool,
+    encapsulation:String,
+}
+
+async fn hello(reader:&mut Reader,writer:&mut Writer) -> Result<Hello> {
+    loop {
+        match reader.next().await? {
+            Frame::Ping(data) => ws::write_frame(writer,&Frame::Pong(data)).await?,
+            Frame::Pong(_) => (),
+            Frame::Text(data) => {
+                let msg:Hello = serde_json::from_slice(&data)?;
+                if msg.kind!="client_hello" || !msg.codecs.iter().any(|c| c=="h264")
+                    || !matches!(msg.encapsulation.as_str(),"annexb"|"avcc") {
+                    bail!("invalid client hello")
+                }
+                return Ok(msg)
+            }
+            _ => bail!("expected client hello"),
+        }
+    }
+}
+
+fn replaced() -> Frame { ws::close(4001,"replaced by newer browser tab") }
+
+pub(crate) async fn run(args:GatewayArgs,opts:UnlockOptions,mut reader:Reader,
+    mut writer:Writer,mut replace:oneshot::Receiver<()>) {
+    let first = tokio::select! {
+        _ = &mut replace => Err(replaced()),
+        result = timeout(IO_LIMIT,hello(&mut reader,&mut writer)) => match result {
+            Ok(Ok(h)) => Ok(h),
+            _ => Err(ws::close(1002,"invalid hello")),
+        }
+    };
+    let hello = match first {
+        Ok(h)=>h,
+        Err(close)=>{let _ = ws::write_frame(&mut writer,&close).await; return}
+    };
+    let (ctrl_tx,ctrl_rx) = mpsc::channel(64);
+    let output = Arc::new(Output {ctrl_tx,video_tx:Arc::default(),
+        barrier:Mutex::default(),overloaded:Notify::new()});
+    let current = Current::default();
+    let supervisor = Supervisor {lifecycle:SessionState::default(),current:current.clone(),
+        output:output.clone(),opts,caps:args.capabilities(hello.allow_intra_refresh),
+        name:args.name,avcc:args.avcc_fallback || hello.encapsulation=="avcc"};
+    let initial = tokio::select! {
+        _ = &mut replace => {let _ = ws::write_frame(&mut writer,&replaced()).await;return}
+        result = supervisor.reconnect() => result.and_then(|(s,w)| Ok((s,parse_welcome_info(w,"web")?,()))),
+    };
+    let initial = match initial {
+        Ok(t)=>t,
+        Err(err)=>{
+            let kind = if err.is::<localdesk_transport::PairingRejectedError>() {DisconnectKind::AuthRejected}
+                else if localdesk_session::is_non_retryable_connect_error(&err) {DisconnectKind::ProtocolError}
+                else {DisconnectKind::Recoverable(String::new())};
+            let _ = ws::write_frame(&mut writer,&ended(kind)).await;
+            let _ = ws::write_frame(&mut writer,&ws::close(1000,"connection failed")).await;
+            return;
+        }
+    };
+    let (stop,closed) = watch::channel(false);
+    let (events,mut rx) = mpsc::unbounded_channel();
+    let config = Supervision {auto_reconnect:!args.no_reconnect,encoder_label:"web".into(),
+        policy:Default::default(),event_tx:Some(events),closed};
+    let task = tokio::spawn(ClientSessionEngine::run_supervised(supervisor,initial,config));
+    let mut writing = tokio::spawn(writer_loop(writer,ctrl_rx,output.video_tx.clone()));
+    let reading = input::read(reader,&output,&current);
+    tokio::pin!(reading);
+    let mut ticks = tokio::time::interval(Duration::from_secs(1));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let close = loop {
+        tokio::select! {
+            biased;
+            _ = &mut replace => break replaced(),
+            _ = output.ctrl_tx.closed() => break ws::close(1001,"writer stopped"),
+            _ = output.overloaded.notified() => break ws::close(1013,"slow client"),
+            event = rx.recv() => match event {
+                Some(SupervisorEvent::Connected(_))=>(),
+                Some(SupervisorEvent::Reconnecting(attempt))=>output.emit(json!({
+                    "type":"status","phase":"reconnecting","attempt":attempt,"banner":format!("Reconnecting #{attempt}")})),
+                terminal => {
+                    let kind = match terminal {
+                        Some(SupervisorEvent::Stopped(kind))=>kind,
+                        _=>DisconnectKind::LocalClose,
+                    };
+                    let _ = timeout(IO_LIMIT,output.ctrl_tx.send(ended(kind))).await;
+                    break ws::close(1000,"session ended")
+                }
+            },
+            frame = &mut reading => break frame,
+            _ = ticks.tick() => {
+                if let Some((handle,state)) = lock_unpoison(&current).as_ref() {
+                    let stats = handle.snapshot_stats();
+                    output.emit(json!({"type":"stats","quic_rtt_ms":stats.transport.rtt_us as f64/1000.,
+                        "frames_received":stats.counters.frames_received,"idr_frames":stats.counters.idr_frames,
+                        "video_bytes":stats.counters.video_bytes,"clock_offset_us":state.clock_offset_us.load(Ordering::Acquire)}));
+                }
+            }
+        }
+    };
+    let active = lock_unpoison(&current).take();
+    if let Some((handle,_)) = active { output.release(handle).await; }
+    let _ = timeout(IO_LIMIT,output.ctrl_tx.send(close)).await;
+    if timeout(IO_LIMIT,&mut writing).await.is_err() {
+        writing.abort();
+        let _ = writing.await;
+    }
+    let _ = stop.send(true);
+    let _ = task.await;
+}

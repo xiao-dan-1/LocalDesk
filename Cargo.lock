@@ -873,6 +873,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "localdesk-web"
+version = "1.15.1"
+dependencies = [
+ "anyhow",
+ "base64",
+ "bytes",
+ "clap",
+ "localdesk-core",
+ "localdesk-proto",
+ "localdesk-session",
+ "localdesk-transport",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"

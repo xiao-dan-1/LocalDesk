@@ -2372,7 +2372,7 @@ fn workspace_and_app_layer_boundary_fitness() {
     let packages = metadata["packages"].as_array().unwrap();
     let expected = BTreeSet::from([
         "localdesk-cli", "localdesk-session", "localdesk-app", "localdesk-proto", "localdesk-core", "localdesk-transport",
-        "localdesk-media", "localdesk-capture-linux", "localdesk-capture-windows",
+        "localdesk-media", "localdesk-capture-linux", "localdesk-capture-windows", "localdesk-web",
     ]);
     let mut seen = BTreeSet::new();
     let mut checked = BTreeSet::new();
@@ -2382,6 +2382,7 @@ fn workspace_and_app_layer_boundary_fitness() {
         checked.insert(Path::new(package["manifest_path"].as_str().unwrap()).to_owned());
         for dep in package["dependencies"].as_array().unwrap() {
             let target = dep["name"].as_str().unwrap();
+            assert!(!(matches!(name,"localdesk-app" | "localdesk-cli") && target=="localdesk-web"), "forbidden dependency {name} -> {target}");
             if name == "localdesk-cli" {
                 let permitted = match target {
                     "localdesk-core" | "localdesk-proto" | "localdesk-transport" | "localdesk-session"
@@ -2395,6 +2396,14 @@ fn workspace_and_app_layer_boundary_fitness() {
             if name == "localdesk-session" {
                 assert!(matches!(target, "localdesk-proto" | "localdesk-core" | "localdesk-transport"
                     | "anyhow" | "bytes" | "tokio" | "tracing"), "forbidden dependency {name} -> {target}");
+                continue;
+            }
+            if name == "localdesk-web" {
+                let permitted = matches!(target,
+                    "localdesk-proto" | "localdesk-core" | "localdesk-transport" | "localdesk-session"
+                    | "anyhow" | "base64" | "bytes" | "clap" | "rand" | "serde" | "serde_json"
+                    | "tokio" | "tracing" | "tracing-subscriber");
+                assert!(permitted, "forbidden dependency {name} -> {target}");
                 continue;
             }
             if dep["kind"] == "dev" || !target.starts_with("localdesk-") {
