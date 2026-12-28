@@ -6,7 +6,10 @@ import com.localdesk.android.storage.*
 import com.localdesk.android.video.*
 import java.io.File
 import java.io.IOException
+import java.net.*
 import java.util.concurrent.*
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import org.junit.*
 import org.junit.rules.TemporaryFolder
@@ -82,6 +85,7 @@ class LiveHostJnaE2eTest {
             check(reloaded.load().single().token == token && !String(disk.read()!!).contains(token))
             stream(cfg.copy(tofu = false, token = null), reloaded)
             println("Encrypted pin reloaded, tokenless reconnect and clean shutdown PASS")
+            backgroundTimeout(cfg)
         } finally {
             host.destroy()
             if (!host.waitFor(4, TimeUnit.SECONDS)) host.destroyForcibly().waitFor()
@@ -97,6 +101,89 @@ class LiveHostJnaE2eTest {
         }
         check(nvenc) { "Host did not initialize native_h264_nvenc at stream resolution" }
         println("Host verified native_h264_nvenc 1920x1080 ir=false")
+    }
+
+    // Only the ephemeral loopback host is reachable through this relay. Dropping both
+    // directions exercises the real QUIC idle timeout without changing device networking.
+    private fun backgroundTimeout(cfg: FfiConnectConfig) {
+        val host = InetSocketAddress("127.0.0.1", cfg.address.substringAfterLast(':').toInt())
+        val relay = DatagramSocket(InetSocketAddress("127.0.0.1", 0))
+        val blocked = AtomicBoolean(false)
+        val attempts = AtomicInteger()
+        val forwarder = thread(isDaemon = true, name = "test-loopback") {
+            var peer: SocketAddress? = null
+            val buffer = ByteArray(65535)
+            try {
+                while (!relay.isClosed) {
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    relay.receive(packet)
+                    if (blocked.get()) continue
+                    val source = packet.socketAddress
+                    if (source == host) {
+                        packet.socketAddress = peer ?: continue
+                    } else {
+                        if (peer != source) attempts.incrementAndGet()
+                        peer = source
+                        packet.socketAddress = host
+                    }
+                    relay.send(packet)
+                }
+            } catch (e: SocketException) {
+                if (!relay.isClosed) throw e
+            }
+        }
+        try {
+            val store = EncryptedKnownHostStore(AtomicFileByteStore(File(home.root, "resume.enc")), JvmAesGcmSecretBox())
+            val events = Consumer()
+            val remote = cfg.copy(address = "127.0.0.1:${relay.localPort}")
+            val client = FfiSessionClient.connect(remote, store, events)
+            try {
+                fun awaitIdr(generation: ULong) {
+                    var connected = false
+                    var idr = false
+                    while (!connected || !idr) {
+                        when (val event = events.receive()) {
+                            is FfiSessionEvent.Connected -> {
+                                check(event.generation == generation)
+                                connected = true
+                            }
+                            is FfiSessionEvent.Ended -> error("Unexpected end: ${event.kind}")
+                            is FfiSessionEvent.Reconnecting -> check(generation == 2uL && event.attempt == 1u)
+                            is FfiEncodedFrame -> if (event.generation == generation && event.isKeyframe) {
+                                check(analyzeAnnexb(event.codec, event.payload).isKeyframe)
+                                idr = true
+                            }
+                        }
+                    }
+                }
+                awaitIdr(1u)
+                check(client.enterBackground())
+                blocked.set(true)
+                val disconnected = System.nanoTime()
+                val paused = FfiSessionPhase.Reconnecting("PAUSED IN BACKGROUND")
+                while (client.phase() != paused) {
+                    check(System.nanoTime() - disconnected < 20_000_000_000L) { "No background pause after timeout" }
+                    Thread.sleep(20)
+                }
+                val timeoutMs = (System.nanoTime() - disconnected) / 1_000_000
+                check(!client.reconnectNow())
+                blocked.set(false)
+                Thread.sleep(1200)
+                check(client.phase() == paused && attempts.get() == 1)
+                val start = System.nanoTime()
+                check(client.enterForeground())
+                awaitIdr(2u)
+                val elapsed = (System.nanoTime() - start) / 1_000_000
+                check(elapsed < 1000) { "Foreground recovery took $elapsed ms" }
+                println("QUIC timeout ${timeoutMs}ms, no background redial for 1200ms, generation 2 Connected + IDR ${elapsed}ms")
+            } finally {
+                shutdown(client)
+            }
+        } finally {
+            relay.close()
+            forwarder.join(1000)
+            check(!forwarder.isAlive)
+        }
     }
 
     private fun shutdown(client: FfiSessionClient) {

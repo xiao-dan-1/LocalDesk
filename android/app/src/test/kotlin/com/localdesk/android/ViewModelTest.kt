@@ -1,5 +1,7 @@
 package com.localdesk.android
 
+import com.localdesk.android.input.*
+import com.localdesk.android.session.resolveTarget
 import com.localdesk.android.storage.*
 import com.localdesk.android.ui.errorText
 import kotlinx.coroutines.*
@@ -18,7 +20,14 @@ class ViewModelTest {
     private val store by lazy { EncryptedKnownHostStore(disk, JvmAesGcmSecretBox()) }
     private val calls = mutableListOf<String>()
     private lateinit var consumer: FfiSessionConsumer
+    private var bytes = 0uL
     private val native = object : FfiSessionClient(NoHandle) {
+        override fun phase() = FfiSessionPhase.Connected(false, null)
+        override fun snapshotStats() = FfiSessionStats(0u, bytes, 0u, 0u, 0u, 0u, 0u, 0u)
+        override fun sendMouseMove(x: Float, y: Float) = calls.add("move $x")
+        override fun sendMouseWheel(dx: Int, dy: Int) = calls.add("wheel $dx $dy")
+        override fun sendMouseButton(button: FfiMouseButton, pressed: Boolean, x: Float?, y: Float?) =
+            calls.add("button $pressed")
         override fun releaseAllInputs() = calls.add("release")
         override fun enterBackground() = calls.add("pause")
         override fun enterForeground() = calls.add("resume")
@@ -119,5 +128,105 @@ class ViewModelTest {
         assertTrue(echo.accept(Clip.Png(byteArrayOf(42))))
         assertFalse(echo.accept(Clip.Png(byteArrayOf(42))))
         assertTrue(echo.accept(Clip.Text("你好")))
+    }
+
+    @Test fun failedConnectionRetainsOnlyNonSecretDraftAndSensitivity() {
+        val draft = ConnectDraft("192.0.2.1", "Desk", "ab".repeat(32), false, true)
+        model.updateDraft(draft)
+        main.scheduler.runCurrent()
+        val address = checkNotNull(resolveTarget(draft.address, emptyList()))
+        assertEquals("192.0.2.1:9443", address)
+        model.connect(config.copy(address = address, alias = draft.alias, token = "test-only", fingerprint = draft.pin))
+        val desktop = checkNotNull(model.desktop.value)
+        desktop.setSensitivity(TrackpadSensitivity.FAST)
+        consumer.onEvent(FfiSessionEvent.Ended(FfiDisconnectKind.AUTH_REJECTED))
+        main.scheduler.advanceUntilIdle()
+        assertEquals(draft, model.connectDraft.value)
+        assertEquals(FfiDisconnectKind.AUTH_REJECTED, model.lobby.value.error)
+        val tofuDraft = draft.copy(pin = "", tofu = true)
+        model.updateDraft(tofuDraft)
+        model.connect(config.copy(tofu = true))
+        assertEquals(TrackpadSensitivity.FAST, model.desktop.value?.state?.value?.sensitivity)
+        model.disconnect()
+        main.scheduler.advanceUntilIdle()
+        assertEquals(tofuDraft, model.connectDraft.value)
+    }
+
+    private fun openDesktop(): Desktop {
+        val desktop = Desktop(CoroutineScope(main), { _, _ -> fail() }, nowMs = { main.scheduler.currentTime })
+        desktop.open(config, store, { _, _, _ -> native }, main)
+        main.scheduler.runCurrent()
+        return desktop
+    }
+
+    @Test fun remoteMetadataCannotRollBackPredictedMotion() {
+        val desktop = openDesktop()
+        val local = Point(.7f, .8f)
+        val remote = FfiCursorSnapshot(true, true, .1f, .2f, null, 2u)
+        val viewer = desktop.state.value
+        desktop.onGesture(true)
+        desktop.move(local)
+        main.scheduler.advanceTimeBy(300)
+        fun remoteUpdate() {
+            desktop.onEvent(FfiSessionEvent.CursorUpdated(remote))
+            main.scheduler.runCurrent()
+        }
+        remoteUpdate()
+        assertEquals(CursorUiState(local, remote), desktop.cursor.value)
+        desktop.onGesture(false)
+        main.scheduler.advanceTimeBy(249)
+        remoteUpdate()
+        assertEquals(local, desktop.cursor.value.point)
+        main.scheduler.advanceTimeBy(1)
+        remoteUpdate()
+        assertEquals(Point(.1f, .2f), desktop.cursor.value.point)
+        assertSame(viewer, desktop.state.value)
+        desktop.close(FfiDisconnectKind.LOCAL_CLOSE)
+        main.scheduler.advanceUntilIdle()
+    }
+
+    @Test fun motionFlushesBeforeBarriersAndAtRest() {
+        val desktop = openDesktop()
+        fun move(x: Float) = desktop.move(Point(x, .5f))
+        move(.1f)
+        move(.2f)
+        move(.3f)
+        assertEquals(listOf("move 0.1"), calls)
+        desktop.wheel(1, -1)
+        move(.4f)
+        desktop.button(FfiMouseButton.LEFT, true, Point(.4f, .5f))
+        move(.5f)
+        desktop.releaseAllInputs()
+        move(.6f)
+        main.scheduler.advanceTimeBy(6)
+        main.scheduler.runCurrent()
+        assertEquals(listOf("move 0.1", "move 0.3", "wheel 1 -1", "move 0.4", "button true",
+            "move 0.5", "release", "move 0.6"), calls)
+        desktop.close(FfiDisconnectKind.LOCAL_CLOSE)
+        main.scheduler.advanceUntilIdle()
+    }
+
+    @Test fun bitrateUsesDeltasAndReconnectResetsSampling() {
+        val desktop = openDesktop()
+        fun sample(value: ULong) {
+            bytes = value
+            main.scheduler.advanceTimeBy(1000)
+            main.scheduler.runCurrent()
+        }
+        sample(500_000u)
+        assertNull(desktop.state.value.bitrateKbps)
+        sample(1_500_000u)
+        assertEquals(8000.0, desktop.state.value.bitrateKbps!!, .001)
+        desktop.onEvent(FfiSessionEvent.Reconnecting(1u))
+        main.scheduler.runCurrent()
+        assertTrue(desktop.state.value.reconnecting)
+        assertTrue(desktop.reconnectNow())
+        assertEquals("reconnect", calls.last())
+        desktop.onEvent(FfiSessionEvent.Connected(2u))
+        sample(10u)
+        assertNull(desktop.state.value.bitrateKbps)
+        assertFalse(desktop.state.value.reconnecting)
+        desktop.close(FfiDisconnectKind.LOCAL_CLOSE)
+        main.scheduler.advanceUntilIdle()
     }
 }

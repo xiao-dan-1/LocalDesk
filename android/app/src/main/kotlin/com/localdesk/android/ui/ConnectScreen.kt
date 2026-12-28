@@ -13,7 +13,8 @@ import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.localdesk.android.*
-import com.localdesk.android.session.normalizeAddress
+import com.localdesk.android.session.SavedHostEntry
+import com.localdesk.android.session.resolveTarget
 import uniffi.localdesk_ffi.*
 
 internal fun errorText(error: FfiDisconnectKind) = when (error) {
@@ -28,14 +29,15 @@ internal fun errorText(error: FfiDisconnectKind) = when (error) {
 @Composable
 fun ConnectScreen(model: LocalDeskViewModel) {
     val lobby by model.lobby.collectAsStateWithLifecycle()
-    var address by remember { mutableStateOf("") }
-    var alias by remember { mutableStateOf("") }
+    val draft by model.connectDraft.collectAsStateWithLifecycle()
     var secret by remember { mutableStateOf("") }
-    var pin by remember { mutableStateOf("") }
-    var tofu by remember { mutableStateOf(false) }
-    var advanced by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<String?>(null) }
-    val target = normalizeAddress(address)
+    val address = draft.address
+    val alias = draft.alias
+    val pin = draft.pin
+    val tofu = draft.tofu
+    val advanced = draft.advanced
+    val target = resolveTarget(address, lobby.hosts.map { SavedHostEntry(it.address, it.alias) })
     val saved = lobby.hosts.find { it.address == target }
     val fingerprint = pin.trim().replace(":", "").lowercase()
     val invalidPin = fingerprint.isNotEmpty() && !fingerprint.matches(Regex("[0-9a-f]{64}"))
@@ -43,15 +45,18 @@ fun ConnectScreen(model: LocalDeskViewModel) {
     val blocked = lobby.error == FfiDisconnectKind.KNOWN_HOST_STORE
     val newHost = saved == null && fingerprint.isEmpty()
 
+    val canConnect = !blocked && !lobby.busy && target != null && !invalidPin && !invalidToken &&
+        (!newHost || tofu) && (saved != null || secret.isNotEmpty())
+
     fun connect(host: SavedHost? = null) {
         val config = if (host != null) {
-            tofu = false
             FfiConnectConfig(host.address, null, null, null, false, true, FfiEncapsulation.ANNEX_B)
         } else {
             FfiConnectConfig(target ?: return, fingerprint.ifEmpty { null }, secret.ifEmpty { null },
                 alias.trim().ifEmpty { null }, newHost && tofu, true, FfiEncapsulation.ANNEX_B)
         }
         secret = ""
+        if (host != null) model.updateDraft(ConnectDraft(host.address, host.alias.orEmpty()))
         model.connect(config)
     }
 
@@ -65,30 +70,30 @@ fun ConnectScreen(model: LocalDeskViewModel) {
             lobby.error?.let {
                 Text(errorText(it), color = MaterialTheme.colorScheme.error)
                 if (blocked) OutlinedButton(onClick = { confirm = "" }) { Text("重置信任记录") }
+                if (!blocked) OutlinedButton(onClick = { connect() }, enabled = canConnect) { Text("重试") }
             }
-            OutlinedTextField(address, { address = it; tofu = false }, Modifier.fillMaxWidth(),
-                label = { Text("主机 IP 地址") }, placeholder = { Text("192.168.1.10:9876") },
+            OutlinedTextField(address, { model.updateDraft(draft.copy(address = it, tofu = false)) }, Modifier.fillMaxWidth(),
+                label = { Text("主机地址或别名") }, placeholder = { Text("192.168.1.10:9443") },
                 isError = address.isNotBlank() && target == null,
-                supportingText = { Text(if (saved != null) "已信任 · ${saved.fingerprint.take(16)}…" else "支持 IPv4 和 IPv6，默认端口 9876") },
-                singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
+                supportingText = { Text(if (saved != null) "已信任 · ${saved.fingerprint.take(16)}…" else "支持 IPv4、IPv6 或已保存别名，默认端口 9443") },
+                singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text))
             OutlinedTextField(secret, { secret = it }, Modifier.fillMaxWidth(),
                 label = { Text(if (saved == null) "配对口令" else "配对口令（留空复用）") },
                 isError = invalidToken, singleLine = true, visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-            TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起高级设置" else "别名与指纹验证") }
+            TextButton(onClick = { model.updateDraft(draft.copy(advanced = !advanced)) }) { Text(if (advanced) "收起高级设置" else "别名与指纹验证") }
             if (advanced || pin.isNotBlank()) {
-                OutlinedTextField(alias, { alias = it }, Modifier.fillMaxWidth(), singleLine = true,
+                OutlinedTextField(alias, { model.updateDraft(draft.copy(alias = it)) }, Modifier.fillMaxWidth(), singleLine = true,
                     label = { Text("别名（可选）") })
-                OutlinedTextField(pin, { pin = it; tofu = false }, Modifier.fillMaxWidth(), isError = invalidPin,
+                OutlinedTextField(pin, { model.updateDraft(draft.copy(pin = it, tofu = false)) }, Modifier.fillMaxWidth(), isError = invalidPin,
                     label = { Text("SHA-256 指纹（64 位十六进制）") })
             }
             if (newHost) Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(tofu, { tofu = it })
+                Checkbox(tofu, { model.updateDraft(draft.copy(tofu = it)) })
                 Text("信任首次连接的主机并保存指纹。请仅在可信网络中启用。", style = MaterialTheme.typography.bodyMedium)
             }
             Button(onClick = { connect() }, modifier = Modifier.fillMaxWidth().height(52.dp),
-                enabled = !blocked && !lobby.busy && target != null && !invalidPin && !invalidToken &&
-                    (!newHost || tofu) && (saved != null || secret.isNotEmpty())) { Text("连接桌面") }
+                enabled = canConnect) { Text("连接桌面") }
 
             if (lobby.hosts.isNotEmpty()) Text("已保存的主机", style = MaterialTheme.typography.titleMedium)
             lobby.hosts.forEach { host ->
@@ -99,10 +104,7 @@ fun ConnectScreen(model: LocalDeskViewModel) {
                         Row {
                             TextButton(onClick = { connect(host) }) { Text("连接") }
                             TextButton(onClick = {
-                                address = host.address
-                                alias = host.alias.orEmpty()
-                                tofu = false
-                                pin = ""
+                                model.updateDraft(ConnectDraft(host.address, host.alias.orEmpty()))
                                 secret = ""
                             }) { Text("填入") }
                             TextButton(onClick = { confirm = host.address }) { Text("忘记") }
@@ -119,7 +121,7 @@ fun ConnectScreen(model: LocalDeskViewModel) {
             confirmButton = {
                 TextButton(onClick = {
                     confirm = null
-                    tofu = false
+                    model.updateDraft(draft.copy(tofu = false))
                     if (host.isEmpty()) model.reset() else model.forget(host)
                 }) { Text("确认删除") }
             },

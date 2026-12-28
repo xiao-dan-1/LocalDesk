@@ -17,6 +17,7 @@ class AndroidTouchAdapter(
         if (event.actionMasked != MotionEvent.ACTION_MOVE) view.removeCallbacks(hold)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                touch.onHaptic = { view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
                 touch.pointerDown(pointers, event.eventTime)
                 if (pointers.size == 1) view.postDelayed(hold, 450L)
             }

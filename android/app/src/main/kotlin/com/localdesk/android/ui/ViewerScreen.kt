@@ -26,6 +26,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import android.view.WindowManager
 import androidx.lifecycle.*
 import androidx.lifecycle.compose.*
 import com.localdesk.android.*
@@ -41,11 +42,13 @@ fun ViewerScreen(desktop: Desktop, window: Window, disconnect: () -> Unit) {
     var ime by remember { mutableStateOf(false) }
     BackHandler { if (ime) ime = false else desktop.tools() }
     DisposableEffect(window) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val bars = WindowCompat.getInsetsController(window, window.decorView)
         val original = bars.systemBarsBehavior
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         bars.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             bars.systemBarsBehavior = original
             bars.show(WindowInsetsCompat.Type.systemBars())
         }
@@ -55,6 +58,19 @@ fun ViewerScreen(desktop: Desktop, window: Window, disconnect: () -> Unit) {
         VideoSurface(desktop, state)
         Column(Modifier.safeDrawingPadding().padding(12.dp)) {
             OsdOverlay(state, hud)
+        }
+        if (state.status != "已连接") {
+            Surface(Modifier.align(Alignment.Center), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface.copy(alpha = .94f)) {
+                Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(state.status, style = MaterialTheme.typography.titleMedium)
+                    Row {
+                        if (state.reconnecting) {
+                            TextButton(onClick = { desktop.reconnectNow() }) { Text("立即重连") }
+                        }
+                        TextButton(onClick = disconnect) { Text("断开") }
+                    }
+                }
+            }
         }
         Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding().imePadding().padding(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -73,6 +89,10 @@ fun ViewerScreen(desktop: Desktop, window: Window, disconnect: () -> Unit) {
                         TextButton(onClick = { ime = !ime }) { Text("键盘") }
                         TextButton(onClick = { hud = !hud }) { Text(if (hud) "隐藏统计" else "延迟统计") }
                         TextButton(onClick = { monitors = true }) { Text("显示器") }
+                        TextButton(onClick = {
+                            val options = TrackpadSensitivity.entries
+                            desktop.setSensitivity(options[(state.sensitivity.ordinal + 1) % options.size])
+                        }) { Text("灵敏度 · ${state.sensitivity.label}") }
                         TextButton(onClick = desktop::sync) { Text(if (state.sync) "剪贴板同步 · 开" else "剪贴板同步 · 关") }
                         TextButton(onClick = desktop::refreshFrame) { Text("刷新 IDR") }
                     }
@@ -125,15 +145,21 @@ private fun VideoSurface(desktop: Desktop, state: Viewer) {
             ViewportTransform(size.width, size.height, state.width, state.height)
         }
         val context = LocalContext.current
-        val touch = remember(viewport) {
-            TouchGestureController(viewport, desktop, ViewConfiguration.get(context).scaledTouchSlop.toFloat(), toggleBar = desktop::tools)
-                .also { it.mode = state.mode }
+        val touch = remember(desktop, viewport) {
+            TouchGestureController(viewport, desktop, ViewConfiguration.get(context).scaledTouchSlop.toFloat(),
+                density = context.resources.displayMetrics.density, onGesture = desktop::onGesture,
+                toggleBar = desktop::tools)
         }
         DisposableEffect(touch) {
+            touch.mode = state.mode
+            touch.sensitivity = state.sensitivity
+            touch.cursor = desktop.cursor.value.point
             desktop.gestures = touch
             onDispose {
-                desktop.clearInputs()
-                desktop.gestures = null
+                if (desktop.gestures === touch) {
+                    desktop.clearInputs()
+                    desktop.gestures = null
+                }
             }
         }
         var bounds by remember(viewport) { mutableStateOf(viewport.bounds()) }
@@ -147,8 +173,10 @@ private fun VideoSurface(desktop: Desktop, state: Viewer) {
                         private var output: AndroidOutputSurface? = null
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             output = AndroidOutputSurface(holder.surface).also(desktop.video::surfaceCreated)
+                            desktop.surfaceReady()
                         }
                         override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            desktop.surfaceLost()
                             output?.let(desktop.video::surfaceDestroyed)
                             output = null
                         }
@@ -166,13 +194,7 @@ private fun VideoSurface(desktop: Desktop, state: Viewer) {
                     .apply { leftMargin = bounds.left; topMargin = bounds.top }
             }
         })
-        val cursor = state.cursor
-        val x = cursor?.x
-        val y = cursor?.y
-        if (x != null && y != null) {
-            CursorOverlay(cursor, viewport.project(Point(x, y)),
-                bounds.width.toFloat() / state.width, bounds.height.toFloat() / state.height)
-        }
+        CursorOverlay(desktop.cursor, state.mode, bounds, state.width, state.height)
     }
 }
 
