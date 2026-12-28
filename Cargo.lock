@@ -855,7 +855,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "localdesk-app"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-capture-linux"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-capture-windows"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "localdesk-core",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-cli"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-core"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-ffi"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "localdesk-core",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-media"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-proto"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "bincode",
  "serde",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-session"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-transport"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "localdesk-web"
-version = "1.16.0"
+version = "1.16.1"
 dependencies = [
  "anyhow",
  "base64",

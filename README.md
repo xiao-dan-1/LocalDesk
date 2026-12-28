@@ -22,7 +22,7 @@ One question guides our architecture, performance optimizations, and feature cho
 
 ## Release status
 
-The current Linux and Windows release is [v1.16.0](CHANGELOG.md#1160---2026-12-28). It adds ALPN `localdesk-v5`, the reusable `localdesk-session` crate, headless `localdesk-ctl` automation, the zero-transcode `localdesk-web` gateway, the `localdesk-ffi` mobile engine and a native Android client.
+The current Linux and Windows release is [v1.16.1](CHANGELOG.md#1161---2026-12-29). Building on [v1.16.0](CHANGELOG.md#1160---2026-12-28), it unifies end-to-end video recovery, gives Web and FFI clients a shared bounded mailbox, and expands the release gate to 10 stages with `syn` AST boundary checks, QuickJS browser tests and Android verification.
 
 [v1.11.0](CHANGELOG.md#1110---2026-12-19) enabled CUDA-GL by default on compatible Windows systems and added opt-in per-frame diagnostics on both platforms.
 

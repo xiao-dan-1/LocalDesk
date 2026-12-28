@@ -4,6 +4,16 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-29
+
+### Fixed
+- **End-to-end video recovery contract** (`88f9286`, `7ff3f82`) centralized Host PLI admission in `localdesk-transport` (`pli.rs`) and receiver-driven retries in `localdesk-session` (`receive.rs`). The Host coalesces repair requests within the 250 ms throttle window. On a static desktop or after a lost IDR, receivers retry without a stream number until they accept a newer IDR. Desktop, Web and Android clients keep automatic recovery separate from explicit user refreshes and record recovery telemetry by source.
+- **FFI foreground video resume** (`a699bb1`) restored explicit decoder configuration on the first IDR after returning from the background. Subsequent IDRs with unchanged parameters no longer trigger redundant configuration sends.
+
+### Changed
+- **Shared bounded mailbox for Web and FFI** (`df12aca`, `ac0344b`) replaced separate video and event queues, overload disconnects and duplicate `KeyframeGate` logic with `Inbox` in `localdesk-session::mailbox`. It reserves space for each complete batch released by the reorder buffer, commits parameter-set updates at handoff and coalesces transient state independently of bounded lifecycle transitions. Input stays responsive during temporary WebSocket stalls. At the write deadline, the gateway closes persistently stalled connections with code `1013`.
+- **AST architecture checks, QuickJS browser tests and a 10-stage release gate** (`2bb7147`, `a53de8b`) replaced substring scans and splits at `#[cfg(test)]` with one `syn 2.0.119` AST analyzer in `crates/localdesk-app/tests/architecture.rs` that checks exact declaration kinds across production modules. On non-Windows platforms, `crates/localdesk-web/tests/web_js.rs` uses the `rquickjs` dev-dependency to run the unmodified browser ES modules `app.js`, `decoder.js` and `protocol.js`. The 10 stages of `./scripts/check.sh` now include Android unit tests, lint and live Host JNA end-to-end tests. Missing toolchains and stale test reports fail the Android gate unless explicitly skipped with `--no-android`.
+
 ## [1.16.0] - 2026-12-28
 
 ### Added

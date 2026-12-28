@@ -24,8 +24,8 @@ android {
         applicationId = "com.localdesk.android"
         minSdk = 28
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.16.0"
+        versionCode = 3
+        versionName = "1.16.1"
         ndk.abiFilters += "arm64-v8a"
     }
     buildFeatures { compose = true }
