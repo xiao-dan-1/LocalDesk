@@ -54,6 +54,9 @@ impl FfiVideoQueue {
         let mut q = lock_unpoison(&self.state);
         q.invalidate();
         q.paused = paused;
+        if !paused {
+            self.ready.notify_one();
+        }
     }
     pub fn close(&self) {
         let mut q = lock_unpoison(&self.state);

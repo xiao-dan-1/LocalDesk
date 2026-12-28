@@ -45,6 +45,7 @@ struct Consumer {
     slow: Option<Arc<Barrier>>,
     blocked: AtomicBool,
     last: Last,
+    resets: Option<mpsc::UnboundedSender<u64>>,
 }
 impl Consumer {
     fn pair() -> (Self, Rx) {
@@ -55,6 +56,7 @@ impl Consumer {
                 slow: None,
                 blocked: AtomicBool::new(false),
                 last: Arc::default(),
+                resets: None,
             },
             rx,
         )
@@ -62,6 +64,9 @@ impl Consumer {
 }
 impl FfiSessionConsumer for Consumer {
     fn on_stream_reset(&self, r: FfiStreamReset) {
+        if let Some(tx) = &self.resets {
+            let _ = tx.send(r.generation);
+        }
         assert_eq!(thread::current().name(), Some("localdesk-ffi-video"));
         assert_eq!(
             (r.codec, r.chroma, r.intra_refresh),
@@ -135,7 +140,8 @@ async fn accept(h: &QuicHost, rx: &mut Rx, generation: u64) -> HostSession {
         .unwrap()
         .unwrap();
     assert!(session.require_inline_headers);
-    assert!(matches!(event(rx).await,FfiSessionEvent::Connected{generation:g} if g==generation));
+    let connected = event(rx).await;
+    assert!(matches!(connected,FfiSessionEvent::Connected{generation:g} if g==generation));
     session
 }
 async fn open(consumer: Consumer, rx: &mut Rx) -> (QuicHost, HostSession, Arc<FfiSessionClient>) {
@@ -235,12 +241,9 @@ async fn tofu_encapsulations_and_reconnect() {
             FfiSessionEvent::Reconnecting { attempt: 1 }
         ));
         assert!(c.enter_background());
-        let mut new = accept(&h, &mut rx, 2).await;
-        assert!(matches!(
-            control(&mut new).await,
-            ControlMsg::SetStreaming { paused: true }
-        ));
+        assert!(timeout(Duration::from_millis(600), h.accept_incoming()).await.is_err());
         assert!(c.enter_foreground());
+        let new = accept(&h, &mut rx, 2).await;
         send(&new, 1, true).await;
         picture(&mut rx, mode, 1).await;
         stop(&c);
@@ -575,4 +578,90 @@ async fn failed_persistence_closes_connection() {
         reason.to_string().contains("known_hosts save failed"),
         "{reason}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_disconnect_waits_for_foreground() {
+    let (consumer, mut rx) = Consumer::pair();
+    let (h, s, c) = open(consumer, &mut rx).await;
+    assert!(!c.reconnect_now());
+    assert!(c.enter_background());
+    s.close("transient");
+    assert!(timeout(Duration::from_millis(1200), h.accept_incoming()).await.is_err());
+    assert!(!c.reconnect_now());
+    assert!(rx.try_recv().is_err());
+    assert!(matches!(c.phase(), FfiSessionPhase::Reconnecting { banner } if banner == "PAUSED IN BACKGROUND"));
+    let start = Instant::now();
+    assert!(c.enter_foreground());
+    assert!(matches!(event(&mut rx).await, FfiSessionEvent::Reconnecting { attempt: 1 }));
+    let resumed = accept(&h, &mut rx, 2).await;
+    send(&resumed, 1, true).await;
+    picture(&mut rx, FfiEncapsulation::AnnexB, 1).await;
+    println!("foreground to generation 2 IDR {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_millis(1000));
+    stop(&c);
+    assert!(!c.reconnect_now());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backoff_interrupts_for_button_and_foreground() {
+    for button in [true, false] {
+        let (consumer, mut rx) = Consumer::pair();
+        let (h, s, c) = open(consumer, &mut rx).await;
+        s.close("transient");
+        assert!(matches!(event(&mut rx).await, FfiSessionEvent::Reconnecting { attempt: 1 }));
+        let incoming = timeout(Duration::from_secs(2), h.accept_incoming()).await.unwrap().unwrap();
+        drop(incoming);
+        assert!(matches!(event(&mut rx).await, FfiSessionEvent::Reconnecting { attempt: 2 }));
+        let start = Instant::now();
+        assert!(if button { c.reconnect_now() } else { c.enter_foreground() });
+        let _resumed = accept(&h, &mut rx, 2).await;
+        println!("button={button} wake {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_millis(500));
+        stop(&c);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_pause_and_reset_wakes_without_video() {
+    let (mut consumer, mut rx) = Consumer::pair();
+    let (tx, mut resets) = mpsc::unbounded_channel();
+    consumer.resets = Some(tx);
+    let (h, s, c) = open(consumer, &mut rx).await;
+    assert_eq!(timeout(Duration::from_secs(1), resets.recv()).await.unwrap(), Some(1));
+    s.close("transient");
+    assert!(matches!(event(&mut rx).await, FfiSessionEvent::Reconnecting { attempt: 1 }));
+    let incoming = timeout(Duration::from_secs(2), h.accept_incoming()).await.unwrap().unwrap();
+    assert!(c.enter_background());
+    let mut resumed = h.complete_handshake(incoming).await.unwrap();
+    assert!(resumed.require_inline_headers);
+    assert!(matches!(event(&mut rx).await, FfiSessionEvent::Connected { generation: 2 }));
+    assert_eq!(control(&mut resumed).await, ControlMsg::SetStreaming { paused: true });
+    assert!(timeout(Duration::from_millis(100), resets.recv()).await.is_err());
+    assert!(c.enter_foreground());
+    assert_eq!(timeout(Duration::from_millis(500), resets.recv()).await.unwrap(), Some(2));
+    stop(&c);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_close_interrupts_background_wait() {
+    let (consumer, mut rx) = Consumer::pair();
+    let (_host, session, client) = open(consumer, &mut rx).await;
+    assert!(client.enter_background());
+    session.close("transient");
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if matches!(client.phase(), FfiSessionPhase::Reconnecting { banner }
+                if banner == "PAUSED IN BACKGROUND")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop(&client);
+    assert!(!client.enter_foreground());
+    assert!(!client.reconnect_now());
 }

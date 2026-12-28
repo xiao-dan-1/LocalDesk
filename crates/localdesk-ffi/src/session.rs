@@ -57,18 +57,34 @@ struct Control {
     banner: Option<String>,
     store_failed: bool,
 }
-#[derive(Default)]
 struct Shared {
     lifecycle: SessionState,
     control: Mutex<Control>,
     video: Arc<FfiVideoQueue>,
     events: Arc<FfiEventQueue>,
+    foreground_tx: watch::Sender<bool>,
+    reconnect_wake: Arc<tokio::sync::Notify>,
+}
+impl Default for Shared {
+    fn default() -> Self {
+        let (foreground_tx, _) = watch::channel(true);
+        Self {
+            lifecycle: SessionState::default(),
+            control: Mutex::new(Control::default()),
+            video: Arc::default(),
+            events: Arc::default(),
+            foreground_tx,
+            reconnect_wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
 }
 struct Supervisor {
     shared: Arc<Shared>,
     opts: UnlockOptions,
     store: Store,
     format: FfiEncapsulation,
+    foreground_rx: watch::Receiver<bool>,
+    reconnect_wake: Arc<tokio::sync::Notify>,
 }
 
 impl SupervisedSession for Supervisor {
@@ -136,6 +152,13 @@ impl SupervisedSession for Supervisor {
         lock_unpoison(&self.shared.control).banner = Some(banner);
     }
     async fn reconnect(&self) -> anyhow::Result<(ClientSession, ControlMsg)> {
+        // A resume also wakes the watch waiter. Consume any permit for this
+        // dial so it cannot wake a later, unrelated backoff.
+        tokio::select! {
+            biased;
+            _ = self.reconnect_wake.notified() => {}
+            _ = std::future::ready(()) => {}
+        }
         connect_with_store(
             &self.opts,
             "mobile",
@@ -156,6 +179,20 @@ impl SupervisedSession for Supervisor {
     }
     fn decoder(&self, _: &WelcomeInfo) -> anyhow::Result<()> {
         Ok(())
+    }
+    fn is_reconnect_paused(&self) -> bool {
+        !*self.foreground_rx.borrow()
+    }
+    async fn wait_reconnect_ready(&self) {
+        let mut foreground = self.foreground_rx.clone();
+        while !*foreground.borrow() {
+            if foreground.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+    fn reconnect_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.reconnect_wake.clone())
     }
 }
 
@@ -282,6 +319,8 @@ impl FfiSessionClient {
             opts,
             store: Store(store),
             format: config.encapsulation,
+            foreground_rx: shared.foreground_tx.subscribe(),
+            reconnect_wake: shared.reconnect_wake.clone(),
         };
         // The owner outlives all network tasks. No Runtime or JoinHandle is ever dropped by a callback.
         let (ready, started) = std::sync::mpsc::channel();
@@ -420,7 +459,11 @@ impl FfiSessionClient {
             return false;
         }
         c.backgrounded = true;
+        let _ = self.shared.foreground_tx.send(false);
         self.shared.video.pause(true);
+        if c.banner.is_some() {
+            self.shared.reconnect_wake.notify_one();
+        }
         c.handle
             .as_ref()
             .is_none_or(|h| h.release_all_inputs() && h.set_streaming_paused(true))
@@ -431,10 +474,24 @@ impl FfiSessionClient {
             return false;
         }
         c.backgrounded = false;
+        let _ = self.shared.foreground_tx.send(true);
         self.shared.video.pause(false);
-        c.handle
-            .as_ref()
-            .is_none_or(|h| h.set_streaming_paused(false) && h.request_keyframe())
+        if c.banner.is_some() {
+            self.shared.reconnect_wake.notify_one();
+        }
+        c.handle.as_ref().is_none_or(|h| {
+            let resumed = h.set_streaming_paused(false) && h.request_keyframe();
+            let _ = h.ping(unix_now_us());
+            resumed
+        })
+    }
+    pub fn reconnect_now(&self) -> bool {
+        let c = lock_unpoison(&self.shared.control);
+        if c.closed || c.backgrounded || c.handle.is_some() || c.banner.is_none() {
+            return false;
+        }
+        self.shared.reconnect_wake.notify_one();
+        true
     }
     /// Close the network session. Kotlin reserves close() for releasing the object handle.
     #[uniffi::method(name = "close_session")]

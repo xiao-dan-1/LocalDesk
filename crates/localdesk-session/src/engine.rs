@@ -764,22 +764,38 @@ async fn wait_ui_abort_or_sleep(
     delay: Duration,
     ui_closed: &AtomicBool,
     ui_closed_rx: &mut tokio::sync::watch::Receiver<bool>,
-) -> bool {
+    reconnect_wake: Option<Arc<tokio::sync::Notify>>,
+) -> ReconnectWait {
     if ui_closed.load(Ordering::Acquire) {
-        return true;
+        return ReconnectWait::Closed;
     }
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
+    let wake = async move {
+        match reconnect_wake {
+            Some(notify) => notify.notified().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(wake);
     loop {
         tokio::select! {
-            _ = &mut sleep => return ui_closed.load(Ordering::Acquire),
+            _ = &mut sleep => return if ui_closed.load(Ordering::Acquire) { ReconnectWait::Closed } else { ReconnectWait::Elapsed },
+            _ = &mut wake => return if ui_closed.load(Ordering::Acquire) { ReconnectWait::Closed } else { ReconnectWait::Woken },
             res = ui_closed_rx.changed() => {
                 if ui_closed.load(Ordering::Acquire) || res.is_err() {
-                    return true;
+                    return ReconnectWait::Closed;
                 }
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectWait {
+    Elapsed,
+    Woken,
+    Closed,
 }
 
 /// The consumer owns its decoder lifecycle. The engine owns retry and takeover policy.
@@ -802,6 +818,15 @@ pub trait SupervisedSession: Send + Sync {
     fn update_reconnect_banner(&self, banner: String);
     fn reconnect(&self) -> impl Future<Output = Result<(ClientSession, ControlMsg)>> + Send;
     fn decoder(&self, info: &WelcomeInfo) -> Result<Self::Decoder>;
+    fn is_reconnect_paused(&self) -> bool {
+        false
+    }
+    fn wait_reconnect_ready(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+    fn reconnect_wake(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
 }
 
 pub struct Supervision {
@@ -887,28 +912,67 @@ impl ClientSessionEngine {
             }
 
             warn!(target: super::LOG_TARGET, ?kind, "viewer connection lost; starting auto-reconnect");
+            let mut announced = false;
             loop {
+                let mut immediate = false;
+                while shared.is_reconnect_paused() {
+                    shared.update_reconnect_banner("PAUSED IN BACKGROUND".into());
+                    tokio::select! {
+                        biased;
+                        _ = ui_closed_rx.changed() => {
+                            shared.mark_closed();
+                            if let Some(ref tx) = event_tx {
+                                let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
+                            }
+                            break 'supervisor;
+                        }
+                        _ = shared.wait_reconnect_ready() => {
+                            policy.reset();
+                            immediate = true;
+                        }
+                    }
+                }
+
                 let (attempt, delay) = policy.next_delay();
+                let delay = if immediate { Duration::ZERO } else { delay };
                 shared.update_reconnect_banner(format!(
                     "RECONNECTING #{attempt} ({:.1}s)",
                     delay.as_secs_f64()
                 ));
-                if let Some(ref tx) = event_tx {
-                    let _ = tx.send(SupervisorEvent::Reconnecting(attempt));
+                if !announced {
+                    if let Some(ref tx) = event_tx {
+                        let _ = tx.send(SupervisorEvent::Reconnecting(attempt));
+                    }
+                    announced = true;
                 }
 
-                if wait_ui_abort_or_sleep(delay, shared.state().close_flag(), &mut ui_closed_rx)
+                let wait = if immediate {
+                    ReconnectWait::Elapsed
+                } else {
+                    wait_ui_abort_or_sleep(
+                        delay,
+                        shared.state().close_flag(),
+                        &mut ui_closed_rx,
+                        shared.reconnect_wake(),
+                    )
                     .await
-                {
+                };
+                if wait == ReconnectWait::Closed || shared.state().is_closed() || *ui_closed_rx.borrow() {
                     shared.mark_closed();
                     if let Some(ref tx) = event_tx {
                         let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
                     }
                     break 'supervisor;
                 }
-
+                if shared.is_reconnect_paused() {
+                    continue;
+                }
+                if wait == ReconnectWait::Woken {
+                    policy.reset();
+                }
+                announced = false;
                 let connect_res = tokio::select! {
-                    res = shared.reconnect() => res,
+                    biased;
                     _ = ui_closed_rx.changed() => {
                         shared.mark_closed();
                         if let Some(ref tx) = event_tx {
@@ -916,6 +980,7 @@ impl ClientSessionEngine {
                         }
                         break 'supervisor;
                     }
+                    res = shared.reconnect() => res,
                 };
 
                 match connect_res {
