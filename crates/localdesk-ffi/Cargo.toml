@@ -1,0 +1,28 @@
+[package]
+name = "localdesk-ffi"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[dependencies]
+localdesk-core = { path = "../localdesk-core" }
+localdesk-proto = { path = "../localdesk-proto" }
+localdesk-transport = { path = "../localdesk-transport" }
+localdesk-session = { path = "../localdesk-session" }
+anyhow.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+
+[lints]
+workspace = true

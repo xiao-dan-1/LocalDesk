@@ -2377,7 +2377,7 @@ fn workspace_and_app_layer_boundary_fitness() {
     let packages = metadata["packages"].as_array().unwrap();
     let expected = BTreeSet::from([
         "localdesk-cli", "localdesk-session", "localdesk-app", "localdesk-proto", "localdesk-core", "localdesk-transport",
-        "localdesk-media", "localdesk-capture-linux", "localdesk-capture-windows", "localdesk-web",
+        "localdesk-media", "localdesk-capture-linux", "localdesk-capture-windows", "localdesk-web", "localdesk-ffi",
     ]);
     let mut seen = BTreeSet::new();
     let mut checked = BTreeSet::new();
@@ -2388,6 +2388,18 @@ fn workspace_and_app_layer_boundary_fitness() {
         for dep in package["dependencies"].as_array().unwrap() {
             let target = dep["name"].as_str().unwrap();
             assert!(!(matches!(name,"localdesk-app" | "localdesk-cli") && target=="localdesk-web"), "forbidden dependency {name} -> {target}");
+            assert_ne!(target, "localdesk-ffi", "forbidden reverse dependency {name} -> {target}");
+            if name == "localdesk-ffi" {
+                assert!(matches!(target,
+                    "localdesk-proto" | "localdesk-core" | "localdesk-transport" | "localdesk-session"
+                    | "anyhow" | "bytes" | "tokio" | "tracing" | "uniffi"),
+                    "forbidden dependency {name} -> {target}");
+                if target == "uniffi" {
+                    assert_eq!(dep["uses_default_features"], false, "UniFFI default features must be disabled");
+                    assert_eq!(dep["features"], serde_json::json!(["macro-scaffolding"]));
+                }
+                continue;
+            }
             if name == "localdesk-cli" {
                 let permitted = match target {
                     "localdesk-core" | "localdesk-proto" | "localdesk-transport" | "localdesk-session"
@@ -2426,6 +2438,34 @@ fn workspace_and_app_layer_boundary_fitness() {
     }
     assert_eq!(seen, expected);
     assert_eq!(checked, manifests);
+
+    fn check_bitstream_source(dir: &Path, ffi: bool) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                check_bitstream_source(&path, ffi);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let src = production(&fs::read_to_string(&path).unwrap());
+                let tokens: Vec<_> = src.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                    .filter(|t| !t.is_empty()).collect();
+                assert!(!tokens.windows(2).any(|w| w == ["fn", "scan_annex_b"]),
+                    "duplicate scan_annex_b in {}", path.display());
+                if ffi {
+                    assert!(!tokens.contains(&"unsafe"), "handwritten unsafe in {}", path.display());
+                }
+            }
+        }
+    }
+    check_bitstream_source(&crates.join("localdesk-web/src"), false);
+    check_bitstream_source(&crates.join("localdesk-ffi/src"), true);
+    let config = fs::read_to_string(crates.parent().unwrap().join(".cargo/config.toml")).unwrap();
+    let flags = config.lines().map(|line| line.split('#').next().unwrap().trim())
+        .skip_while(|line| *line != "[target.aarch64-linux-android]").skip(1)
+        .take_while(|line| !line.starts_with('[')).collect::<String>();
+    for key in ["max-page-size", "common-page-size"] {
+        let flag = format!(r#""link-arg=-Wl,-z,{key}=16384""#);
+        assert!(flags.contains("rustflags") && flags.contains(&flag), "Android target missing {flag}");
+    }
 
 
 }

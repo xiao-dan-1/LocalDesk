@@ -1,0 +1,486 @@
+use crate::{
+    delivery::*,
+    store::{FfiKnownHostStore, Store},
+    types::*,
+};
+use localdesk_proto::{unix_now_us, ClientCapabilities, ControlMsg, PointerAction};
+use localdesk_session::{
+    connect_with_store, is_non_retryable_connect_error, parse_welcome_info,
+    state::{lock_unpoison, SessionState},
+    ClientSessionEngine, ClientSessionHandle, SupervisedSession, Supervision, SupervisorEvent,
+    UnlockOptions, WelcomeInfo,
+};
+use localdesk_transport::{ClientSession, SessionHandle};
+use std::{
+    sync::{atomic::Ordering, Arc, Condvar, Mutex},
+    thread,
+    time::Duration,
+};
+use tokio::sync::{mpsc, watch};
+
+#[derive(Default)]
+struct Workers {
+    count: Mutex<usize>,
+    stopped: Condvar,
+}
+struct Ticket(Arc<Workers>);
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        *lock_unpoison(&self.0.count) -= 1;
+        self.0.stopped.notify_all();
+    }
+}
+impl Workers {
+    fn spawn(
+        self: &Arc<Self>,
+        name: &str,
+        run: impl FnOnce() + Send + 'static,
+    ) -> Result<(), FfiError> {
+        *lock_unpoison(&self.count) += 1;
+        let ticket = Ticket(self.clone());
+        thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let _ticket = ticket;
+                run()
+            })
+            .map_err(|e| FfiError::Internal(e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    handle: Option<ClientSessionHandle>,
+    backgrounded: bool,
+    closed: bool,
+    banner: Option<String>,
+    store_failed: bool,
+}
+#[derive(Default)]
+struct Shared {
+    lifecycle: SessionState,
+    control: Mutex<Control>,
+    video: Arc<FfiVideoQueue>,
+    events: Arc<FfiEventQueue>,
+}
+struct Supervisor {
+    shared: Arc<Shared>,
+    opts: UnlockOptions,
+    store: Store,
+    format: FfiEncapsulation,
+}
+
+impl SupervisedSession for Supervisor {
+    type Decoder = ();
+    type Workers = ClientSessionEngine;
+    fn state(&self) -> &SessionState {
+        &self.shared.lifecycle
+    }
+    fn start(
+        &self,
+        generation: u64,
+        session: ClientSession,
+        info: &WelcomeInfo,
+        _: (),
+    ) -> Self::Workers {
+        let state = Arc::new(SessionState::default());
+        let mut c = lock_unpoison(&self.shared.control);
+        self.shared.video.pause(c.backgrounded);
+        let (engine, ()) =
+            ClientSessionEngine::connect_once(session, info, state.clone(), generation, |handle| {
+                if c.closed {
+                    handle.close();
+                } else if c.backgrounded {
+                    handle.set_streaming_paused(true);
+                }
+                (
+                    FfiVideoSink::new(self.shared.video.clone(), self.format),
+                    EventSink {
+                        queue: self.shared.events.clone(),
+                        state,
+                    },
+                    (),
+                )
+            });
+        if !c.closed {
+            c.handle = Some(engine.handle.clone());
+            c.banner = None;
+        }
+        engine
+    }
+    async fn wait(engine: &mut Self::Workers) {
+        engine.wait().await;
+    }
+    fn connection(engine: &Self::Workers) -> &SessionHandle {
+        &engine.handle.conn_handle
+    }
+    async fn finish(engine: Self::Workers, reason: &'static [u8]) {
+        engine.abort_and_close(reason).await;
+    }
+    fn mark_closed(&self) {
+        self.shared
+            .lifecycle
+            .close_flag()
+            .store(true, Ordering::Release);
+        lock_unpoison(&self.shared.control).handle.take();
+        self.shared.video.close();
+    }
+    fn enter_reconnecting(&self, banner: &str) {
+        let mut c = lock_unpoison(&self.shared.control);
+        c.handle = None;
+        c.banner = Some(banner.into());
+        self.shared.video.pause(true);
+    }
+    fn update_reconnect_banner(&self, banner: String) {
+        lock_unpoison(&self.shared.control).banner = Some(banner);
+    }
+    async fn reconnect(&self) -> anyhow::Result<(ClientSession, ControlMsg)> {
+        connect_with_store(
+            &self.opts,
+            "mobile",
+            ClientCapabilities::mobile(),
+            &self.store,
+        )
+        .await
+        .map_err(|err| {
+            if err.is::<FfiError>() {
+                // Report persistence failure distinctly while signalling a non-retryable
+                // connection configuration error to the shared supervisor.
+                lock_unpoison(&self.shared.control).store_failed = true;
+                err.context(localdesk_session::SessionConfigError::InvalidTarget)
+            } else {
+                err
+            }
+        })
+    }
+    fn decoder(&self, _: &WelcomeInfo) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+impl Supervisor {
+    async fn run(mut self, mut closed: watch::Receiver<bool>, auto_reconnect: bool) {
+        let shared = self.shared.clone();
+        let result = tokio::select! {
+            _=closed.changed()=>return,
+            r=connect_with_store(&self.opts,"mobile",ClientCapabilities::mobile(),&self.store)=>r
+        };
+        let (session, info) =
+            match result.and_then(|(s, w)| Ok((s, parse_welcome_info(w, "mobile")?))) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let kind = if e.is::<FfiError>() {
+                        FfiDisconnectKind::KnownHostStore
+                    } else if is_non_retryable_connect_error(&e) {
+                        FfiDisconnectKind::AuthRejected
+                    } else {
+                        FfiDisconnectKind::Recoverable
+                    };
+                    lock_unpoison(&shared.control).closed = true;
+                    shared
+                        .events
+                        .transition(FfiSessionEvent::Ended { kind })
+                        .await;
+                    return;
+                }
+            };
+        // Reconnect strictly from the persisted pin, even after first-use pairing.
+        self.opts.tofu = false;
+        self.opts.token = None;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let config = Supervision {
+            auto_reconnect,
+            encoder_label: "mobile".into(),
+            policy: Default::default(),
+            event_tx: Some(tx),
+            closed,
+        };
+        // Drive both sides in one future. If every event slot is a protected
+        // transition, stop polling the supervisor until the dispatcher has room.
+        // Network workers and the control writer continue independently.
+        let run = ClientSessionEngine::run_supervised(self, (session, info, ()), config);
+        tokio::pin!(run);
+        let mut finished = false;
+        loop {
+            let event = tokio::select! {
+                biased;
+                event=rx.recv()=>match event {Some(e)=>e,None=>break},
+                _=&mut run, if !finished=>{finished=true;continue}
+            };
+            let event = match event {
+                SupervisorEvent::Connected(generation) => FfiSessionEvent::Connected { generation },
+                SupervisorEvent::Reconnecting(attempt) => FfiSessionEvent::Reconnecting { attempt },
+                SupervisorEvent::Stopped(kind) => {
+                    let mut c = lock_unpoison(&shared.control);
+                    c.closed = true;
+                    let kind = if c.store_failed {
+                        FfiDisconnectKind::KnownHostStore
+                    } else {
+                        kind.into()
+                    };
+                    FfiSessionEvent::Ended { kind }
+                }
+            };
+            shared.events.transition(event).await;
+        }
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiSessionClient {
+    shared: Arc<Shared>,
+    stop_tx: watch::Sender<bool>,
+    workers: Arc<Workers>,
+}
+
+impl FfiSessionClient {
+    fn with_handle(&self, send: impl FnOnce(&ClientSessionHandle) -> bool) -> bool {
+        let c = lock_unpoison(&self.shared.control);
+        !c.closed && !c.backgrounded && c.handle.as_ref().is_some_and(send)
+    }
+}
+
+#[uniffi::export]
+impl FfiSessionClient {
+    #[uniffi::constructor]
+    pub fn connect(
+        config: FfiConnectConfig,
+        store: Box<dyn FfiKnownHostStore>,
+        consumer: Box<dyn FfiSessionConsumer>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let opts = UnlockOptions {
+            addr: config
+                .address
+                .parse()
+                .map_err(|_| FfiError::InvalidInput("invalid address".into()))?,
+            fingerprint: config.fingerprint,
+            token: config.token,
+            alias: config.alias,
+            tofu: config.tofu,
+            persist_known_host: true,
+        };
+        let (stop_tx, rx) = watch::channel(false);
+        let shared = Arc::new(Shared::default());
+        let client = Arc::new(Self {
+            shared: shared.clone(),
+            stop_tx,
+            workers: Arc::default(),
+        });
+        let consumer: Arc<dyn FfiSessionConsumer> = consumer.into();
+        let video = shared.video.clone();
+        let sink = consumer.clone();
+        client
+            .workers
+            .spawn("localdesk-ffi-video", move || video.dispatch(sink.as_ref()))?;
+        let events = shared.events.clone();
+        client.workers.spawn("localdesk-ffi-event", move || {
+            events.dispatch(consumer.as_ref())
+        })?;
+        let supervisor = Supervisor {
+            shared: shared.clone(),
+            opts,
+            store: Store(store),
+            format: config.encapsulation,
+        };
+        // The owner outlives all network tasks. No Runtime or JoinHandle is ever dropped by a callback.
+        let (ready, started) = std::sync::mpsc::channel();
+        client.workers.spawn("localdesk-ffi-owner", move || {
+            match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("localdesk-ffi-rt")
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    let _ = ready.send(Ok(()));
+                    rt.block_on(async {
+                        supervisor.run(rx, config.auto_reconnect).await;
+                        // A QUIC close queues a datagram. Give the endpoint driver
+                        // a bounded drain window before tearing down its runtime.
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    });
+                    rt.shutdown_background();
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(FfiError::Internal(e.to_string())));
+                }
+            }
+            lock_unpoison(&shared.control).closed = true;
+            shared.video.close();
+            shared.events.close(false);
+        })?;
+        started
+            .recv()
+            .map_err(|e| FfiError::Internal(e.to_string()))??;
+        Ok(client)
+    }
+    pub fn send_key(&self, scancode: u32, pressed: bool) -> bool {
+        self.with_handle(|h| h.send_key(scancode, pressed))
+    }
+
+    pub fn send_mouse_move(&self, x: f32, y: f32) -> bool {
+        x.is_finite() && y.is_finite() && self.with_handle(|h| h.send_mouse_move(x, y))
+    }
+
+    pub fn send_mouse_button(
+        &self,
+        button: FfiMouseButton,
+        pressed: bool,
+        x: Option<f32>,
+        y: Option<f32>,
+    ) -> bool {
+        let button = match button {
+            FfiMouseButton::Left => localdesk_proto::MouseButton::Left,
+            FfiMouseButton::Right => localdesk_proto::MouseButton::Right,
+            FfiMouseButton::Middle => localdesk_proto::MouseButton::Middle,
+            FfiMouseButton::X1 => localdesk_proto::MouseButton::X1,
+            FfiMouseButton::X2 => localdesk_proto::MouseButton::X2,
+        };
+        let action = PointerAction::Button { button, pressed };
+        if x.is_some() != y.is_some() || x.into_iter().chain(y).any(|v| !v.is_finite()) {
+            return false;
+        }
+        let pos = x.zip(y);
+        self.with_handle(|h| h.send_pointer_action(action, pos))
+    }
+
+    pub fn send_mouse_wheel(&self, dx: i32, dy: i32) -> bool {
+        self.with_handle(|h| h.send_pointer_action(PointerAction::Wheel { dx, dy }, None))
+    }
+
+    pub fn release_all_inputs(&self) -> bool {
+        self.with_handle(|h| h.release_all_inputs())
+    }
+
+    pub fn send_clipboard_text(&self, text: String) -> bool {
+        text.len() <= localdesk_proto::MAX_CLIPBOARD_TEXT_BYTES
+            && self.with_handle(|h| h.send_clipboard_text(text))
+    }
+
+    pub fn switch_monitor(&self, index: u32) -> bool {
+        self.with_handle(|h| h.switch_monitor(index))
+    }
+
+    pub fn set_streaming_paused(&self, paused: bool) -> bool {
+        self.with_handle(|h| h.set_streaming_paused(paused))
+    }
+
+    pub fn request_keyframe(&self) -> bool {
+        self.with_handle(|h| h.request_keyframe())
+    }
+
+    pub fn request_match_resolution(&self, width: u32, height: u32) -> bool {
+        self.with_handle(|h| h.request_match_resolution(width, height))
+    }
+
+    pub fn send_clipboard_png(&self, png: Vec<u8>) -> bool {
+        localdesk_proto::is_valid_png_header(&png)
+            && self.with_handle(|h| {
+                h.send_clipboard_png(png);
+                true
+            })
+    }
+    pub fn ping(&self, client_us: u64) -> bool {
+        self.with_handle(|h| h.ping(client_us))
+    }
+    pub fn phase(&self) -> FfiSessionPhase {
+        let c = lock_unpoison(&self.shared.control);
+        if c.closed {
+            FfiSessionPhase::Closed
+        } else if let Some(h) = &c.handle {
+            map_phase(h.phase())
+        } else if let Some(b) = &c.banner {
+            FfiSessionPhase::Reconnecting { banner: b.clone() }
+        } else {
+            FfiSessionPhase::Connecting
+        }
+    }
+    pub fn snapshot_stats(&self) -> FfiSessionStats {
+        let c = lock_unpoison(&self.shared.control);
+        let mut stats = FfiSessionStats {
+            ffi_frames_dropped_slow_consumer: self.shared.video.dropped.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        if let Some(h) = &c.handle {
+            let s = h.snapshot_stats();
+            stats.frames_received = s.counters.frames_received;
+            stats.idr_frames = s.counters.idr_frames;
+            stats.video_bytes = s.counters.video_bytes;
+            stats.pli_requests = s.counters.pli_requests;
+            stats.seq_gap_dropped = s.counters.seq_gap_dropped;
+            stats.rtt_us = s.transport.rtt_us;
+            stats.lost_packets = s.transport.lost_packets;
+        }
+        stats
+    }
+    pub fn enter_background(&self) -> bool {
+        let mut c = lock_unpoison(&self.shared.control);
+        if c.closed {
+            return false;
+        }
+        c.backgrounded = true;
+        self.shared.video.pause(true);
+        c.handle
+            .as_ref()
+            .is_none_or(|h| h.release_all_inputs() && h.set_streaming_paused(true))
+    }
+    pub fn enter_foreground(&self) -> bool {
+        let mut c = lock_unpoison(&self.shared.control);
+        if c.closed {
+            return false;
+        }
+        c.backgrounded = false;
+        self.shared.video.pause(false);
+        c.handle
+            .as_ref()
+            .is_none_or(|h| h.set_streaming_paused(false) && h.request_keyframe())
+    }
+    /// Close the network session. Kotlin reserves close() for releasing the object handle.
+    #[uniffi::method(name = "close_session")]
+    pub fn close(&self) {
+        let handle = {
+            let mut c = lock_unpoison(&self.shared.control);
+            // An in-flight packet can finish the video task before the stop
+            // notification. Publish local shutdown before invalidating either sink.
+            self.shared
+                .lifecycle
+                .close_flag()
+                .store(true, Ordering::Release);
+            self.shared.video.close();
+            self.shared.events.close(true);
+            if c.closed {
+                return;
+            }
+            c.closed = true;
+            c.handle.take()
+        };
+        if let Some(h) = handle {
+            if h.release_all_inputs() {
+                let stamp = unix_now_us();
+                let (tx, rx) = std::sync::mpsc::channel();
+                *lock_unpoison(&self.shared.events.flush) = Some((stamp, tx));
+                if h.ping(stamp) {
+                    let _ = rx.recv_timeout(Duration::from_millis(80));
+                }
+            }
+            h.close();
+        }
+        let _ = self.stop_tx.send(true);
+    }
+    pub fn wait_stopped(&self, timeout_ms: u64) -> bool {
+        let guard = lock_unpoison(&self.workers.count);
+        let (count, _) = self
+            .workers
+            .stopped
+            .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |n| *n != 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *count == 0
+    }
+}
+
+impl Drop for FfiSessionClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
