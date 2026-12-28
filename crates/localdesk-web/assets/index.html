@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="localdesk-ws-token" content="__WS_TOKEN__">
+  <meta name="localdesk-auth-mode" content="__AUTH_MODE__">
   <title>LocalDesk</title>
   <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -27,6 +28,7 @@
     </details>
     <button id="osd-toggle" aria-pressed="true">OSD</button>
     <button id="fullscreen">Fullscreen</button>
+    <button id="lock-web" hidden>Lock</button>
   </header>
   <main id="stage">
     <canvas id="screen" tabindex="0" aria-label="Remote desktop"></canvas>
@@ -37,6 +39,15 @@
     </section>
   </main>
   <footer><span id="notice" role="status"></span><span id="osd"></span></footer>
+  <section id="auth-overlay" hidden aria-labelledby="auth-title">
+    <form id="auth-form" method="post" action="/auth">
+      <h1 id="auth-title">Unlock LocalDesk</h1>
+      <label for="access-token">Enter the web access token for this gateway.</label>
+      <input id="access-token" type="password" autocomplete="off" placeholder="Web access token" required>
+      <button id="auth-submit" type="submit">Unlock</button>
+      <p id="auth-error" role="alert"></p>
+    </form>
+  </section>
   <script type="module" src="/assets/app.js"></script>
 </body>
 </html>

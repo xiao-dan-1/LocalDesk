@@ -17,9 +17,21 @@ const monitors = /** @type {HTMLSelectElement} */ (element("monitors"));
 const clipboard = /** @type {HTMLTextAreaElement} */ (element("clipboard"));
 const preview = /** @type {HTMLImageElement} */ (element("preview"));
 const cursor = createCursor(element("stage"), canvas, /** @type {HTMLImageElement} */ (element("remote-cursor")));
-const meta = /** @type {HTMLMetaElement} */ (document.querySelector('meta[name="localdesk-ws-token"]'));
-const token = meta.content;
-meta.remove();
+/** @param {string} name */
+function takeMeta(name) {
+  const meta = /** @type {HTMLMetaElement} */ (document.querySelector('meta[name="' + name + '"]'));
+  const value = meta.content;
+  meta.remove();
+  return value;
+}
+const authMode = takeMeta("localdesk-auth-mode");
+const token = takeMeta("localdesk-ws-token");
+const cookieMode = authMode !== "loopback";
+const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+const authOverlay = element("auth-overlay"), authError = element("auth-error");
+const accessToken = /** @type {HTMLInputElement} */ (element("access-token"));
+const authSubmit = /** @type {HTMLButtonElement} */ (element("auth-submit"));
+const lockWeb = /** @type {HTMLButtonElement} */ (element("lock-web"));
 
 /** @type {WebSocket|null} */ let socket = null;
 /** @type {Extract<Control,{type:"welcome"}>|null} */ let welcome = null;
@@ -113,7 +125,83 @@ function control(msg) {
   }
 }
 
+/** @param {boolean} locked */
+function setLocked(locked) {
+  authOverlay.hidden = !locked;
+  lockWeb.hidden = !cookieMode || locked;
+  for (const node of document.querySelectorAll("header, main, footer")) {
+    if (node instanceof HTMLElement) node.inert = locked;
+  }
+  authError.textContent = "";
+  accessToken.value = "";
+  if (!locked) return;
+  send({type: "release_all"});
+  detach();
+  socket?.close();
+  socket = null;
+  decoder.reset();
+  decoder = new Decoder(canvas, requestKeyframe, report);
+  cursor.reset();
+  welcome = ended = stats = videoConfig = null;
+  canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+  clipboard.value = "";
+  preview.removeAttribute("src");
+  preview.hidden = true;
+  overlay.hidden = true;
+  phase.textContent = "Locked";
+  report("");
+  accessToken.focus();
+}
+
+/** @param {string} token */
+async function unlock(token, fromFragment = false) {
+  if (authSubmit.disabled) return;
+  authSubmit.disabled = true;
+  authError.textContent = "";
+  accessToken.value = "";
+  try {
+    const response = await fetch("/auth", {
+      method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify({token})
+    });
+    if (response.status === 200) {
+      if (fromFragment) return;
+      setLocked(false);
+      connect();
+      return;
+    }
+    authError.textContent = response.status === 429 ? "Too many attempts. Try again in a minute."
+      : response.status === 403 ? "Invalid web access token." : "Could not unlock. Try again.";
+  } catch {
+    authError.textContent = "Gateway unavailable. Check your connection.";
+  } finally {
+    if (fromFragment) {
+      replaceFragment();
+    } else {
+      authSubmit.disabled = false;
+      if (!authOverlay.hidden) accessToken.focus();
+    }
+  }
+}
+element("auth-form").onsubmit = event => {
+  event.preventDefault();
+  void unlock(accessToken.value);
+};
+lockWeb.onclick = async () => {
+  lockWeb.disabled = true;
+  try {
+    const response = await fetch("/logout", {method: "POST", credentials: "same-origin"});
+    if (!response.ok) throw new Error();
+    setLocked(true);
+  } catch {
+    report("Could not revoke the session. Try locking again.");
+  } finally {
+    lockWeb.disabled = false;
+  }
+};
+
 function connect() {
+  if (!authOverlay.hidden) return;
   detach();
   socket?.close();
   decoder.reset();
@@ -125,11 +213,16 @@ function connect() {
   report("");
   overlay.hidden = true;
   phase.textContent = "Connecting";
-  if (!window.isSecureContext || typeof VideoDecoder === "undefined") {
+  if (!window.isSecureContext) {
+    disconnected("A secure context is required. Open the gateway over HTTPS.");
+    return;
+  }
+  if (typeof VideoDecoder === "undefined") {
     disconnected("WebCodecs unavailable in this browser");
     return;
   }
-  const ws = new WebSocket("ws://" + location.host + "/ws?token=" + encodeURIComponent(token));
+  const path = cookieMode ? "/ws" : "/ws?token=" + encodeURIComponent(token);
+  const ws = new WebSocket(protocol + "//" + location.host + path);
   socket = ws;
   ws.binaryType = "arraybuffer";
   detach = attachInput(canvas, send);
@@ -150,8 +243,17 @@ function connect() {
       requestKeyframe();
     }
   };
-  ws.onclose = event => {
-    if (ws === socket && !ended) disconnected(event.code === 4001 ? "Connected in another tab" : "Connection lost");
+  ws.onclose = async event => {
+    if (ws !== socket || ended) return;
+    disconnected(event.code === 4001 ? "Connected in another tab" : "Connection lost");
+    if (cookieMode && !welcome) {
+      try {
+        const response = await fetch("/auth/status", {credentials: "same-origin"});
+        if (response.ok && !(await response.json()).authenticated && ws === socket) setLocked(true);
+      } catch {
+        // The gateway may still be restarting. Keep Reconnect available.
+      }
+    }
   };
 }
 
@@ -216,8 +318,46 @@ window.addEventListener("pagehide", () => {
 window.addEventListener("pageshow", event => { if (event.persisted) connect(); });
 Object.defineProperty(window, "__localdeskDebug", {value: Object.freeze({
   snapshot: () => structuredClone({phase: phase.textContent, welcome, videoConfig, stats, ended,
-    decoder: decoder.snapshot(), paused, rtt, lastError}),
+    decoder: decoder.snapshot(), paused, rtt, lastError,
+    transport: location.protocol === "https:" ? "wss" : "ws", authRequired: !authOverlay.hidden}),
   flush: () => decoder.flush(),
   detectClientProfile
 })});
-connect();
+
+// Chrome retains the original typed URL after replaceState. Replace the
+// navigation entry too, carrying over only a fixed, non-secret error message.
+const errorKey = "localdesk-auth-error";
+function replaceFragment() {
+  try {
+    if (authError.textContent) sessionStorage.setItem(errorKey, authError.textContent);
+  } catch { /* Storage can be disabled. */ }
+  location.replace(location.pathname + location.search);
+}
+
+function start() {
+  const fragment = location.hash;
+  const hasToken = cookieMode && fragment.startsWith("#token=");
+  if (hasToken) history.replaceState(null, "", location.pathname + location.search);
+  if (authMode === "cookie_required") {
+    setLocked(true);
+    if (hasToken) {
+      try {
+        void unlock(decodeURIComponent(fragment.slice(7)), true);
+      } catch {
+        authError.textContent = "Invalid web access token.";
+        replaceFragment();
+      }
+    } else {
+      try {
+        authError.textContent = sessionStorage.getItem(errorKey) ?? "";
+        sessionStorage.removeItem(errorKey);
+      } catch { /* Storage can be disabled. */ }
+    }
+  } else if (hasToken) {
+    replaceFragment();
+  } else {
+    setLocked(false);
+    connect();
+  }
+}
+start();

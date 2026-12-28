@@ -22,3 +22,21 @@ textarea { display: block; box-sizing: border-box; width: 100%; margin: 10px 0; 
 #reconnect { color: #082620; background: #82e2c4; font-weight: 600; padding: 9px 18px; }
 footer { min-height: 16px; justify-content: space-between; font: 12px ui-monospace,monospace; color: #a7bdd6; }
 #notice { color: #ffd999; }
+#auth-overlay:not([hidden]) {
+  position: fixed; inset: 0; z-index: 3; display: grid; place-items: center;
+  background: #0a0e14; overflow: auto; padding: 16px;
+}
+#auth-form {
+  display: grid; gap: 14px; width: min(320px, 100%); padding: 26px; box-sizing: border-box;
+  border-radius: 12px; border: 1px solid #364459; background: #141a23; box-shadow: 0 20px 60px #0006;
+}
+#auth-title { margin: 0; font-size: 21px; letter-spacing: -.4px; }
+#auth-form label { color: #b9c7d8; line-height: 1.5; }
+#access-token {
+  min-width: 0; padding: 10px; font: inherit; color: inherit;
+  border: 1px solid #435065; border-radius: 7px; background: #0a0e14;
+}
+#auth-submit { padding: 10px; background: #82e2c4; color: #082620; font-weight: 600; }
+#auth-submit:hover { background: #a1efd7; }
+#auth-error { color: #ffbeab; margin: 0; }
+#auth-error:empty { display: none; }
