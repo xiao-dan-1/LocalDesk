@@ -1,0 +1,24 @@
+:root { color-scheme: dark; font: 14px system-ui,sans-serif; color: #e3eaf3; background: #0a0e14; }
+body { margin: 0; height: 100dvh; display: grid; grid-template-rows: auto minmax(0,1fr) auto; }
+header,footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; background: #141a23; padding: 10px 16px; }
+header { z-index: 2; border-bottom: 1px solid #2a3544; }
+strong { letter-spacing: -.4px; font-size: 18px; }
+#phase { color: #86e3c4; margin: 0 auto 0 8px; }
+#phase::before { content: "●"; font-size: 11px; margin-right: 6px; }
+button,select,textarea,summary { font: inherit; color: inherit; background: #202a38; border: 1px solid #364459; border-radius: 7px; padding: 7px 11px; }
+summary,button,select { cursor: pointer; }
+button:hover,summary:hover,select:hover { background: #334359; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid #73cdbc; outline-offset: 1px; }
+#panel { position: absolute; right: 12px; padding: 16px; margin-top: 10px; width: min(360px,80vw); background: #1a2433; border: 1px solid #435065; border-radius: 10px; box-shadow: 0 16px 60px #0009; }
+textarea { display: block; box-sizing: border-box; width: 100%; margin: 10px 0; resize: vertical; }
+#panel button { margin-top: 6px; }
+#preview { max-width: 100%; max-height: 150px; }
+#stage { display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; }
+#screen { max-width: 100%; max-height: 100%; outline: none; touch-action: none; }
+.remote { cursor: none; }
+#remote-cursor { position: absolute; left: 0; top: 0; transform-origin: top left; pointer-events: none; }
+#overlay:not([hidden]) { position: absolute; inset: 0; display: grid; gap: 12px; place-content: center; justify-items: center; background: #080e19df; }
+#reconnect { color: #082620; background: #82e2c4; font-weight: 600; padding: 9px 18px; }
+footer { min-height: 16px; justify-content: space-between; font: 12px ui-monospace,monospace; color: #a7bdd6; }
+#notice { color: #ffd999; }

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="localdesk-ws-token" content="__WS_TOKEN__">
+  <title>LocalDesk</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header>
+    <strong>LocalDesk</strong>
+    <span id="phase" role="status">Connecting</span>
+    <select id="monitors" aria-label="Remote monitor"><option>Display</option></select>
+    <button id="pause">Pause</button>
+    <button id="keyframe">Refresh frame</button>
+    <details>
+      <summary>Clipboard</summary>
+      <div id="panel">
+        <label for="clipboard">Shared clipboard</label>
+        <textarea id="clipboard" rows="4" placeholder="Type or paste text"></textarea>
+        <img id="preview" alt="Remote clipboard" hidden>
+        <button id="send">Send text</button>
+        <button id="read">Send local clipboard</button>
+        <button id="copy">Copy to device</button>
+      </div>
+    </details>
+    <button id="osd-toggle" aria-pressed="true">OSD</button>
+    <button id="fullscreen">Fullscreen</button>
+  </header>
+  <main id="stage">
+    <canvas id="screen" tabindex="0" aria-label="Remote desktop"></canvas>
+    <img id="remote-cursor" alt="" hidden>
+    <section id="overlay" hidden>
+      <h2 id="reason">Disconnected</h2>
+      <button id="reconnect">Reconnect</button>
+    </section>
+  </main>
+  <footer><span id="notice" role="status"></span><span id="osd"></span></footer>
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

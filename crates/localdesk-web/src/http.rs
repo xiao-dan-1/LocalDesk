@@ -147,7 +147,15 @@ async fn response(stream:&mut BufReader<TcpStream>,code:u16,mime:&str,body:&str,
     Ok(())
 }
 
-fn index_html(token: &str) -> String {
-    format!(r#"<!doctype html><meta name="localdesk-ws-token" content="{token}"><title>LocalDesk</title>"#)
+fn index_html(token: &str) -> String { include_str!("../assets/index.html").replace("__WS_TOKEN__", token) }
+fn static_asset(path: &str) -> Option<(&'static str, &'static str)> {
+    match path {
+        "/assets/style.css" => Some(("text/css; charset=utf-8", include_str!("../assets/style.css"))),
+        "/assets/protocol.js" => Some(("text/javascript; charset=utf-8", include_str!("../assets/protocol.js"))),
+        "/assets/decoder.js" => Some(("text/javascript; charset=utf-8", include_str!("../assets/decoder.js"))),
+        "/assets/input.js" => Some(("text/javascript; charset=utf-8", include_str!("../assets/input.js"))),
+        "/assets/cursor.js" => Some(("text/javascript; charset=utf-8", include_str!("../assets/cursor.js"))),
+        "/assets/app.js" => Some(("text/javascript; charset=utf-8", include_str!("../assets/app.js"))),
+        _ => None,
+    }
 }
-fn static_asset(_: &str) -> Option<(&'static str,&'static str)> { None }
