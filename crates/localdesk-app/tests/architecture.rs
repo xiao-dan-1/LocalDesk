@@ -1,0 +1,913 @@
+//! Production boundaries, independent of the platform running the tests.
+#![cfg(test)]
+use proc_macro2::{TokenStream, TokenTree};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use syn::{
+    spanned::Spanned,
+    visit::{self, Visit},
+    Attribute, Item, Meta,
+};
+
+fn repo() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap_or_else(|| panic!("app outside workspace"))
+}
+
+trait ItemAttrs {
+    fn attrs(&self) -> &[Attribute];
+}
+impl ItemAttrs for Item {
+    fn attrs(&self) -> &[Attribute] {
+        match self {
+            Item::Const(x) => &x.attrs,
+            Item::Enum(x) => &x.attrs,
+            Item::ExternCrate(x) => &x.attrs,
+            Item::Fn(x) => &x.attrs,
+            Item::ForeignMod(x) => &x.attrs,
+            Item::Impl(x) => &x.attrs,
+            Item::Macro(x) => &x.attrs,
+            Item::Mod(x) => &x.attrs,
+            Item::Static(x) => &x.attrs,
+            Item::Struct(x) => &x.attrs,
+            Item::Trait(x) => &x.attrs,
+            Item::TraitAlias(x) => &x.attrs,
+            Item::Type(x) => &x.attrs,
+            Item::Union(x) => &x.attrs,
+            Item::Use(x) => &x.attrs,
+            Item::Verbatim(_) => &[],
+            _ => &[],
+        }
+    }
+}
+
+// Evaluate with test=false and all platform/feature predicates unknown.
+fn cfg_value(meta: &Meta) -> Option<bool> {
+    if meta.path().is_ident("test") {
+        return Some(false);
+    }
+    let Meta::List(list) = meta else { return None };
+    let args = list
+        .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+        .ok()?;
+    if list.path.is_ident("not") {
+        return cfg_value(args.first()?).map(|x| !x);
+    }
+    let all = list.path.is_ident("all");
+    if !all && !list.path.is_ident("any") {
+        return None;
+    }
+    let mut value = Some(all);
+    for arg in args {
+        match cfg_value(&arg) {
+            Some(v) if v != all => return Some(v),
+            None => value = None,
+            _ => {}
+        }
+    }
+    value
+}
+fn test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().filter(|a| a.path().is_ident("cfg")).any(|a| {
+        cfg_value(
+            &a.parse_args()
+                .unwrap_or_else(|e| panic!("cfg predicate: {e}")),
+        ) == Some(false)
+    })
+}
+
+const EDGES: &[(&str, &str)] = &[
+    ("viewer", "host"),
+    ("viewer", "quinn"),
+    ("host", "viewer"),
+    ("cuda_gl", "viewer"),
+    ("cuda_gl", "osd"),
+];
+const TELEMETRY: &[&str] = &[
+    "VideoSender",
+    "SendPressure",
+    "FrameRequest",
+    "PendingWrite",
+    "send_video_frame_until",
+    "RateSnapshot",
+];
+const UI: &[&str] = &[
+    "conn_state",
+    "reconnect_banner",
+    "ctrl_slot",
+    "host_locked",
+    "input_block_reason",
+    "ui_closed",
+];
+const FLAT: &[&str] = &[
+    "last_pli_at",
+    "pli_attempts",
+    "failure_since_pli",
+    "gap_deadline",
+    "read_deadline",
+];
+const REQUIRED: &[(&str, &str)] = &[
+    ("app::viewer::shared", "ViewerUiShared"),
+    ("app::viewer::sdl_loop", "run_sdl_inner"),
+    ("session::reorder", "RecoveryPhase"),
+    ("session::reorder", "VideoReorderBuffer"),
+];
+
+#[derive(Default)]
+struct Report {
+    edges: BTreeMap<String, BTreeSet<String>>,
+    files: BTreeMap<PathBuf, (String, PathBuf, [usize; 3])>,
+    bad: Vec<String>,
+}
+
+impl Report {
+    fn file(&mut self, path: &Path, module: &str, dir: &Path) {
+        let src = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        self.source(path, module, dir, &src)
+    }
+    fn source(&mut self, path: &Path, module: &str, dir: &Path, src: &str) {
+        let file = parse(src);
+        if test_only(&file.attrs) {
+            return;
+        }
+        let items = &file.items;
+        let head = items
+            .first()
+            .map_or(src.len(), |i| i.span().byte_range().start);
+        let middle = items
+            .iter()
+            .find(|i| test_only(i.attrs()))
+            .map(|i| i.span().byte_range().end)
+            .unwrap_or_else(|| {
+                items
+                    .get(items.len() / 2)
+                    .map_or(head, |i| i.span().byte_range().start)
+            });
+        self.files.insert(
+            path.into(),
+            (module.into(), dir.into(), [head, middle, src.len()]),
+        );
+        self.items(
+            module,
+            items,
+            dir,
+            path.parent()
+                .unwrap_or_else(|| panic!("missing source directory")),
+        );
+    }
+    fn items(&mut self, module: &str, items: &[Item], dir: &Path, path_base: &Path) {
+        let mut scan = Scan::new(module);
+        for item in items {
+            if test_only(item.attrs()) {
+                continue;
+            }
+            let Item::Mod(m) = item else {
+                scan.visit_item(item);
+                continue;
+            };
+            let name = m.ident.to_string();
+            let child = format!("{module}::{name}");
+            let explicit = m.attrs.iter().find(|a| a.path().is_ident("path")).map(|a| {
+                let Meta::NameValue(v) = &a.meta else {
+                    panic!("invalid path")
+                };
+                let syn::Expr::Lit(l) = &v.value else {
+                    panic!("invalid path")
+                };
+                let syn::Lit::Str(s) = &l.lit else {
+                    panic!("invalid path")
+                };
+                path_base.join(s.value())
+            });
+            let nested = dir.join(&name);
+            if let Some((_, body)) = &m.content {
+                let base = explicit.as_ref().unwrap_or(&nested);
+                self.items(&child, body, base, base);
+            } else if let Some(file) = explicit {
+                self.file(
+                    &file,
+                    &child,
+                    file.parent()
+                        .unwrap_or_else(|| panic!("missing source directory")),
+                );
+            } else {
+                let direct = dir.join(format!("{name}.rs"));
+                let file = if direct.is_file() {
+                    direct
+                } else {
+                    nested.join("mod.rs")
+                };
+                self.file(&file, &child, &nested);
+            }
+        }
+        for &(owner, required) in REQUIRED {
+            if module == owner && !scan.found.contains(required) {
+                scan.fail(&format!("missing {required}"))
+            }
+        }
+        self.bad.extend(scan.bad);
+        if let Some(owner) = module
+            .strip_prefix("app::")
+            .and_then(|s| s.split("::").next())
+        {
+            self.edges
+                .entry(owner.into())
+                .or_default()
+                .extend(scan.deps);
+        }
+    }
+    fn cycles(&mut self) {
+        // Top-level application layers. References inside a layer are not edges.
+        while !self.edges.is_empty() {
+            let names: BTreeSet<_> = self.edges.keys().cloned().collect();
+            self.edges.retain(|_, targets| !targets.is_disjoint(&names));
+            if self.edges.len() == names.len() {
+                self.bad
+                    .push(format!("production module cycle {:?}", self.edges));
+                break;
+            }
+        }
+    }
+}
+fn parse(src: &str) -> syn::File {
+    syn::parse_file(src).unwrap_or_else(|e| panic!("source parse error: {e}"))
+}
+fn analyze(root: &Path) -> Report {
+    let mut r = Report::default();
+    for name in ["app", "session", "web", "ffi"] {
+        let dir = root.join(format!("crates/localdesk-{name}/src"));
+        for path in [
+            dir.join("lib.rs"),
+            dir.join("main.rs"),
+            dir.join("bin/uniffi-bindgen.rs"),
+        ] {
+            if path.is_file() {
+                r.file(
+                    &path,
+                    name,
+                    path.parent()
+                        .unwrap_or_else(|| panic!("missing source directory")),
+                )
+            }
+        }
+    }
+    r.cycles();
+    r
+}
+
+struct Scan<'a> {
+    module: &'a str,
+    deps: BTreeSet<String>,
+    found: BTreeSet<String>,
+    bad: Vec<String>,
+    manual: bool,
+}
+impl<'a> Scan<'a> {
+    fn new(module: &'a str) -> Self {
+        Self {
+            module,
+            deps: BTreeSet::new(),
+            found: BTreeSet::new(),
+            bad: vec![],
+            manual: false,
+        }
+    }
+    fn inside(&self, scope: &str) -> bool {
+        self.module == scope
+            || self
+                .module
+                .strip_prefix(scope)
+                .is_some_and(|rest| rest.starts_with("::"))
+    }
+    fn fail(&mut self, reason: &str) {
+        self.bad.push(format!("{}: {reason}", self.module))
+    }
+    fn ident(&mut self, name: &str) {
+        if (self.inside("app::host::telemetry") && TELEMETRY.contains(&name))
+            || (self.inside("session::reorder") && name == "MAX_PLI_ATTEMPTS")
+            || (self.inside("ffi") && name == "unsafe")
+        {
+            self.fail(name)
+        }
+    }
+    fn record(&mut self, parts: &[String]) {
+        let Some(first) = parts.first() else { return };
+        for pair in parts.windows(2) {
+            if self.inside("app::host::telemetry") && pair[0] == "tokio" && pair[1] == "spawn" {
+                self.fail("tokio::spawn")
+            }
+            if pair[0] == "PliRequest"
+                && matches!(pair[1].as_str(), "User" | "UserKey" | "UserShortcut")
+                && (self.inside("app::viewer::session") || (self.inside("session") && !self.manual))
+            {
+                self.fail("manual PLI")
+            }
+        }
+        let mut scope = self.module.split("::");
+        if scope.next() != Some("app") {
+            return;
+        }
+        let Some(owner) = scope.next() else { return };
+        let target = match first.as_str() {
+            "crate" => parts.get(1),
+            "super" | "self" => {
+                let up = parts.iter().take_while(|v| v.as_str() == "super").count();
+                if up == scope.count() + 1 {
+                    parts.get(up)
+                } else {
+                    None
+                }
+            }
+            "host" | "viewer" | "quinn" if parts.len() > 1 || first == "quinn" => Some(first),
+            _ => None,
+        };
+        if let Some(target) = target.filter(|t| *t != owner) {
+            if owner == "viewport" || EDGES.contains(&(owner, target.as_str())) {
+                self.fail(&format!("-> {target}"))
+            }
+            self.deps.insert(target.clone());
+        }
+    }
+    fn add_use_tree(&mut self, tree: &syn::UseTree, prefix: Vec<String>) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                let mut next = prefix;
+                next.push(path.ident.to_string());
+                self.add_use_tree(&path.tree, next);
+            }
+            syn::UseTree::Name(name) => {
+                let mut full = prefix;
+                full.push(name.ident.to_string());
+                self.record(&full);
+            }
+            syn::UseTree::Rename(rename) => {
+                let mut full = prefix;
+                full.push(rename.ident.to_string());
+                self.record(&full);
+            }
+            syn::UseTree::Glob(_) => self.record(&prefix),
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.add_use_tree(item, prefix.clone());
+                }
+            }
+        }
+    }
+
+    fn tokens(&mut self, stream: TokenStream) {
+        let mut it = stream.into_iter().peekable();
+        while let Some(tok) = it.next() {
+            match tok {
+                TokenTree::Group(g) => self.tokens(g.stream()),
+                TokenTree::Ident(id) => {
+                    if id == "fn"
+                        && (self.inside("web") || self.inside("ffi"))
+                        && matches!(it.peek(), Some(TokenTree::Ident(i)) if i=="scan_annex_b")
+                    {
+                        self.fail("scan_annex_b")
+                    }
+                    let mut path = vec![id.to_string()];
+                    self.ident(&path[0]);
+                    while it
+                        .next_if(|t| matches!(t,TokenTree::Punct(p) if p.as_char()==':'))
+                        .is_some()
+                    {
+                        if it
+                            .next_if(|t| matches!(t,TokenTree::Punct(p) if p.as_char()==':'))
+                            .is_none()
+                        {
+                            break;
+                        }
+                        let Some(TokenTree::Ident(next)) =
+                            it.next_if(|t| matches!(t, TokenTree::Ident(_)))
+                        else {
+                            break;
+                        };
+                        self.ident(&next.to_string());
+                        path.push(next.to_string());
+                    }
+                    if path.len() > 1 {
+                        self.record(&path)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+impl<'ast> Visit<'ast> for Scan<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if test_only(item.attrs()) {
+            return;
+        }
+        match item {
+            Item::Struct(s) => {
+                let name = s.ident.to_string();
+                self.found.insert(name.clone());
+                if self.inside("app::viewer") && name == "VideoReorderBuffer" {
+                    self.fail("duplicate VideoReorderBuffer")
+                }
+                if self.inside("app::viewer::telemetry") && name == "AtomicConnState" {
+                    self.fail(&name)
+                }
+                let fields: Vec<_> = s.fields.iter().filter(|f| !test_only(&f.attrs)).collect();
+                for (owner, ty, limit, banned) in [
+                    ("app::viewer", "ViewerUiShared", 13, UI),
+                    ("session::reorder", "VideoReorderBuffer", 10, FLAT),
+                ] {
+                    if self.inside(owner) && name == ty {
+                        if fields.len() > limit {
+                            self.fail(&format!("{ty} fields > {limit}"))
+                        }
+                        for f in &fields {
+                            if let Some(id) = &f.ident {
+                                if banned.contains(&id.to_string().as_str()) {
+                                    self.fail(&format!("{ty}.{id}"))
+                                }
+                            }
+                        }
+                        if ty == "VideoReorderBuffer" && !fields.iter().any(|f| {
+                            f.ident.as_ref().is_some_and(|i| i == "recovery")
+                                && matches!(&f.ty, syn::Type::Path(t) if t.path.is_ident("RecoveryPhase"))
+                        }) {
+                            self.fail("recovery type")
+                        }
+                    }
+                }
+            }
+            Item::Enum(e) => {
+                if e.ident == "RecoveryPhase" {
+                    self.found.insert(e.ident.to_string());
+                }
+                if self.inside("app::viewer::telemetry") && e.ident == "ConnState" {
+                    self.fail("ConnState")
+                }
+            }
+            Item::Fn(f) if self.inside("app::viewer") && f.sig.ident == "run_sdl_inner" => {
+                self.found.insert(f.sig.ident.to_string());
+                if f.block.span().end().line - f.sig.fn_token.span.start().line >= 400 {
+                    self.fail("run_sdl_inner length")
+                }
+            }
+            Item::Trait(t) if self.inside("ffi") && t.unsafety.is_some() => {
+                self.fail("unsafe trait")
+            }
+            Item::Impl(i) if self.inside("ffi") && i.unsafety.is_some() => self.fail("unsafe impl"),
+            Item::ForeignMod(m) if self.inside("ffi") && m.unsafety.is_some() => {
+                self.fail("unsafe extern")
+            }
+            _ => {}
+        }
+        visit::visit_item(self, item)
+    }
+    fn visit_field(&mut self, f: &'ast syn::Field) {
+        if test_only(&f.attrs) {
+            return;
+        }
+        if self.inside("app::host::delivery")
+            && f.ident.as_ref().is_some_and(|i| i == "keyframe")
+            && (matches!(f.vis, syn::Visibility::Public(_))
+                || matches!(&f.ty,syn::Type::Path(t) if t.path.segments.iter().any(|s|s.ident=="AtomicBool")))
+        {
+            self.fail("keyframe field")
+        }
+        visit::visit_field(self, f)
+    }
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if !test_only(&local.attrs) {
+            visit::visit_local(self, local)
+        }
+    }
+    fn visit_stmt_macro(&mut self, m: &'ast syn::StmtMacro) {
+        if !test_only(&m.attrs) {
+            visit::visit_stmt_macro(self, m)
+        }
+    }
+    fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        if test_only(&f.attrs) {
+            return;
+        }
+        let before = self.manual;
+        self.manual = matches!(self.module, "session::engine" | "ffi::session")
+            && f.sig.ident == "request_keyframe";
+        visit::visit_impl_item_fn(self, f);
+        self.manual = before;
+    }
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if call.method == "request_keyframe"
+            && (self.inside("app::viewer::session")
+                || self.inside("session::receive")
+                || (self.inside("ffi") && !self.manual))
+        {
+            self.fail("manual keyframe call")
+        }
+        visit::visit_expr_method_call(self, call)
+    }
+    fn visit_type_bare_fn(&mut self, f: &'ast syn::TypeBareFn) {
+        if self.inside("ffi") && f.unsafety.is_some() {
+            self.fail("unsafe fn type")
+        }
+        visit::visit_type_bare_fn(self, f)
+    }
+    fn visit_signature(&mut self, s: &'ast syn::Signature) {
+        if self.inside("ffi") && s.unsafety.is_some() {
+            self.fail("unsafe fn")
+        }
+        if (self.inside("web") || self.inside("ffi")) && s.ident == "scan_annex_b" {
+            self.fail("scan_annex_b")
+        }
+        visit::visit_signature(self, s)
+    }
+    fn visit_expr_unsafe(&mut self, e: &'ast syn::ExprUnsafe) {
+        if self.inside("ffi") && !test_only(&e.attrs) {
+            self.fail("unsafe block")
+        }
+        visit::visit_expr_unsafe(self, e)
+    }
+    fn visit_path(&mut self, p: &'ast syn::Path) {
+        self.record(
+            &p.segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>(),
+        );
+        visit::visit_path(self, p);
+    }
+    fn visit_ident(&mut self, id: &'ast syn::Ident) {
+        self.ident(&id.to_string())
+    }
+    fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+        self.add_use_tree(&u.tree, vec![]);
+        visit::visit_item_use(self, u)
+    }
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        self.visit_path(&m.path);
+        self.tokens(m.tokens.clone())
+    }
+}
+
+#[test]
+fn workspace_contract() {
+    let crates = repo().join("crates");
+    let app = crates.join("localdesk-app");
+    let mut engine = 0;
+    let manifests: BTreeSet<_> = fs::read_dir(crates)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("Cargo.toml"))
+        .filter(|path| path.is_file())
+        .collect();
+    let output = Command::new(env!("CARGO"))
+        .current_dir(app)
+        .args([
+            "metadata",
+            "--format-version=1",
+            "--no-deps",
+            "--offline",
+            "--locked",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let expected = BTreeSet::from([
+        "localdesk-cli",
+        "localdesk-session",
+        "localdesk-app",
+        "localdesk-proto",
+        "localdesk-core",
+        "localdesk-transport",
+        "localdesk-media",
+        "localdesk-capture-linux",
+        "localdesk-capture-windows",
+        "localdesk-web",
+        "localdesk-ffi",
+    ]);
+    let mut seen = BTreeSet::new();
+    let mut checked = BTreeSet::new();
+    for package in packages {
+        let name = package["name"].as_str().unwrap();
+        assert!(seen.insert(name), "duplicate package {name}");
+        checked.insert(Path::new(package["manifest_path"].as_str().unwrap()).to_owned());
+        for dep in package["dependencies"].as_array().unwrap() {
+            let target = dep["name"].as_str().unwrap();
+            assert!(
+                !(matches!(name, "localdesk-app" | "localdesk-cli") && target == "localdesk-web"),
+                "forbidden dependency {name} -> {target}"
+            );
+            assert_ne!(
+                target, "localdesk-ffi",
+                "forbidden reverse dependency {name} -> {target}"
+            );
+            if name == "localdesk-ffi" {
+                assert!(
+                    matches!(
+                        target,
+                        "localdesk-proto"
+                            | "localdesk-core"
+                            | "localdesk-transport"
+                            | "localdesk-session"
+                            | "anyhow"
+                            | "bytes"
+                            | "tokio"
+                            | "tracing"
+                            | "uniffi"
+                    ),
+                    "forbidden dependency {name} -> {target}"
+                );
+                if target == "uniffi" {
+                    assert_eq!(
+                        dep["uses_default_features"], false,
+                        "UniFFI default features must be disabled"
+                    );
+                    assert_eq!(dep["features"], serde_json::json!(["macro-scaffolding"]));
+                }
+                continue;
+            }
+            if name == "localdesk-cli" {
+                let permitted = match target {
+                    "localdesk-core"
+                    | "localdesk-proto"
+                    | "localdesk-transport"
+                    | "localdesk-session"
+                    | "anyhow"
+                    | "clap"
+                    | "serde"
+                    | "serde_json"
+                    | "tokio"
+                    | "tracing"
+                    | "tracing-subscriber" => true,
+                    "localdesk-media" => dep["optional"] == true,
+                    _ => false,
+                };
+                assert!(permitted, "forbidden dependency {name} -> {target}");
+                continue;
+            }
+            if name == "localdesk-session" {
+                assert!(
+                    matches!(
+                        target,
+                        "localdesk-proto"
+                            | "localdesk-core"
+                            | "localdesk-transport"
+                            | "anyhow"
+                            | "bytes"
+                            | "tokio"
+                            | "tracing"
+                    ),
+                    "forbidden dependency {name} -> {target}"
+                );
+                continue;
+            }
+            if name == "localdesk-web" {
+                if target == "rquickjs" {
+                    assert_eq!(dep["kind"], "dev");
+                    assert_eq!(dep["target"], "cfg(not(windows))");
+                    engine += 1;
+                    continue;
+                }
+                let permitted = matches!(
+                    target,
+                    "localdesk-proto"
+                        | "localdesk-core"
+                        | "localdesk-transport"
+                        | "localdesk-session"
+                        | "anyhow"
+                        | "base64"
+                        | "bytes"
+                        | "clap"
+                        | "rand"
+                        | "serde"
+                        | "serde_json"
+                        | "rcgen"
+                        | "rustls"
+                        | "sha2"
+                        | "tokio-rustls"
+                        | "tokio"
+                        | "tracing"
+                        | "tracing-subscriber"
+                );
+                assert!(permitted, "forbidden dependency {name} -> {target}");
+                continue;
+            }
+            if dep["kind"] == "dev" || !target.starts_with("localdesk-") {
+                continue;
+            }
+            let allowed = match name {
+                "localdesk-app" => {
+                    target != name && target != "localdesk-cli" && expected.contains(target)
+                }
+                "localdesk-proto" => false,
+                "localdesk-core" => target == "localdesk-proto",
+                _ => matches!(target, "localdesk-proto" | "localdesk-core"),
+            };
+            assert!(allowed, "forbidden dependency {name} -> {target}");
+        }
+    }
+    assert_eq!(seen, expected);
+    assert_eq!(checked, manifests);
+
+    assert_eq!(engine, 1);
+    let lock = fs::read_to_string(repo().join("Cargo.lock"))
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    for pkg in lock["package"].as_array().unwrap() {
+        let name = pkg["name"].as_str().unwrap();
+        assert!(
+            !["aws-lc-rs", "wtransport", "str0m", "rustls-pemfile"].contains(&name),
+            "forbidden package {name}"
+        )
+    }
+    let config = fs::read_to_string(repo().join(".cargo/config.toml"))
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    let flags = config["target"]["aarch64-linux-android"]["rustflags"]
+        .as_array()
+        .unwrap();
+    for key in ["max-page-size", "common-page-size"] {
+        let flag = format!("link-arg=-Wl,-z,{key}=16384");
+        assert!(
+            flags
+                .windows(2)
+                .any(|w| w[0].as_str() == Some("-C") && w[1].as_str() == Some(&flag)),
+            "missing {flag}"
+        )
+    }
+}
+
+#[test]
+fn architecture_rules_are_clean() {
+    let r = analyze(repo());
+    for &(module, _) in REQUIRED {
+        assert!(
+            r.files.values().any(|(m, _, _)| m == module),
+            "missing {module}"
+        )
+    }
+    assert!(r.bad.is_empty(), "{:?}", r.bad);
+}
+fn fixture(module: &str, src: &str) -> Vec<String> {
+    let mut r = Report::default();
+    r.items(module, &parse(src).items, Path::new("."), Path::new("."));
+    r.bad
+}
+
+#[test]
+fn architecture_injection_self_check() {
+    let r = analyze(repo());
+    let mut files = 0;
+    let mut hits = 0;
+    for (path, (module, dir, offsets)) in r.files {
+        let dep = match module.split("::").take(2).collect::<Vec<_>>().as_slice() {
+            ["app", "host"] => "viewer",
+            ["app", "viewer"] => "host",
+            _ => continue,
+        };
+        files += 1;
+        let src = fs::read_to_string(&path).unwrap();
+        for (position, offset) in ["head", "middle", "tail"].into_iter().zip(offsets) {
+            let mut text = src.clone();
+            text.insert_str(offset, &format!("\n#[cfg(not(test))] use crate::{dep};\n"));
+            let mut scan = Report::default();
+            scan.source(&path, &module, &dir, &text);
+            let hit = scan.bad.contains(&format!("{module}: -> {dep}"));
+            println!(
+                "probe {} {position} {offset} {dep} {hit}",
+                path.strip_prefix(repo()).unwrap().display()
+            );
+            hits += usize::from(hit);
+        }
+    }
+    let total = files * 3;
+    println!(
+        "ARCH_INJECTION files={files} attempted={total} intercepted={hits} rate={:.1}%",
+        100. * hits as f64 / total as f64
+    );
+    assert!(files >= 23, "Host/Viewer coverage shrank to {files}");
+    assert_eq!(hits, total);
+}
+
+#[test]
+fn architecture_controls() {
+    let viewer = "app::viewer::session";
+    for code in [
+        "use crate::{host as x};",
+        "use crate::host::*;",
+        "use super::super::{host::Thing};",
+        "fn f(){super::super::host::run()}",
+        "impl crate::host::T for A {}",
+        "type X=quinn::Connection;",
+        "m!(nested!(super :: super :: host :: T));",
+        "m!(quinn::X);",
+        "m!(crate ::host::run());",
+        "#[cfg(not(test))] mod sub { use crate::host; }",
+        "#[cfg(any(test,windows))] use crate::host;",
+        "#[cfg(test)] fn t(){} use crate::host;",
+        "mod normal_tests { use crate::host; }",
+    ] {
+        assert!(!fixture(viewer, code).is_empty(), "{code}");
+    }
+    for code in [
+        "#[cfg(test)] mod x{ use crate::host; }",
+        "#[cfg(all(windows,test))] use crate::host;",
+        "mod x { #[cfg(test)] fn f(){quinn::run()} }",
+        "const X:&str=\"// crate::host\"; m!(\"quinn::a\");",
+        "use super::super::viewport;",
+        "use self::sibling;",
+        "#[cfg(test)] impl Foo { fn x(){quinn::x()} }",
+        "#[cfg(test)] struct Foo(crate::host::X);",
+        "fn f(){#[cfg(test)] let _=crate::host::f();}",
+        "fn f(){#[cfg(test)] m!(crate::host::X);}",
+    ] {
+        assert!(fixture(viewer, code).is_empty(), "{code}");
+    }
+    let mut r = Report::default();
+    for (scope, src) in [
+        ("app::alpha", "use crate::beta;"),
+        ("app::beta", "use super::alpha;"),
+    ] {
+        r.items(scope, &parse(src).items, repo(), repo());
+    }
+    r.cycles();
+    assert_eq!(r.bad.len(), 1);
+}
+#[test]
+fn structure_controls() {
+    for &(from, to) in EDGES {
+        let scope = format!("app::{from}");
+        assert!(!fixture(&scope, &format!("use crate::{to};")).is_empty());
+        assert!(fixture(&scope, "use crate::other;").is_empty());
+    }
+    let long = format!("fn run_sdl_inner(){{{}}}", "\n".repeat(401));
+    let many = format!("struct ViewerUiShared({});", "u8,".repeat(14));
+    let too_many = format!(
+        "struct VideoReorderBuffer{{recovery:RecoveryPhase,{}}}",
+        (0..10).map(|i| format!("x{i}:u8,")).collect::<String>()
+    );
+    for (scope, src) in [
+        ("app::viewport", "use crate::x;"),
+        ("app::viewer", "struct VideoReorderBuffer;"),
+        ("app::viewer::session", "fn f(){PliRequest::UserKey;}"),
+        ("session::receive", "use PliRequest::UserShortcut;"),
+        ("app::host::telemetry", "fn f(){tokio::spawn(x)}"),
+        ("app::host::delivery", "struct D{pub keyframe:bool}"),
+        ("app::host::delivery", "struct D{keyframe:AtomicBool}"),
+        ("app::viewer::telemetry", "struct AtomicConnState;"),
+        ("app::viewer::telemetry", "enum ConnState{}"),
+        ("app::viewer", many.as_str()),
+        ("app::viewer", long.as_str()),
+        ("web", "fn scan_annex_b(){}"),
+        ("ffi", "fn scan_annex_b(){}"),
+        ("ffi", "m!(fn scan_annex_b(){});"),
+        ("ffi", "unsafe trait T{}"),
+        ("ffi", "unsafe impl T for A{}"),
+        ("ffi", "fn f(){ unsafe{} }"),
+        ("ffi", "unsafe fn f(){}"),
+        ("session::reorder::inner", "const MAX_PLI_ATTEMPTS:u8=1;"),
+        (
+            "session::reorder::inner",
+            "struct VideoReorderBuffer{recovery:bool}",
+        ),
+        ("session::reorder::inner", too_many.as_str()),
+    ] {
+        assert!(!fixture(scope, src).is_empty(), "{src}");
+        assert!(fixture(scope, &format!("#[cfg(test)] mod mock {{ {src} }}")).is_empty());
+    }
+    for id in TELEMETRY {
+        assert!(!fixture("app::host::telemetry", &format!("use x::{id};")).is_empty())
+    }
+    for id in UI {
+        assert!(!fixture(
+            "app::viewer",
+            &format!("struct ViewerUiShared{{{id}:bool}}")
+        )
+        .is_empty())
+    }
+    for id in FLAT {
+        assert!(!fixture(
+            "session::reorder::inner",
+            &format!("struct VideoReorderBuffer{{recovery:RecoveryPhase,{id}:bool}}")
+        )
+        .is_empty())
+    }
+    assert!(fixture(
+        "session::reorder",
+        "enum RecoveryPhase{} struct VideoReorderBuffer{recovery:RecoveryPhase}"
+    )
+    .is_empty());
+    for &(owner, _) in REQUIRED {
+        assert!(!fixture(owner, "").is_empty())
+    }
+}

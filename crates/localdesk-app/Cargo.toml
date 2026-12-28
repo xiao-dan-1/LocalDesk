@@ -29,3 +29,8 @@ localdesk-capture-linux = { path = "../localdesk-capture-linux" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+syn = { version = "2.0.119", features = ["full", "visit"] }
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+toml = "1.2.3"

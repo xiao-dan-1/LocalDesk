@@ -127,6 +127,15 @@ class VideoTest {
         } finally { test.close() }
     }
 
+    @Test fun recoveryDoesNotThrottleAtTheCodec() {
+        codecs.single().input = -1
+        engine.onFrame(key.copy(seq = 77u))
+        engine.onFrame(key.copy(seq = 78u))
+        time = 1
+        engine.onFrame(key.copy(seq = 79u))
+        assertEquals(listOf(null, 77uL, 78uL, 79uL), reports)
+    }
+
     @Test fun explicitRecoveryOnlyWhileAwaiting() {
         engine.onVideoConfig(config)
         engine.reportIfAwaiting()

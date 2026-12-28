@@ -206,6 +206,19 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn automatic_repair_never_uses_manual_admission() {
+        for (after, expected) in [(Some(7), "failed video stream 7"), (None, "video reorder stall")] {
+            for consumer in [false, true] {
+                let repair = Repair { after, consumer, backoff: after.is_none() };
+                let ControlMsg::RequestKeyframe { reason } = repair.message() else {
+                    panic!("missing repair");
+                };
+                assert_eq!(reason, expected);
+            }
+        }
+    }
+
+    #[test]
     fn recovery_requires_newer_accepted_idr() {
         let mut rx = VideoReceiver::default();
         let now = Instant::now();

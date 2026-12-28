@@ -537,25 +537,6 @@ fn new_host_video_link_demands_initial_idr_with_zero_pli_telemetry() -> Result<(
     Ok(())
 }
 
-#[test]
-fn host_telemetry_and_delivery_l1_boundary_fitness() {
-    let telemetry = include_str!("telemetry.rs");
-    for forbidden in [
-        "VideoSender",
-        "tokio::spawn",
-        "SendPressure",
-        "FrameRequest",
-        "PendingWrite",
-        "send_video_frame_until",
-        "RateSnapshot",
-    ] {
-        assert!(!telemetry.contains(forbidden), "telemetry.rs contains {forbidden}");
-    }
-    let delivery = include_str!("delivery.rs");
-    assert!(!delivery.contains("pub keyframe:"));
-    assert!(!delivery.contains("keyframe: AtomicBool"));
-}
-
 #[tokio::test]
 async fn recovery_keyframe_replays_static_capture_after_each_accepted_request() -> Result<()> {
     use crate::pli::PliRequest;

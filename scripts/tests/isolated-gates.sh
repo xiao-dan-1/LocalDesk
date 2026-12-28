@@ -281,7 +281,7 @@ exit 101
 CARGO
 chmod +x "$MOCK/bin/cargo"
 rc=0
-"$ROOT/scripts/check.sh" --no-hw > "$work/no-clippy.log" 2>&1 || rc=$?
+"$ROOT/scripts/check.sh" --no-hw --no-android > "$work/no-clippy.log" 2>&1 || rc=$?
 [[ $rc == 1 ]]
 grep -Fq 'ERROR: cargo clippy is required' "$work/no-clippy.log"
 if grep -q 'SKIP:' "$work/no-clippy.log"; then exit 1; fi
@@ -392,7 +392,7 @@ cache_env=(env -u RUSTC_WRAPPER -u LOCALDESK_SCCACHE_MANAGED -u SCCACHE_CACHE_SI
 cache_case=("${cache_env[@]}" LOCALDESK_CHECK_SLOT_DIR="$work/slot-sccache" SCCACHE_DIR="$work/cache-a")
 : > "$MOCK/sccache.log"; : > "$MOCK/cargo.log"; : > "$MOCK/endpoints"
 rc=0
-"${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-enabled.log" 2>&1 || rc=$?
+"${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw --no-android > "$work/sccache-enabled.log" 2>&1 || rc=$?
 [[ $rc == 23 ]]
 grep -Fq -- '--start-server' "$MOCK/sccache.log"
 start_tmp=$(awk '$1 == "--start-server" {print $2}' "$MOCK/sccache.log")
@@ -405,7 +405,7 @@ read -r _ _ uds_a _ < "$MOCK/endpoints"
 [[ -S $uds_a ]]
 inode_a=$(stat -c '%i' "$uds_a")
 rc=0
-"${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-existing.log" 2>&1 || rc=$?
+"${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw --no-android > "$work/sccache-existing.log" 2>&1 || rc=$?
 [[ $rc == 23 ]]
 [[ $(grep -c -- '--start-server' "$MOCK/sccache.log") == 1 ]]
 grep -Fq 'sccache enabled:' "$work/sccache-existing.log"
@@ -415,7 +415,7 @@ listener_pid=$(head -1 "$MOCK/listener.pids")
 kill -9 "$listener_pid"
 [[ -S $uds_a ]]
 rc=0
-"${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-stale.log" 2>&1 || rc=$?
+"${cache_case[@]}" "$ROOT/scripts/check.sh" --no-hw --no-android > "$work/sccache-stale.log" 2>&1 || rc=$?
 [[ $rc == 23 ]]
 [[ $(grep -c -- '--start-server' "$MOCK/sccache.log") == 2 ]]
 inode_recovered=$(stat -c '%i' "$uds_a")
@@ -425,14 +425,14 @@ pass_case 'check.sh rebuilds a dead UDS socket'
 rm -f "$MOCK/sccache-server"
 rc=0
 "${cache_env[@]}" MOCK_UDS_FAIL=1 LOCALDESK_CHECK_SLOT_DIR="$work/slot-uds-fail" \
-  SCCACHE_DIR="$work/cache-fail" "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-fail.log" 2>&1 || rc=$?
+  SCCACHE_DIR="$work/cache-fail" "$ROOT/scripts/check.sh" --no-hw --no-android > "$work/sccache-fail.log" 2>&1 || rc=$?
 [[ $rc == 23 ]]
 grep -Fq 'WARNING: sccache is unavailable' "$work/sccache-fail.log"
 grep -q '^cargo test .* RUSTC_WRAPPER=$' "$MOCK/cargo.log"
 pass_case 'UDS bind failure rejects show-stats false green'
 rm -f "$MOCK/sccache.log" "$MOCK/cargo.log"
 rc=0
-"${cache_case[@]}" LOCALDESK_NO_SCCACHE=1 "$ROOT/scripts/check.sh" --no-hw > "$work/sccache-disabled.log" 2>&1 || rc=$?
+"${cache_case[@]}" LOCALDESK_NO_SCCACHE=1 "$ROOT/scripts/check.sh" --no-hw --no-android > "$work/sccache-disabled.log" 2>&1 || rc=$?
 [[ $rc == 23 ]]
 [[ ! -s "$MOCK/sccache.log" ]]
 grep -q '^cargo test .* RUSTC_WRAPPER=$' "$MOCK/cargo.log"
@@ -707,7 +707,7 @@ esac
 CARGO
 chmod +x "$hw_repo/scripts/build-win64.sh" "$MOCK/bin/x86_64-w64-mingw32-objdump"
 
-check=("$hw_repo/scripts/check.sh" --no-hw)
+check=("$hw_repo/scripts/check.sh" --no-hw --no-android)
 run_check_in_pty() {
   local slot=$1 log=$2 rc=0
   python3 - "$slot" "${check[@]}" > "$log" 2>&1 <<'PY' || rc=$?
@@ -836,7 +836,7 @@ EXPECTED
 hw_full_case() {
   local zero=$1 rc=0
   : > "$MOCK/hardware"
-  env -u CUDA_VISIBLE_DEVICES ZERO_TEST="$zero" "$hw_repo/scripts/check.sh" --hw-full \
+  env -u CUDA_VISIBLE_DEVICES ZERO_TEST="$zero" "$hw_repo/scripts/check.sh" --hw-full --no-android \
     > "$work/hw.log" 2>&1 || rc=$?
   if [[ -z $zero ]]; then
     [[ $rc == 0 ]] || { cat "$work/hw.log" >&2; return 1; }
@@ -852,6 +852,66 @@ hw_full_case ''
 while read -r scope; do
   hw_full_case "$scope"
 done < <(sed -n 's/.*::\([^ ]*\) cuda=.*/\1/p' "$work/expected-hardware")
+
+# Android gates are explicit and fail closed when the toolchain is absent.
+missing_home="$work/no-android-home"
+mkdir -p "$missing_home"
+rc=0
+HOME="$missing_home" env -u JAVA_HOME -u ANDROID_HOME -u ANDROID_SDK_ROOT \
+  "$hw_repo/scripts/check.sh" --no-hw > "$work/android-missing.log" 2>&1 || rc=$?
+[[ $rc != 0 ]]
+grep -Fq 'ERROR: JDK 17 is required' "$work/android-missing.log"
+if grep -Fq 'SKIP:' "$work/android-missing.log"; then exit 1; fi
+pass_case 'missing Android toolchain fails without a skip'
+HOME="$missing_home" env -u JAVA_HOME -u ANDROID_HOME -u ANDROID_SDK_ROOT \
+  "$hw_repo/scripts/check.sh" --no-hw --no-android > "$work/android-skip.log" 2>&1
+grep -Fq 'SKIP: android gates disabled by --no-android' "$work/android-skip.log"
+pass_case '--no-android is an explicit visible skip'
+
+mkdir -p "$hw_repo/android/app/build/test-results/testDebugUnitTest" "$work/fake-jdk/bin" "$work/fake-sdk"/{platforms/android-35,ndk/27.1.12297006}
+ln -sf /bin/true "$work/fake-jdk/bin/java"
+printf '%s\n' '#!/bin/sh' 'echo javac 17.0.1' > "$work/fake-jdk/bin/javac"
+chmod +x "$work/fake-jdk/bin/javac"
+rc=0
+JAVA_HOME="$work/fake-jdk" ANDROID_HOME="$work/missing" \
+  "$hw_repo/scripts/check.sh" --no-hw > "$work/sdk-missing.log" 2>&1 || rc=$?
+[[ $rc == 1 ]]
+grep -Fq 'ERROR: Android SDK is required' "$work/sdk-missing.log"
+if grep -Fq 'SKIP:' "$work/sdk-missing.log"; then exit 1; fi
+pass_case 'missing SDK with working JDK fails before builds'
+cat > "$hw_repo/android/gradlew" <<'GRADLE'
+#!/usr/bin/env bash
+set -eu
+[[ $* == *--offline* && $* == *:app:testDebugUnitTest* && $* == *:app:lintDebug* ]]
+[[ $* == *-Dlocaldesk.e2e.required=true* && $* == *"-Dlocaldesk.e2e.hostBin=$CARGO_TARGET_DIR/release/localdesk"* ]]
+mkdir -p app/build/test-results/testDebugUnitTest
+printf '<testsuite name="mock.LiveHostJnaE2eTest" tests="%s" failures="0" errors="0" skipped="%s"/>\n' \
+  "${MOCK_COUNT:-94}" "${MOCK_SKIP:-0}" > app/build/test-results/testDebugUnitTest/TEST-mock.xml
+exit "${MOCK_GRADLE_EXIT:-0}"
+GRADLE
+chmod +x "$hw_repo/android/gradlew"
+printf '%s\n' 'android/app/build/' > "$hw_repo/.gitignore"
+rc=0
+MOCK_GRADLE_EXIT=17 JAVA_HOME="$work/fake-jdk" ANDROID_HOME="$work/fake-sdk" \
+  "$hw_repo/scripts/check.sh" --no-hw > "$work/android-gradle-fail.log" 2>&1 || rc=$?
+[[ $rc == 17 ]]
+pass_case 'Android Gradle failure is propagated'
+rc=0
+MOCK_COUNT=0 JAVA_HOME="$work/fake-jdk" ANDROID_HOME="$work/fake-sdk" \
+  "$hw_repo/scripts/check.sh" --no-hw > "$work/android-junit-bad.log" 2>&1 || rc=$?
+[[ $rc != 0 ]]
+grep -Fq 'ERROR: Android JUnit tests=0' "$work/android-junit-bad.log"
+pass_case 'empty Android JUnit is rejected'
+rc=0
+MOCK_SKIP=1 JAVA_HOME="$work/fake-jdk" ANDROID_HOME="$work/fake-sdk" \
+  "$hw_repo/scripts/check.sh" --no-hw > "$work/android-skipped.log" 2>&1 || rc=$?
+[[ $rc != 0 ]]
+grep -Fq 'ERROR: Android JUnit tests=94 failures=0 errors=0 skipped=1' "$work/android-skipped.log"
+pass_case 'skipped Android JUnit is rejected'
+JAVA_HOME="$work/fake-jdk" ANDROID_HOME="$work/fake-sdk" \
+  "$hw_repo/scripts/check.sh" --no-hw > "$work/android-good.log" 2>&1
+grep -Fq 'PASS: android passed=94 skipped=0' "$work/android-good.log"
+pass_case 'Android JUnit success is counted and visible'
 
 # A new repository keeps the link tests independent of local files and build outputs.
 md_repo="$work/markdown"

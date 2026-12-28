@@ -676,3 +676,23 @@ async fn local_close_interrupts_background_wait() {
     assert!(!client.enter_foreground());
     assert!(!client.reconnect_now());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_and_manual_repair_on_wire() {
+    let (consumer, mut rx) = Consumer::pair();
+    let (_h, mut peer, client) = open(consumer, &mut rx).await;
+    send(&peer, 1, true).await;
+    picture(&mut rx, FfiEncapsulation::AnnexB, 1).await;
+    for (manual, expected) in [(false, "failed video stream 0"), (true, "user key K")] {
+        assert!(if manual {
+            client.request_keyframe()
+        } else {
+            client.request_recovery(Some(1))
+        });
+        let ControlMsg::RequestKeyframe { reason } = control(&mut peer).await else {
+            panic!("missing PLI");
+        };
+        assert_eq!(reason, expected);
+    }
+    stop(&client);
+}

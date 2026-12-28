@@ -6,21 +6,39 @@ cd "$ROOT"
 source "$ROOT/scripts/lib/check-gates.sh"
 
 usage() {
-  echo "Usage: $0 [--no-hw | --hw-full]"
+  echo "Usage: $0 [--no-hw | --hw-full] [--no-android]"
   echo "Default: verify 1080p hardware. --no-hw skips hardware gates."
   echo "--hw-full adds 1440p verification, CUDA-GL scaling quality and async rendering,"
   echo "  native NVENC bitrate, VFR idle-to-burst bounds, resize/CUDA reuse and software fallback without CUDA."
+  echo "--no-android skips Android unit, lint and E2E gates."
 }
-if (( $# > 1 )); then usage >&2; exit 2; fi
-case "${1:-}" in
-  "") hw=default ;;
-  --no-hw) hw=skip ;;
-  --hw-full) hw=full ;;
-  -h|--help) usage; exit 0 ;;
-  *) usage >&2; exit 2 ;;
-esac
+hw=default
+android=run
+for arg in "$@"; do
+  case "$arg" in
+    --no-hw) [[ $hw == default ]] || { usage >&2; exit 2; }; hw=skip ;;
+    --hw-full) [[ $hw == default ]] || { usage >&2; exit 2; }; hw=full ;;
+    --no-android) android=skip ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
 
-echo "[check 1/9] git diff --check"
+if [[ $android == run ]]; then
+  jdk=${JAVA_HOME:-$HOME/.local/opt/jdk-17}
+  sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}
+  if [[ ! -x "$jdk/bin/java" || ! -x "$jdk/bin/javac" ]] ||
+     ! "$jdk/bin/javac" -version 2>&1 | grep -Eq '^javac 17([.]|$)'; then
+    echo "ERROR: JDK 17 is required. Set JAVA_HOME." >&2
+    exit 1
+  fi
+  if [[ ! -d "$sdk/platforms/android-35" || ! -d "$sdk/ndk/27.1.12297006" ]]; then
+    echo "ERROR: Android SDK is required (API 35, NDK 27.1.12297006). Set ANDROID_HOME or ANDROID_SDK_ROOT." >&2
+    exit 1
+  fi
+fi
+
+echo "[check 1/10] git diff --check"
 git diff --check
 git diff --cached --check
 
@@ -166,19 +184,19 @@ PY
   fi
 fi
 
-echo "[check 2/9] tracked Markdown links and heading anchors"
+echo "[check 2/10] tracked Markdown links and heading anchors"
 python3 "$ROOT/scripts/lib/check-markdown.py"
 
-echo "[check 3/9] cargo test --locked --offline --workspace"
+echo "[check 3/10] cargo test --locked --offline --workspace"
 run_checked_tests workspace --locked --offline --workspace
 
-echo "[check 4/9] Linux release"
+echo "[check 4/10] Linux release"
 cargo build --release --locked --offline
 
-echo "[check 5/9] Windows x64 workspace --tests and release bundle"
+echo "[check 5/10] Windows x64 workspace --tests and release bundle"
 ./scripts/build-win64.sh --check-tests
 
-echo "[check 6/9] Windows driver imports and bundled DLLs"
+echo "[check 6/10] Windows driver imports and bundled DLLs"
 bundle="$LOCALDESK_WIN64_OUT_DIR"
 LC_ALL=C x86_64-w64-mingw32-objdump -p "$bundle/localdesk.exe" > "$work/pe.txt"
 awk '/DLL Name:/ { print tolower($3) }' "$work/pe.txt" > "$work/imports"
@@ -198,12 +216,58 @@ find "$bundle" -iname '*.dll' -printf '%P\n' | LC_ALL=C sort > "$work/actual"
 diff -u "$work/expected" "$work/actual"
 echo "PASS: $(sort -u "$work/imports" | wc -l) distinct imports, no static NVIDIA drivers, 8/8 bundled DLLs"
 
-echo "[check 7/9] cargo clippy (Linux and Windows x64)"
+echo "[check 7/10] cargo clippy (Linux and Windows x64)"
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 ./scripts/build-win64.sh --clippy-only
 
-echo "[check 8/9] isolated script gates"
+echo "[check 8/10] isolated script gates"
 ./scripts/tests/isolated-gates.sh
+
+echo "[check 9/10] Android gates"
+status_before_android=$(git status --porcelain)
+if [[ $android == skip ]]; then
+  echo "SKIP: android gates disabled by --no-android"
+else
+  export JAVA_HOME="$jdk" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
+  # Both rustFfi and Test opt out of up-to-date reuse. Require fresh reports
+  # even if a wrapper exits successfully without running the test task.
+  touch "$work/android-start"
+  android_start=$SECONDS
+  (cd android && ./gradlew --offline --no-daemon :app:testDebugUnitTest :app:lintDebug \
+    -Dlocaldesk.e2e.required=true \
+    -Dlocaldesk.e2e.hostBin="$CARGO_TARGET_DIR/release/localdesk")
+  echo "Android elapsed=$((SECONDS - android_start))s"
+  python3 - "$ROOT/android/app/build/test-results/testDebugUnitTest" "$work/android-start" <<'PYXML'
+import glob
+import os
+import sys
+import xml.etree.ElementTree as ET
+paths = glob.glob(os.path.join(sys.argv[1], "TEST-*.xml"))
+if not paths:
+    raise SystemExit("ERROR: Android JUnit XML is missing")
+tests = failures = errors = skipped = 0
+live = False
+for path in paths:
+    if os.stat(path).st_mtime_ns < os.stat(sys.argv[2]).st_mtime_ns:
+        raise SystemExit(f"ERROR: stale Android JUnit XML {path}")
+    root = ET.parse(path).getroot()
+    live |= root.get("name", "").endswith(".LiveHostJnaE2eTest") and int(root.attrib["tests"]) > 0
+    tests += int(root.attrib["tests"])
+    failures += int(root.attrib.get("failures", 0))
+    errors += int(root.attrib.get("errors", 0))
+    skipped += int(root.attrib.get("skipped", 0))
+if tests < 94 or failures or errors or skipped:
+    raise SystemExit(f"ERROR: Android JUnit tests={tests} failures={failures} errors={errors} skipped={skipped}")
+if not live:
+    raise SystemExit("ERROR: Android live Host JNA E2E missing")
+print(f"PASS: android passed={tests} skipped={skipped} failures={failures} errors={errors}")
+PYXML
+  [[ "$(git status --porcelain)" == "$status_before_android" ]] || {
+    echo "ERROR: Android gates left tracked or untracked changes" >&2
+    git status --short >&2
+    exit 1
+  }
+fi
 
 run_gpu_test() {
   local test=$1
@@ -218,7 +282,7 @@ run_cuda_gl_test() {
     run_gpu_test "cuda_gl::tests::$1" -p localdesk-app --bin localdesk
 }
 
-echo "[check 9/9] hardware verification ($hw)"
+echo "[check 10/10] hardware verification ($hw)"
 if [[ $hw == skip ]]; then
   echo "SKIP: hardware gates disabled by --no-hw"
 else

@@ -1,6 +1,7 @@
 package com.localdesk.android
 
 import com.localdesk.android.input.*
+import com.localdesk.android.video.*
 import com.localdesk.android.session.resolveTarget
 import com.localdesk.android.storage.*
 import com.localdesk.android.ui.errorText
@@ -22,6 +23,8 @@ class ViewModelTest {
     private lateinit var consumer: FfiSessionConsumer
     private var bytes = 0uL
     private val native = object : FfiSessionClient(NoHandle) {
+        override fun requestRecovery(afterSeq: ULong?) = calls.add("recovery $afterSeq")
+        override fun requestKeyframe() = calls.add("manual")
         override fun phase() = FfiSessionPhase.Connected(false, null)
         override fun snapshotStats() = FfiSessionStats(0u, bytes, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)
         override fun sendMouseMove(x: Float, y: Float) = calls.add("move $x")
@@ -55,6 +58,37 @@ class ViewModelTest {
         assertNull(failing.desktop.value)
         assertFalse(failing.lobby.value.busy)
         assertEquals(expected, failing.lobby.value.error)
+    }
+
+    @Test fun automaticRecoveryAndExplicitRefresh() {
+        model.lobby.value
+        main.scheduler.runCurrent()
+        model.connect(config)
+        val desktop = checkNotNull(model.desktop.value)
+        // Replace only the platform codec. Retain Desktop's real callback and FFI wiring.
+        val codec = RecordingCodec()
+        val factory: () -> HardwareDecoderAdapter = { codec }
+        VideoDecoderEngine::class.java.getDeclaredField("factory").apply {
+            isAccessible = true
+            set(desktop.video, factory)
+        }
+        try {
+            consumer.onVideoConfig(FfiVideoConfig(1u, FfiCodec.H264, FfiChroma.YUV420, 1920u, 1080u,
+                false, FfiEncapsulation.ANNEX_B, "", byteArrayOf(), FfiParameterSets(null, byteArrayOf(7), byteArrayOf(8))))
+            desktop.video.surfaceCreated(OutputSurface { true })
+            codec.input = -1
+            consumer.onFrame(FfiEncodedFrame(1u, 42u, 1920u, 1080u, FfiCodec.H264, FfiChroma.YUV420,
+                true, 1u, byteArrayOf(5)))
+            main.scheduler.runCurrent()
+            assertEquals(listOf("connect", "recovery null", "recovery 42"), calls)
+            assertEquals(0, calls.count { it == "manual" })
+            desktop.refreshFrame()
+            assertEquals("manual", calls.last())
+            assertEquals(1, calls.count { it == "manual" })
+        } finally {
+            model.disconnect()
+            main.scheduler.advanceUntilIdle()
+        }
     }
 
     @Test fun synchronousStoreFailure() {
