@@ -4,6 +4,24 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-28
+
+### Added
+- **ALPN `localdesk-v5` and dynamic encoder profile switching** (`64ef501`): added `ClientCapabilities`, `StreamProfile`, `NegotiatedVideo`, dynamic Host encoder switching across H.264/HEVC and 4:4:4/4:2:0 profiles, and a unified Web keycode-to-HID keymap.
+- **UI/media-free `localdesk-session` crate** (`3a784c6`, `3b4ffa7`, `a33eea5`): extracted reusable client session lifecycle and reconnect state machine with `KnownHostStore` (`FileKnownHostStore` and `MemoryKnownHostStore`), fail-closed TOFU pin persistence, background reconnect gating, and immediate foreground resume wakeups.
+- **Headless automation CLI `localdesk-ctl`** (`3ffdb14`, `ee4e0e6`): added `localdesk-cli` (`localdesk-ctl`) with `automation/1` JSONL framing, explicit `--control` / `agent --mode control` write guards, status/monitors/input/clipboard/optional screenshot operations, and `--token-stdin`/`--token-fd` overrides.
+- **Zero-transcode WebCodecs gateway `localdesk-web`** (`a37540d`, `70dfdfa`, `0f44055`, `fa0c6a6`): added loopback HTTP/WebSocket and LAN HTTPS/WSS gateway with isolated TLS certificate management (`tokio-rustls`/`rcgen`), session-cookie access auth, zero-build WebCodecs SPA with display-size rendering, input/cursor/clipboard, OSD, WSS auto-selection, and LAN unlock UI, with zero `sdl2`/FFmpeg dependencies.
+- **Mobile FFI engine `localdesk-ffi` and Android native client** (`3b4ffa7`, `288f617`, `f05c0be`, `fc72411`, `a33eea5`, `8a77417`, `1c3cf1e`): added single-source Annex-B / `avcC` / `hvcC` bitstream parsing in `localdesk-proto`, `ClientCapabilities::mobile()` with Host inline-header validation and fail-closed recovery, UniFFI `0.33.0` `localdesk-ffi` engine with bounded video/event dispatch and 16 KiB Android ELF alignment, and a Jetpack Compose Android client featuring Gradle/UniFFI automation, 16 KiB APK verification (`verify-apk-16kb.sh`), async `MediaCodec` rendering, pointer-ID touch/trackpad gestures with cursor reconciliation, live video OSD, Connect draft persistence, keep-screen-on, and seamless rotation.
+- **Layered developer checks** (`46602ee`, `fd0ab2a`, `e13c61f`, `0a13f14`): added `scripts/dev-check.sh` incremental inner loop (`--changed`, `--all`, `--tune-bin`) and locked canonical ephemeral slot plus UDS-isolated `sccache` acceleration in `scripts/check.sh`.
+
+### Changed
+- **Host and Viewer architecture hardening** (`213e4ef`, `cd26a88`, `3346b24`): unified Host video recovery epoch, split hot-path video link state from telemetry, unified Viewer session phase state machine, extracted SDL UI controller and `viewport` module, breaking the `cuda_gl` cycle, enforced QUIC idle liveness and `RecoveryPhase` backoff, and added L2 workspace/crate dependency boundary fitness tests.
+- **Build and test performance** (`0b2565a`): added the `dev-release` incremental tuning profile, stripped dev-dependency debuginfo, and deduplicated media test frames.
+
+### Fixed
+- **Handshake and encoder guards** (`ee4e0e6`): closed protocol-error handshakes explicitly and gated software intra-refresh.
+- **Gate script stability** (`0836fbd`, `e13c61f`, `0a13f14`): prevented interactive `rm` hangs on read-only objects, PTY deadlocks, duplicate UDS daemons, and Host runtime socket interference in `scripts/tests/isolated-gates.sh`.
+
 ## [1.15.1] - 2026-12-25
 
 ### Fixed
