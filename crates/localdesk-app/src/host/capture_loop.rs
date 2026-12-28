@@ -421,6 +421,8 @@ pub(super) async fn serve_sessions_inner(
                     next.preference = preference_for_profile(base_preference, StreamProfile {codec, chroma});
                     next.chroma = chroma;
                     next.allow_intra_refresh = intra_refresh;
+                    #[cfg(test)]
+                    super::tests::PROFILE_REBUILDS.fetch_add(1, Ordering::Relaxed);
                     let rebuilt = encoder.rebuild(next);
                     capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());
                     if rebuilt.is_ok() {

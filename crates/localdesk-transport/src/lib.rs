@@ -1956,6 +1956,7 @@ impl QuicClient {
                 ControlMsg::HelloV5 { pairing_token: pairing_token.into(), client_name: client_name.into(), capabilities: capabilities.clone() }
             } else {
                 if capabilities.role == SessionRole::ObserveOnly {
+                    conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"observe-only requires v5");
                     return Err(ConnectFailure::Protocol.into());
                 }
                 ControlMsg::Hello { pairing_token: pairing_token.into(), client_name: client_name.into() }
@@ -1978,13 +1979,19 @@ impl QuicClient {
             match &reply {
                 ControlMsg::Welcome {codec,chroma,..} if !v5 && !capabilities.video_disabled &&
                     !capabilities.preferred_profiles.contains(&StreamProfile {codec:*codec,chroma:*chroma}) =>
-                    Err(anyhow!("unsupported legacy video profile").context(ConnectFailure::Protocol)),
+                    {
+                        conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"unsupported legacy video profile");
+                        Err(anyhow!("unsupported legacy video profile").context(ConnectFailure::Protocol))
+                    },
                 ControlMsg::WelcomeV5 {video,..} if v5 && client_name != UNLOCK_CLIENT_NAME && match video {
                     NegotiatedVideo::Disabled => !capabilities.video_disabled,
                     NegotiatedVideo::Stream {codec,chroma,intra_refresh} => capabilities.video_disabled ||
                         (*intra_refresh && !capabilities.allow_intra_refresh) ||
                         !capabilities.preferred_profiles.contains(&StreamProfile {codec:*codec,chroma:*chroma}),
-                } => Err(ConnectFailure::Protocol.into()),
+                } => {
+                    conn.close(CLOSE_CODE_PROTOCOL_ERROR.into(), b"invalid negotiated video");
+                    Err(ConnectFailure::Protocol.into())
+                },
                 ControlMsg::Welcome { .. } | ControlMsg::WelcomeV5 { .. } if reply.is_v5_only() == v5 => Ok((
                     ClientSession {
                         video: VideoReceiver { conn: conn.clone() },
@@ -3237,4 +3244,60 @@ mod tests {
         assert_eq!(host.control_rx.recv_control().await?, end);
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+
+    async fn rejected(version: NegotiatedProtocol, observe: bool) -> Result<()> {
+        let identity = HostIdentity::generate()?;
+        let settings = EndpointSettings {
+            protocols: if version == NegotiatedProtocol::V4 {
+                || vec![ALPN_LOCALDESK_V4.to_vec()]
+            } else { supported_protocols },
+            ..Default::default()
+        };
+        let host = QuicHost::bind_with_settings("127.0.0.1:0".parse()?, identity.clone(),
+            HostInfo { host_name: "test".into(), width: 320, height: 180, codec: VideoCodec::H264,
+                encoder_name: "test".into(), chroma: ChromaFormat::Yuv420 }, settings)?;
+        let mut caps = ClientCapabilities::desktop();
+        caps.preferred_profiles.retain(|p| p.codec == VideoCodec::H264);
+        if observe { caps.role = SessionRole::ObserveOnly; }
+        let client = QuicClient::handshake(host.local_addr()?,
+            Arc::new(LocalDeskCertVerifier::pinned(&identity.fingerprint_sha256)?),
+            &identity.pairing_token, "test", caps, settings);
+        let peer = async {
+            let incoming = host.accept_incoming().await.context("incoming")?;
+            let conn = match incoming.await {
+                Ok(conn) => conn,
+                Err(e) => return Ok::<_,anyhow::Error>(e),
+            };
+            if !observe {
+                let (send, recv) = conn.accept_bi().await?;
+                let _hello = ControlReceiver { recv }.recv_control().await?;
+                let reply = if version == NegotiatedProtocol::V5 {
+                    ControlMsg::WelcomeV5 { host_name:"test".into(), width:320, height:180,
+                        video:NegotiatedVideo::Disabled, encoder_name:"test".into(), supported_profiles:vec![] }
+                } else {
+                    ControlMsg::Welcome { host_name:"test".into(), width:320, height:180,
+                        codec:VideoCodec::Hevc, chroma:ChromaFormat::Yuv444, encoder_name:"test".into() }
+                };
+                ControlSender { send, protocol:version }.send_control(&reply).await?;
+            }
+            Ok(conn.closed().await)
+        };
+        let (result, close) = tokio::time::timeout(Duration::from_secs(6),
+            async { tokio::join!(client, peer) }).await?;
+        assert!(matches!(result.err().and_then(|e| e.downcast::<ConnectFailure>().ok()), Some(ConnectFailure::Protocol)));
+        assert_eq!(classify_close_reason(Some(close?)), DisconnectKind::ProtocolError);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn n1_observe_v4() -> Result<()> { rejected(NegotiatedProtocol::V4, true).await }
+    #[tokio::test]
+    async fn n1_legacy_profile() -> Result<()> { rejected(NegotiatedProtocol::V4, false).await }
+    #[tokio::test]
+    async fn n1_disabled_v5() -> Result<()> { rejected(NegotiatedProtocol::V5, false).await }
 }

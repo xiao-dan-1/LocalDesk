@@ -128,3 +128,44 @@ async fn observe_has_no_host_writes_or_token_output() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n3_token_rotation_and_explicit_fail_closed() -> Result<()> {
+    let identity = HostIdentity::generate()?.with_token("222222".into());
+    let host = QuicHost::bind("127.0.0.1:0".parse()?, identity.clone(), HostInfo {
+        host_name:"rotate".into(), width:320, height:180, codec:VideoCodec::H264,
+        encoder_name:"test".into(), chroma:ChromaFormat::Yuv420,
+    })?;
+    let addr = host.local_addr()?;
+    let cfg = std::env::temp_dir().join(format!("ld-rotate-{}-{}", std::process::id(),addr.port()));
+    let path = cfg.join("localdesk/known_hosts");
+    std::fs::create_dir_all(cfg.join("localdesk"))?;
+    let accept = tokio::spawn(async move {
+        while let Some(next) = host.accept_incoming().await {
+            if let Ok(mut s) = host.complete_handshake(next).await {
+                let _ = s.control_tx.send_control(&ControlMsg::HostStatus { locked:false, can_unlock:false }).await;
+                let _ = s.control_tx.send_control(&ControlMsg::MonitorList { monitors:vec![], active_index:0 }).await;
+                while s.control_rx.recv_control().await.is_ok() {}
+            }
+        }
+    });
+    let mut failures = Vec::new();
+    for (label, saved, token, expected) in [
+        ("rotation","111111","222222",""), ("empty","222222","","ERR_TOKEN"),
+        ("invalid","222222","bad token","ERR_TOKEN"), ("wrong","222222","999999","ERR_CONNECT"),
+    ] {
+        std::fs::write(&path, format!("{addr} {} {saved}\n",identity.fingerprint_sha256))?;
+        let out = Command::new(env!("CARGO_BIN_EXE_localdesk-ctl"))
+            .env("XDG_CONFIG_HOME",&cfg).env("APPDATA",&cfg).env("LOCALDESK_TOKEN",token)
+            .args(["status",&addr.to_string(),"--json"]).output()?;
+        if out.status.success() != expected.is_empty()
+            || !String::from_utf8(out.stdout)?.contains(expected)
+            || !std::fs::read_to_string(&path)?.lines().any(|s| s.split_whitespace().nth(2)==Some("222222")) {
+            failures.push(label);
+        }
+    }
+    accept.abort();
+    std::fs::remove_dir_all(cfg)?;
+    assert!(failures.is_empty(), "failed cases: {failures:?}");
+    Ok(())
+}

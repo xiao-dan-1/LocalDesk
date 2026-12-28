@@ -215,7 +215,7 @@ fn prepare_host_with_capturer_identity(params: PrepareHostParams) -> Result<Prep
         identity,
     } = params;
     let (cap_w, cap_h) = capturer.resolution();
-    let encoder_cfg = EncoderConfig {
+    let mut encoder_cfg = EncoderConfig {
         allow_intra_refresh: true,
         width: cap_w,
         height: cap_h,
@@ -224,12 +224,15 @@ fn prepare_host_with_capturer_identity(params: PrepareHostParams) -> Result<Prep
         preference: encoder_pref,
         chroma,
     };
+    let supported_profiles = localdesk_media::probe_supported_profiles(encoder_pref, chroma);
+    let encoder = DesktopEncoder::new(encoder_cfg).context("initialize video encoder")?;
+    let supports_intra_refresh = encoder.backend().is_hardware();
+    encoder_cfg.allow_intra_refresh = supports_intra_refresh;
     let capabilities = localdesk_transport::HostCapabilities {
-        supported_profiles: localdesk_media::probe_supported_profiles(encoder_pref, chroma),
-        supports_intra_refresh: encoder_pref != EncoderPreference::X264,
+        supported_profiles,
+        supports_intra_refresh,
         allow_observe_only: false,
     };
-    let encoder = DesktopEncoder::new(encoder_cfg).context("initialize video encoder")?;
 
     capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());
     let (enc_w, enc_h) = encoder.output_resolution();

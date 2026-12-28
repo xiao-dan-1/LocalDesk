@@ -2835,3 +2835,41 @@ async fn v5_disabled_keeps_input_and_clipboard_without_capture() -> Result<()> {
     host.await??;
     Ok(())
 }
+
+// Each backend runs in a fresh process to isolate CUDA initialization and this counter.
+pub(super) static PROFILE_REBUILDS: AtomicU64 = AtomicU64::new(0);
+
+#[tokio::test]
+async fn n2_software_first_connection() -> Result<()> {
+    let Ok(backend) = std::env::var("LD_TEST_SOFTWARE_BACKEND") else {
+        let mut failed = Vec::new();
+        for name in ["auto", "x264"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "host::tests::n2_software_first_connection", "--nocapture"])
+                .env("LD_TEST_SOFTWARE_BACKEND", name)
+                .env("CUDA_VISIBLE_DEVICES","-1").status()?;
+            if !status.success() { failed.push(name); }
+        }
+        assert!(failed.is_empty(), "failed: {failed:?}");
+        return Ok(());
+    };
+    let pref = if backend == "auto" { EncoderPreference::Auto } else { EncoderPreference::X264 };
+    let prepared = prepare_host_with_capturer("127.0.0.1:0".parse()?,
+        Box::new(SyntheticCapturer::new(320,180)), pref, ChromaFormat::Yuv420,2000,30,true)?;
+    assert!(!prepared.encoder.backend().is_hardware());
+    let addr = prepared.local_addr()?;
+    let fp = prepared.fingerprint().to_owned();
+    let token = prepared.pairing_token().to_owned();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host = tokio::spawn(serve_sessions(prepared, stop.clone()));
+    let (client, welcome) = QuicClient::connect_with_capabilities(addr, &fp, &token, "ir", localdesk_proto::ClientCapabilities::desktop()).await?;
+    let ControlMsg::WelcomeV5 { video:localdesk_proto::NegotiatedVideo::Stream { intra_refresh, .. }, .. } = welcome
+        else { bail!("expected v5 stream") };
+    tokio::time::timeout(Duration::from_secs(5), client.video.recv_video_frame()).await??;
+    stop.store(true, Ordering::Release);
+    host.await??;
+    let rebuilds = PROFILE_REBUILDS.load(Ordering::Relaxed);
+    eprintln!("{backend}: IR={intra_refresh} rebuilds={rebuilds}");
+    assert_eq!((intra_refresh, rebuilds), (false,0));
+    Ok(())
+}

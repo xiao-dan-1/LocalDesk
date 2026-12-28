@@ -131,6 +131,22 @@ fn credential(mut reader: impl BufRead) -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+fn select_token(explicit: Option<String>, saved: Option<&str>) -> Result<String> {
+    let token = explicit.or_else(|| saved.map(str::to_owned)).ok_or("ERR_TOKEN")?;
+    localdesk_transport::validate_pairing_token(&token).map_err(|_| "ERR_TOKEN")?;
+    Ok(token)
+}
+
+#[test]
+fn n3_explicit_precedence() {
+    let saved = Some("saved");
+    for bad in ["", "bad token", "bad\n"] {
+        assert_eq!(select_token(Some(bad.into()), saved), Err("ERR_TOKEN"));
+    }
+    assert_eq!(select_token(Some("new".into()), saved).as_deref(), Ok("new"));
+    assert_eq!(select_token(None, saved).as_deref(), Ok("saved"));
+}
+
 impl Cli {
     pub fn options(&self) -> Result<UnlockOptions> {
         let kh = FileKnownHostStore.load().map_err(|_| "ERR_KNOWN_HOSTS")?;
@@ -144,16 +160,7 @@ impl Cli {
         if saved.is_none() && !self.tofu && self.fingerprint.is_none() {
             return Err("ERR_UNTRUSTED_HOST");
         }
-        let token = if let Some(saved) = saved {
-            saved.token.clone()
-        } else if let Ok(token) = std::env::var("LOCALDESK_TOKEN") {
-            token
-        } else if self.token_stdin {
-            credential(io::stdin().lock())?
-        } else {
-            self.inherited_token()?
-        };
-        localdesk_transport::validate_pairing_token(&token).map_err(|_| "ERR_TOKEN")?;
+        let token = select_token(self.explicit_token()?, saved.map(|e| e.token.as_str()))?;
         Ok(UnlockOptions {
             addr,
             fingerprint: self.fingerprint.clone(),
@@ -163,8 +170,22 @@ impl Cli {
             persist_known_host: true,
         })
     }
-    fn inherited_token(&self) -> Result<String> {
+    fn explicit_token(&self) -> Result<Option<String>> {
         #[cfg(unix)]
+        if self.token_fd.is_some() {
+            return self.inherited_token().map(Some);
+        }
+        if self.token_stdin {
+            return credential(io::stdin().lock()).map(Some);
+        }
+        match std::env::var("LOCALDESK_TOKEN") {
+            Ok(token) => Ok(Some(token)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err("ERR_TOKEN"),
+        }
+    }
+    #[cfg(unix)]
+    fn inherited_token(&self) -> Result<String> {
         if let Some(fd) = self.token_fd {
             let file = std::fs::File::open(format!("/dev/fd/{fd}")).map_err(|_| "ERR_TOKEN")?;
             return credential(io::BufReader::new(file));
