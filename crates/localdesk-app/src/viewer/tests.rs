@@ -2359,6 +2359,11 @@ fn workspace_and_app_layer_boundary_fitness() {
 
     // Let Cargo normalize target-specific tables, renamed packages and workspace inheritance.
     let crates = app.parent().unwrap();
+    let lock = fs::read_to_string(crates.parent().unwrap().join("Cargo.lock")).unwrap();
+    for banned in ["aws-lc-rs", "wtransport", "str0m", "rustls-pemfile"] {
+        assert!(!lock.lines().any(|line| line.trim() == format!("name = \"{banned}\"")),
+            "forbidden package {banned} in Cargo.lock");
+    }
     let manifests: BTreeSet<_> = fs::read_dir(crates).unwrap()
         .map(|entry| entry.unwrap().path().join("Cargo.toml"))
         .filter(|path| path.is_file())
@@ -2402,6 +2407,7 @@ fn workspace_and_app_layer_boundary_fitness() {
                 let permitted = matches!(target,
                     "localdesk-proto" | "localdesk-core" | "localdesk-transport" | "localdesk-session"
                     | "anyhow" | "base64" | "bytes" | "clap" | "rand" | "serde" | "serde_json"
+                    | "rcgen" | "rustls" | "sha2" | "tokio-rustls"
                     | "tokio" | "tracing" | "tracing-subscriber");
                 assert!(permitted, "forbidden dependency {name} -> {target}");
                 continue;
