@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+.idea/
+build/
+local.properties
+*.iml
+*.apk
+*.aab
+*.so
+*.a
+*.jks
+*.keystore
+localdesk_ffi.kt

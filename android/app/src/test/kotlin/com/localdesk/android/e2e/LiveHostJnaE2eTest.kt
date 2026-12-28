@@ -1,0 +1,172 @@
+package com.localdesk.android.e2e
+
+import com.localdesk.android.JvmAesGcmSecretBox
+import com.localdesk.android.RecordingCodec
+import com.localdesk.android.storage.*
+import com.localdesk.android.video.*
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.*
+import kotlin.concurrent.thread
+import org.junit.*
+import org.junit.rules.TemporaryFolder
+import uniffi.localdesk_ffi.*
+
+class LiveHostJnaE2eTest {
+    @get:Rule val home = TemporaryFolder()
+
+    private class Consumer : FfiSessionConsumer {
+        private val queue = LinkedBlockingQueue<Any>()
+        override fun onStreamReset(reset: FfiStreamReset) { queue.add(reset) }
+        override fun onVideoConfig(config: FfiVideoConfig) { queue.add(config) }
+        override fun onFrame(frame: FfiEncodedFrame) { queue.add(frame) }
+        override fun onEvent(event: FfiSessionEvent) {
+            if (event is FfiSessionEvent.Ended || event is FfiSessionEvent.Connected ||
+                event is FfiSessionEvent.Reconnecting) queue.add(event)
+        }
+        fun receive(): Any = checkNotNull(queue.poll(8, TimeUnit.SECONDS)) { "Timed out waiting for FFI" }
+        fun discardVideo() {
+            queue.removeIf { it is FfiEncodedFrame || it is FfiVideoConfig }
+        }
+    }
+
+    @Test(timeout = 60000)
+    fun liveNvenc() {
+        val bin = System.getProperty("localdesk.e2e.hostBin")
+        Assume.assumeTrue(bin != null || java.lang.Boolean.getBoolean("localdesk.e2e.required"))
+        check(!bin.isNullOrBlank() && File(bin).canExecute()) { "Missing required hostBin" }
+        val dir = home.root.absolutePath
+        val host = ProcessBuilder(bin, "host", "--bind", "127.0.0.1:0", "--source", "synthetic",
+            "--width", "1920", "--height", "1080", "--encoder", "auto", "--chroma", "444",
+            "--ephemeral", "--log-dir", dir, "--log-level", "info")
+            .directory(home.root).redirectErrorStream(true).apply {
+                environment()["HOME"] = dir
+                environment()["XDG_CONFIG_HOME"] = dir
+            }.start()
+        val addr = CompletableFuture<String>()
+        val secret = CompletableFuture<String>()
+        val reader = thread(isDaemon = true) {
+            try {
+                host.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach {
+                        if ("listening on 127.0.0.1:" in it) addr.complete(Regex("127\\.0\\.0\\.1:[0-9]+").find(it)!!.value)
+                        if (it.startsWith("Pairing Token: ")) secret.complete(it.substringAfter(": ").trim())
+                    }
+                }
+            } catch (e: IOException) {
+                // destroy() may close stdout while the reader is draining it.
+                addr.completeExceptionally(e)
+                secret.completeExceptionally(e)
+            }
+        }
+        try {
+            val address = addr.get(12, TimeUnit.SECONDS)
+            val token = secret.get(5, TimeUnit.SECONDS)
+            check(token.isNotBlank())
+            val box = JvmAesGcmSecretBox()
+            val disk = AtomicFileByteStore(File(home.root, "known_hosts.enc"))
+            val store = EncryptedKnownHostStore(disk, box)
+            val cfg = FfiConnectConfig(address, null, token, null, true, true, FfiEncapsulation.ANNEX_B)
+            val bad = Consumer()
+            val rejected = FfiSessionClient.connect(cfg.copy(token = token + "x"), store, bad)
+            try {
+                val event = bad.receive()
+                check(event is FfiSessionEvent.Ended && event.kind == FfiDisconnectKind.AUTH_REJECTED)
+                check(store.load().isEmpty())
+                println("Wrong token: AUTH_REJECTED, no pin written")
+            } finally {
+                shutdown(rejected)
+            }
+            stream(cfg, store)
+            val reloaded = EncryptedKnownHostStore(disk, box)
+            check(reloaded.load().single().token == token && !String(disk.read()!!).contains(token))
+            stream(cfg.copy(tofu = false, token = null), reloaded)
+            println("Encrypted pin reloaded, tokenless reconnect and clean shutdown PASS")
+        } finally {
+            host.destroy()
+            if (!host.waitFor(4, TimeUnit.SECONDS)) host.destroyForcibly().waitFor()
+            reader.join(1000)
+        }
+        // Welcome carries the initial encoder label. Verify the negotiated encoder at
+        // the Host, excluding its smaller startup probes and its initial HEVC stream.
+        val nvenc = home.root.walkTopDown().filter { it.isFile && ".log" in it.name }.any { log ->
+            log.useLines { lines ->
+                lines.any { "initialized native NVENC" in it && "native_h264_nvenc" in it &&
+                    "width=1920 height=1080" in it && "ir=false" in it }
+            }
+        }
+        check(nvenc) { "Host did not initialize native_h264_nvenc at stream resolution" }
+        println("Host verified native_h264_nvenc 1920x1080 ir=false")
+    }
+
+    private fun shutdown(client: FfiSessionClient) {
+        try {
+            client.closeSession()
+            check(client.waitStopped(2000uL))
+            check(client.phase() == FfiSessionPhase.Closed)
+        } finally {
+            client.destroy()
+        }
+    }
+
+    private fun stream(cfg: FfiConnectConfig, store: FfiKnownHostStore) {
+        val consumer = Consumer()
+        val client = FfiSessionClient.connect(cfg, store, consumer)
+        val codecs = mutableListOf<RecordingCodec>()
+        val engine = VideoDecoderEngine({ RecordingCodec().also(codecs::add) }) { client.requestKeyframe() }
+        engine.surfaceCreated(OutputSurface { true })
+        var connected = false
+        var negotiated = false
+        var configured = false
+        var frames = 0
+        try {
+            while (frames < 35) {
+                when (val item = consumer.receive()) {
+                    is FfiSessionEvent.Connected -> connected = true
+                    is FfiSessionEvent.Ended -> error("Unexpected end: ${item.kind}")
+                    is FfiSessionEvent.Reconnecting -> error("Unexpected reconnect")
+                    is FfiStreamReset -> {
+                        engine.onStreamReset()
+                        configured = false
+                        check(item.codec == FfiCodec.H264 && item.chroma == FfiChroma.YUV420)
+                        negotiated = true
+                    }
+                    is FfiVideoConfig -> {
+                        check(item.codec == FfiCodec.H264 && item.chroma == FfiChroma.YUV420 && !item.intraRefresh)
+                        check(item.encapsulation == FfiEncapsulation.ANNEX_B)
+                        engine.onVideoConfig(item)
+                        val csd = codecs.last().csd
+                        check(csd.size == 2 && csd.all { it.copyOf(4).contentEquals(byteArrayOf(0, 0, 0, 1)) })
+                        configured = true
+                    }
+                    is FfiEncodedFrame -> {
+                        if (frames == 30 && !configured && !item.isKeyframe) continue
+                        check(configured)
+                        if (frames == 0 || frames == 30) {
+                            val info = analyzeAnnexb(item.codec, item.payload)
+                            check(item.isKeyframe && info.isKeyframe && info.nalTypes.contains(5.toByte()))
+                        }
+                        engine.onFrame(item)
+                        frames++
+                        if (frames == 30) {
+                            check(client.sendKey(checkNotNull(webCodeToHidScancode("KeyA")), true))
+                            check(client.sendMouseMove(.5f, .5f))
+                            check(client.sendMouseButton(FfiMouseButton.LEFT, true, null, null))
+                            check(client.sendMouseWheel(0, 1))
+                            check(client.enterBackground())
+                            Thread.sleep(200)
+                            consumer.discardVideo()
+                            configured = false
+                            check(client.enterForeground())
+                        }
+                    }
+                }
+            }
+            check(connected && negotiated && codecs.sumOf { it.flags.size } == frames)
+            check(codecs.first().flags.first() == 1)
+            println("H264 YUV420 Annex-B CSD0/1 IDR frames=$frames tofu=${cfg.tofu} key/mouse pause/resume PASS")
+        } finally {
+            try { shutdown(client) } finally { engine.close() }
+        }
+    }
+}
