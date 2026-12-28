@@ -2873,3 +2873,27 @@ async fn n2_software_first_connection() -> Result<()> {
     assert_eq!((intra_refresh, rebuilds), (false,0));
     Ok(())
 }
+
+#[tokio::test]
+async fn mobile_first_frame_is_inline_idr() -> Result<()> {
+    use localdesk_proto::{bitstream::AnnexBFrame, ClientCapabilities, NegotiatedVideo, VideoCodec};
+    let prepared = prepare_host_with_capturer(
+        "127.0.0.1:0".parse()?, Box::new(SyntheticCapturer::new(320, 180)),
+        EncoderPreference::X264, ChromaFormat::Yuv444, 2000, 30, true,
+    )?;
+    let addr = prepared.local_addr()?;
+    let fp = prepared.fingerprint().to_owned();
+    let token = prepared.pairing_token().to_owned();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host = tokio::spawn(serve_sessions(prepared, stop.clone()));
+    let (client, welcome) = QuicClient::connect_with_capabilities(
+        addr, &fp, &token, "mobile", ClientCapabilities::mobile()).await?;
+    assert!(matches!(welcome, ControlMsg::WelcomeV5 {video: NegotiatedVideo::Stream {
+        codec: VideoCodec::H264, chroma: ChromaFormat::Yuv420, intra_refresh: false }, ..}));
+    let packet = tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame()).await??;
+    let frame = AnnexBFrame::parse(&packet.payload,packet.header.codec);
+    assert!(packet.header.is_keyframe && frame.is_keyframe() && frame.has_inline_parameter_sets());
+    stop.store(true, Ordering::Release);
+    host.await??;
+    Ok(())
+}

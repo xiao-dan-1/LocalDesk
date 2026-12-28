@@ -112,6 +112,35 @@ pub trait KnownHostStore: Send + Sync {
     fn save(&self, hosts: &KnownHosts) -> Result<()>;
 }
 
+#[derive(Default)]
+pub struct MemoryKnownHostStore {
+    entries: std::sync::Mutex<std::collections::BTreeMap<String, KnownHostEntry>>,
+}
+
+impl KnownHostStore for MemoryKnownHostStore {
+    fn load(&self) -> Result<Option<KnownHosts>> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        KnownHosts::from_entries("", entries.clone()).map(Some)
+    }
+
+    fn save(&self, hosts: &KnownHosts) -> Result<()> {
+        let validated = KnownHosts::from_entries("", hosts.entries().clone())?;
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clone_from(validated.entries());
+        Ok(())
+    }
+}
+
+fn store_name(hosts: &KnownHosts) -> String {
+    if hosts.path().as_os_str().is_empty() {
+        "<memory-store>".into()
+    } else {
+        hosts.path().display().to_string()
+    }
+}
+
 pub struct FileKnownHostStore;
 impl KnownHostStore for FileKnownHostStore {
     fn load(&self) -> Result<Option<KnownHosts>> {
@@ -139,112 +168,49 @@ pub async fn connect_with_store(
         validate_host_alias(explicit.trim()).context(SessionConfigError::InvalidAlias)?;
     }
     let mut known_hosts = if opts.persist_known_host {
-        store.load()?
+        Some(store.load()?.unwrap_or_else(KnownHosts::empty_in_memory))
     } else {
         None
     };
     let saved_entry = known_hosts.as_ref().and_then(|kh| kh.get(&addr)).cloned();
 
-    if let Some(explicit_fp) = fingerprint {
-        let normalized_fp = explicit_fp.replace(':', "").to_ascii_lowercase();
-        if let Some(ref saved) = saved_entry {
-            if saved.fingerprint != normalized_fp {
-                let kh_path = known_hosts
-                    .as_ref()
-                    .map(|kh| kh.path().display().to_string())
-                    .unwrap_or_else(|| "known_hosts".to_string());
-                return Err(SessionConfigError::FingerprintConflict(addr)).with_context(|| format!(
-                    "fingerprint mismatch for {addr} (saved {}, provided {normalized_fp}); remove stale entry from {kh_path} if the host identity intentionally changed",
-                    saved.fingerprint
-                ));
-            }
+    let explicit = fingerprint.map(|fp| fp.replace(':', "").to_ascii_lowercase());
+    if let (Some(fp), Some(saved)) = (&explicit, &saved_entry) {
+        if saved.fingerprint != *fp {
+            let name = known_hosts.as_ref().map(store_name).unwrap_or_else(|| "known_hosts".into());
+            return Err(SessionConfigError::FingerprintConflict(addr)).with_context(|| format!(
+                "fingerprint mismatch for {addr} (saved {}, provided {fp}); remove stale entry from {name} if the host identity intentionally changed",
+                saved.fingerprint
+            ));
         }
-        let token = token_opt
-            .map(ToString::to_string)
-            .or_else(|| saved_entry.as_ref().map(|e| e.token.clone()))
-            .ok_or(SessionConfigError::MissingToken(addr))?;
-        let res =
-            QuicClient::connect_with_capabilities(addr, &normalized_fp, &token, client_name, caps)
-                .await
-                .context("connect to LocalDesk host")?;
-        if let Some(ref mut kh) = known_hosts {
-            let alias = resolve_entry_alias(
-                kh,
-                addr,
-                alias_override,
-                saved_entry.and_then(|e| e.alias),
-                &res.1,
-            )?;
-            kh.upsert(
-                addr,
-                KnownHostEntry {
-                    fingerprint: normalized_fp,
-                    token,
-                    alias,
-                },
-            );
-            store.save(kh)?;
-        }
-        Ok(res)
-    } else if let Some(saved) = saved_entry {
-        let token = token_opt
-            .map(ToString::to_string)
-            .unwrap_or_else(|| saved.token.clone());
-        info!(target: super::LOG_TARGET, %addr, fingerprint = %saved.fingerprint, "reusing pinned known_hosts identity");
-        let res = QuicClient::connect_with_capabilities(
-            addr,
-            &saved.fingerprint,
-            &token,
-            client_name,
-            caps,
-        )
-        .await
-        .context("connect to known LocalDesk host")?;
-        let token_changed = token_opt.is_some() && token != saved.token;
-        if let Some(ref mut kh) = known_hosts {
-            let alias = resolve_entry_alias(kh, addr, alias_override, saved.alias.clone(), &res.1)?;
-            if token_changed || alias != saved.alias {
-                kh.upsert(
-                    addr,
-                    KnownHostEntry {
-                        fingerprint: saved.fingerprint,
-                        token,
-                        alias,
-                    },
-                );
-                store.save(kh)?;
-            }
-        }
-        Ok(res)
-    } else if tofu {
-        let token = token_opt
-            .map(ToString::to_string)
-            .ok_or(SessionConfigError::MissingToken(addr))
-            .context("--tofu requires --token <PAIRING_TOKEN> on first connect")?;
-        let (sess, welcome, pinned_fp) =
-            QuicClient::connect_tofu_with_capabilities(addr, &token, client_name, caps)
-                .await
-                .context("TOFU connect to LocalDesk host")?;
-        info!(target: super::LOG_TARGET, %addr, fingerprint = %pinned_fp, "TOFU pinned new host certificate");
-        if let Some(ref mut kh) = known_hosts {
-            let alias = resolve_entry_alias(kh, addr, alias_override, None, &welcome)?;
-            kh.upsert(
-                addr,
-                KnownHostEntry {
-                    fingerprint: pinned_fp,
-                    token,
-                    alias: alias.clone(),
-                },
-            );
-            store.save(kh)?;
-            info!(target: super::LOG_TARGET, path = %kh.path().display(), ?alias, "saved host to known_hosts");
-        }
-        Ok((sess, welcome))
-    } else {
-        Err(SessionConfigError::UnknownHost(addr.to_string())).with_context(|| format!(
-            "unknown host {addr}: pass --tofu --token <TOKEN> for first connect, or --fingerprint <SHA256> --token <TOKEN>"
-        ))
     }
+    let pin = explicit.or_else(|| saved_entry.as_ref().map(|e| e.fingerprint.clone()));
+    if pin.is_none() && !tofu {
+        return Err(SessionConfigError::UnknownHost(addr.to_string())).with_context(|| format!(
+            "unknown host {addr}: pass --tofu --token <TOKEN> for first connect, or --fingerprint <SHA256> --token <TOKEN>"
+        ));
+    }
+    let token = token_opt.map(str::to_owned)
+        .or_else(|| saved_entry.as_ref().map(|e| e.token.clone()))
+        .ok_or(SessionConfigError::MissingToken(addr))?;
+    let (sess, welcome, fingerprint) = if let Some(fp) = pin {
+        let (sess, welcome) = QuicClient::connect_with_capabilities(addr, &fp, &token, client_name, caps)
+            .await.context("connect to LocalDesk host")?;
+        (sess, welcome, fp)
+    } else {
+        QuicClient::connect_tofu_with_capabilities(addr, &token, client_name, caps)
+            .await.context("TOFU connect to LocalDesk host")?
+    };
+    if let Some(kh) = &mut known_hosts {
+        let alias = resolve_entry_alias(kh, addr, alias_override, saved_entry.and_then(|e| e.alias), &welcome)?;
+        kh.upsert(addr, KnownHostEntry { fingerprint, token, alias });
+        if let Err(err) = store.save(kh) {
+            sess.close("known_hosts save failed");
+            return Err(err).with_context(|| format!("save known_hosts to {}", store_name(kh)));
+        }
+        info!(target: super::LOG_TARGET, %addr, path = %store_name(kh), "saved host to known_hosts");
+    }
+    Ok((sess, welcome))
 }
 
 pub async fn run_unlock_with_password(
@@ -301,5 +267,49 @@ pub async fn run_unlock_with_password(
         Ok(Ok((false, message))) => bail!("{message}"),
         Ok(Err(err)) => Err(err),
         Err(_) => bail!("timed out waiting for unlock response from {}", opts.addr),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localdesk_proto::{ChromaFormat, ClientCapabilities, VideoCodec};
+    use localdesk_transport::{HostIdentity, HostInfo, QuicHost};
+
+    #[tokio::test]
+    async fn memory_tofu_roundtrip() -> Result<()> {
+        let id = HostIdentity::generate()?;
+        let host = QuicHost::bind("127.0.0.1:0".parse()?, id.clone(), HostInfo {
+            host_name: "loopback".into(), width: 320, height: 180, codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420, encoder_name: "test".into(),
+        })?;
+        let store = MemoryKnownHostStore::default();
+        assert!(store.load()?.is_none());
+        let addr = host.local_addr()?;
+        let mut opts = UnlockOptions {
+            addr, token: Some(id.pairing_token.clone()), fingerprint: None,
+            alias: Some("my-host".into()), persist_known_host: true, tofu: true,
+        };
+        for _ in 0..2 {
+            let (server, client) = tokio::join!(host.accept(),
+                connect_with_store(&opts, "mobile", ClientCapabilities::mobile(), &store));
+            assert!(server?.require_inline_headers);
+            client?.0.close("done");
+            let entries = store.load()?.context("TOFU pin was not saved")?;
+            assert_eq!(entries.get(&addr), Some(&KnownHostEntry {
+                fingerprint: id.fingerprint_sha256.clone(), token: id.pairing_token.clone(),
+                alias: Some("my-host".into()),
+            }));
+            opts.token = None;
+            opts.tofu = false;
+            opts.alias = None;
+        }
+        opts.fingerprint = Some("AA".repeat(32));
+        let err = connect_with_store(&opts, "mobile", ClientCapabilities::mobile(), &store)
+            .await.err().context("conflict")?;
+        assert!(matches!(err.downcast_ref::<SessionConfigError>(), Some(SessionConfigError::FingerprintConflict(_))));
+        assert!(err.to_string().contains("<memory-store>"));
+        assert!(FileKnownHostStore.save(&KnownHosts::empty_in_memory()).is_err());
+        Ok(())
     }
 }

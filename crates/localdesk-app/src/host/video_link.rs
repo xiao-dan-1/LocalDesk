@@ -260,6 +260,7 @@ impl HostVideoLink {
         Self {
             pressure: std::sync::Mutex::default(),
             rates: std::sync::Mutex::new(RateSnapshot::new(max_kbps)),
+            inline_header_violations: AtomicU64::new(0),
             encode_errors: AtomicU64::new(0),
             queue_backpressure: AtomicU64::new(0),
             send_dropped: AtomicU64::new(0),
@@ -349,6 +350,7 @@ impl HostVideoLink {
 pub(super) struct HostVideoLink {
     pub(super) pressure: std::sync::Mutex<SendPressure>,
     pub(super) rates: std::sync::Mutex<RateSnapshot>,
+    pub(super) inline_header_violations: AtomicU64,
     pub(super) encode_errors: AtomicU64,
     pub(super) queue_backpressure: AtomicU64,
     pub(super) send_dropped: AtomicU64,
@@ -377,7 +379,9 @@ pub(super) struct HostCounterSnapshot {
 impl HostVideoLink {
     pub(super) fn snapshot_counters(&self) -> HostCounterSnapshot {
         HostCounterSnapshot {
-            encode_errors: self.encode_errors.load(Ordering::Relaxed),
+            // Preserve the telemetry schema: both failures count as codec errors.
+            encode_errors: self.encode_errors.load(Ordering::Relaxed)
+                .saturating_add(self.inline_header_violations.load(Ordering::Relaxed)),
             queue_backpressure: self.queue_backpressure.load(Ordering::Relaxed),
             send_dropped: self.send_dropped.load(Ordering::Relaxed),
             pli_requests: self.pli_requests.load(Ordering::Relaxed),

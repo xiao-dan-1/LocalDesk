@@ -11,7 +11,7 @@ use super::video_link::{EncoderProfile, HostVideoLink, KeyframeCause, QueuedVide
 use super::unlock::{compute_can_unlock, handle_unlock_session, UnlockCoordinator};
 use super::PreparedHost;
 use anyhow::{bail, Context, Result};
-use localdesk_core::{CapturedFrame, CursorUpdate, ScreenCapturer, VideoEncoder};
+use localdesk_core::{EncodedPacket, CapturedFrame, CursorUpdate, ScreenCapturer, VideoEncoder};
 use localdesk_media::{DesktopEncoder, preference_for_profile};
 use localdesk_proto::{NegotiatedVideo, StreamProfile};
 use localdesk_proto::{ControlMsg, VideoFrameHeader, MAX_CURSOR_IMAGE_BYTES, UNLOCK_CLIENT_NAME};
@@ -125,12 +125,109 @@ pub(super) fn frame_pace_anchor(
     encode_start - elapsed
 }
 
-fn validate_frame_profile(header: &VideoFrameHeader, expected: StreamProfile, link: &HostVideoLink) -> Result<()> {
+#[derive(Debug)]
+struct MissingHeaders;
+
+impl std::fmt::Display for MissingHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("keyframe lacks inline parameter sets")
+    }
+}
+
+impl std::error::Error for MissingHeaders {}
+
+fn validate_encoded_frame(packet: &EncodedPacket, expected: StreamProfile,
+    require_inline_headers: bool, link: &HostVideoLink) -> Result<()> {
+    let header = &packet.header;
     if header.codec != expected.codec || header.chroma != expected.chroma {
         link.request_keyframe(KeyframeCause::InternalReset);
         bail!("encoded frame violates negotiated profile");
     }
+    if require_inline_headers {
+        let frame = localdesk_proto::bitstream::AnnexBFrame::parse(&packet.payload, header.codec);
+        if (header.is_keyframe || frame.is_keyframe()) && !frame.has_inline_parameter_sets() {
+            link.inline_header_violations.fetch_add(1, Ordering::Relaxed);
+            link.request_keyframe(KeyframeCause::InternalReset);
+            return Err(MissingHeaders.into());
+        }
+    }
     Ok(())
+}
+
+#[derive(Default)]
+struct InlineRecovery {
+    sid: Option<u64>,
+    consecutive_inline_violations: u8,
+}
+
+impl InlineRecovery {
+    fn record(&mut self, session: &ActiveSessionSnapshot, sessions: &ActiveSessions,
+        result: &Result<QueuedVideo>, rebuild: impl FnOnce() -> Result<()>) {
+        if self.sid != Some(session.sid) || result.is_ok() {
+            self.sid = Some(session.sid);
+            self.consecutive_inline_violations = 0;
+        }
+        if !result.as_ref().is_err_and(|err| err.is::<MissingHeaders>()) {
+            return;
+        }
+        self.consecutive_inline_violations = self.consecutive_inline_violations.saturating_add(1);
+        match self.consecutive_inline_violations {
+            1 => return, // The validator already invalidated the video epoch.
+            2 => match rebuild() {
+                Ok(()) => {
+                    session.link.request_keyframe(KeyframeCause::InternalReset);
+                    return;
+                }
+                Err(err) => warn!(%err, "inline header recovery failed"),
+            },
+            _ => {}
+        }
+        (session.close_on_error)();
+        sessions.retire(session.sid);
+    }
+}
+
+#[test]
+fn inline_header_gate_and_recovery() {
+    use localdesk_proto::{ChromaFormat::Yuv420, VideoCodec::*};
+    let sessions = ActiveSessions::default();
+    let mut recovery = InlineRecovery::default();
+    let mut rebuilds = 0;
+    for (sid,codec,missing,delta) in [
+        (1,H264,&[0,0,1,101,1][..], [0,0,1,65,1]),
+        (2,Hevc,&[0,0,1,66,1,0,0,1,68,1,0,0,1,38,1][..], [0,0,1,2,1]),
+    ] {
+        let link = Arc::new(HostVideoLink::default());
+        let closed = Arc::new(AtomicBool::new(false));
+        let mark = closed.clone();
+        let session = Arc::new(ActiveSessionSnapshot::new(
+            (NegotiatedVideo::Stream {codec,chroma:Yuv420,intra_refresh:false}, true),
+            move || mark.store(true,Ordering::Release), true, sid,
+            mpsc::channel(1).0, mpsc::unbounded_channel().0, link.clone()));
+        sessions.install(session.clone());
+        let expected = StreamProfile {codec,chroma:Yuv420};
+        let packet = |data:&[u8],is_keyframe| EncodedPacket {
+            header: VideoFrameHeader {seq:1,width:640,height:360,codec,chroma:Yuv420,
+                is_keyframe,timestamps:Default::default(),payload_len:data.len() as u32},
+            payload:data.to_vec().into(),
+        };
+        assert!(validate_encoded_frame(&packet(missing,true),expected,false,&link).is_ok());
+        assert!(validate_encoded_frame(&packet(&delta,false),expected,true,&link).is_ok());
+        for n in 1..=3 {
+            link.frame_request().complete(packet(missing,true)).unwrap();
+            let p = packet(missing,n!=1);
+            let result = validate_encoded_frame(&p,expected,true,&link)
+                .and_then(|()| link.frame_request().complete(p));
+            assert!(result.is_err());
+            assert!(link.frame_request().needs_keyframe());
+            assert_eq!(link.inline_header_violations.load(Ordering::Relaxed),n);
+            assert_eq!(link.snapshot_counters().encode_errors,n);
+            recovery.record(&session,&sessions,&result,|| {rebuilds+=1; Ok(())});
+            assert_eq!(closed.load(Ordering::Acquire),n==3);
+            assert_eq!(sessions.activity().is_none(),n==3);
+            assert_eq!(rebuilds,sid-1+u64::from(n>=2));
+        }
+    }
 }
 
 #[test]
@@ -144,7 +241,7 @@ fn v5_mismatched_packet_requires_reset() {
             timestamps:Default::default(),payload_len:1,
         };
         link.frame_request().complete(localdesk_core::EncodedPacket {header,payload:vec![1].into()}).unwrap();
-        assert!(validate_frame_profile(&header,expected,&link).is_err());
+        assert!(validate_encoded_frame(&EncodedPacket {header,payload:vec![1].into()},expected,true,&link).is_err());
         assert!(link.frame_request().needs_keyframe());
     }
 }
@@ -161,7 +258,9 @@ fn dispatch_encoded_frame(
             permit.send(queued);
         }
         Err(err) => {
-            link.encode_errors.fetch_add(1, Ordering::Relaxed);
+            if !err.is::<MissingHeaders>() {
+                link.encode_errors.fetch_add(1, Ordering::Relaxed);
+            }
             warn!(target: super::LOG_TARGET, error = %err, "frame encode failed");
         }
     }
@@ -233,6 +332,7 @@ pub(super) async fn serve_sessions_inner(
         .name("localdesk-host-encode".to_string())
         .spawn(move || {
             let mut cache = FrameDeliveryCache::default();
+            let mut recovery = InlineRecovery::default();
             let mut last_emitted_seq: Option<u64> = None;
             let mut was_available = init_available;
             let mut prev_state = init_state;
@@ -554,9 +654,15 @@ pub(super) async fn serve_sessions_inner(
                             let was_native = encoder.backend().is_native();
                             let res = encode(&mut encoder, frame, key, link, rates)
                                 .and_then(|packet| {
-                                    validate_frame_profile(&packet.header, StreamProfile {codec, chroma}, link)?;
+                                    validate_encoded_frame(&packet, StreamProfile {codec, chroma},
+                                        session.require_inline_headers, link)?;
                                     request.complete(packet)
                                 });
+                            recovery.record(&session, &sessions_cap, &res, || {
+                                let result = encoder.rebuild(encoder_cfg);
+                                capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());
+                                result
+                            });
                             // Both reconfiguration and submission can retire the native session.
                             if was_native && !encoder.backend().is_native() {
                                 capturer.set_pinned_frame_pool(encoder.pinned_frame_pool());

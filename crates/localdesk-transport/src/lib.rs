@@ -349,6 +349,33 @@ pub struct KnownHosts {
 }
 
 impl KnownHosts {
+    pub fn empty_in_memory() -> Self {
+        Self { path: PathBuf::new(), entries: BTreeMap::new() }
+    }
+
+    pub fn from_entries(path: impl Into<PathBuf>, entries: BTreeMap<String, KnownHostEntry>) -> Result<Self> {
+        let mut normalized = BTreeMap::new();
+        for (key, mut entry) in entries {
+            let addr = key.parse::<SocketAddr>().context("invalid known host address")?;
+            if entry.fingerprint.len() != 64 || !entry.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("invalid SHA-256 fingerprint for {addr}");
+            }
+            entry.fingerprint.make_ascii_lowercase();
+            validate_pairing_token(&entry.token)?;
+            if let Some(alias) = &entry.alias {
+                validate_host_alias(alias)?;
+            }
+            if normalized.insert(addr.to_string(), entry).is_some() {
+                bail!("duplicate address {addr}");
+            }
+        }
+        Ok(Self { path: path.into(), entries: normalized })
+    }
+
+    pub fn remove(&mut self, addr: &SocketAddr) -> Option<KnownHostEntry> {
+        self.entries.remove(&addr.to_string())
+    }
+
     pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         let mut entries = BTreeMap::new();
@@ -471,6 +498,9 @@ impl KnownHosts {
     }
 
     pub fn save(&self) -> Result<()> {
+        if self.path.as_os_str().is_empty() {
+            bail!("cannot save memory known_hosts to disk without a path");
+        }
         if let Some(parent) = self.path.parent() {
             ensure_private_dir(parent)?;
         }
@@ -1394,6 +1424,7 @@ impl SessionHandle {
 
 /// Authenticated QUIC session on the Host (screen-sharing) side.
 pub struct HostSession {
+    pub require_inline_headers: bool,
     pub negotiated_video: NegotiatedVideo,
     pub client_name: String,
     pointer_protocol: PointerProtocol,
@@ -1719,6 +1750,7 @@ impl QuicHost {
                 }
             };
             let info = self.host_info();
+            let require_inline_headers = capabilities.as_ref().is_some_and(|caps| caps.require_inline_headers);
             let result = if token != self.identity.pairing_token {
                 Err("invalid pairing token".to_owned())
             } else if let Some(caps) = capabilities {
@@ -1756,7 +1788,7 @@ impl QuicHost {
             };
             control_tx.send_control(&welcome).await.context("send Welcome control message")?;
             Ok(HostSession {
-                negotiated_video, client_name,
+                require_inline_headers, negotiated_video, client_name,
                 pointer_protocol: self.settings.pointer_protocol(&conn),
                 next_cursor_seq: Arc::new(AtomicU32::new(0)),
                 video: VideoSender { conn: conn.clone() },
@@ -3300,4 +3332,53 @@ mod rejection_tests {
     async fn n1_legacy_profile() -> Result<()> { rejected(NegotiatedProtocol::V4, false).await }
     #[tokio::test]
     async fn n1_disabled_v5() -> Result<()> { rejected(NegotiatedProtocol::V5, false).await }
+}
+
+#[cfg(test)]
+mod mobile_tests {
+    use super::*;
+
+    #[test]
+    fn memory_entries_validate() -> Result<()> {
+        let addr = "127.0.0.1:9000";
+        let good = "AB".repeat(32);
+        let build = |addr: &str, fp: &str, token: &str, alias: &str| KnownHosts::from_entries("",
+            BTreeMap::from([(addr.to_owned(), KnownHostEntry {
+                fingerprint: fp.into(), token: token.into(), alias: Some(alias.into()),
+            })]));
+        assert!(build("invalid", &good, "test", "host").is_err());
+        assert!(build(addr, "AB", "test", "host").is_err());
+        assert!(build(addr, &"G".repeat(64), "test", "host").is_err());
+        assert!(build(addr, &good, "bad token", "host").is_err());
+        assert!(build(addr, &good, "test", "bad alias").is_err());
+        let mut kh = build(addr, &good, "test", "host")?;
+        assert_eq!(kh.remove(&addr.parse()?).context("entry")?.fingerprint, good.to_lowercase());
+        assert!(kh.entries().is_empty());
+        assert!(KnownHosts::empty_in_memory().save().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mobile_rejection_preserves_hevc_session() -> Result<()> {
+        let id = HostIdentity::generate()?;
+        let host = QuicHost::bind("127.0.0.1:0".parse()?, id.clone(), HostInfo {
+            host_name: "hevc".into(), width: 320, height: 180, codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420, encoder_name: "test".into(),
+        })?;
+        let addr = host.local_addr()?;
+        let connect = |caps| QuicClient::connect_with_capabilities(addr, &id.fingerprint_sha256,
+            &id.pairing_token, "test", caps);
+        let (accepted, connected) = tokio::join!(host.accept(), connect(ClientCapabilities::desktop()));
+        let mut first = accepted?;
+        assert!(first.require_inline_headers);
+        let (mut client, _) = connected?;
+        let (rejected, second) = tokio::join!(host.accept(), connect(ClientCapabilities::mobile()));
+        assert!(rejected.is_err());
+        let err = second.err().context("mobile must fail")?;
+        assert_eq!(err.downcast_ref::<PairingRejectedError>().context("reject")?.reason, "no common video profile");
+        client.control_tx.send_control(&ControlMsg::RequestKeyframe { reason: "probe".into() }).await?;
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(2), first.control_rx.recv_control()).await??,
+            ControlMsg::RequestKeyframe { .. }));
+        Ok(())
+    }
 }

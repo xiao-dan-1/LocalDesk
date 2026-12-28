@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod bitstream;
 pub mod keymap;
 mod pointer;
 
@@ -193,6 +194,15 @@ pub enum NegotiatedVideo {
 }
 
 impl ClientCapabilities {
+    pub fn mobile() -> Self {
+        Self {
+            preferred_profiles: vec![StreamProfile { codec: VideoCodec::H264, chroma: ChromaFormat::Yuv420 }],
+            video_disabled: false, allow_intra_refresh: false, require_inline_headers: true,
+            max_width: None, max_height: None, max_fps: None,
+            role: SessionRole::Control, audio_codecs: Vec::new(),
+        }
+    }
+
     pub fn desktop() -> Self {
         use ChromaFormat::*;
         use VideoCodec::*;

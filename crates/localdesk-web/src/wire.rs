@@ -1,4 +1,4 @@
-use crate::h264::{annex_b_to_avcc, build_avcc_description, codec_string_from_sps, find_parameter_sets, has_idr, has_inline_parameter_sets};
+use localdesk_proto::bitstream::{AnnexBFrame, FrameGate, GateOutput};
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use localdesk_core::EncodedPacket;
@@ -52,9 +52,13 @@ impl WireHeader {
 }
 
 pub fn wire_packet(packet: &EncodedPacket, avcc: bool) -> Result<Vec<u8>> {
+    encode_wire(packet, avcc, &AnnexBFrame::parse(&packet.payload, packet.header.codec))
+}
+
+fn encode_wire(packet:&EncodedPacket, avcc:bool, parsed:&AnnexBFrame<'_>) -> Result<Vec<u8>> {
     let payload = packet.payload.as_ref();
     let converted;
-    let body = if avcc { converted = annex_b_to_avcc(payload, false); &converted[..] } else { payload };
+    let body = if avcc { converted = parsed.to_length_prefixed(false, 4)?; &converted[..] } else { payload };
     Ok(WireHeader { codec: packet.header.codec, chroma: packet.header.chroma, is_keyframe: packet.header.is_keyframe,
         is_avcc: avcc, seq: packet.header.seq, width: packet.header.width, height: packet.header.height,
         capture_us: packet.header.timestamps.capture_us }.encode(body))
@@ -79,8 +83,8 @@ pub struct VideoConfig {
 pub struct KeyframeGate {
     pub awaiting_keyframe: bool,
     generation: u64,
-    last_config: Option<VideoConfig>,
-    parameters: Option<Vec<u8>>,
+    gate: FrameGate,
+    format: Option<(bool, bool, ChromaFormat)>,
     pub request_count: u64,
 }
 
@@ -92,39 +96,33 @@ pub struct GateResult {
 
 impl Default for KeyframeGate { fn default() -> Self { Self::new() } }
 impl KeyframeGate {
-    pub fn new() -> Self { Self { awaiting_keyframe: true, generation: 0, last_config: None, parameters: None, request_count: 0 } }
-    pub fn reset(&mut self, generation: u64) { self.awaiting_keyframe = true; self.generation = generation; self.last_config = None; self.parameters = None; }
-    pub fn request_keyframe(&mut self) { self.awaiting_keyframe = true; self.request_count = self.request_count.saturating_add(1); }
+    pub fn new() -> Self { Self { awaiting_keyframe: true, generation: 0, gate: FrameGate::default(), format: None, request_count: 0 } }
+    pub fn reset(&mut self, generation: u64) { self.awaiting_keyframe = true; self.generation = generation; self.gate.reset(); self.format = None; }
+    pub fn request_keyframe(&mut self) { self.awaiting_keyframe = true; self.gate.reset(); self.request_count = self.request_count.saturating_add(1); }
     pub fn accept(&mut self, packet: &EncodedPacket, avcc: bool, intra_refresh: bool) -> Result<Option<GateResult>> {
         if packet.header.codec != VideoCodec::H264 { bail!("WebCodecs gateway only accepts H264") }
-        let payload = packet.payload.as_ref();
-        if (self.awaiting_keyframe || packet.header.is_keyframe) && (!packet.header.is_keyframe || !has_idr(payload) || !has_inline_parameter_sets(payload)) {
-            self.request_keyframe();
-            return Ok(None)
+        let format = (avcc, intra_refresh, packet.header.chroma);
+        if self.format != Some(format) {
+            self.gate.reset();
+            self.format = Some(format);
         }
-        let (sps, pps) = find_parameter_sets(payload);
-        if !packet.header.is_keyframe && (sps.is_some() || pps.is_some() || self.last_config.as_ref().is_some_and(|c| (c.width,c.height)!=(packet.header.width,packet.header.height))) {
+        let parsed = AnnexBFrame::parse(&packet.payload, packet.header.codec);
+        let Some(output) = self.gate.accept(&parsed, &packet.header)? else {
             self.request_keyframe();
             return Ok(None);
-        }
-        let Some(sps) = sps else { return Ok(Some(GateResult { config: None, frame: wire_packet(packet, avcc)? })) };
-        let Some(pps) = pps else { bail!("missing PPS on configuration frame") };
-        let codec = codec_string_from_sps(sps)?;
-        // Level/profile do not uniquely identify the parameter sets.
-        let parameters = build_avcc_description(sps, pps)?;
-        let description_b64 = avcc.then(|| STANDARD.encode(&parameters));
-        let config = VideoConfig { kind: "video_config", generation: self.generation, codec, width: packet.header.width,
-            height: packet.header.height, chroma: if packet.header.chroma == ChromaFormat::Yuv420 { "4:2:0" } else { "4:4:4" },
-            intra_refresh, encapsulation: if avcc { "avcc" } else { "annexb" }, description_b64 };
-        let changed = self.last_config.as_ref() != Some(&config)
-            || self.parameters.as_ref() != Some(&parameters);
-        if self.awaiting_keyframe || changed {
-            self.parameters = Some(parameters);
-            self.last_config = Some(config.clone());
-            self.awaiting_keyframe = false;
-            return Ok(Some(GateResult { config: Some(config), frame: wire_packet(packet, avcc)? }))
-        }
-        Ok(Some(GateResult { config: None, frame: wire_packet(packet, avcc)? }))
+        };
+        self.awaiting_keyframe = false;
+        let config = match output {
+            GateOutput::Frame => None,
+            GateOutput::Config { codec_string, description } => Some(VideoConfig {
+                kind: "video_config", generation: self.generation, codec: codec_string,
+                width: packet.header.width, height: packet.header.height,
+                chroma: if packet.header.chroma == ChromaFormat::Yuv420 { "4:2:0" } else { "4:4:4" },
+                intra_refresh, encapsulation: if avcc { "avcc" } else { "annexb" },
+                description_b64: avcc.then(|| STANDARD.encode(description)),
+            }),
+        };
+        Ok(Some(GateResult { config, frame: encode_wire(packet, avcc, &parsed)? }))
     }
 }
 

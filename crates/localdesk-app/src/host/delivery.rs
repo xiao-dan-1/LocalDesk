@@ -93,6 +93,7 @@ impl FrameDeliveryCache {
 }
 
 pub(super) struct ActiveSessionSnapshot {
+    pub require_inline_headers: bool,
     pub negotiated_video: localdesk_proto::NegotiatedVideo,
     pub close_on_error: Box<dyn Fn() + Send + Sync>,
     pub sid: u64,
@@ -109,7 +110,7 @@ pub(super) struct ActiveSessionSnapshot {
 
 impl ActiveSessionSnapshot {
     pub(super) fn new(
-        negotiated_video: localdesk_proto::NegotiatedVideo,
+        negotiation: (localdesk_proto::NegotiatedVideo, bool),
         close_on_error: impl Fn() + Send + Sync + 'static,
         v4_resolution_enabled: bool,
         sid: u64,
@@ -118,7 +119,8 @@ impl ActiveSessionSnapshot {
         link: Arc<HostVideoLink>,
     ) -> Self {
         Self {
-            negotiated_video, close_on_error: Box::new(close_on_error),
+            negotiated_video: negotiation.0, require_inline_headers: negotiation.1,
+            close_on_error: Box::new(close_on_error),
             sid,
             video,
             control,
@@ -307,7 +309,7 @@ mod tests {
             let (video, _rx) = mpsc::channel(2);
             let (control, _ctrl_rx) = mpsc::unbounded_channel();
             Arc::new(ActiveSessionSnapshot::new(
-                localdesk_proto::NegotiatedVideo::Disabled, || {}, false,
+                (localdesk_proto::NegotiatedVideo::Disabled, false), || {}, false,
                 sid,
                 video,
                 control,
