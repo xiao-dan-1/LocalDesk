@@ -14,8 +14,9 @@ use localdesk_session::{ClientSessionEngine,ClientSessionHandle,FileKnownHostSto
 use localdesk_transport::{ClientSession,DisconnectKind,SessionHandle};
 use serde_json::{Value,json};
 use std::{sync::{Arc,Mutex,atomic::Ordering},time::Duration};
-use tokio::{sync::{mpsc,oneshot,watch,Notify},time::timeout};
-use video::{VideoQueue,VideoSink};
+use tokio::{sync::{oneshot,watch,Notify},time::timeout};
+use video::{WebFormat,VideoSink};
+use localdesk_session::mailbox::{Mailbox,Slot,Transition,Video,Delivery};
 
 const IO_LIMIT:Duration = Duration::from_secs(5);
 type Current = Arc<Mutex<Option<(ClientSessionHandle,Arc<SessionState>)>>>;
@@ -23,17 +24,15 @@ type Current = Arc<Mutex<Option<(ClientSessionHandle,Arc<SessionState>)>>>;
 fn text(value:Value) -> Frame { Frame::Text(value.to_string().into_bytes()) }
 
 struct Output {
-    ctrl_tx:mpsc::Sender<Frame>,
-    video_tx:Arc<VideoQueue>,
+    mailbox: Arc<Mailbox<WebFormat>>,
     barrier:Mutex<Option<(u64,oneshot::Sender<()>)>>,
-    overloaded:Notify,
+    stopped:Notify,
+    ended:Notify,
 }
 
 impl Output {
-    fn emit(&self,value:Value) {
-        // A saturated control channel signals a stalled peer. Never silently
-        // lose a state transition or let video occupy any control slots.
-        if self.ctrl_tx.try_send(text(value)).is_err() { self.overloaded.notify_one(); }
+    fn emit(&self,slot:Slot,value:Value) {
+        self.mailbox.put(slot,text(value));
     }
 
     async fn release(&self,handle:ClientSessionHandle) {
@@ -48,22 +47,43 @@ impl Output {
     }
 }
 
-async fn writer_loop(mut writer:Writer,mut ctrl:mpsc::Receiver<Frame>,video:Arc<VideoQueue>) -> Result<()> {
-    loop {
-        let frame = tokio::select! {
-            biased;
-            msg = ctrl.recv() => match msg {Some(f)=>f,None=>return Ok(())},
-            item = video.next() => {
-                if let Some(config) = item.config {
-                    let frame = Frame::Text(serde_json::to_vec(&config)?);
-                    timeout(IO_LIMIT,ws::write_frame(&mut writer,&frame)).await??;
+async fn write(writer:&mut Writer,frame:&Frame,output:&Output)->Result<()> {
+    // Never splice a close header into a partly written binary message.
+    // Stop the session at the deadline. If reads resume during the bounded
+    // shutdown window, finish this same write and report the close code.
+    let finish=async {
+        let pending=ws::write_frame(writer,frame);
+        tokio::pin!(pending);
+        if let Ok(result)=timeout(IO_LIMIT,&mut pending).await {return result.map(|_|false)}
+        output.stopped.notify_one();
+        timeout(Duration::from_millis(750),pending).await??;
+        Ok::<_,anyhow::Error>(true)
+    }.await?;
+    if finish {
+        if !matches!(frame,Frame::Close(_)) {
+            timeout(Duration::from_millis(100),ws::write_frame(writer,&ws::close(1013,"slow client"))).await??;
+        }
+        bail!("slow client")
+    }
+    Ok(())
+}
+
+async fn writer_loop(mut writer:Writer,output:&Output)->Result<()> {
+    while let Some(item)=output.mailbox.next().await {
+        let frame=match item {
+            Delivery::Event(frame)=>frame,
+            Delivery::Video(Video::Reset(never))=>match never {},
+            Delivery::Video(Video::Picture(config,data))=>{
+                if let Some((config,_))=config {
+                    write(&mut writer,&Frame::Text(serde_json::to_vec(&config)?),output).await?;
                 }
-                Frame::Binary(item.frame)
+                Frame::Binary(data)
             }
         };
-        timeout(IO_LIMIT,ws::write_frame(&mut writer,&frame)).await??;
-        if matches!(frame,Frame::Close(_)) {return Ok(())}
+        write(&mut writer,&frame,output).await?;
+        if matches!(frame,Frame::Close(_)){break}
     }
+    Ok(())
 }
 
 struct Supervisor {
@@ -85,28 +105,40 @@ impl SupervisedSession for Supervisor {
     fn start(&self,generation:u64,session:ClientSession,info:&WelcomeInfo,_:()) -> Self::Workers {
         let state = Arc::new(SessionState::default());
         let ir = matches!(info.video,NegotiatedVideo::Stream {intra_refresh:true,..});
-        self.output.emit(json!({"type":"welcome","generation":generation,
-            "host_name":info.host_name,"width":info.stream_w,"height":info.stream_h,
-            "codec":"h264","chroma":"4:2:0","intra_refresh":ir,
-            "encapsulation":if self.avcc {"avcc"} else {"annexb"},"encoder":info.raw_encoder_name}));
         ClientSessionEngine::connect_once(session,info,state.clone(),generation,|handle| {
             *lock_unpoison(&self.current) = Some((handle.clone(),state.clone()));
-            (VideoSink {video_tx:self.output.video_tx.clone(),avcc:self.avcc,intra_refresh:ir},
+            (VideoSink::new(self.output.mailbox.clone(),WebFormat{avcc:self.avcc,intra_refresh:ir}),
                 events::Events::new(state,self.output.clone()),())
         }).0
     }
 
+    async fn transition(&self,event:SupervisorEvent,info:&WelcomeInfo) {
+        let (kind,frame)=match event {
+            SupervisorEvent::Connected(generation)=>{
+                let ir=matches!(info.video,NegotiatedVideo::Stream{intra_refresh:true,..});
+                (Transition::Connected(generation),text(json!({"type":"welcome","generation":generation,
+            "host_name":info.host_name,"width":info.stream_w,"height":info.stream_h,
+            "codec":"h264","chroma":"4:2:0","intra_refresh":ir,
+            "encapsulation":if self.avcc {"avcc"} else {"annexb"},"encoder":info.raw_encoder_name})))
+            }
+            SupervisorEvent::Reconnecting(attempt)=>(Transition::Reconnecting,text(json!({
+                "type":"status","phase":"reconnecting","attempt":attempt,"banner":format!("Reconnecting #{attempt}")}))),
+            SupervisorEvent::Stopped(kind)=>(Transition::Ended,ended(kind)),
+        };
+        self.output.mailbox.transition(kind,frame).await;
+        if kind==Transition::Ended {self.output.ended.notify_one()}
+    }
     async fn wait(engine:&mut Self::Workers) { engine.wait().await; }
     fn connection(engine:&Self::Workers) -> &SessionHandle { &engine.handle.conn_handle }
     async fn finish(engine:Self::Workers,reason:&'static [u8]) { engine.abort_and_close(reason).await; }
     fn mark_closed(&self) {
         self.lifecycle.close_flag().store(true,Ordering::Release);
         lock_unpoison(&self.current).take();
-        self.output.video_tx.invalidate();
+        self.output.mailbox.reconfigure();
     }
     fn enter_reconnecting(&self,_:&str) {
         lock_unpoison(&self.current).take();
-        self.output.video_tx.invalidate();
+        self.output.mailbox.reconfigure();
     }
     fn update_reconnect_banner(&self,_:String) {}
     async fn reconnect(&self) -> Result<(ClientSession,ControlMsg)> {
@@ -168,9 +200,8 @@ pub(crate) async fn run(args:GatewayArgs,opts:UnlockOptions,mut reader:Reader,
         Ok(h)=>h,
         Err(close)=>{let _ = ws::write_frame(&mut writer,&close).await; return}
     };
-    let (ctrl_tx,ctrl_rx) = mpsc::channel(64);
-    let output = Arc::new(Output {ctrl_tx,video_tx:Arc::default(),
-        barrier:Mutex::default(),overloaded:Notify::new()});
+    let output=Arc::new(Output{mailbox:Arc::default(),barrier:Mutex::default(),
+        stopped:Notify::new(),ended:Notify::new()});
     let current = Current::default();
     let supervisor = Supervisor {lifecycle:SessionState::default(),current:current.clone(),
         output:output.clone(),opts,caps:args.capabilities(hello.allow_intra_refresh),
@@ -191,11 +222,15 @@ pub(crate) async fn run(args:GatewayArgs,opts:UnlockOptions,mut reader:Reader,
         }
     };
     let (stop,closed) = watch::channel(false);
-    let (events,mut rx) = mpsc::unbounded_channel();
     let config = Supervision {auto_reconnect:!args.no_reconnect,encoder_label:"web".into(),
-        policy:Default::default(),event_tx:Some(events),closed};
+        policy:Default::default(),event_tx:None,closed};
     let task = tokio::spawn(ClientSessionEngine::run_supervised(supervisor,initial,config));
-    let mut writing = tokio::spawn(writer_loop(writer,ctrl_rx,output.video_tx.clone()));
+    let out=output.clone();
+    let writing=tokio::spawn(async move {
+        let _=writer_loop(writer,&out).await;
+        out.mailbox.close(true);
+        out.stopped.notify_one();
+    });
     let reading = input::read(reader,&output,&current);
     tokio::pin!(reading);
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
@@ -203,27 +238,14 @@ pub(crate) async fn run(args:GatewayArgs,opts:UnlockOptions,mut reader:Reader,
     let close = loop {
         tokio::select! {
             biased;
-            _ = &mut replace => break replaced(),
-            _ = output.ctrl_tx.closed() => break ws::close(1001,"writer stopped"),
-            _ = output.overloaded.notified() => break ws::close(1013,"slow client"),
-            event = rx.recv() => match event {
-                Some(SupervisorEvent::Connected(_))=>(),
-                Some(SupervisorEvent::Reconnecting(attempt))=>output.emit(json!({
-                    "type":"status","phase":"reconnecting","attempt":attempt,"banner":format!("Reconnecting #{attempt}")})),
-                terminal => {
-                    let kind = match terminal {
-                        Some(SupervisorEvent::Stopped(kind))=>kind,
-                        _=>DisconnectKind::LocalClose,
-                    };
-                    let _ = timeout(IO_LIMIT,output.ctrl_tx.send(ended(kind))).await;
-                    break ws::close(1000,"session ended")
-                }
-            },
-            frame = &mut reading => break frame,
+            _ = &mut replace => break Some(replaced()),
+            _ = output.stopped.notified() => break None,
+            _ = output.ended.notified() => break Some(ws::close(1000,"session ended")),
+            frame = &mut reading => break Some(frame),
             _ = ticks.tick() => {
                 if let Some((handle,state)) = lock_unpoison(&current).as_ref() {
                     let stats = handle.snapshot_stats();
-                    output.emit(json!({"type":"stats","quic_rtt_ms":stats.transport.rtt_us as f64/1000.,
+                    output.emit(Slot::Stats,json!({"type":"stats","quic_rtt_ms":stats.transport.rtt_us as f64/1000.,
                         "frames_received":stats.counters.frames_received,"idr_frames":stats.counters.idr_frames,
                         "pli_user":stats.counters.pli_user,"pli_network":stats.counters.pli_network,
                         "pli_consumer":stats.counters.pli_consumer,
@@ -234,11 +256,12 @@ pub(crate) async fn run(args:GatewayArgs,opts:UnlockOptions,mut reader:Reader,
     };
     let active = lock_unpoison(&current).take();
     if let Some((handle,_)) = active { output.release(handle).await; }
-    let _ = timeout(IO_LIMIT,output.ctrl_tx.send(close)).await;
-    if timeout(IO_LIMIT,&mut writing).await.is_err() {
-        writing.abort();
-        let _ = writing.await;
+    if let Some(close)=close {
+        output.mailbox.transition(Transition::Close,close).await;
+    } else {
+        output.mailbox.close(true);
     }
     let _ = stop.send(true);
+    let _ = writing.await;
     let _ = task.await;
 }

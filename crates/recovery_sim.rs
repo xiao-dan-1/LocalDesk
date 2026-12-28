@@ -12,6 +12,41 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub fn connected<A: localdesk_session::mailbox::Format>(
+    format: A,
+    event: A::Event,
+) -> localdesk_session::mailbox::Sink<A> {
+    use localdesk_session::mailbox::{Delivery, Sink, Transition};
+    let mut sink = Sink::new(Default::default(), format);
+    sink.on_stream_reset(
+        1,
+        &localdesk_session::WelcomeInfo {
+            host_name: String::new(),
+            stream_w: 1280,
+            stream_h: 720,
+            host_codec: VideoCodec::H264,
+            raw_encoder_name: String::new(),
+            stream_chroma: ChromaFormat::Yuv420,
+            video: localdesk_proto::NegotiatedVideo::Stream {
+                codec: VideoCodec::H264,
+                chroma: ChromaFormat::Yuv420,
+                intra_refresh: false,
+            },
+            encoder_label: String::new(),
+        },
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        pin!(sink.mailbox.transition(Transition::Connected(1), event))
+            .poll(&mut cx)
+            .is_ready()
+    );
+    assert!(matches!(sink.mailbox.try_next(), Some(Delivery::Event(_))));
+    // Drain an optional stream reset.
+    let _ = sink.mailbox.try_next();
+    sink
+}
+
 pub trait Consumer: VideoPacketSink + Sized {
     fn create() -> Self;
     fn pop(&self) -> Option<(u64, bool)>;
@@ -190,7 +225,7 @@ fn trial<S: Consumer>(case: Scenario, seed: u64, tails: &mut Vec<u64>) -> u64 {
                     if let Some(bound) = out.cancel_below {
                         reading.retain(|i| *i * 4 + 3 >= bound);
                     }
-                    for (receipt, pkt) in out.packets() {
+                    for (receipt, pkt) in out.for_sink(&mut sink) {
                         let mut cx = Context::from_waker(Waker::noop());
                         let Poll::Ready(result) = pin!(sink.on_packet(1, pkt)).poll(&mut cx) else {
                             panic!("{label}: blocking sink")
@@ -318,6 +353,18 @@ pub fn campaign<S: Consumer>() {
             std::any::type_name::<S>(),
             tails.len()
         );
+        if single.is_none() && count == 10_000 {
+            let limit = match case {
+                Retransmit => 41_071,
+                Combined => 71_503,
+                Rebuild => 27_771,
+                _ => u64::MAX,
+            };
+            assert!(requests < limit, "{case:?} pli={requests}");
+            if case == Combined {
+                assert!(p99 <= 285_000, "p99_us={p99}");
+            }
+        }
         if case == Combined && single.is_none() {
             assert!(p99 <= 500_000, "{case:?} seeds={seeds:?} p99_us={p99}");
         }
@@ -326,50 +373,73 @@ pub fn campaign<S: Consumer>() {
 
 pub async fn release_bursts<S: Consumer>() {
     use localdesk_session::PacketConsumeOutcome::Consumed;
-    let now=Instant::now();
-    for n in 2..=9 {
-        let mut sink=S::create();
-        let mut rx=VideoReceiver::default();
-        for idx in (0..n).rev() {
-            let out=rx.complete(idx*4+3, idx,packet(idx,idx==0),now);
-            assert_eq!(out.dropped,0);
-            let mut count=0;
-            for (receipt,pkt) in out.packets() {
-                let result=sink.on_packet(1,pkt).await;
-                assert!(matches!(result,Consumed),"release={n} offset={count}");
-                assert!(rx.feedback(receipt,result,now));
-                count+=1;
+    let now = Instant::now();
+    for n in 2..=localdesk_session::reorder::MAX_RELEASE as u64 {
+        // An IDR can itself rescue an overflow. Exercise releases both with
+        // that escape hatch and with a chain of deltas only.
+        for first in [0, 1] {
+            let mut sink = S::create();
+            let mut rx = VideoReceiver::default();
+            if first == 1 {
+                let key = rx.complete(3, 0, packet(0, true), now);
+                for (receipt, pkt) in key.for_sink(&mut sink) {
+                    let result = sink.on_packet(1, pkt).await;
+                    assert!(matches!(result, Consumed) && rx.feedback(receipt, result, now));
+                }
+                assert_eq!(sink.pop(), Some((101, true)));
             }
-            assert_eq!(count,if idx==0 {n} else {0});
+            for idx in (first..first + n).rev() {
+                let out = rx.complete(idx * 4 + 3, idx, packet(idx, idx == 0), now);
+                assert_eq!(out.dropped, 0);
+                let mut count = 0;
+                for (receipt, pkt) in out.for_sink(&mut sink) {
+                    let result = sink.on_packet(1, pkt).await;
+                    assert!(matches!(result, Consumed), "release={n} offset={count}");
+                    assert!(rx.feedback(receipt, result, now));
+                    count += 1;
+                }
+                assert_eq!(count, if idx == first { n } else { 0 });
+            }
+            assert!(rx.timeout(now).request.is_none());
+            for idx in first..first + n {
+                assert_eq!(sink.pop(), Some((101 + idx * 3, idx == 0)));
+            }
+            assert_eq!(sink.pop(), None);
+            println!("release={n} dropped=0 pli=0 ordered=true first={first}");
         }
-        assert!(rx.timeout(now).request.is_none());
-        for idx in 0..n {
-            assert_eq!(sink.pop(),Some((101+idx*3,idx==0)));
-        }
-        assert_eq!(sink.pop(),None);
-        println!("release={n} dropped=0 pli=0 ordered=true");
     }
 }
 
-pub async fn configs<S:Consumer>(delivered:bool,changed:bool,inline_idr:bool) {
-    use localdesk_session::PacketConsumeOutcome::{Consumed,NeedsRecovery};
-    let mut sink=S::create();
-    assert!(matches!(sink.on_packet(1,packet(0,true)).await,Consumed));
-    if delivered {assert_eq!(sink.pop(),Some((101,true)));}
-    for idx in 1..=if delivered {4} else {3} {
-        assert!(matches!(sink.on_packet(1,packet(idx,false)).await,Consumed));
+pub async fn configs<S: Consumer>(delivered: bool, changed: bool, inline_idr: bool) {
+    use localdesk_session::PacketConsumeOutcome::{Consumed, NeedsRecovery};
+    let mut sink = S::create();
+    assert!(matches!(sink.on_packet(1, packet(0, true)).await, Consumed));
+    if delivered {
+        assert_eq!(sink.pop(), Some((101, true)));
+    }
+    for idx in 1..=if delivered { 4 } else { 3 } {
+        assert!(matches!(
+            sink.on_packet(1, packet(idx, false)).await,
+            Consumed
+        ));
     }
     if !inline_idr {
-        assert!(matches!(sink.on_packet(1,packet(5,false)).await,NeedsRecovery));
-        assert_eq!(sink.pop(),None);
+        assert!(matches!(
+            sink.on_packet(1, packet(5, false)).await,
+            NeedsRecovery
+        ));
+        assert_eq!(sink.pop(), None);
     }
-    let mut key=packet(6,true);
+    let mut key = packet(6, true);
     if changed {
-        let mut bytes=key.payload.to_vec();
-        bytes[11]=2;
-        key.payload=bytes.into();
+        let mut bytes = key.payload.to_vec();
+        bytes[11] = 2;
+        key.payload = bytes.into();
     }
-    assert!(matches!(sink.on_packet(1,key).await,Consumed),"IDR on overflow");
-    assert_eq!(sink.pop(),Some((119,changed || !delivered)));
-    assert_eq!(sink.pop(),None);
+    assert!(
+        matches!(sink.on_packet(1, key).await, Consumed),
+        "IDR on overflow"
+    );
+    assert_eq!(sink.pop(), Some((119, changed || !delivered)));
+    assert_eq!(sink.pop(), None);
 }

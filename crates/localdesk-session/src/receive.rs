@@ -24,6 +24,17 @@ pub struct Deliveries {
 }
 
 impl Deliveries {
+    /// Preserve the reorder release boundary even for sinks consuming one packet at a time.
+    pub fn for_sink<S: crate::VideoPacketSink>(
+        self,
+        sink: &mut S,
+    ) -> impl Iterator<Item = (Receipt, EncodedPacket)> {
+        if !self.packets.is_empty() {
+            sink.begin_batch(&self.packets);
+        }
+        self.packets()
+    }
+
     pub fn packets(self) -> impl Iterator<Item = (Receipt, EncodedPacket)> {
         let first = self.first;
         self.packets

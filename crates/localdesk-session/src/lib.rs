@@ -2,6 +2,7 @@
 pub mod auth;
 mod engine;
 pub mod input;
+pub mod mailbox;
 mod reads;
 pub mod receive;
 pub mod reorder;

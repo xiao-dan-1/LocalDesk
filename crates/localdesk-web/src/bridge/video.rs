@@ -1,114 +1,151 @@
 use super::*;
-use crate::wire::{GateResult,KeyframeGate};
+use crate::wire::{encode_wire, VideoConfig};
 use localdesk_core::EncodedPacket;
-use localdesk_session::{PacketConsumeOutcome,VideoPacketSink};
-use std::collections::VecDeque;
-use tokio::sync::Notify;
+use localdesk_proto::{bitstream::AnnexBFrame, ChromaFormat, VideoCodec};
+use localdesk_session::mailbox::{Format, Sink};
 
-const CAPACITY: usize = 4;
-
-// Queue and gate share one critical section: a reset cannot race a pending
-// enqueue, and a configuration is always retired with its associated IDR.
-#[derive(Default)]
-struct Pending {
-    gate: KeyframeGate,
-    frames: VecDeque<GateResult>,
-}
-
-#[derive(Default)]
-pub(super) struct VideoQueue {
-    pending: Mutex<Pending>,
-    ready: Notify,
-}
-
-impl VideoQueue {
-    pub fn invalidate(&self) {
-        let mut queue = lock_unpoison(&self.pending);
-        queue.frames.clear();
-        queue.gate.invalidate();
-    }
-
-    pub async fn next(&self) -> GateResult {
-        loop {
-            if let Some(item) = lock_unpoison(&self.pending).frames.pop_front() {
-                return item;
-            }
-            self.ready.notified().await;
-        }
-    }
-}
-
-pub(super) struct VideoSink {
-    pub video_tx: Arc<VideoQueue>,
+pub(super) struct WebFormat {
     pub avcc: bool,
     pub intra_refresh: bool,
 }
-
-impl VideoPacketSink for VideoSink {
-    fn on_stream_reset(&mut self, generation:u64, _: &WelcomeInfo) {
-        let mut queue = lock_unpoison(&self.video_tx.pending);
-        queue.frames.clear();
-        queue.gate.reset(generation);
+pub(super) type VideoSink = Sink<WebFormat>;
+impl Format for WebFormat {
+    type Frame = Vec<u8>;
+    type Event = Frame;
+    type Reset = std::convert::Infallible;
+    // Annex B omits the description on the wire, but SPS/PPS still
+    // participate in configuration identity even at the same level.
+    type Config = (VideoConfig, Vec<u8>);
+    fn reset(&self, _: u64, _: &WelcomeInfo) -> Option<Self::Reset> {
+        None
     }
-
-    async fn on_packet(&mut self, _:u64, packet:EncodedPacket) -> PacketConsumeOutcome {
-        let mut queue = lock_unpoison(&self.video_tx.pending);
-        if queue.frames.len() == CAPACITY {
-            queue.frames.clear();
-            queue.gate.invalidate();
-            return PacketConsumeOutcome::NeedsRecovery;
+    fn bytes(frame: &Self::Frame) -> usize {
+        frame.capacity()
+    }
+    fn frame(&self, _: u64, p: &EncodedPacket, parsed: &AnnexBFrame<'_>) -> Result<Vec<u8>> {
+        if p.header.codec != VideoCodec::H264 {
+            bail!("WebCodecs gateway only accepts H264")
         }
-        match queue.gate.accept(&packet,self.avcc,self.intra_refresh) {
-            Ok(Some(item)) => {
-                queue.frames.push_back(item);
-                self.video_tx.ready.notify_one();
-                PacketConsumeOutcome::Consumed
-            }
-            _ => {
-                queue.gate.invalidate();
-                PacketConsumeOutcome::NeedsRecovery
-            }
-        }
+        encode_wire(p, self.avcc, parsed)
+    }
+    fn config(
+        &self,
+        generation: u64,
+        p: &EncodedPacket,
+        _: &AnnexBFrame<'_>,
+        codec: String,
+        description: Vec<u8>,
+    ) -> Self::Config {
+        (
+            VideoConfig {
+                kind: "video_config",
+                generation,
+                codec,
+                width: p.header.width,
+                height: p.header.height,
+                chroma: if p.header.chroma == ChromaFormat::Yuv420 {
+                    "4:2:0"
+                } else {
+                    "4:4:4"
+                },
+                intra_refresh: self.intra_refresh,
+                encapsulation: if self.avcc { "avcc" } else { "annexb" },
+                description_b64: self.avcc.then(|| STANDARD.encode(&description)),
+            },
+            description,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use localdesk_proto::{VideoCodec,ChromaFormat,VideoFrameHeader};
-    use PacketConsumeOutcome::{Consumed,NeedsRecovery};
+    use localdesk_proto::{ChromaFormat, VideoCodec, VideoFrameHeader};
+    use localdesk_session::PacketConsumeOutcome::{Consumed, NeedsRecovery};
+    use localdesk_session::VideoPacketSink;
 
-    fn packet(key:bool,inline:bool,width:u32) -> EncodedPacket {
+    fn packet(key: bool, inline: bool, width: u32) -> EncodedPacket {
         let mut data = Vec::new();
-        if inline { data.extend([0,0,1,103,100,0,42,0,0,1,104,1]); }
-        data.extend([0,0,1,if key {101} else {65},3]);
-        EncodedPacket { header: VideoFrameHeader {seq:1,width,height:720,
-            codec:VideoCodec::H264,chroma:ChromaFormat::Yuv420,is_keyframe:key,
-            timestamps:Default::default(),payload_len:data.len() as u32},payload:data.into() }
+        if inline {
+            data.extend([0, 0, 1, 103, 100, 0, 42, 0, 0, 1, 104, 1]);
+        }
+        data.extend([0, 0, 1, if key { 101 } else { 65 }, 3]);
+        EncodedPacket {
+            header: VideoFrameHeader {
+                seq: 1,
+                width,
+                height: 720,
+                codec: VideoCodec::H264,
+                chroma: ChromaFormat::Yuv420,
+                is_keyframe: key,
+                timestamps: Default::default(),
+                payload_len: data.len() as u32,
+            },
+            payload: data.into(),
+        }
     }
 
     #[tokio::test]
     async fn n7_overflow_and_reset() {
-        let q = Arc::new(VideoQueue::default());
-        let mut sink = VideoSink {video_tx:q.clone(),avcc:false,intra_refresh:false};
-        for p in [packet(false,false,1280),packet(true,false,1280)] {
-            assert!(matches!(sink.on_packet(1,p).await,NeedsRecovery));
+        let mut sink = <VideoSink as recovery_sim::Consumer>::create();
+        let q = sink.mailbox.clone();
+        let next = || match q.try_next() {
+            Some(Delivery::Video(Video::Picture(config, _))) => config.map(|c| c.0.width),
+            _ => panic!("expected frame"),
+        };
+        for p in [packet(false, false, 1280), packet(true, false, 1280)] {
+            assert!(matches!(sink.on_packet(1, p).await, NeedsRecovery));
         }
-        assert!(lock_unpoison(&q.pending).frames.is_empty());
-        assert!(matches!(sink.on_packet(1,packet(true,true,1280)).await,Consumed));
-        assert_eq!(q.next().await.config.unwrap().width,1280);
+        assert!(q.try_next().is_none());
+        assert!(matches!(
+            sink.on_packet(1, packet(true, true, 1280)).await,
+            Consumed
+        ));
+        assert_eq!(next(), Some(1280));
         for _ in 0..4 {
-            assert!(matches!(sink.on_packet(1,packet(false,false,1280)).await,Consumed));
+            assert!(matches!(
+                sink.on_packet(1, packet(false, false, 1280)).await,
+                Consumed
+            ));
         }
-        assert!(matches!(sink.on_packet(1,packet(false,false,1280)).await,NeedsRecovery));
-        assert!(lock_unpoison(&q.pending).frames.is_empty());
-        assert!(matches!(sink.on_packet(1,packet(false,false,1280)).await,NeedsRecovery));
-        for width in [1280,1920] {
-            assert!(matches!(sink.on_packet(1,packet(true,true,width)).await,Consumed));
-            assert_eq!(q.next().await.config.unwrap().width,width);
+        assert!(matches!(
+            sink.on_packet(1, packet(false, false, 1280)).await,
+            NeedsRecovery
+        ));
+        assert!(q.try_next().is_none());
+        assert!(matches!(
+            sink.on_packet(1, packet(false, false, 1280)).await,
+            NeedsRecovery
+        ));
+        for width in [1280, 1920] {
+            assert!(matches!(
+                sink.on_packet(1, packet(true, true, width)).await,
+                Consumed
+            ));
+            assert_eq!(next(), (width != 1280).then_some(width));
         }
-        q.invalidate();
-        assert!(matches!(sink.on_packet(1,packet(false,false,1920)).await,NeedsRecovery));
+        q.reconfigure();
+        assert!(matches!(
+            sink.on_packet(1, packet(false, false, 1920)).await,
+            NeedsRecovery
+        ));
+        assert!(matches!(
+            sink.on_packet(1, packet(true, true, 1920)).await,
+            Consumed
+        ));
+        assert_eq!(next(), Some(1920));
+        assert!(matches!(
+            sink.on_packet(1, packet(true, true, 1920)).await,
+            Consumed
+        ));
+        assert_eq!(next(), None);
+        let mut changed = packet(true, true, 1920);
+        let mut data = changed.payload.to_vec();
+        data.insert(7, 1);
+        changed.payload = data.into();
+        changed.header.payload_len = changed.payload.len() as u32;
+        assert!(matches!(sink.on_packet(1, changed).await, Consumed));
+        assert_eq!(next(), Some(1920));
     }
 }
 
@@ -119,14 +156,21 @@ mod recovery_sim;
 #[cfg(test)]
 impl recovery_sim::Consumer for VideoSink {
     fn create() -> Self {
-        Self { video_tx: Arc::default(), avcc: false, intra_refresh: false }
+        recovery_sim::connected(
+            WebFormat {
+                avcc: false,
+                intra_refresh: false,
+            },
+            text(json!({"type":"welcome"})),
+        )
     }
 
     fn pop(&self) -> Option<(u64, bool)> {
-        lock_unpoison(&self.video_tx.pending).frames.pop_front().map(|picture| {
-            let (header, _) = crate::wire::WireHeader::decode(&picture.frame).unwrap();
-            (header.seq, picture.config.is_some())
-        })
+        let Delivery::Video(Video::Picture(config, frame)) = self.mailbox.try_next()? else {
+            panic!("expected picture")
+        };
+        let (h, _) = crate::wire::WireHeader::decode(&frame).unwrap();
+        Some((h.seq, config.is_some()))
     }
 }
 
@@ -136,12 +180,22 @@ fn recovery_simulation() {
 }
 
 #[tokio::test]
-async fn mailbox_release_bursts() { recovery_sim::release_bursts::<VideoSink>().await; }
+async fn mailbox_release_bursts() {
+    recovery_sim::release_bursts::<VideoSink>().await;
+}
 #[tokio::test]
-async fn mailbox_same_config() { recovery_sim::configs::<VideoSink>(true,false,false).await; }
+async fn mailbox_same_config() {
+    recovery_sim::configs::<VideoSink>(true, false, false).await;
+}
 #[tokio::test]
-async fn mailbox_pending_config() { recovery_sim::configs::<VideoSink>(false,false,false).await; }
+async fn mailbox_pending_config() {
+    recovery_sim::configs::<VideoSink>(false, false, false).await;
+}
 #[tokio::test]
-async fn mailbox_changed_config() { recovery_sim::configs::<VideoSink>(true,true,false).await; }
+async fn mailbox_changed_config() {
+    recovery_sim::configs::<VideoSink>(true, true, false).await;
+}
 #[tokio::test]
-async fn mailbox_overflow_idr() { recovery_sim::configs::<VideoSink>(true,false,true).await; }
+async fn mailbox_overflow_idr() {
+    recovery_sim::configs::<VideoSink>(true, false, true).await;
+}

@@ -5,7 +5,9 @@ use crate::{
 };
 use localdesk_proto::{unix_now_us, ClientCapabilities, ControlMsg, PointerAction};
 use localdesk_session::{
-    connect_with_store, is_non_retryable_connect_error, parse_welcome_info,
+    connect_with_store, is_non_retryable_connect_error,
+    mailbox::Transition,
+    parse_welcome_info,
     state::{lock_unpoison, SessionState},
     ClientSessionEngine, ClientSessionHandle, SupervisedSession, Supervision, SupervisorEvent,
     UnlockOptions, WelcomeInfo,
@@ -16,7 +18,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 #[derive(Default)]
 struct Workers {
@@ -60,8 +62,8 @@ struct Control {
 struct Shared {
     lifecycle: SessionState,
     control: Mutex<Control>,
-    video: Arc<FfiVideoQueue>,
-    events: Arc<FfiEventQueue>,
+    mailbox: Arc<FfiMailbox>,
+    flush: Flush,
     foreground_tx: watch::Sender<bool>,
     reconnect_wake: Arc<tokio::sync::Notify>,
 }
@@ -71,8 +73,8 @@ impl Default for Shared {
         Self {
             lifecycle: SessionState::default(),
             control: Mutex::new(Control::default()),
-            video: Arc::default(),
-            events: Arc::default(),
+            mailbox: Arc::default(),
+            flush: Arc::default(),
             foreground_tx,
             reconnect_wake: Arc::new(tokio::sync::Notify::new()),
         }
@@ -102,7 +104,7 @@ impl SupervisedSession for Supervisor {
     ) -> Self::Workers {
         let state = Arc::new(SessionState::default());
         let mut c = lock_unpoison(&self.shared.control);
-        self.shared.video.pause(c.backgrounded);
+        self.shared.mailbox.pause(c.backgrounded);
         let (engine, ()) =
             ClientSessionEngine::connect_once(session, info, state.clone(), generation, |handle| {
                 if c.closed {
@@ -111,9 +113,11 @@ impl SupervisedSession for Supervisor {
                     handle.set_streaming_paused(true);
                 }
                 (
-                    FfiVideoSink::new(self.shared.video.clone(), self.format),
+                    FfiVideoSink::new(self.shared.mailbox.clone(), self.format),
                     EventSink {
-                        queue: self.shared.events.clone(),
+                        mailbox: self.shared.mailbox.clone(),
+                        versions: Mutex::default(),
+                        flush: self.shared.flush.clone(),
                         state,
                     },
                     (),
@@ -124,6 +128,29 @@ impl SupervisedSession for Supervisor {
             c.banner = None;
         }
         engine
+    }
+    async fn transition(&self, event: SupervisorEvent, _: &WelcomeInfo) {
+        let (kind, event) = match event {
+            SupervisorEvent::Connected(generation) => (
+                Transition::Connected(generation),
+                FfiSessionEvent::Connected { generation },
+            ),
+            SupervisorEvent::Reconnecting(attempt) => (
+                Transition::Reconnecting,
+                FfiSessionEvent::Reconnecting { attempt },
+            ),
+            SupervisorEvent::Stopped(kind) => {
+                let mut c = lock_unpoison(&self.shared.control);
+                c.closed = true;
+                let kind = if c.store_failed {
+                    FfiDisconnectKind::KnownHostStore
+                } else {
+                    kind.into()
+                };
+                (Transition::Ended, FfiSessionEvent::Ended { kind })
+            }
+        };
+        self.shared.mailbox.transition(kind, event).await;
     }
     async fn wait(engine: &mut Self::Workers) {
         engine.wait().await;
@@ -140,13 +167,13 @@ impl SupervisedSession for Supervisor {
             .close_flag()
             .store(true, Ordering::Release);
         lock_unpoison(&self.shared.control).handle.take();
-        self.shared.video.close();
+        self.shared.mailbox.pause(true);
     }
     fn enter_reconnecting(&self, banner: &str) {
         let mut c = lock_unpoison(&self.shared.control);
         c.handle = None;
         c.banner = Some(banner.into());
-        self.shared.video.pause(true);
+        self.shared.mailbox.pause(true);
     }
     fn update_reconnect_banner(&self, banner: String) {
         lock_unpoison(&self.shared.control).banner = Some(banner);
@@ -216,8 +243,8 @@ impl Supervisor {
                     };
                     lock_unpoison(&shared.control).closed = true;
                     shared
-                        .events
-                        .transition(FfiSessionEvent::Ended { kind })
+                        .mailbox
+                        .transition(Transition::Ended, FfiSessionEvent::Ended { kind })
                         .await;
                     return;
                 }
@@ -225,42 +252,14 @@ impl Supervisor {
         // Reconnect strictly from the persisted pin, even after first-use pairing.
         self.opts.tofu = false;
         self.opts.token = None;
-        let (tx, mut rx) = mpsc::unbounded_channel();
         let config = Supervision {
             auto_reconnect,
             encoder_label: "mobile".into(),
             policy: Default::default(),
-            event_tx: Some(tx),
+            event_tx: None,
             closed,
         };
-        // Drive both sides in one future. If every event slot is a protected
-        // transition, stop polling the supervisor until the dispatcher has room.
-        // Network workers and the control writer continue independently.
-        let run = ClientSessionEngine::run_supervised(self, (session, info, ()), config);
-        tokio::pin!(run);
-        let mut finished = false;
-        loop {
-            let event = tokio::select! {
-                biased;
-                event=rx.recv()=>match event {Some(e)=>e,None=>break},
-                _=&mut run, if !finished=>{finished=true;continue}
-            };
-            let event = match event {
-                SupervisorEvent::Connected(generation) => FfiSessionEvent::Connected { generation },
-                SupervisorEvent::Reconnecting(attempt) => FfiSessionEvent::Reconnecting { attempt },
-                SupervisorEvent::Stopped(kind) => {
-                    let mut c = lock_unpoison(&shared.control);
-                    c.closed = true;
-                    let kind = if c.store_failed {
-                        FfiDisconnectKind::KnownHostStore
-                    } else {
-                        kind.into()
-                    };
-                    FfiSessionEvent::Ended { kind }
-                }
-            };
-            shared.events.transition(event).await;
-        }
+        ClientSessionEngine::run_supervised(self, (session, info, ()), config).await;
     }
 }
 
@@ -305,14 +304,18 @@ impl FfiSessionClient {
             workers: Arc::default(),
         });
         let consumer: Arc<dyn FfiSessionConsumer> = consumer.into();
-        let video = shared.video.clone();
+        let video = shared.mailbox.clone();
         let sink = consumer.clone();
-        client
-            .workers
-            .spawn("localdesk-ffi-video", move || video.dispatch(sink.as_ref()))?;
-        let events = shared.events.clone();
+        client.workers.spawn("localdesk-ffi-video", move || {
+            video.dispatch_video(
+                |r| sink.on_stream_reset(r),
+                |c| sink.on_video_config(c),
+                |f| sink.on_frame(f),
+            )
+        })?;
+        let events = shared.mailbox.clone();
         client.workers.spawn("localdesk-ffi-event", move || {
-            events.dispatch(consumer.as_ref())
+            events.dispatch_events(|e| consumer.on_event(e))
         })?;
         let supervisor = Supervisor {
             shared: shared.clone(),
@@ -346,8 +349,7 @@ impl FfiSessionClient {
                 }
             }
             lock_unpoison(&shared.control).closed = true;
-            shared.video.close();
-            shared.events.close(false);
+            shared.mailbox.close(false);
         })?;
         started
             .recv()
@@ -441,7 +443,7 @@ impl FfiSessionClient {
     pub fn snapshot_stats(&self) -> FfiSessionStats {
         let c = lock_unpoison(&self.shared.control);
         let mut stats = FfiSessionStats {
-            ffi_frames_dropped_slow_consumer: self.shared.video.dropped.load(Ordering::Relaxed),
+            ffi_frames_dropped_slow_consumer: self.shared.mailbox.dropped(),
             ..Default::default()
         };
         if let Some(h) = &c.handle {
@@ -466,7 +468,7 @@ impl FfiSessionClient {
         }
         c.backgrounded = true;
         let _ = self.shared.foreground_tx.send(false);
-        self.shared.video.pause(true);
+        self.shared.mailbox.pause(true);
         if c.banner.is_some() {
             self.shared.reconnect_wake.notify_one();
         }
@@ -481,7 +483,7 @@ impl FfiSessionClient {
         }
         c.backgrounded = false;
         let _ = self.shared.foreground_tx.send(true);
-        self.shared.video.pause(false);
+        self.shared.mailbox.pause(false);
         if c.banner.is_some() {
             self.shared.reconnect_wake.notify_one();
         }
@@ -510,8 +512,7 @@ impl FfiSessionClient {
                 .lifecycle
                 .close_flag()
                 .store(true, Ordering::Release);
-            self.shared.video.close();
-            self.shared.events.close(true);
+            self.shared.mailbox.close(true);
             if c.closed {
                 return;
             }
@@ -522,7 +523,7 @@ impl FfiSessionClient {
             if h.release_all_inputs() {
                 let stamp = unix_now_us();
                 let (tx, rx) = std::sync::mpsc::channel();
-                *lock_unpoison(&self.shared.events.flush) = Some((stamp, tx));
+                *lock_unpoison(&self.shared.flush) = Some((stamp, tx));
                 if h.ping(stamp) {
                     let _ = rx.recv_timeout(Duration::from_millis(80));
                 }

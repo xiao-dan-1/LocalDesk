@@ -30,7 +30,7 @@ impl Events {
             c.can_unlock = can_unlock;
         } else if input_block_reason==c.blocked {return}
         c.blocked = input_block_reason;
-        self.output.emit(json!({"type":"host_status","locked":c.locked,
+        self.output.emit(Slot::Status,json!({"type":"host_status","locked":c.locked,
             "can_unlock":c.can_unlock,"input_block_reason":c.blocked}));
     }
 
@@ -45,7 +45,7 @@ impl Events {
         if c.last_shape_version!=cursor.shape_version {
             c.last_shape_version = cursor.shape_version;
             if let Some(shape) = cursor.shape {
-                self.output.emit(json!({"type":"cursor_shape","shape_hash":shape.shape_hash.to_string(),
+                self.output.emit(Slot::Shape,json!({"type":"cursor_shape","shape_hash":shape.shape_hash.to_string(),
                     "width":shape.width,"height":shape.height,"hotspot_x":shape.hotspot_x,
                     "hotspot_y":shape.hotspot_y,"rgba_b64":STANDARD.encode(&shape.rgba),
                     "visible":cursor.visible}));
@@ -54,7 +54,7 @@ impl Events {
         if c.last_pos_version!=pos_version {
             c.last_pos_version = pos_version;
             if let Some((x,y)) = cursor.pos {
-                self.output.emit(json!({"type":"cursor_pos","x":x,"y":y,"visible":cursor.visible}));
+                self.output.emit(Slot::Position,json!({"type":"cursor_pos","x":x,"y":y,"visible":cursor.visible}));
             }
         }
     }
@@ -71,12 +71,12 @@ impl SessionEventSink for Events {
                 }
             }
             SessionEvent::HostStatus{locked,can_unlock} => self.status(Some((locked,can_unlock))),
-            SessionEvent::Monitors{monitors,active_index} => self.output.emit(
+            SessionEvent::Monitors{monitors,active_index} => self.output.emit(Slot::Monitors,
                 json!({"type":"monitors","monitors":monitors,"active_index":active_index})),
             SessionEvent::ClipboardText => {
                 let text = lock_unpoison(&self.state.clipboard.incoming_clip).take();
                 if let Some(text) = text.filter(|s| s.len()<=MAX_CLIPBOARD_TEXT_BYTES) {
-                    self.output.emit(json!({"type":"clipboard_text","text":text}));
+                    self.output.emit(Slot::Text,json!({"type":"clipboard_text","text":text}));
                 }
             }
             SessionEvent::Wake => {
@@ -84,7 +84,7 @@ impl SessionEventSink for Events {
                 self.cursor();
                 let png = lock_unpoison(&self.state.clipboard.incoming_clip_png).take();
                 if let Some(png) = png.filter(|data| is_valid_png_header(data)) {
-                    self.output.emit(json!({"type":"clipboard_png","png_b64":STANDARD.encode(png)}));
+                    self.output.emit(Slot::Image,json!({"type":"clipboard_png","png_b64":STANDARD.encode(png)}));
                 }
             }
         }

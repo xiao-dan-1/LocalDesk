@@ -112,6 +112,7 @@ pub enum PacketConsumeOutcome {
 
 pub trait VideoPacketSink: Send + 'static {
     fn on_stream_reset(&mut self, _generation: u64, _info: &WelcomeInfo) {}
+    fn begin_batch(&mut self, _packets: &[EncodedPacket]) {}
     fn on_packet(
         &mut self,
         generation: u64,
@@ -679,7 +680,7 @@ impl ClientSessionEngine {
                                 if let Some(idr_sid) = out.cancel_below {
                                     in_flight.cancel_below(idr_sid);
                                 }
-                                for (receipt, ready_pkt) in out.packets() {
+                                for (receipt, ready_pkt) in out.for_sink(&mut stream.0) {
                                     counters_recv
                                         .video_bytes
                                         .fetch_add(ready_pkt.payload.len() as u64, Ordering::Relaxed);
@@ -818,6 +819,10 @@ pub trait SupervisedSession: Send + Sync {
     fn update_reconnect_banner(&self, banner: String);
     fn reconnect(&self) -> impl Future<Output = Result<(ClientSession, ControlMsg)>> + Send;
     fn decoder(&self, info: &WelcomeInfo) -> Result<Self::Decoder>;
+    /// Backpressure only supervision. Input and transport workers stay live.
+    fn transition(&self, _event: SupervisorEvent, _info: &WelcomeInfo) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     fn is_reconnect_paused(&self) -> bool {
         false
     }
@@ -850,6 +855,12 @@ impl ClientSessionEngine {
             event_tx,
             closed: mut ui_closed_rx,
         } = config;
+        let publish = async |event: SupervisorEvent, info: &WelcomeInfo| {
+            if let Some(tx) = &event_tx {
+                let _ = tx.send(event.clone());
+            }
+            shared.transition(event, info).await;
+        };
         let mut policy = policy;
         let mut session_id: u64 = 1;
         let (mut cur_session, mut cur_info, mut cur_decoder) = initial;
@@ -859,14 +870,10 @@ impl ClientSessionEngine {
             if shared.state().is_closed() || *ui_closed_rx.borrow() {
                 S::finish(workers, b"viewer closed during startup").await;
                 shared.mark_closed();
-                if let Some(ref tx) = event_tx {
-                    let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
-                }
+                publish(SupervisorEvent::Stopped(DisconnectKind::LocalClose), &cur_info).await;
                 break;
             }
-            if let Some(ref tx) = event_tx {
-                let _ = tx.send(SupervisorEvent::Connected(session_id));
-            }
+            publish(SupervisorEvent::Connected(session_id), &cur_info).await;
 
             tokio::select! {
                 _ = S::wait(&mut workers) => {}
@@ -884,9 +891,7 @@ impl ClientSessionEngine {
             S::finish(workers, b"viewer session ended").await;
 
             if local_close || (retry && shared.state().is_closed()) {
-                if let Some(ref tx) = event_tx {
-                    let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
-                }
+                publish(SupervisorEvent::Stopped(DisconnectKind::LocalClose), &cur_info).await;
                 break;
             }
 
@@ -905,9 +910,7 @@ impl ClientSessionEngine {
                         info!(target: super::LOG_TARGET, %reason, "viewer disconnected (--no-reconnect active)");
                     }
                 }
-                if let Some(ref tx) = event_tx {
-                    let _ = tx.send(SupervisorEvent::Stopped(kind));
-                }
+                publish(SupervisorEvent::Stopped(kind), &cur_info).await;
                 break;
             }
 
@@ -921,9 +924,7 @@ impl ClientSessionEngine {
                         biased;
                         _ = ui_closed_rx.changed() => {
                             shared.mark_closed();
-                            if let Some(ref tx) = event_tx {
-                                let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
-                            }
+                            publish(SupervisorEvent::Stopped(DisconnectKind::LocalClose), &cur_info).await;
                             break 'supervisor;
                         }
                         _ = shared.wait_reconnect_ready() => {
@@ -940,9 +941,7 @@ impl ClientSessionEngine {
                     delay.as_secs_f64()
                 ));
                 if !announced {
-                    if let Some(ref tx) = event_tx {
-                        let _ = tx.send(SupervisorEvent::Reconnecting(attempt));
-                    }
+                    publish(SupervisorEvent::Reconnecting(attempt), &cur_info).await;
                     announced = true;
                 }
 
@@ -959,9 +958,7 @@ impl ClientSessionEngine {
                 };
                 if wait == ReconnectWait::Closed || shared.state().is_closed() || *ui_closed_rx.borrow() {
                     shared.mark_closed();
-                    if let Some(ref tx) = event_tx {
-                        let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
-                    }
+                    publish(SupervisorEvent::Stopped(DisconnectKind::LocalClose), &cur_info).await;
                     break 'supervisor;
                 }
                 if shared.is_reconnect_paused() {
@@ -975,9 +972,7 @@ impl ClientSessionEngine {
                     biased;
                     _ = ui_closed_rx.changed() => {
                         shared.mark_closed();
-                        if let Some(ref tx) = event_tx {
-                            let _ = tx.send(SupervisorEvent::Stopped(DisconnectKind::LocalClose));
-                        }
+                        publish(SupervisorEvent::Stopped(DisconnectKind::LocalClose), &cur_info).await;
                         break 'supervisor;
                     }
                     res = shared.reconnect() => res,
@@ -990,11 +985,7 @@ impl ClientSessionEngine {
                             Err(err) => {
                                 warn!(target: super::LOG_TARGET, error = %err, "unexpected handshake welcome on reconnect; stopping");
                                 shared.mark_closed();
-                                if let Some(ref tx) = event_tx {
-                                    let _ = tx.send(SupervisorEvent::Stopped(
-                                        DisconnectKind::ProtocolError,
-                                    ));
-                                }
+                                publish(SupervisorEvent::Stopped(DisconnectKind::ProtocolError), &cur_info).await;
                                 break 'supervisor;
                             }
                         };
@@ -1025,10 +1016,7 @@ impl ClientSessionEngine {
                         if is_non_retryable_connect_error(&err) {
                             warn!(target: super::LOG_TARGET, error = %err, "non-retryable reconnect failure; stopping");
                             shared.mark_closed();
-                            if let Some(ref tx) = event_tx {
-                                let _ =
-                                    tx.send(SupervisorEvent::Stopped(DisconnectKind::AuthRejected));
-                            }
+                            publish(SupervisorEvent::Stopped(DisconnectKind::AuthRejected), &cur_info).await;
                             break 'supervisor;
                         }
                         warn!(target: super::LOG_TARGET, attempt, error = %err, "reconnect attempt failed; backing off");

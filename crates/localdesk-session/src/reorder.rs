@@ -8,6 +8,8 @@ const NORMAL_WINDOW: usize = 3;
 const LOOKAHEAD_GRACE: Duration = Duration::from_millis(1);
 pub(super) const MAX_CONCURRENT_VIDEO_RECV: usize = 4;
 const MAX_REORDER_QUEUE: usize = 8;
+/// One completing stream can release all buffered successors.
+pub const MAX_RELEASE: usize = 1 + MAX_REORDER_QUEUE;
 const MAX_BUFFERED_VIDEO_FRAMES: usize = NORMAL_WINDOW + MAX_REORDER_QUEUE;
 pub(super) const VIDEO_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 const PLI_RETRY_INTERVAL: Duration = Duration::from_millis(500);

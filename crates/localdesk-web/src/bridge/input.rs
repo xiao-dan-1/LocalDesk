@@ -7,13 +7,11 @@ pub(super) async fn read(mut reader: Reader, output: &Output, current: &Current)
             Err(_) => return ws::close(1002, "protocol error"),
             Ok(close @ Frame::Close(_)) => return close,
             Ok(Frame::Ping(data)) => {
-                if output.ctrl_tx.send(Frame::Pong(data)).await.is_err() {
-                    return ws::close(1001, "writer stopped");
-                }
+                output.mailbox.put(Slot::TransportPong,Frame::Pong(data));
             }
             Ok(Frame::Pong(_)) => (),
             Ok(Frame::Text(data)) if dispatch(&data, output, current).is_ok() => (),
-            _ => output.emit(json!({"type":"error","message":"Invalid or unavailable input"})),
+            _ => output.emit(Slot::Error,json!({"type":"error","message":"Invalid or unavailable input"})),
         }
     }
 }
@@ -34,7 +32,7 @@ fn dispatch(data: &[u8], output: &Output, current: &Current) -> Result<()> {
     let msg: Value = serde_json::from_slice(data)?;
     let kind = msg["type"].as_str().context("type")?;
     if kind == "ping" {
-        output.emit(json!({"type":"pong","client_ms":msg["client_ms"],"gateway_us":unix_now_us()}));
+        output.emit(Slot::Pong,json!({"type":"pong","client_ms":msg["client_ms"],"gateway_us":unix_now_us()}));
         return Ok(());
     }
     let handle = lock_unpoison(current).as_ref().context("disconnected")?.0.clone();
@@ -66,7 +64,6 @@ fn dispatch(data: &[u8], output: &Output, current: &Current) -> Result<()> {
         }
         "release_all" => { handle.release_all_inputs(); }
         "request_keyframe" => {
-            output.video_tx.invalidate();
             handle.request_keyframe();
         }
         "request_recovery" => {
@@ -78,11 +75,15 @@ fn dispatch(data: &[u8], output: &Output, current: &Current) -> Result<()> {
                 _ => bail!("expected decimal after_seq"),
             };
             if seq.is_none() {
-                output.video_tx.invalidate();
+                output.mailbox.reconfigure();
             }
             handle.request_recovery(seq);
         }
-        "set_streaming" => { handle.set_streaming_paused(msg["paused"].as_bool().context("paused")?); }
+        "set_streaming" => {
+            let paused=msg["paused"].as_bool().context("paused")?;
+            output.mailbox.pause(paused);
+            handle.set_streaming_paused(paused);
+        }
         "switch_monitor" => { handle.switch_monitor(u32::try_from(msg["index"].as_u64().context("index")?)?); }
         "clipboard_text" => {
             let text = msg["text"].as_str().context("text")?;

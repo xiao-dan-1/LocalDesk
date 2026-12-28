@@ -1,6 +1,5 @@
-use localdesk_proto::bitstream::{AnnexBFrame, FrameGate, GateOutput};
+use localdesk_proto::bitstream::AnnexBFrame;
 use anyhow::{bail, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use localdesk_core::EncodedPacket;
 use localdesk_proto::{ChromaFormat, VideoCodec};
 use serde::Serialize;
@@ -55,7 +54,7 @@ pub fn wire_packet(packet: &EncodedPacket, avcc: bool) -> Result<Vec<u8>> {
     encode_wire(packet, avcc, &AnnexBFrame::parse(&packet.payload, packet.header.codec))
 }
 
-fn encode_wire(packet:&EncodedPacket, avcc:bool, parsed:&AnnexBFrame<'_>) -> Result<Vec<u8>> {
+pub(crate) fn encode_wire(packet:&EncodedPacket, avcc:bool, parsed:&AnnexBFrame<'_>) -> Result<Vec<u8>> {
     let payload = packet.payload.as_ref();
     let converted;
     let body = if avcc { converted = parsed.to_length_prefixed(false, 4)?; &converted[..] } else { payload };
@@ -77,74 +76,6 @@ pub struct VideoConfig {
     pub encapsulation: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description_b64: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct KeyframeGate {
-    generation: u64,
-    gate: FrameGate,
-    format: Option<(bool, bool, ChromaFormat)>,
-}
-
-#[derive(Debug, Clone)]
-pub struct GateResult {
-    pub config: Option<VideoConfig>,
-    pub frame: Vec<u8>,
-}
-
-impl Default for KeyframeGate { fn default() -> Self { Self::new() } }
-impl KeyframeGate {
-    pub fn new() -> Self { Self { generation: 0, gate: FrameGate::default(), format: None } }
-    pub fn reset(&mut self, generation: u64) { self.generation = generation; self.gate.reset(); self.format = None; }
-    pub fn invalidate(&mut self) { self.gate.reset(); }
-    pub fn accept(&mut self, packet: &EncodedPacket, avcc: bool, intra_refresh: bool) -> Result<Option<GateResult>> {
-        if packet.header.codec != VideoCodec::H264 { bail!("WebCodecs gateway only accepts H264") }
-        let format = (avcc, intra_refresh, packet.header.chroma);
-        if self.format != Some(format) {
-            self.gate.reset();
-            self.format = Some(format);
-        }
-        let parsed = AnnexBFrame::parse(&packet.payload, packet.header.codec);
-        let Some(output) = self.gate.accept(&parsed, &packet.header)? else {
-            return Ok(None);
-        };
-        let config = match output {
-            GateOutput::Frame => None,
-            GateOutput::Config { codec_string, description } => Some(VideoConfig {
-                kind: "video_config", generation: self.generation, codec: codec_string,
-                width: packet.header.width, height: packet.header.height,
-                chroma: if packet.header.chroma == ChromaFormat::Yuv420 { "4:2:0" } else { "4:4:4" },
-                intra_refresh, encapsulation: if avcc { "avcc" } else { "annexb" },
-                description_b64: avcc.then(|| STANDARD.encode(description)),
-            }),
-        };
-        Ok(Some(GateResult { config, frame: encode_wire(packet, avcc, &parsed)? }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bytes::Bytes;
-    use localdesk_proto::{FrameTimestamps, VideoFrameHeader};
-
-    fn packet(payload: &[u8], key: bool, width: u32) -> EncodedPacket {
-        EncodedPacket { header: VideoFrameHeader { seq: 1, width, height: 1080, codec: VideoCodec::H264, chroma: ChromaFormat::Yuv420,
-            is_keyframe: key, timestamps: FrameTimestamps { capture_us: 9, encode_done_us: 0, send_us: 0, recv_us: 0, decode_done_us: 0, present_us: 0 }, payload_len: payload.len() as u32 }, payload: Bytes::copy_from_slice(payload) }
-    }
-
-    #[test]
-    fn gate_drops_delta_and_emits_config_before_idr() {
-        let delta = packet(&[0, 0, 1, 1, 2], false, 1920);
-        let key = packet(&[0, 0, 0, 1, 0x67, 0x64, 0, 0x2a, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 8], true, 1920);
-        let mut gate = KeyframeGate::new();
-        assert!(gate.accept(&delta, false, true).unwrap().is_none());
-        assert!(gate.accept(&key, false, true).unwrap().is_some_and(|result| result.config.is_some()));
-        assert!(!gate.gate.awaiting_keyframe());
-        assert!(gate.accept(&key, false, true).unwrap().unwrap().config.is_none());
-        let same_level = packet(&[0,0,1,103,100,0,42,1,0,0,1,104,1,0,0,1,101,8],true,1920);
-        assert!(gate.accept(&same_level,false,true).unwrap().unwrap().config.is_some());
-    }
 }
 
 #[test]
