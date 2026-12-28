@@ -27,10 +27,10 @@ pub struct ReorderOutput {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct StallAction {
-    pub(super) cancel_oldest: bool,
-    pub(super) request_keyframe: bool,
-    pub(super) failed_stream: Option<u64>,
+pub struct StallAction {
+    pub cancel_oldest: bool,
+    pub request_keyframe: bool,
+    pub failed_stream: Option<u64>,
     pub(super) is_backoff: bool,
 }
 
@@ -89,7 +89,7 @@ impl VideoReorderBuffer {
     }
 
     /// Decide admission and its next wakeup using the same clock sample.
-    pub(super) fn receive_plan(&mut self, reading: usize, now: Instant) -> (bool, Option<Instant>) {
+    pub fn receive_plan(&mut self, reading: usize, now: Instant) -> (bool, Option<Instant>) {
         let total = reading + self.pending.len();
         // A lone unfinished stream can be the last change on a VFR desktop.
         // Once we have evidence of a gap, its shorter deadline takes over.
@@ -184,7 +184,7 @@ impl VideoReorderBuffer {
         self.full_deadline.into_iter().chain(self.recovery_deadline()).min()
     }
 
-    pub(super) fn poll_stall(&mut self, now: Instant) -> StallAction {
+    pub fn poll_stall(&mut self, now: Instant) -> StallAction {
         let full_due = self.full_deadline.is_some_and(|t| now >= t);
         let recovery_due = self.recovery_deadline().is_some_and(|t| now >= t);
         if !full_due && !recovery_due {
@@ -860,4 +860,20 @@ fn recovery_phase_structure() {
         assert!(!fields.contains(field), "flat recovery field {field}");
     }
     assert!(fields.lines().filter(|line| line.contains(':')).count() <= 10);
+}
+
+#[test]
+fn recovery_manual_entry_points() {
+    let android = include_str!("../../../android/app/src/main/kotlin/com/localdesk/android/LocalDeskViewModel.kt");
+    let ffi = include_str!("../../localdesk-ffi/src/session.rs");
+    let app = include_str!("../../localdesk-web/assets/app.js");
+    let decoder = include_str!("../../localdesk-web/assets/decoder.js");
+    let desktop = include_str!("../../localdesk-app/src/viewer/session.rs");
+    assert!(!android.contains("post { refreshFrame() }"));
+    assert_eq!(android.matches(".requestKeyframe(").count(), 1);
+    assert_eq!(ffi.matches(".request_keyframe(").count(), 1);
+    assert!(!decoder.contains("requestKeyframe"));
+    assert_eq!(app.matches("requestKeyframe").count(), 2);
+    assert!(!desktop.contains("PliRequest::"));
+    assert!(!include_str!("engine.rs").contains("PliRequest::DecoderError"));
 }

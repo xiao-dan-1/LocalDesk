@@ -389,3 +389,24 @@ mod tests {
         assert!(matches!(q.pending[127], Ended { .. }));
     }
 }
+
+#[cfg(test)]
+#[path = "../../recovery_sim.rs"]
+mod recovery_sim;
+
+#[cfg(test)]
+impl recovery_sim::Consumer for FfiVideoSink {
+    fn create() -> Self {
+        Self::new(Arc::default(), FfiEncapsulation::AnnexB)
+    }
+
+    fn pop(&self) -> Option<(u64, bool)> {
+        lock_unpoison(&self.queue.state).pictures.pop_front()
+            .map(|picture| (picture.frame.seq, picture.config.is_some()))
+    }
+}
+
+#[test]
+fn recovery_simulation() {
+    recovery_sim::campaign::<FfiVideoSink>();
+}

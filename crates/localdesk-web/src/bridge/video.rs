@@ -111,3 +111,26 @@ mod tests {
         assert!(matches!(sink.on_packet(1,packet(false,false,1920)).await,RequestKeyframe));
     }
 }
+
+#[cfg(test)]
+#[path = "../../../recovery_sim.rs"]
+mod recovery_sim;
+
+#[cfg(test)]
+impl recovery_sim::Consumer for VideoSink {
+    fn create() -> Self {
+        Self { video_tx: Arc::default(), avcc: false, intra_refresh: false }
+    }
+
+    fn pop(&self) -> Option<(u64, bool)> {
+        lock_unpoison(&self.video_tx.pending).frames.pop_front().map(|picture| {
+            let (header, _) = crate::wire::WireHeader::decode(&picture.frame).unwrap();
+            (header.seq, picture.config.is_some())
+        })
+    }
+}
+
+#[test]
+fn recovery_simulation() {
+    recovery_sim::campaign::<VideoSink>();
+}

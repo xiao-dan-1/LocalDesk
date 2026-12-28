@@ -371,3 +371,27 @@ async fn n8_position_and_cursor_versions() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn recovery_browser_protocol() -> Result<()> {
+    let host = fixture()?;
+    let gateway = Gateway::new(&host, &[]).await?;
+    let mut socket = gateway.tab().await?;
+    let mut peer = timeout(WAIT, host.accept()).await??;
+    video(&mut socket, &peer, 1).await?;
+    for (msg, expected) in [
+        (r#"{"type":"request_recovery","after_seq":"9007199254740993"}"#, "failed video stream 0"),
+        (r#"{"type":"request_keyframe"}"#, "user key K"),
+    ] {
+        send(&mut socket, 129, msg).await?;
+        let reason = timeout(WAIT, async {
+            loop {
+                if let ControlMsg::RequestKeyframe { reason } = peer.control_rx.recv_control().await? {
+                    return Ok::<_, anyhow::Error>(reason);
+                }
+            }
+        }).await??;
+        assert_eq!(reason, expected);
+    }
+    Ok(())
+}

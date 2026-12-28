@@ -2897,3 +2897,75 @@ async fn mobile_first_frame_is_inline_idr() -> Result<()> {
     host.await??;
     Ok(())
 }
+
+// With LOCALDESK_RECOVERY_CLIENT set, run the same client fixture from a
+// different revision against this process's static capture and QUIC host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_static_second_pli() -> Result<()> {
+    if let Ok(addr) = std::env::var("LOCALDESK_TEST_ADDR") {
+        return static_client(addr.parse()?, &std::env::var("LOCALDESK_TEST_FP")?,
+            &std::env::var("LOCALDESK_TEST_TOKEN")?).await;
+    }
+    let prepared = prepare_host_with_capturer(
+        "127.0.0.1:0".parse()?,
+        Box::new(MockSuspendCapturer {
+            active_transitions: Arc::default(), frames_emitted_while_paused: Arc::default(),
+            paused_flag: Arc::default(), static_after_first: true, emitted: 0,
+        }),
+        EncoderPreference::X264, ChromaFormat::Yuv420, 2000, 60, true,
+    )?;
+    let addr = prepared.local_addr()?;
+    let fp = prepared.fingerprint().to_owned();
+    let token = prepared.pairing_token().to_owned();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host = tokio::spawn(serve_single_session(prepared, stop.clone()));
+    let result = if let Ok(bin) = std::env::var("LOCALDESK_RECOVERY_CLIENT") {
+        let status = std::process::Command::new(bin)
+            .args(["--exact", "host::tests::recovery_static_second_pli", "--nocapture"])
+            .env("LOCALDESK_TEST_ADDR", addr.to_string())
+            .env("LOCALDESK_TEST_FP", fp).env("LOCALDESK_TEST_TOKEN", token).status()?;
+        anyhow::ensure!(status.success());
+        Ok(())
+    } else {
+        static_client(addr, &fp, &token).await
+    };
+    stop.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(3), host).await???;
+    result
+}
+
+async fn static_client(addr: SocketAddr, fp: &str, token: &str) -> Result<()> {
+    let (mut client, _) = QuicClient::connect(addr, fp, token, "static-recovery").await?;
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        let initial = client.video.recv_video_frame().await?.header;
+        let legacy = ControlMsg::RequestKeyframe { reason: "decoder error".into() };
+        client.control_tx.send_control(&legacy).await?;
+        let first = client.video.recv_video_frame().await?.header;
+        assert!(first.is_keyframe && first.seq > initial.seq);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = Instant::now();
+        client.control_tx.send_control(&legacy).await?;
+        let replay = tokio::time::timeout_at((start + Duration::from_millis(300)).into(),
+            client.video.recv_video_frame()).await.context("missing second IDR within 300 ms")??;
+        let elapsed = start.elapsed();
+        println!("static_recovery_us={}", elapsed.as_micros());
+        assert!(elapsed <= Duration::from_millis(300));
+        assert!(replay.header.is_keyframe && replay.header.seq > first.seq);
+        assert_eq!(replay.header.timestamps.capture_us, initial.timestamps.capture_us);
+        Ok::<_, anyhow::Error>(())
+    }).await;
+    client.close("done");
+    result?
+}
+
+#[test]
+fn recovery_virtual_window() {
+    let t = Instant::now();
+    for seed in 0..500 {
+        let mut throttle = PliThrottle::new(Duration::from_millis(250));
+        assert!(throttle.allow(PliOrigin::Recovery, t));
+        let offset = Duration::from_millis(1 + seed * 37 % 249);
+        assert!(!throttle.allow(PliOrigin::Recovery, t + offset));
+        assert!(throttle.retry_due(t + Duration::from_millis(250), 0), "seed={seed}");
+    }
+}

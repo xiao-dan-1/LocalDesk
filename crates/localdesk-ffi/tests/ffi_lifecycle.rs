@@ -347,7 +347,7 @@ async fn background_order() {
     );
     assert!(matches!(
         control(&mut s).await,
-        ControlMsg::RequestKeyframe { .. }
+        ControlMsg::RequestKeyframe { reason } if reason.starts_with("failed video stream ")
     ));
     stop(&c);
 }
