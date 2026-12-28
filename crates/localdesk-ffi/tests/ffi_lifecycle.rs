@@ -316,6 +316,8 @@ async fn slow_consumer_isolation() {
 async fn background_order() {
     let (consumer, mut rx) = Consumer::pair();
     let (_h, mut s, c) = open(consumer, &mut rx).await;
+    send(&s, 1, true).await;
+    picture(&mut rx, FfiEncapsulation::AnnexB, 1).await;
     for n in [4, 5] {
         assert!(c.send_key(n, true));
     }
@@ -352,6 +354,12 @@ async fn background_order() {
         control(&mut s).await,
         ControlMsg::RequestKeyframe { reason } if reason.starts_with("failed video stream ")
     ));
+    // A backgrounded client can have released its decoder, even though the
+    // connection and SPS/PPS did not change. Resume reconfigures exactly once.
+    send(&s, 2, true).await;
+    picture(&mut rx, FfiEncapsulation::AnnexB, 2).await;
+    send(&s, 3, true).await;
+    assert!(matches!(next(&mut rx).await, Item::Frame(f) if f.seq == 3 && f.is_keyframe));
     stop(&c);
 }
 

@@ -481,6 +481,11 @@ impl FfiSessionClient {
         if c.closed {
             return false;
         }
+        // A background transition lets the native consumer discard its
+        // decoder. Request a fresh config while video is still suspended.
+        if c.backgrounded {
+            self.shared.mailbox.reconfigure();
+        }
         c.backgrounded = false;
         let _ = self.shared.foreground_tx.send(true);
         self.shared.mailbox.pause(false);
