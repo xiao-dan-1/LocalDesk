@@ -4,6 +4,17 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-29
+
+### Added
+- **Linux and Windows desktop app (Phase D2)**. Use `localdesk-desktop` to connect to saved computers, confirm a certificate on first use, launch the native Viewer or unlock a remote Linux desktop. The Host panel shows active connections and diagnostics and lets you start or stop the Host, rotate the pairing code, disconnect a Viewer and switch displays.
+- **System tray and single-instance activation**. The desktop interface uses `iced 0.14` with CPU-only rendering via `tiny-skia`. With a tray available, closing the last window stops status polling. An event from `tray-icon` or a second launch reopens the window through the running instance. Without a tray, closing the window exits the app.
+- **Shared Host controls (Phase D1)**. The desktop app and `localdesk host-ctl` use `localdesk-control` for authenticated local requests. Linux checks peer credentials with `SO_PEERCRED` on a mode `0600` Unix socket. Windows checks the session, owner and protected access list on the open named pipe so a standard desktop app can control an elevated Host in the same session.
+
+### Changed
+- **Pairing and sign-in**. `QuicHost` accepts a rotated pairing code on the next handshake without restarting. Both `localdesk viewer` and `localdesk unlock` accept `--token-stdin` to keep the pairing code out of process arguments.
+- **Release checks**. Rust AST checks enforce desktop dependency and credential-handling boundaries. ELF and PE checks verify desktop linkage, the Windows GUI subsystem and the eight bundled DLLs. On Linux Wayland and Windows 11, hardware tests covered native desktop startup, tray activation and local Host control, including cross-integrity access and cross-session rejection on Windows.
+
 ## [1.16.1] - 2026-12-29
 
 ### Fixed

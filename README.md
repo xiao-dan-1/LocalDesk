@@ -22,7 +22,9 @@ One question guides our architecture, performance optimizations, and feature cho
 
 ## Release status
 
-The current Linux and Windows release is [v1.16.1](CHANGELOG.md#1161---2026-12-29). Building on [v1.16.0](CHANGELOG.md#1160---2026-12-28), it unifies end-to-end video recovery, gives Web and FFI clients a shared bounded mailbox, and expands the release gate to 10 stages with `syn` AST boundary checks, QuickJS browser tests and Android verification.
+The current Linux and Windows release is [v1.17.0](CHANGELOG.md#1170---2026-12-29). Use `localdesk-desktop` to launch the native Viewer, manage the local Host and switch displays from one app. The desktop app and `localdesk host-ctl` share authenticated local controls through `localdesk-control`.
+
+[v1.16.1](CHANGELOG.md#1161---2026-12-29) builds on [v1.16.0](CHANGELOG.md#1160---2026-12-28). It unifies end-to-end video recovery, gives Web and FFI clients a shared bounded mailbox, and expands the release gate to 10 stages with `syn` AST boundary checks, QuickJS browser tests and Android verification.
 
 [v1.11.0](CHANGELOG.md#1110---2026-12-19) enabled CUDA-GL by default on compatible Windows systems and added opt-in per-frame diagnostics on both platforms.
 
