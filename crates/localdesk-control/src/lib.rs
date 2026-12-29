@@ -1,0 +1,8 @@
+//! Shared desktop control plane. No UI or media dependencies.
+pub mod hosts;
+pub mod identity;
+pub mod protocol;
+pub mod ipc;
+pub mod doctor;
+pub mod monitors;
+pub mod supervisor;

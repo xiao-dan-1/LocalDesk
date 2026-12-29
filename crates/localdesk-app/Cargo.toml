@@ -9,6 +9,7 @@ name = "localdesk"
 path = "src/main.rs"
 
 [dependencies]
+localdesk-control = { path = "../localdesk-control" }
 localdesk-session = { path = "../localdesk-session" }
 anyhow = { workspace = true }
 clap = { workspace = true }

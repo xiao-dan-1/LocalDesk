@@ -602,6 +602,7 @@ fn workspace_contract() {
         "localdesk-cli",
         "localdesk-session",
         "localdesk-app",
+        "localdesk-control",
         "localdesk-proto",
         "localdesk-core",
         "localdesk-transport",
@@ -627,6 +628,17 @@ fn workspace_contract() {
                 target, "localdesk-ffi",
                 "forbidden reverse dependency {name} -> {target}"
             );
+            if name == "localdesk-control" {
+                let permitted = match target {
+                    "localdesk-proto" | "localdesk-core" | "localdesk-transport" | "anyhow"
+                    | "serde" | "serde_json" | "tokio" | "tracing" => true,
+                    "localdesk-capture-linux" | "libc" => dep["target"] == r#"cfg(target_os = "linux")"#,
+                    "localdesk-capture-windows" | "windows" => dep["target"] == "cfg(windows)",
+                    _ => false,
+                };
+                assert!(permitted, "forbidden dependency {name} -> {target}");
+                continue;
+            }
             if name == "localdesk-ffi" {
                 assert!(
                     matches!(
@@ -743,7 +755,8 @@ fn workspace_contract() {
     for pkg in lock["package"].as_array().unwrap() {
         let name = pkg["name"].as_str().unwrap();
         assert!(
-            !["aws-lc-rs", "wtransport", "str0m", "rustls-pemfile"].contains(&name),
+            !["aws-lc-rs", "wtransport", "str0m", "rustls-pemfile",
+              "wgpu", "gtk-sys", "webkit2gtk-sys", "webview2-com-sys"].contains(&name),
             "forbidden package {name}"
         )
     }
@@ -813,7 +826,7 @@ fn architecture_injection_self_check() {
         "ARCH_INJECTION files={files} attempted={total} intercepted={hits} rate={:.1}%",
         100. * hits as f64 / total as f64
     );
-    assert!(files >= 23, "Host/Viewer coverage shrank to {files}");
+    assert!(files >= 24, "Host/Viewer coverage shrank to {files}");
     assert_eq!(hits, total);
 }
 

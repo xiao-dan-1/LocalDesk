@@ -1,0 +1,29 @@
+[package]
+name = "localdesk-control"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+localdesk-proto = { path = "../localdesk-proto" }
+localdesk-core = { path = "../localdesk-core" }
+localdesk-transport = { path = "../localdesk-transport" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+localdesk-capture-linux = { path = "../localdesk-capture-linux" }
+
+[target.'cfg(windows)'.dependencies]
+localdesk-capture-windows = { path = "../localdesk-capture-windows" }
+windows = { version = "0.58", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_System_Pipes", "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

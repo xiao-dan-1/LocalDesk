@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/localdesk-proto",
     "crates/localdesk-core",
+    "crates/localdesk-control",
     "crates/localdesk-transport",
     "crates/localdesk-media",
     "crates/localdesk-capture-linux",

@@ -861,6 +861,7 @@ dependencies = [
  "clap",
  "localdesk-capture-linux",
  "localdesk-capture-windows",
+ "localdesk-control",
  "localdesk-core",
  "localdesk-media",
  "localdesk-proto",
@@ -921,6 +922,24 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "localdesk-control"
+version = "1.16.1"
+dependencies = [
+ "anyhow",
+ "libc",
+ "localdesk-capture-linux",
+ "localdesk-capture-windows",
+ "localdesk-core",
+ "localdesk-proto",
+ "localdesk-transport",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
