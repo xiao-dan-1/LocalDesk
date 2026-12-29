@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use localdesk_core::InputInjector;
 use localdesk_proto::{ChromaFormat, ControlMsg, InputEvent, NegotiatedVideo, VideoCodec};
-use localdesk_transport::{HostIdentity, HostInfo, QuicHost};
+use localdesk_transport::{HostIdentity, HostInfo, KnownHosts, QuicHost};
 use serde_json::{json, Value};
 use std::{
     io::Write,
@@ -150,17 +150,55 @@ async fn n3_token_rotation_and_explicit_fail_closed() -> Result<()> {
         }
     });
     let mut failures = Vec::new();
-    for (label, saved, token, expected) in [
-        ("rotation","111111","222222",""), ("empty","222222","","ERR_TOKEN"),
-        ("invalid","222222","bad token","ERR_TOKEN"), ("wrong","222222","999999","ERR_CONNECT"),
+    let fp = &identity.fingerprint_sha256;
+    for (label, saved, token, expected_error) in [
+        ("rotation", "111111", "222222", None),
+        ("empty", "222222", "", Some("ERR_TOKEN")),
+        ("invalid", "222222", "bad token", Some("ERR_TOKEN")),
+        ("wrong", "222222", "999999", Some("ERR_CONNECT")),
     ] {
-        std::fs::write(&path, format!("{addr} {} {saved}\n",identity.fingerprint_sha256))?;
+        let before = format!("{addr} {fp} {saved}\n");
+        std::fs::write(&path, &before)?;
         let out = Command::new(env!("CARGO_BIN_EXE_localdesk-ctl"))
-            .env("XDG_CONFIG_HOME",&cfg).env("APPDATA",&cfg).env("LOCALDESK_TOKEN",token)
-            .args(["status",&addr.to_string(),"--json"]).output()?;
-        if out.status.success() != expected.is_empty()
-            || !String::from_utf8(out.stdout)?.contains(expected)
-            || !std::fs::read_to_string(&path)?.lines().any(|s| s.split_whitespace().nth(2)==Some("222222")) {
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("APPDATA", &cfg)
+            .env("LOCALDESK_TOKEN", token)
+            .args(["status", &addr.to_string(), "--json"])
+            .output()?;
+        let reply: Value = serde_json::from_slice(&out.stdout)?;
+        let after = std::fs::read(&path)?;
+        let passed = match expected_error {
+            Some(code) => {
+                !out.status.success()
+                    && reply["ok"] == false
+                    && reply["code"] == code
+                    && after == before.as_bytes()
+            }
+            None => {
+                // Verify the disk format independently of the reader, including
+                // the token boundary before an optional host alias.
+                let prefix = format!("v2 {fp} {addr} 222222");
+                let mut rows = std::str::from_utf8(&after)?
+                    .lines()
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'));
+                let canonical = rows
+                    .next()
+                    .and_then(|row| row.strip_prefix(&prefix))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+                let hosts = KnownHosts::load(&path)?;
+                out.status.success()
+                    && reply["ok"] == true
+                    && canonical
+                    && rows.next().is_none()
+                    && hosts.identities().count() == 1
+                    && hosts.find_by_fingerprint(fp).is_some_and(|host| {
+                        host.entry.fingerprint == *fp
+                            && host.primary_addr == addr
+                            && host.entry.token == "222222"
+                    })
+            }
+        };
+        if !passed {
             failures.push(label);
         }
     }
