@@ -363,3 +363,106 @@ async fn session_handle_classifies_takeover_eviction_vs_normal_host_restart() {
     );
     assert!(h2.disconnect_kind().is_retryable());
 }
+
+fn limited_host(config: localdesk_transport::AuthLimitConfig) -> anyhow::Result<QuicHost> {
+    QuicHost::bind_with_auth_limit(
+        localhost_any(),
+        HostIdentity::generate()?,
+        HostInfo {
+            host_name: "limited".into(),
+            width: 640,
+            height: 360,
+            codec: VideoCodec::H264,
+            encoder_name: "test".into(),
+            chroma: ChromaFormat::Yuv420,
+        },
+        config,
+    )
+}
+
+#[tokio::test]
+async fn pairing_limit_rejects_even_correct_token_after_three_failures() -> anyhow::Result<()> {
+    let host = limited_host(localdesk_transport::AuthLimitConfig {
+        source_failure_limit: 3,
+        base_cooldown: Duration::from_secs(10),
+        ..Default::default()
+    })?;
+    let addr = host.local_addr()?;
+    let id = host.identity();
+    for token in ["wrong", "wrong", "wrong", id.pairing_token.as_str()] {
+        let (server, client) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                host.accept(),
+                QuicClient::connect(addr, &id.fingerprint_sha256, token, "test")
+            )
+        })
+        .await?;
+        assert!(server.is_err());
+        let Err(error) = client else {
+            anyhow::bail!("unexpected acceptance")
+        };
+        let reject = error.downcast::<PairingRejectedError>()?;
+        if token == "wrong" {
+            assert_eq!(reject.reason, "invalid pairing token");
+        } else {
+            assert!(reject.reason.contains("rate limited"), "{}", reject.reason);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pairing_slots_cover_tls_through_hello_and_return_on_disconnect() -> anyhow::Result<()> {
+    use quinn::crypto::rustls::QuicClientConfig;
+    use std::sync::Arc;
+    use tokio::time::timeout;
+    let host = Arc::new(limited_host(localdesk_transport::AuthLimitConfig {
+        max_concurrent_handshakes: 2,
+        ..Default::default()
+    })?);
+    let addr = host.local_addr()?;
+    let id = host.identity();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(id.cert_der.clone())?;
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![localdesk_transport::ALPN_LOCALDESK_V5.to_vec()];
+    let mut endpoint = quinn::Endpoint::client(localhost_any())?;
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(tls)?,
+    )));
+    let mut slow = Vec::new();
+    for _ in 0..2 {
+        let h = host.clone();
+        let task = tokio::spawn(async move { h.accept().await });
+        let conn = timeout(
+            Duration::from_secs(2),
+            endpoint.connect(addr, "localdesk.local")?,
+        )
+        .await??;
+        slow.push((conn, task));
+    }
+    let third = endpoint.connect(addr, "localdesk.local")?;
+    tokio::select! {
+        _ = host.accept_admitted() => anyhow::bail!("third handshake admitted"),
+        result = timeout(Duration::from_secs(1),third) => {
+            assert!(matches!(result?,Err(quinn::ConnectionError::ConnectionClosed(e))
+                if e.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED));
+        }
+    }
+    for (conn, task) in slow {
+        conn.close(0u32.into(), b"done");
+        assert!(timeout(Duration::from_secs(2), task).await??.is_err());
+    }
+    let (server, client) = timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            host.accept(),
+            QuicClient::connect(addr, &id.fingerprint_sha256, &id.pairing_token, "test")
+        )
+    })
+    .await?;
+    server?;
+    client?;
+    Ok(())
+}

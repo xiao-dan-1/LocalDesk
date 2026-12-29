@@ -717,7 +717,7 @@ pub(super) async fn serve_sessions_inner(
     let quic_accept = Arc::clone(&quic_host);
     let unlock_accept = Arc::clone(&unlock_coord);
     let accept_task = tokio::spawn(async move {
-        while let Some(incoming) = quic_accept.accept_incoming().await {
+        while let Some(incoming) = quic_accept.accept_admitted().await {
             let quic_hs = Arc::clone(&quic_accept);
             let stx = session_tx.clone();
             let uc = Arc::clone(&unlock_accept);

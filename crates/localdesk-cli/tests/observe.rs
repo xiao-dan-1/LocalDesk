@@ -141,7 +141,7 @@ async fn n3_token_rotation_and_explicit_fail_closed() -> Result<()> {
     let path = cfg.join("localdesk/known_hosts");
     std::fs::create_dir_all(cfg.join("localdesk"))?;
     let accept = tokio::spawn(async move {
-        while let Some(next) = host.accept_incoming().await {
+        while let Some(next) = host.accept_admitted().await {
             if let Ok(mut s) = host.complete_handshake(next).await {
                 let _ = s.control_tx.send_control(&ControlMsg::HostStatus { locked:false, can_unlock:false }).await;
                 let _ = s.control_tx.send_control(&ControlMsg::MonitorList { monitors:vec![], active_index:0 }).await;

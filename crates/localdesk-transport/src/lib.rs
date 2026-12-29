@@ -1,3 +1,8 @@
+mod auth_limit;
+pub use auth_limit::AuthLimitConfig;
+use auth_limit::{constant_time_eq, AuthDecision, PairingAuthLimiter};
+use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub mod bulk;
 pub mod deadline;
 pub mod pli;
@@ -1631,8 +1636,17 @@ fn quic_endpoint(addr: SocketAddr, server: Option<quinn::ServerConfig>) -> Resul
 }
 
 
+/// Single-use admission bound to the endpoint which issued it.
+pub struct AdmittedIncoming {
+    incoming: quinn::Incoming,
+    _permit: OwnedSemaphorePermit,
+    reject_only: Option<Duration>,
+}
+
 /// QUIC server listening for incoming viewer sessions.
 pub struct QuicHost {
+    handshake_slots: Arc<Semaphore>,
+    auth_limiter: PairingAuthLimiter,
     capabilities: HostCapabilities,
     endpoint: quinn::Endpoint,
     settings: EndpointSettings,
@@ -1658,6 +1672,27 @@ impl QuicHost {
         host_info: HostInfo,
         settings: EndpointSettings,
     ) -> Result<Self> {
+        Self::bind_configured(addr, identity, host_info, settings, AuthLimitConfig::default())
+    }
+
+    pub fn bind_with_auth_limit(
+        addr: SocketAddr, identity: HostIdentity, host_info: HostInfo, limits: AuthLimitConfig,
+    ) -> Result<Self> {
+        Self::bind_configured(addr, identity, host_info, EndpointSettings::default(), limits)
+    }
+
+    fn bind_configured(
+        addr: SocketAddr, identity: HostIdentity, host_info: HostInfo,
+        settings: EndpointSettings, limits: AuthLimitConfig,
+    ) -> Result<Self> {
+        if !(1..=Semaphore::MAX_PERMITS).contains(&limits.max_concurrent_handshakes)
+            || limits.max_tracked_sources == 0 || limits.source_admission_limit == 0
+            || limits.source_failure_limit == 0 || limits.target_failure_limit == 0
+            || limits.admission_window.is_zero() || limits.failure_window.is_zero()
+            || limits.base_cooldown.is_zero() || limits.base_cooldown > limits.max_cooldown
+        {
+            bail!("invalid pairing auth limits");
+        }
         ensure_crypto_provider();
 
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
@@ -1678,6 +1713,8 @@ impl QuicHost {
         Ok(Self {
             endpoint,
             settings,
+            handshake_slots: Arc::new(Semaphore::new(limits.max_concurrent_handshakes)),
+            auth_limiter: PairingAuthLimiter::new(limits),
             pairing_token: RwLock::new(identity.pairing_token.clone()),
             identity,
             capabilities: HostCapabilities {
@@ -1698,7 +1735,12 @@ impl QuicHost {
 
     pub fn set_pairing_token(&self, token: String) -> Result<()> {
         validate_pairing_token(&token)?;
-        *self.pairing_token.write().unwrap_or_else(|e| e.into_inner()) = token;
+        // Always lock token before limiter, including on the read path below.
+        let mut current = self.pairing_token.write().unwrap_or_else(|e| e.into_inner());
+        if !constant_time_eq(current.as_bytes(), token.as_bytes()) {
+            *current = token;
+            self.auth_limiter.on_token_rotated();
+        }
         Ok(())
     }
 
@@ -1739,13 +1781,42 @@ impl QuicHost {
         self.endpoint.close(CLOSE_CODE_NORMAL.into(), b"host closed");
     }
 
-    /// Accepts the next incoming QUIC connection handle without blocking on its handshake.
-    pub async fn accept_incoming(&self) -> Option<quinn::Incoming> {
-        self.endpoint.accept().await
+    /// Compatibility entry point. Never exposes a raw Quinn handle.
+    pub async fn accept_incoming(&self) -> Option<AdmittedIncoming> {
+        self.accept_admitted().await
     }
 
-    /// Completes QUIC + `Hello`/`Welcome` pairing handshake with a bounded timeout.
-    pub async fn complete_handshake(&self, incoming: quinn::Incoming) -> Result<HostSession> {
+    pub async fn accept_admitted(&self) -> Option<AdmittedIncoming> {
+        loop {
+            let incoming = self.endpoint.accept().await?;
+            let Ok(permit) = self.handshake_slots.clone().try_acquire_owned() else {
+                incoming.refuse();
+                tracing::warn!("QUIC handshake slots exhausted");
+                continue;
+            };
+            let ip = incoming.remote_address().ip();
+            let now = Instant::now();
+            let reject_only = match self.auth_limiter.admit_connection(ip, now) {
+                Ok(()) => None,
+                Err(retry_after) => match self.auth_limiter.reserve_rejection(ip, now) {
+                    Some(delay) => Some(delay),
+                    None => {
+                        incoming.refuse();
+                        tracing::warn!(%ip, ?retry_after, "QUIC admission budget exhausted");
+                        continue;
+                    }
+                },
+            };
+            return Some(AdmittedIncoming { incoming, _permit: permit, reject_only });
+        }
+    }
+
+    /// Completes QUIC + Hello/Welcome while holding the slot, including on timeout.
+    pub async fn complete_handshake(&self, admitted: AdmittedIncoming) -> Result<HostSession> {
+        let AdmittedIncoming { incoming, _permit, reject_only } = admitted;
+        if !Arc::ptr_eq(_permit.semaphore(), &self.handshake_slots) {
+            bail!("incoming connection admitted by a different host");
+        }
         tokio::time::timeout(self.settings.handshake_timeout, async move {
             let conn = incoming.await.context("complete QUIC handshake")?;
 
@@ -1773,17 +1844,27 @@ impl QuicHost {
             };
             let info = self.host_info();
             let require_inline_headers = capabilities.as_ref().is_some_and(|caps| caps.require_inline_headers);
-            let result = if token != self.current_pairing_token() {
-                Err("invalid pairing token".to_owned())
-            } else if let Some(caps) = capabilities {
-                if client_name == UNLOCK_CLIENT_NAME {
-                    Ok(NegotiatedVideo::Disabled)
-                } else {
-                    negotiate_stream_profile(&self.capabilities, &caps)
-                }
+            let decision = if let Some(retry_after) = reject_only {
+                AuthDecision::RateLimited { retry_after }
             } else {
-                Ok(NegotiatedVideo::Stream { codec: info.codec, chroma: info.chroma,
-                    intra_refresh: self.capabilities.supports_intra_refresh })
+                let current = self.pairing_token.read().unwrap_or_else(|e| e.into_inner());
+                self.auth_limiter.verify_token(conn.remote_address().ip(), Instant::now(), || {
+                    constant_time_eq(token.as_bytes(), current.as_bytes())
+                })
+            };
+            let result = match decision {
+                AuthDecision::RateLimited { retry_after } => Err(format!(
+                    "pairing auth rate limited; retry after {}s", retry_after.as_secs().max(1)
+                )),
+                AuthDecision::Rejected => Err("invalid pairing token".to_owned()),
+                AuthDecision::Accepted => match capabilities {
+                    Some(_) if client_name == UNLOCK_CLIENT_NAME => Ok(NegotiatedVideo::Disabled),
+                    Some(caps) => negotiate_stream_profile(&self.capabilities, &caps),
+                    None => Ok(NegotiatedVideo::Stream {
+                        codec: info.codec, chroma: info.chroma,
+                        intra_refresh: self.capabilities.supports_intra_refresh,
+                    }),
+                },
             };
             let negotiated_video = match result {
                 Ok(video) => video,
@@ -1825,7 +1906,7 @@ impl QuicHost {
     /// handshake (`Hello` -> `Welcome` or `Reject`).
     pub async fn accept(&self) -> Result<HostSession> {
         let incoming = self
-            .accept_incoming()
+            .accept_admitted()
             .await
             .ok_or_else(|| anyhow!("QUIC host endpoint closed"))?;
         self.complete_handshake(incoming).await
@@ -3343,7 +3424,7 @@ mod rejection_tests {
             Arc::new(LocalDeskCertVerifier::pinned(&identity.fingerprint_sha256)?),
             &identity.pairing_token, "test", caps, settings);
         let peer = async {
-            let incoming = host.accept_incoming().await.context("incoming")?;
+            let AdmittedIncoming { incoming, _permit, .. } = host.accept_admitted().await.context("incoming")?;
             let conn = match incoming.await {
                 Ok(conn) => conn,
                 Err(e) => return Ok::<_,anyhow::Error>(e),

@@ -241,7 +241,7 @@ async fn tofu_encapsulations_and_reconnect() {
             FfiSessionEvent::Reconnecting { attempt: 1 }
         ));
         assert!(c.enter_background());
-        assert!(timeout(Duration::from_millis(600), h.accept_incoming()).await.is_err());
+        assert!(timeout(Duration::from_millis(600), h.accept_admitted()).await.is_err());
         assert!(c.enter_foreground());
         let new = accept(&h, &mut rx, 2).await;
         send(&new, 1, true).await;
@@ -388,7 +388,7 @@ async fn no_takeover_loop_or_auth_retry() {
         };
         assert!(matches!(event(&mut rx).await,FfiSessionEvent::Ended{kind} if kind==expected));
         assert!(c.wait_stopped(2000));
-        assert!(timeout(Duration::from_millis(600), h.accept_incoming())
+        assert!(timeout(Duration::from_millis(600), h.accept_admitted())
             .await
             .is_err());
     }
@@ -598,7 +598,7 @@ async fn background_disconnect_waits_for_foreground() {
     assert!(!c.reconnect_now());
     assert!(c.enter_background());
     s.close("transient");
-    assert!(timeout(Duration::from_millis(1200), h.accept_incoming()).await.is_err());
+    assert!(timeout(Duration::from_millis(1200), h.accept_admitted()).await.is_err());
     assert!(!c.reconnect_now());
     assert!(rx.try_recv().is_err());
     assert!(matches!(c.phase(), FfiSessionPhase::Reconnecting { banner } if banner == "PAUSED IN BACKGROUND"));
@@ -621,7 +621,7 @@ async fn backoff_interrupts_for_button_and_foreground() {
         let (h, s, c) = open(consumer, &mut rx).await;
         s.close("transient");
         assert!(matches!(event(&mut rx).await, FfiSessionEvent::Reconnecting { attempt: 1 }));
-        let incoming = timeout(Duration::from_secs(2), h.accept_incoming()).await.unwrap().unwrap();
+        let incoming = timeout(Duration::from_secs(2), h.accept_admitted()).await.unwrap().unwrap();
         drop(incoming);
         assert!(matches!(event(&mut rx).await, FfiSessionEvent::Reconnecting { attempt: 2 }));
         let start = Instant::now();
@@ -642,7 +642,7 @@ async fn in_flight_pause_and_reset_wakes_without_video() {
     assert_eq!(timeout(Duration::from_secs(1), resets.recv()).await.unwrap(), Some(1));
     s.close("transient");
     assert!(matches!(event(&mut rx).await, FfiSessionEvent::Reconnecting { attempt: 1 }));
-    let incoming = timeout(Duration::from_secs(2), h.accept_incoming()).await.unwrap().unwrap();
+    let incoming = timeout(Duration::from_secs(2), h.accept_admitted()).await.unwrap().unwrap();
     assert!(c.enter_background());
     let mut resumed = h.complete_handshake(incoming).await.unwrap();
     assert!(resumed.require_inline_headers);

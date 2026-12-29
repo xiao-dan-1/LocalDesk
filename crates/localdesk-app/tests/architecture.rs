@@ -130,6 +130,9 @@ impl Definition {
 }
 
 const REQUIRED: &[(&str, &str, Definition)] = &[
+    ("transport", "AdmittedIncoming", Definition::Struct),
+    ("transport::auth_limit", "PairingAuthLimiter", Definition::Struct),
+    ("transport::auth_limit", "constant_time_eq", Definition::Function),
     ("app::viewer::shared", "ViewerUiShared", Definition::Struct),
     (
         "app::viewer::sdl_loop",
@@ -265,7 +268,7 @@ fn parse(src: &str) -> syn::File {
 }
 fn analyze(root: &Path) -> Report {
     let mut r = Report::default();
-    for name in ["app", "session", "web", "ffi", "desktop"] {
+    for name in ["app", "session", "web", "ffi", "desktop", "transport"] {
         let dir = root.join(format!("crates/localdesk-{name}/src"));
         for path in [
             dir.join("lib.rs"),
@@ -284,6 +287,23 @@ fn analyze(root: &Path) -> Report {
     }
     r.cycles();
     r
+}
+
+#[derive(Default)]
+struct AuthCalls(BTreeSet<String>);
+impl<'ast> Visit<'ast> for AuthCalls {
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.0.insert(call.method.to_string());
+        visit::visit_expr_method_call(self, call)
+    }
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = call.func.as_ref() {
+            if let Some(last) = path.path.segments.last() {
+                self.0.insert(last.ident.to_string());
+            }
+        }
+        visit::visit_expr_call(self, call)
+    }
 }
 
 struct Scan<'a> {
@@ -314,6 +334,9 @@ impl<'a> Scan<'a> {
     fn ident(&mut self, name: &str) {
         if self.inside("desktop") && matches!(name.trim_start_matches("r#"), "sdl2" | "localdesk_media") {
             self.fail(name)
+        }
+        if self.inside("app::host") && name.trim_start_matches("r#") == "accept_incoming" {
+            self.fail("unbounded accept_incoming")
         }
         if (self.inside("app::host::telemetry") && TELEMETRY.contains(&name))
             || (self.inside("session::reorder") && name == "MAX_PLI_ATTEMPTS")
@@ -524,11 +547,36 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if test_only(&f.attrs) {
             return;
         }
+        if self.module == "transport" {
+            let required: &[&str] = match f.sig.ident.to_string().as_str() {
+                "complete_handshake" => &["verify_token", "constant_time_eq"],
+                "accept_admitted" => &["try_acquire_owned", "admit_connection", "refuse"],
+                "set_pairing_token" => &["on_token_rotated"],
+                _ => &[],
+            };
+            let mut calls = AuthCalls::default();
+            calls.visit_block(&f.block);
+            for name in required {
+                if !calls.0.contains(*name) {
+                    self.fail(&format!("{} missing {name}", f.sig.ident))
+                }
+            }
+        }
         let before = self.manual;
         self.manual = matches!(self.module, "session::engine" | "ffi::session")
             && f.sig.ident == "request_keyframe";
         visit::visit_impl_item_fn(self, f);
         self.manual = before;
+    }
+    fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
+        if self.inside("transport") && matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+            let mut calls = AuthCalls::default();
+            calls.visit_expr_binary(expr);
+            if calls.0.contains("current_pairing_token") {
+                self.fail("direct pairing token comparison")
+            }
+        }
+        visit::visit_expr_binary(self, expr)
     }
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         if call.method == "request_keyframe"
@@ -1004,4 +1052,18 @@ fn desktop_controls() {
         assert!(!fixture("desktop::launcher", src).is_empty(), "{src}");
     }
     assert!(fixture("desktop", r#"#[cfg(test)] fn t(){f("--token")} fn f(){ g("--token-stdin") }"#).is_empty());
+}
+
+
+#[test]
+fn pairing_boundary_controls() {
+    for (module, src, violation) in [
+        ("app::host", "fn f(){h.accept_incoming();}", "unbounded accept_incoming"),
+        ("transport", "fn f(){token != self.current_pairing_token()}", "direct pairing token comparison"),
+        ("transport", "fn f(){self.current_pairing_token() == token}", "direct pairing token comparison"),
+        ("transport", "impl H {fn complete_handshake(){self.verify_token()}}", "missing constant_time_eq"),
+        ("transport", "impl H {fn accept_admitted(){self.refuse()}}", "missing try_acquire_owned"),
+    ] {
+        assert!(fixture(module, src).iter().any(|s| s.ends_with(violation)), "{src}");
+    }
 }
