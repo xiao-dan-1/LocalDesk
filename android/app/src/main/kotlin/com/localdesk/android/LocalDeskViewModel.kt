@@ -49,6 +49,7 @@ typealias Connector = (FfiConnectConfig, FfiKnownHostStore, FfiSessionConsumer) 
 class LocalDeskViewModel(
     private val store: EncryptedKnownHostStore,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val parsePairingUri: (String) -> FfiPairingInfo = ::parsePairingUri,
     private val connectNative: Connector = FfiSessionClient.Companion::connect,
 ) : ViewModel() {
     private val lobbyState = MutableStateFlow(Lobby())
@@ -57,6 +58,44 @@ class LocalDeskViewModel(
     val lobby = lobbyState.asStateFlow()
     private val active = MutableStateFlow<Desktop?>(null)
     val desktop = active.asStateFlow()
+
+    private val pending = MutableStateFlow<String?>(null)
+    val pendingSecret = pending.asStateFlow()
+    private val notice = MutableStateFlow<String?>(null)
+    val importNotice = notice.asStateFlow()
+    private val failure = MutableStateFlow<String?>(null)
+    val importError = failure.asStateFlow()
+    // An import without a token must also clear any previous form credential.
+    private val revision = MutableStateFlow(0L)
+    val importRevision = revision.asStateFlow()
+
+    fun consumePendingSecret(): String? = pending.getAndUpdate { null }
+
+    fun clearImportFeedback() {
+        notice.value = null
+        failure.value = null
+    }
+
+    fun importPairingUri(raw: String): Boolean {
+        clearImportFeedback()
+        if (active.value != null) {
+            failure.value = "请先结束当前会话再导入配对链接"
+            return false
+        }
+        val info = try {
+            parsePairingUri(raw)
+        } catch (_: Exception) {
+            failure.value = "配对链接无效，请重新扫码或复制完整链接"
+            return false
+        }
+        draftState.value = ConnectDraft(info.address, info.alias.orEmpty(), info.fingerprint,
+            tofu = false, advanced = true)
+        pending.value = info.token
+        notice.value = if (info.token != null) "已从配对链接填入，请核对指纹后点击连接桌面"
+            else "已填入主机地址与指纹，请补充配对口令后连接"
+        revision.value++
+        return true
+    }
 
     private var sensitivity = TrackpadSensitivity.MEDIUM
 
@@ -86,6 +125,8 @@ class LocalDeskViewModel(
         if (connectDraft.value.address.isBlank()) {
             updateDraft(ConnectDraft(config.address, config.alias.orEmpty(), config.fingerprint.orEmpty(), config.tofu))
         }
+        consumePendingSecret()
+        clearImportFeedback()
         val screen = Desktop(viewModelScope, ::end, sensitivity, { sensitivity = it })
         try {
             screen.open(config, store, connectNative, io)
@@ -115,6 +156,7 @@ class LocalDeskViewModel(
     fun stop(rotating: Boolean) { active.value?.stop(rotating) }
     fun start() { active.value?.start() }
     override fun onCleared() {
+        consumePendingSecret()
         active.value?.close(FfiDisconnectKind.LOCAL_CLOSE)
         active.value = null
     }

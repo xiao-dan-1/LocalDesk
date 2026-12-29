@@ -60,6 +60,61 @@ class ViewModelTest {
         assertEquals(expected, failing.lobby.value.error)
     }
 
+    private val link = "localdesk://pair?v=1&addr=192.0.2.1%3A9443&fp=" + "Ab".repeat(32)
+
+    @Test fun pairingJnaRoundTripAndRedactedRejection() {
+        val info = parsePairingUri("$link&name=lab&token=private%2B")
+        assertEquals("private+", info.token)
+        assertEquals("lab", info.alias)
+        assertEquals("ab".repeat(32), info.fingerprint)
+        assertEquals(config.address, info.address)
+        val failure = runCatching { parsePairingUri("$link&token=private&v=1") }.exceptionOrNull()
+        assertTrue(failure is FfiException.InvalidInput)
+        assertFalse(failure.toString().contains("private"))
+    }
+
+    @Test fun importIsOneShotAndNeverConnects() {
+        model.lobby.value
+        main.scheduler.runCurrent()
+        assertTrue(model.importPairingUri("$link&token=private"))
+        assertEquals(ConnectDraft(config.address, "", "ab".repeat(32), false, true), model.connectDraft.value)
+        assertEquals("private", model.consumePendingSecret())
+        assertNull(model.consumePendingSecret())
+        assertTrue(model.importPairingUri("$link&token=private"))
+        assertTrue(model.importPairingUri(link))
+        assertNull(model.pendingSecret.value)
+        assertTrue(model.importNotice.value.orEmpty().contains("补充"))
+        model.clearImportFeedback()
+        assertNull(model.importNotice.value)
+        assertNull(model.desktop.value)
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test fun invalidImportPreservesDraftAndHidesFailure() {
+        val vm = LocalDeskViewModel(store, main, parsePairingUri = { error(it) })
+        val saved = ConnectDraft("lab")
+        vm.updateDraft(saved)
+        assertFalse(vm.importPairingUri("private"))
+        assertEquals(saved, vm.connectDraft.value)
+        assertNotNull(vm.importError.value)
+        assertFalse(vm.importError.value.orEmpty().contains("private"))
+        assertNull(vm.pendingSecret.value)
+        assertNull(vm.desktop.value)
+    }
+
+    @Test fun importCannotInterruptSession() {
+        model.lobby.value
+        main.scheduler.runCurrent()
+        model.connect(config)
+        val current = checkNotNull(model.desktop.value)
+        assertFalse(model.importPairingUri("$link&token=private"))
+        assertSame(current, model.desktop.value)
+        assertNull(model.pendingSecret.value)
+        assertNotNull(model.importError.value)
+        model.disconnect()
+        main.scheduler.advanceUntilIdle()
+    }
+
     @Test fun automaticRecoveryAndExplicitRefresh() {
         model.lobby.value
         main.scheduler.runCurrent()

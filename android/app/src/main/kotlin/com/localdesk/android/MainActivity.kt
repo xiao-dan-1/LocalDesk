@@ -1,5 +1,6 @@
 package com.localdesk.android
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
@@ -29,12 +30,30 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consumeLink(intent, savedInstanceState == null)
         enableEdgeToEdge()
         setContent {
             LocalDeskTheme {
                 val desktop by model.desktop.collectAsStateWithLifecycle()
                 desktop?.let { ViewerScreen(it, window, model::disconnect) } ?: ConnectScreen(model)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        consumeLink(intent, true)
+    }
+
+    private fun consumeLink(intent: Intent, fresh: Boolean) {
+        if (intent.action != Intent.ACTION_VIEW) return
+        try {
+            if (fresh && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+                intent.dataString?.let { model.importPairingUri(it) }
+            }
+        } finally {
+            intent.data = null
+            setIntent(Intent(Intent.ACTION_MAIN))
         }
     }
 

@@ -6,6 +6,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -31,6 +32,18 @@ fun ConnectScreen(model: LocalDeskViewModel) {
     val lobby by model.lobby.collectAsStateWithLifecycle()
     val draft by model.connectDraft.collectAsStateWithLifecycle()
     var secret by remember { mutableStateOf("") }
+    val clipboard = LocalClipboardManager.current
+    val notice by model.importNotice.collectAsStateWithLifecycle()
+    val error by model.importError.collectAsStateWithLifecycle()
+    val revision by model.importRevision.collectAsStateWithLifecycle()
+    val pending by model.pendingSecret.collectAsStateWithLifecycle()
+    var consumed by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(revision, pending) {
+        if (revision != consumed) {
+            secret = model.consumePendingSecret().orEmpty()
+            consumed = revision
+        }
+    }
     var confirm by remember { mutableStateOf<String?>(null) }
     val address = draft.address
     val alias = draft.alias
@@ -45,7 +58,7 @@ fun ConnectScreen(model: LocalDeskViewModel) {
     val blocked = lobby.error == FfiDisconnectKind.KNOWN_HOST_STORE
     val newHost = saved == null && fingerprint.isEmpty()
 
-    val canConnect = !blocked && !lobby.busy && target != null && !invalidPin && !invalidToken &&
+    val canConnect = consumed == revision && !blocked && !lobby.busy && target != null && !invalidPin && !invalidToken &&
         (!newHost || tofu) && (saved != null || secret.isNotEmpty())
 
     fun connect(host: SavedHost? = null) {
@@ -72,7 +85,20 @@ fun ConnectScreen(model: LocalDeskViewModel) {
                 if (blocked) OutlinedButton(onClick = { confirm = "" }) { Text("重置信任记录") }
                 if (!blocked) OutlinedButton(onClick = { connect() }, enabled = canConnect) { Text("重试") }
             }
-            OutlinedTextField(address, { model.updateDraft(draft.copy(address = it, tofu = false)) }, Modifier.fillMaxWidth(),
+            OutlinedButton(onClick = { model.importPairingUri(clipboard.getText()?.text.orEmpty()) }) {
+                Text("粘贴配对链接")
+            }
+            notice?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            OutlinedTextField(address, {
+                if (it.contains("localdesk://", ignoreCase = true)) {
+                    model.importPairingUri(it)
+                } else {
+                    model.clearImportFeedback()
+                    secret = ""
+                    model.updateDraft(draft.copy(address = it, tofu = false))
+                }
+            }, Modifier.fillMaxWidth(),
                 label = { Text("主机地址或别名") }, placeholder = { Text("192.168.1.10:9443") },
                 isError = address.isNotBlank() && target == null,
                 supportingText = { Text(if (saved != null) "已信任 · ${saved.fingerprint.take(16)}…" else "支持 IPv4、IPv6 或已保存别名，默认端口 9443") },

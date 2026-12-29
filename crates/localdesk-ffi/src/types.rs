@@ -357,3 +357,25 @@ pub fn map_phase(snapshot: SessionPhaseSnapshot) -> FfiSessionPhase {
 pub fn web_code_to_hid_scancode(code: String) -> Option<u32> {
     localdesk_proto::keymap::web_code_to_hid(&code)
 }
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPairingInfo {
+    pub address: String,
+    pub fingerprint: String,
+    pub token: Option<String>,
+    pub alias: Option<String>,
+}
+
+#[uniffi::export]
+pub fn parse_pairing_uri(uri: String) -> Result<FfiPairingInfo, FfiError> {
+    use localdesk_transport::pairing_uri;
+    let raw = pairing_uri::PairingSecret(uri);
+    let info = pairing_uri::parse_pairing_uri(&raw.0)
+        .map_err(|err| FfiError::InvalidInput(err.to_string()))?;
+    Ok(FfiPairingInfo {
+        address: info.addr.to_string(),
+        fingerprint: info.fingerprint,
+        token: info.token.map(|mut s| std::mem::take(&mut s.0)),
+        alias: info.alias,
+    })
+}

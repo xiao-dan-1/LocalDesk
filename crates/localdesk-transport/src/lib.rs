@@ -1,3 +1,4 @@
+pub mod pairing_uri;
 mod auth_limit;
 pub mod lan_mdns;
 pub mod wol;
