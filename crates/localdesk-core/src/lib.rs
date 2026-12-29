@@ -523,6 +523,23 @@ impl AbrSample {
         self.meets_minimum_utilization(cap.0)
     }
 
+    // A blocked encoder cannot fill a nominal full-fps budget. Count skipped
+    // opportunities only as evidence of demand, never as delivered traffic.
+    // Require near-full cadence AND useful bytes per delivered picture, so
+    // sparse VFR and stalled writers cannot masquerade as saturation.
+    fn pressure_limited(&self, cap: NominalKbps) -> bool {
+        let Some(AbrCadence { max_fps, interval_us }) = self.cadence else {
+            return false;
+        };
+        let expected = u128::from(max_fps) * u128::from(interval_us);
+        let offered = self.active_frames.saturating_add(self.queue_backpressure);
+        expected > 0
+            && self.active_frames >= 3
+            && self.queue_backpressure >= 5
+            && u128::from(offered) * 1_000_000 * 10 >= expected * 9
+            && self.meets_minimum_utilization(self.effective_budget(cap).0)
+    }
+
     fn recovery_utilized(&self, budget: EffectiveKbps) -> bool {
         self.meets_minimum_utilization(budget.0)
     }
@@ -559,6 +576,7 @@ pub struct AbrController {
     congested_at_floor: bool,
     rtt_streak: u32,
     bp_streak: u8,
+    prior_pressure: bool,
     cong_streak: u8,
     win_cur_min_rtt_us: Option<u64>,
     win_prev_min_rtt_us: Option<u64>,
@@ -585,6 +603,7 @@ impl AbrController {
             congested_at_floor: false,
             rtt_streak: 0,
             bp_streak: 0,
+            prior_pressure: false,
             cong_streak: 0,
             win_cur_min_rtt_us: None,
             win_prev_min_rtt_us: None,
@@ -620,6 +639,7 @@ impl AbrController {
     pub fn discard_deferred_steps(&mut self) {
         self.deferred_recovery = None;
         self.spaced_severe_ticks = 0;
+        self.prior_pressure = false;
         self.clean_ticks = 0;
     }
 
@@ -649,8 +669,10 @@ impl AbrController {
             0.0
         };
 
-        // Only adjacent, otherwise benign single events corroborate each other.
-        // Consume the previous tick even when this one is an idle keepalive.
+        // Only adjacent events corroborate each other. Even idle keepalives
+        // consume the prior sample. One blocked interval can be a Wi-Fi stall.
+        let pressure = sample.pressure_limited(NominalKbps(self.current_bitrate_kbps));
+        let pressure_limited = std::mem::replace(&mut self.prior_pressure, pressure) && pressure;
         let previous_cong = std::mem::take(&mut self.cong_streak);
         let spaced = std::mem::take(&mut self.spaced_severe_ticks);
 
@@ -715,23 +737,30 @@ impl AbrController {
             && (sample.queue_backpressure >= 5
                 || (sample.active_frames >= 3 && rtt_inflation_us >= 45_000)
                 || (sample.queue_backpressure >= 2 && rtt_inflation_us >= 25_000));
-        let severe = network_severe || local_severe;
+        let severe = network_severe || local_severe || pressure_limited;
         let (target, reason) = if severe {
             self.clean_ticks = 0;
-            self.cooldown_ticks = 2;
+            // Give a confirmed bottleneck four seconds to drain before earning
+            // another probe. An isolated loss still recovers on the fast path.
+            self.cooldown_ticks = self.cooldown_ticks.max(if pressure_limited { 8 } else { 2 });
             self.rtt_streak = 0;
             self.bp_streak = 0;
-            // Spaced encoders must still respond fully to *continuous*
-            // overload. Price the first step from the published rate and
-            // require it to pass the traffic gate before applying the rest.
-            let next = self.severe_cut(current);
+            // Under continuous demand the measured send rate estimates the
+            // bottleneck. Leave headroom for jitter and avoid multiplying a
+            // fresh capacity estimate by old, deferred FFmpeg reductions.
+            let next = if pressure_limited {
+                let sustainable = u64::from(sample.measured_kbps) * 9 / 10;
+                (sustainable.min(u64::from(current) * 85 / 100) as u32).max(self.min_bitrate_kbps)
+            } else {
+                self.severe_cut(current)
+            };
             (next, "severe_congestion")
         } else if loss_rate >= 0.005
             || sample.congestion_events >= 1
             || (local_rate_utilized && sample.queue_backpressure >= 4)
         {
             self.clean_ticks = 0;
-            self.cooldown_ticks = 1;
+            self.cooldown_ticks = self.cooldown_ticks.max(1);
             self.rtt_streak = 0;
             self.bp_streak = 0;
             let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
@@ -741,7 +770,7 @@ impl AbrController {
             self.rtt_streak = 0;
             self.clean_ticks = 0;
             if self.bp_streak >= 2 {
-                self.cooldown_ticks = 1;
+                self.cooldown_ticks = self.cooldown_ticks.max(1);
                 self.bp_streak = 0;
                 let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
                 (next, "mild_congestion")
@@ -753,7 +782,7 @@ impl AbrController {
             self.bp_streak = 0;
             self.rtt_streak = self.rtt_streak.saturating_add(1);
             if self.rtt_streak >= 2 {
-                self.cooldown_ticks = 1;
+                self.cooldown_ticks = self.cooldown_ticks.max(1);
                 let next = ((f64::from(current) * 0.85).round() as u32).max(self.min_bitrate_kbps);
                 (next, "mild_congestion")
             } else {
@@ -828,7 +857,7 @@ impl AbrController {
                 AbrAdmission::Publish => {}
             }
             let mut published = target;
-            if severe {
+            if severe && !pressure_limited {
                 for _ in 0..spaced {
                     published = self.severe_cut(published);
                     if published == self.min_bitrate_kbps {

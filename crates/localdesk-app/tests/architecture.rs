@@ -1067,3 +1067,47 @@ fn pairing_boundary_controls() {
         assert!(fixture(module, src).iter().any(|s| s.ends_with(violation)), "{src}");
     }
 }
+
+#[test]
+fn abr_sim_is_wired_into_host_tests() {
+    let host = repo().join("crates/localdesk-app/src/host");
+    let sim = repo().join("crates/abr_sim.rs").canonicalize().unwrap();
+    let tests = parse(&fs::read_to_string(host.join("tests.rs")).unwrap());
+    let linked = tests.items.iter().any(|item| {
+        let Item::Mod(module) = item else { return false };
+        if module.ident != "abr_sim" || module.content.is_some() {
+            return false;
+        }
+        // The parent module is already test-only. Conditional compilation
+        // here could quietly disconnect the gate from the workspace suite.
+        if module.attrs.iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")) {
+            return false;
+        }
+        module.attrs.iter().any(|a| {
+            if !a.path().is_ident("path") {
+                return false;
+            }
+            let Meta::NameValue(path) = &a.meta else { return false };
+            let syn::Expr::Lit(value) = &path.value else { return false };
+            let syn::Lit::Str(lit) = &value.lit else { return false };
+            host.join(lit.value()).canonicalize().is_ok_and(|p| p == sim)
+        })
+    });
+    assert!(linked, "missing host/tests.rs -> crates/abr_sim.rs");
+    let file = parse(&fs::read_to_string(sim).unwrap());
+    let names: BTreeSet<_> = file.items.iter().filter_map(|item| {
+        let Item::Fn(f) = item else { return None };
+        let test = f.attrs.iter().any(|a| a.path().is_ident("test"));
+        let skipped = f.attrs.iter().any(|a| a.path().is_ident("ignore") || a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"));
+        (test && !skipped).then(|| f.sig.ident.to_string())
+    }).collect();
+    for name in [
+        "clean_lan", "wifi_jitter_and_power_save", "step_down_and_recovery",
+        "transient_stall_burst", "saturated_uplink", "static_to_scroll_and_monitor_switch_idr",
+        "baseline_rtt_shift", "adversarial_stuck_high_controller_fails_congestion_gate",
+        "adversarial_hair_trigger_controller_fails_jitter_stability_gate",
+        "adversarial_stuck_floor_controller_fails_recovery_gate",
+    ] {
+        assert!(names.contains(name), "missing abr_sim test {name}");
+    }
+}

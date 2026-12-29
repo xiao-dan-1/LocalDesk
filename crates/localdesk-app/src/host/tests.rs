@@ -1,3 +1,6 @@
+#[path = "../../../abr_sim.rs"]
+mod abr_sim;
+
 use super::abr::{
     after_rate_update, should_apply_abr_reconfig, HostAbrLoop, ABR_TICK_INTERVAL,
 };
