@@ -1,5 +1,7 @@
 mod abr;
 mod capture_loop;
+mod control_ipc;
+pub use control_ipc::HostControlIpcMode;
 mod delivery;
 mod input;
 mod prepare;
@@ -47,6 +49,7 @@ pub struct HostOptions {
     pub enable_input: bool,
     pub token_override: Option<String>,
     pub ephemeral: bool,
+    pub control_ipc: HostControlIpcMode,
     pub monitor: Option<String>,
     pub unattended: bool,
 }
@@ -117,25 +120,19 @@ impl PreparedHost {
 }
 
 pub async fn run_host(opts: HostOptions) -> Result<()> {
-    let persistent = !opts.ephemeral && localdesk_transport::default_config_dir().is_some();
+    let config_dir = if opts.ephemeral { None } else { localdesk_transport::default_config_dir() };
+    let persistent = config_dir.is_some();
+    let control = control_ipc::ControlConfig { mode: opts.control_ipc.clone(), config_dir };
+    let print_ephemeral = opts.ephemeral && control.mode == HostControlIpcMode::Disabled;
     let prepared = prepare_host(opts).await?;
     let addr = prepared.local_addr()?;
     println!("LocalDesk Host listening on {addr} (persistent_identity={persistent})");
     println!("Encoder: {}", prepared.encoder_name());
     println!("Fingerprint: {}", prepared.fingerprint());
-    println!("Pairing Token: {}", prepared.pairing_token());
-    println!(
-        "Viewer command (first TOFU): localdesk viewer --addr <HOST_IP>:{} --tofu --token {}",
-        addr.port(),
-        prepared.pairing_token()
-    );
-    println!(
-        "Viewer command (pinned):     localdesk viewer --addr <HOST_IP>:{} --fingerprint {} --token {}",
-        addr.port(),
-        prepared.fingerprint(),
-        prepared.pairing_token()
-    );
-
+    if print_ephemeral {
+        // Existing ephemeral, IPC-free consumers pair via the parent's stdout pipe.
+        println!("Pairing Token: {}", prepared.pairing_token());
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let stop_sig = Arc::clone(&stop);
     tokio::spawn(async move {
@@ -164,11 +161,11 @@ pub async fn run_host(opts: HostOptions) -> Result<()> {
         }
         stop_sig.store(true, Ordering::Release);
     });
-    serve_sessions(prepared, stop).await
+    serve_sessions_inner(prepared, stop, false, control).await
 }
 
 pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Result<()> {
-    serve_sessions_inner(prepared, stop, true).await
+    serve_sessions_inner(prepared, stop, true, Default::default()).await
 }
 
 /// Runs a persistent multi-session Host lifecycle: capture, encoder, and input
@@ -176,7 +173,7 @@ pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>)
 /// rejected without stopping the Host, and a newly authenticated Viewer cleanly
 /// takes over any active session while guaranteeing anti-stuck-key release.
 pub async fn serve_sessions(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Result<()> {
-    serve_sessions_inner(prepared, stop, false).await
+    serve_sessions_inner(prepared, stop, false, Default::default()).await
 }
 
 pub(crate) fn is_host_control_proto_error(err: &anyhow::Error) -> bool {

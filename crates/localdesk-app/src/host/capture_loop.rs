@@ -1,6 +1,7 @@
 //! Frame pacing, capture and encoding across successive viewer sessions.
 
 use super::abr::after_rate_update;
+use super::control_ipc::{ControlConfig, ControlPlane};
 use super::delivery::{ActiveSessionSnapshot, ActiveSessions, FrameDeliveryCache};
 use super::input::InputGuard;
 use super::session::{
@@ -285,6 +286,7 @@ pub(super) async fn serve_sessions_inner(
     prepared: PreparedHost,
     stop: Arc<AtomicBool>,
     single_session: bool,
+    control: ControlConfig,
 ) -> Result<()> {
     let PreparedHost {
         quic_host,
@@ -328,9 +330,15 @@ pub(super) async fn serve_sessions_inner(
     let quic_host_cap = Arc::clone(&quic_host);
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
+    let (mut plane, mut local) = ControlPlane::start(
+        control, quic_host.clone(), sessions.clone(), capture_state.clone(), &*capturer,
+    )?;
+    let (ready, initialized) = tokio::sync::oneshot::channel();
     let capture_thread = thread::Builder::new()
         .name("localdesk-host-encode".to_string())
         .spawn(move || {
+            local.refresh(&*capturer);
+            let _ = ready.send(());
             let mut cache = FrameDeliveryCache::default();
             let mut recovery = InlineRecovery::default();
             let mut last_emitted_seq: Option<u64> = None;
@@ -369,6 +377,7 @@ pub(super) async fn serve_sessions_inner(
                     redraw_pacer.reset();
                     sessions_cap.monitor_changed();
                     sessions_cap.notify_monitors(&*capturer, true);
+                    local.refresh(&*capturer);
                     let (w, h) = capturer.resolution();
                     quic_host_cap.update_stream_info(w, h, encoder.codec(), encoder.chroma(), encoder.name());
                 }
@@ -449,6 +458,7 @@ pub(super) async fn serve_sessions_inner(
                             redraw_pacer.reset();
                             sessions_cap.monitor_changed();
                             sessions_cap.notify_monitors(&*capturer, true);
+                            local.refresh(&*capturer);
                         }
                         let _ = owner.control.send(ControlMsg::ResolutionMatchResult {
                             applied: outcome.applied, width: outcome.width, height: outcome.height,
@@ -458,7 +468,9 @@ pub(super) async fn serve_sessions_inner(
                     }
                 }
 
-                if let Some(target_idx) = sessions_cap.take_monitor_switch() {
+                let request = local.take();
+                let target = request.as_ref().map(|r| r.index).or_else(|| sessions_cap.take_monitor_switch());
+                if let Some(target_idx) = target {
                     let switch_started = Instant::now();
                     if let Ok(mut guard) = input_guard_cap.lock() {
                         guard.release_all();
@@ -469,6 +481,7 @@ pub(super) async fn serve_sessions_inner(
                     } {
                         if let Err(err) = capturer.restore_resolution() {
                             warn!(%err, "display restore before monitor switch failed");
+                            local.finish(&*capturer, request, Err(err));
                             continue;
                         }
                         resolution_owner = None;
@@ -478,13 +491,16 @@ pub(super) async fn serve_sessions_inner(
                         redraw_pacer.reset();
                         sessions_cap.monitor_changed();
                     }
-                    match capturer.switch_monitor(target_idx) {
+                    let switched = capturer.switch_monitor(target_idx);
+                    match &switched {
                         Ok(true) => {
                             if let Some(prev) = cache.quarantine() {
                                 recycle_capture(capturer.as_mut(), prev);
                             }
                             redraw_pacer.reset();
                             sessions_cap.monitor_changed();
+                            let (w, h) = capturer.resolution();
+                            quic_host_cap.update_stream_info(w, h, encoder.codec(), encoder.chroma(), encoder.name());
                             info!(target: super::LOG_TARGET,
                                 target_index = target_idx,
                                 switch_ms = switch_started.elapsed().as_secs_f64() * 1000.0,
@@ -506,6 +522,7 @@ pub(super) async fn serve_sessions_inner(
                         }
                     }
                     sessions_cap.notify_monitors(&*capturer, true);
+                    local.finish(&*capturer, request, switched);
                 }
 
                 if !want_capture {
@@ -576,6 +593,7 @@ pub(super) async fn serve_sessions_inner(
                             match rebuilt {
                                 Ok(()) => {
                                     encoder_cfg = next_cfg;
+                                    local.refresh(&*capturer);
                                     let (enc_w, enc_h) = encoder.output_resolution();
                                     quic_host_cap.update_stream_info(
                                         enc_w,
@@ -694,6 +712,7 @@ pub(super) async fn serve_sessions_inner(
         })
         .context("spawn persistent host capture/encode thread")?;
 
+    initialized.await.context("capture thread stopped during initialization")?;
     let (session_tx, mut session_rx) = mpsc::channel::<HostSession>(4);
     let quic_accept = Arc::clone(&quic_host);
     let unlock_accept = Arc::clone(&unlock_coord);
@@ -732,6 +751,12 @@ pub(super) async fn serve_sessions_inner(
         }
 
         tokio::select! {
+            command = plane.recv() => {
+                if plane.handle(command, &mut active, &input_guard).await {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+            }
             maybe_new = session_rx.recv(), if !single_session || active.is_none() => {
                 let Some(new_session) = maybe_new else {
                     break;
@@ -801,6 +826,7 @@ pub(super) async fn serve_sessions_inner(
         )
         .await;
     }
+    plane.close().await;
     capture_stop.store(true, Ordering::Release);
     quic_host.close();
     accept_task.abort();

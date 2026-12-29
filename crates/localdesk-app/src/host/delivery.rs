@@ -106,9 +106,26 @@ pub(super) struct ActiveSessionSnapshot {
     pub v4_resolution_enabled: bool,
     pub monitor_switch: Mutex<Option<usize>>,
     initial_monitors: AtomicBool,
+    peer: Option<(String, localdesk_transport::SessionHandle)>,
 }
 
 impl ActiveSessionSnapshot {
+    pub(super) fn with_peer(mut self, name: String, conn: localdesk_transport::SessionHandle) -> Self {
+        self.peer = Some((name, conn));
+        self
+    }
+
+    pub(super) fn peer_snapshot(&self) -> Option<localdesk_control::protocol::ActiveViewerSnapshot> {
+        let (name, conn) = self.peer.as_ref()?;
+        Some(localdesk_control::protocol::ActiveViewerSnapshot {
+            client_name: name.chars().filter(|c| !c.is_control()).take(128).collect(),
+            peer_addr: conn.remote_address(),
+            negotiated_video: self.negotiated_video,
+            video_disabled: self.negotiated_video == localdesk_proto::NegotiatedVideo::Disabled,
+            rtt_us: conn.stats().rtt_us,
+        })
+    }
+
     pub(super) fn new(
         negotiation: (localdesk_proto::NegotiatedVideo, bool),
         close_on_error: impl Fn() + Send + Sync + 'static,
@@ -131,6 +148,7 @@ impl ActiveSessionSnapshot {
             v4_resolution_enabled,
             monitor_switch: Mutex::default(),
             initial_monitors: AtomicBool::new(true),
+            peer: None,
         }
     }
 }

@@ -119,7 +119,7 @@ pub(super) fn spawn_session_task(
         pkt_tx,
         ctrl_out_tx.clone(),
         Arc::clone(&link),
-    ));
+    ).with_peer(session.client_name, conn.clone()));
     sessions.install(Arc::clone(&active));
     info!(target: super::LOG_TARGET,
         sid,

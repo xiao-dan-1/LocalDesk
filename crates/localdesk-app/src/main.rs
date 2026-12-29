@@ -30,7 +30,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::{prepare_host, run_host, serve_single_session, CaptureSource, HostOptions};
 use localdesk_media::EncoderPreference;
 use localdesk_proto::ChromaFormat;
-use localdesk_transport::{default_config_dir, KnownHosts};
+use localdesk_transport::KnownHosts;
+use localdesk_control::hosts::{self, format_hosts_table, load_default_known_hosts};
+use localdesk_control::{doctor, monitors};
+use localdesk_control::ipc::{ControlEndpoint, HostControlClient};
+use localdesk_control::protocol::{ControlRequest, ControlResponse, ControlPayload};
 use observability::ConsoleLog;
 use viewer::{run_bench_remote, run_unlock, run_viewer, BenchRemoteOptions, UnlockOptions, ViewerOptions};
 
@@ -109,6 +113,8 @@ impl From<ChromaArg> for ChromaFormat {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Control the authenticated local Host.
+    HostCtl(HostCtlArgs),
     Host(HostArgs),
     Viewer(ViewerArgs),
     /// Unlock a locked Linux GNOME Wayland host via GDM out-of-band reauthentication.
@@ -257,7 +263,35 @@ struct VerifyArgs {
 }
 
 #[derive(Args)]
+struct HostCtlArgs {
+    /// Override the local socket or pipe name.
+    #[arg(long)]
+    socket: Option<String>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: HostCtlAction,
+}
+
+#[derive(Subcommand)]
+enum HostCtlAction {
+    Status,
+    /// Explicitly display the current pairing token.
+    Pairing,
+    SwitchMonitor { index: u32 },
+    RotateToken {
+        #[arg(long)]
+        kick: bool,
+    },
+    DisconnectViewer,
+    Shutdown,
+}
+
+#[derive(Args)]
 struct HostArgs {
+    /// Local control socket or pipe. Use off to disable.
+    #[arg(long, value_name = "PATH|off")]
+    control_ipc: Option<String>,
     #[arg(long, default_value = "0.0.0.0:9443")]
     bind: SocketAddr,
     #[arg(long, value_enum, default_value = "auto")]
@@ -293,6 +327,9 @@ struct HostArgs {
 
 #[derive(Args)]
 struct ViewerArgs {
+    /// Read the pairing token from the first line of standard input.
+    #[arg(long, default_value_t = false, conflicts_with = "token")]
+    token_stdin: bool,
     /// Temporarily match a compatible Windows host to this display's physical mode.
     #[arg(long, default_value_t = false)]
     match_resolution: bool,
@@ -330,6 +367,9 @@ struct ViewerArgs {
 
 #[derive(Args)]
 struct UnlockArgs {
+    /// Read the pairing token from the first line of standard input.
+    #[arg(long, default_value_t = false, conflicts_with = "token")]
+    token_stdin: bool,
     /// Host IP:port or saved alias from known_hosts (alternative to --addr).
     #[arg(value_name = "TARGET")]
     target: Option<String>,
@@ -497,6 +537,7 @@ enum Dispatch {
 }
 
 enum ImmediateCommand {
+    HostCtl(HostCtlArgs),
     BenchCompare(BenchCompareArgs),
     CheckTelemetry(CheckTelemetryArgs),
     AnalyzeTelemetry(AnalyzeTelemetryArgs),
@@ -523,6 +564,7 @@ impl Commands {
     fn classify(self) -> Dispatch {
         use Dispatch::{Immediate, Observed};
         match self {
+            Self::HostCtl(args) => Immediate(ImmediateCommand::HostCtl(args)),
             Self::Host(args) => Observed(ObservedCommand::Host(args)),
             Self::Viewer(args) => Observed(ObservedCommand::Viewer(args)),
             Self::Unlock(args) => Observed(ObservedCommand::Unlock(args)),
@@ -549,6 +591,7 @@ impl Commands {
 
     fn console_log(&self) -> ConsoleLog {
         let json = match self {
+            Self::HostCtl(args) => args.json,
             Self::BenchRemote(args) => args.json,
             Self::AnalyzeTelemetry(args) => args.json,
             Self::Bench(args) => match &args.action {
@@ -739,6 +782,7 @@ async fn run_immediate(command: ImmediateCommand, log_dir: Option<PathBuf>) -> R
         ImmediateCommand::Monitors => run_monitors().await,
         ImmediateCommand::AuthorizeMonitors(args) => run_authorize_monitors(args.view_only).await,
         ImmediateCommand::Doctor => run_doctor().await,
+        ImmediateCommand::HostCtl(args) => run_host_ctl(args).await,
         ImmediateCommand::Hosts(args) => run_hosts(args),
     }
 }
@@ -788,6 +832,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
                 fps: args.fps,
                 enable_input: !args.no_input,
                 token_override: args.token,
+                control_ipc: host::HostControlIpcMode::resolve(args.control_ipc, args.ephemeral),
                 ephemeral: args.ephemeral,
                 monitor: args.monitor,
                 unattended: args.unattended,
@@ -804,7 +849,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
             run_viewer(ViewerOptions {
                 addr,
                 fingerprint: args.fingerprint,
-                token: args.token,
+                token: if args.token_stdin { Some(read_token_from_stdin()?) } else { args.token },
                 alias: args.alias,
                 tofu: args.tofu,
                 persist_known_host: true,
@@ -828,7 +873,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
             run_unlock(UnlockOptions {
                 addr,
                 fingerprint: args.fingerprint,
-                token: args.token,
+                token: if args.token_stdin { Some(read_token_from_stdin()?) } else { args.token },
                 alias: args.alias,
                 tofu: args.tofu,
                 persist_known_host: true,
@@ -849,6 +894,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
                 fps: args.fps,
                 enable_input: args.enable_input,
                 token_override: None,
+                control_ipc: host::HostControlIpcMode::Disabled,
                 ephemeral: true,
                 monitor: None,
                 unattended: false,
@@ -950,10 +996,70 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
     }
 }
 
-fn load_default_known_hosts() -> Result<Option<KnownHosts>> {
-    default_config_dir()
-        .map(|dir| KnownHosts::load(dir.join("known_hosts")))
-        .transpose()
+fn read_token_from_stdin() -> Result<String> {
+    read_token(std::io::stdin().lock())
+}
+
+fn read_token(input: impl std::io::BufRead) -> Result<String> {
+    use std::io::BufRead;
+    const MAX: usize = 4096;
+    let mut line = String::with_capacity(MAX + 2);
+    let result = input.take((MAX + 2) as u64).read_line(&mut line);
+    let secret = host::PasswordScrub(&mut line);
+    result.context("read pairing token")?;
+    let token = match secret.0.strip_suffix('\n') {
+        Some(s) => s.strip_suffix('\r').unwrap_or(s),
+        None => &*secret.0,
+    };
+    anyhow::ensure!(token.len() <= MAX, "pairing token too long");
+    localdesk_transport::validate_pairing_token(token)?;
+    Ok(token.to_owned())
+}
+
+async fn run_host_ctl(args: HostCtlArgs) -> Result<()> {
+    let endpoint = match args.socket {
+        Some(path) => ControlEndpoint::custom(path),
+        None => ControlEndpoint::default_host_endpoint()?,
+    };
+    let req = match args.action {
+        HostCtlAction::Status => ControlRequest::GetStatus,
+        HostCtlAction::Pairing => ControlRequest::GetPairingInfo,
+        HostCtlAction::SwitchMonitor { index } => ControlRequest::SwitchMonitor { index },
+        HostCtlAction::RotateToken { kick } => ControlRequest::RotateToken { kick_current: kick },
+        HostCtlAction::DisconnectViewer => ControlRequest::DisconnectViewer,
+        HostCtlAction::Shutdown => ControlRequest::Shutdown,
+    };
+    let reply = HostControlClient::call(&endpoint, req, std::time::Duration::from_secs(5)).await?;
+    let payload = match reply {
+        ControlResponse::Ok(payload) => payload,
+        ControlResponse::Err { code, .. } => {
+            let reason = match code.as_str() {
+                "ERR_UNAUTHORIZED" => "unauthorized",
+                "ERR_BAD_REQUEST" => "invalid control request",
+                "ERR_SWITCH_MONITOR" => "monitor switch failed",
+                "ERR_ROTATE_TOKEN" => "could not rotate pairing token",
+                _ => "host control request failed",
+            };
+            anyhow::bail!("{reason}")
+        }
+    };
+    // The client verifies the response kind before exposing any payload.
+    let json = match payload {
+        ControlPayload::Status(v) => serde_json::to_value(v)?,
+        ControlPayload::Pairing(v) => serde_json::to_value(v)?,
+        ControlPayload::SwitchMonitor(v) => serde_json::to_value(v)?,
+        ControlPayload::RotateToken { rotated, disconnected } => serde_json::json!({
+            "rotated": rotated, "disconnected": disconnected,
+        }),
+        ControlPayload::DisconnectViewer(v) => serde_json::to_value(v)?,
+        ControlPayload::Shutdown(v) => serde_json::to_value(v)?,
+    };
+    if args.json {
+        println!("{json}");
+    } else {
+        println!("{json:#}");
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_host_target(
@@ -961,51 +1067,19 @@ pub(crate) fn resolve_host_target(
     addr: Option<&str>,
     kh: Option<&KnownHosts>,
 ) -> Result<SocketAddr> {
-    let t = target.map(str::trim).filter(|s| !s.is_empty());
-    let a = addr.map(str::trim).filter(|s| !s.is_empty());
-    let raw = match (t, a) {
-        (Some(tv), Some(av)) if !tv.eq_ignore_ascii_case(av) => {
-            return Err(viewer::ViewerConfigError::InvalidTarget)
-                .with_context(|| format!("conflicting target '{tv}' and --addr '{av}'; pass only one"))
-        }
-        (Some(tv), _) => tv,
-        (None, Some(av)) => av,
-        (None, None) => {
-            return Err(viewer::ViewerConfigError::InvalidTarget).context(
-                "missing host target: pass `<ALIAS|IP:PORT>` or `--addr <IP:PORT>` (see `localdesk hosts`)"
-            )
-        }
-    };
-    if let Ok(sock) = raw.parse::<SocketAddr>() {
-        return Ok(sock);
+    use hosts::TargetResolveError::*;
+    use viewer::ViewerConfigError;
+    match hosts::resolve_host_target(target, addr, kh) {
+        Ok(addr) => Ok(addr),
+        Err(MissingTarget) => Err(ViewerConfigError::InvalidTarget).context(
+            "missing host target: pass `<ALIAS|IP:PORT>` or `--addr <IP:PORT>` (see `localdesk hosts`)"
+        ),
+        Err(ConflictingTarget { target, addr }) => Err(ViewerConfigError::InvalidTarget)
+            .with_context(|| format!("conflicting target '{target}' and --addr '{addr}'; pass only one")),
+        Err(UnknownHost(raw)) => Err(ViewerConfigError::UnknownHost(raw.clone())).with_context(|| format!(
+            "unknown host alias or invalid socket address '{raw}'; pass `<IP:PORT>` or check `localdesk hosts`"
+        )),
     }
-    if let Some((sock, _)) = kh.and_then(|k| k.find_by_alias(raw)) {
-        return Ok(sock);
-    }
-    Err(viewer::ViewerConfigError::UnknownHost(raw.to_owned())).with_context(|| format!(
-        "unknown host alias or invalid socket address '{raw}'; pass `<IP:PORT>` or check `localdesk hosts`"
-    ))
-}
-
-fn format_hosts_table(kh: &KnownHosts) -> String {
-    if kh.entries().is_empty() {
-        return format!("No saved hosts in {}.\n", kh.path().display());
-    }
-    let mut out = format!("{:<18} {:<24} {}\n", "ALIAS", "ADDRESS", "FINGERPRINT");
-    for (addr, entry) in kh.entries() {
-        let alias = entry.alias.as_deref().unwrap_or("-");
-        let fp_short = if entry.fingerprint.len() > 24 {
-            format!(
-                "{}...{}",
-                &entry.fingerprint[..12],
-                &entry.fingerprint[entry.fingerprint.len() - 8..]
-            )
-        } else {
-            entry.fingerprint.clone()
-        };
-        out.push_str(&format!("{:<18} {:<24} {}\n", alias, addr, fp_short));
-    }
-    out
 }
 
 fn run_hosts(args: HostsArgs) -> Result<()> {
@@ -1018,15 +1092,13 @@ fn run_hosts(args: HostsArgs) -> Result<()> {
         }
         HostsAction::Alias { target, alias } => {
             let addr = resolve_host_target(Some(&target), None, Some(&kh))?;
-            kh.set_alias(addr, Some(alias.clone()))?;
-            kh.save()?;
+            hosts::set_host_alias(&mut kh, addr, alias.clone())?;
             println!("Set alias '{alias}' -> {addr}");
             Ok(())
         }
         HostsAction::Unalias { target } => {
             let addr = resolve_host_target(Some(&target), None, Some(&kh))?;
-            kh.set_alias(addr, None)?;
-            kh.save()?;
+            hosts::remove_host_alias(&mut kh, addr)?;
             println!("Removed alias for {addr}");
             Ok(())
         }
@@ -1034,73 +1106,8 @@ fn run_hosts(args: HostsArgs) -> Result<()> {
 }
 
 async fn run_monitors() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let monitors = localdesk_capture_linux::list_wayland_monitors().await?;
-        if monitors.is_empty() {
-            println!("No active Wayland monitors reported by Mutter DisplayConfig.");
-            return Ok(());
-        }
-        println!(
-            "{:<5} {:<12} {:<24} {:<18} {:<12} {:<6} PRIMARY",
-            "INDEX", "CONNECTOR", "MODEL", "MODE", "POSITION", "SCALE"
-        );
-        for m in &monitors {
-            let model = format!("{} {}", m.vendor, m.product);
-            let mode = format!("{}x{}@{:.3}Hz", m.width, m.height, m.refresh_hz);
-            let pos = format!("{},{}", m.left, m.top);
-            println!(
-                "{:<5} {:<12} {:<24} {:<18} {:<12} {:<6.2} {}",
-                m.index,
-                m.connector,
-                model.trim(),
-                mode,
-                pos,
-                m.scale,
-                if m.is_primary { "yes" } else { "no" }
-            );
-        }
-        println!(
-            "Note: GNOME Wayland ScreenCast selects monitors via the portal dialog; run `localdesk authorize-monitors` to update saved monitors cleanly, or `localdesk host --monitor reselect`."
-        );
-        Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let monitors = localdesk_capture_windows::list_dxgi_monitors()?;
-        if monitors.is_empty() {
-            println!("No attached DXGI desktop monitors found.");
-            return Ok(());
-        }
-        println!(
-            "{:<5} {:<16} {:<32} {:<12} {:<12} PRIMARY",
-            "INDEX", "NAME", "ADAPTER", "RESOLUTION", "POSITION"
-        );
-        for m in &monitors {
-            let res = format!("{}x{}", m.bounds.width, m.bounds.height);
-            let pos = format!("{},{}", m.bounds.left, m.bounds.top);
-            println!(
-                "{:<5} {:<16} {:<32} {:<12} {:<12} {}",
-                m.index,
-                m.name,
-                m.adapter_name,
-                res,
-                pos,
-                if m.is_primary { "yes" } else { "no" }
-            );
-        }
-        println!(
-            "Hint: pass `localdesk host --monitor <INDEX|NAME|primary>` (default selects primary)."
-        );
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        println!("Monitor enumeration is only implemented on Linux (Wayland) and Windows (DXGI).");
-        Ok(())
-    }
+    print!("{}", monitors::format_monitors_table(&monitors::list_local_monitors().await?));
+    Ok(())
 }
 
 async fn run_authorize_monitors(view_only: bool) -> Result<()> {
@@ -1133,212 +1140,34 @@ async fn run_authorize_monitors(view_only: bool) -> Result<()> {
 }
 
 async fn run_doctor() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let r = localdesk_capture_linux::inspect_wayland_unattended_readiness().await;
-        let mut fail_count = 0usize;
-        let mut warn_count = 0usize;
-
-        println!("LocalDesk Linux Wayland Unattended Doctor");
-        println!("-----------------------------------------");
-
-        let is_wayland = r.session_type.as_deref() == Some("wayland") && r.wayland_display.is_some();
-        if is_wayland {
-            println!(
-                "[PASS] Graphical session: XDG_SESSION_TYPE=wayland, WAYLAND_DISPLAY={}",
-                r.wayland_display.as_deref().unwrap_or("")
-            );
-        } else {
-            fail_count += 1;
-            println!(
-                "[FAIL] Graphical session: XDG_SESSION_TYPE={}, WAYLAND_DISPLAY={} (run inside a GNOME Wayland user session)",
-                r.session_type.as_deref().unwrap_or("<unset>"),
-                r.wayland_display.as_deref().unwrap_or("<unset>")
-            );
-        }
-
-        if r.portal_reachable {
-            println!("[PASS] Desktop portal: org.freedesktop.portal.Desktop reachable on session D-Bus");
-        } else {
-            fail_count += 1;
-            println!("[FAIL] Desktop portal: org.freedesktop.portal.Desktop not reachable on session D-Bus");
-        }
-
-        let rd_path = r
-            .rd_token
-            .path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "<unknown>".to_string());
-        if r.rd_token.non_empty && r.rd_token.mode_0600_ok {
-            println!("[PASS] RemoteDesktop restore_token: present and 0600 ({rd_path})");
-        } else if r.rd_token.non_empty {
-            warn_count += 1;
-            println!("[WARN] RemoteDesktop restore_token: present at {rd_path}, expected mode 0600");
-        } else {
-            fail_count += 1;
-            println!(
-                "[FAIL] RemoteDesktop restore_token missing ({rd_path}); run `localdesk host` interactively once in the desktop session and grant share consent"
-            );
-        }
-
-        if r.sc_token.non_empty {
-            let sc_path = r
-                .sc_token
-                .path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<unknown>".to_string());
-            println!("[PASS] ScreenCast restore_token (screen-only fallback): present ({sc_path})");
-        }
-
-        match &r.monitors {
-            Ok(ms) if !ms.is_empty() => {
-                let summary: Vec<String> = ms
-                    .iter()
-                    .map(|m| format!("{} ({}x{})", m.connector, m.width, m.height))
-                    .collect();
-                println!("[PASS] Display outputs: {}", summary.join(", "));
-            }
-            Ok(_) => {
-                fail_count += 1;
-                println!("[FAIL] Display outputs: Mutter DisplayConfig reported 0 active monitors");
-            }
-            Err(err) => {
-                warn_count += 1;
-                println!("[WARN] Display outputs: failed to query Mutter DisplayConfig ({err})");
-            }
-        }
-
-        if r.can_unlock_gdm {
-            let lock_hint = match r.screen_locked {
-                Some(true) => "currently locked",
-                Some(false) => "currently unlocked",
-                None => "lock state unknown",
-            };
-            println!("[PASS] GDM remote unlock: org.gnome.DisplayManager reachable ({lock_hint})");
-        } else {
-            warn_count += 1;
-            println!("[WARN] GDM remote unlock: org.gnome.DisplayManager unavailable on system bus");
-        }
-
-        let host_enabled = r.host_service_enabled.as_deref().unwrap_or("unknown");
-        let host_active = r.host_service_active.as_deref().unwrap_or("unknown");
-        if host_enabled == "enabled" && host_active == "active" {
-            println!("[PASS] systemd --user unit: localdesk-host.service is enabled & active");
-        } else {
-            warn_count += 1;
-            println!(
-                "[WARN] systemd --user unit: localdesk-host.service (enabled={host_enabled}, active={host_active}); install via ./scripts/install-linux-user-service.sh --install"
-            );
-        }
-
-        let autologin_ok = match (&r.gdm_autologin, &r.current_user) {
-            (Some(cfg), Some(user)) => cfg.enabled && cfg.user.as_deref() == Some(user.as_str()),
-            (Some(cfg), None) => cfg.enabled && cfg.user.is_some(),
-            _ => false,
-        };
-        let autolock_enabled = r.autolock_service_enabled.as_deref().unwrap_or("unknown");
-        if autologin_ok && autolock_enabled == "enabled" {
-            println!(
-                "[PASS] Cold-reboot auto-login + lock: GDM AutomaticLogin={} and localdesk-autolock.service enabled",
-                r.gdm_autologin
-                    .as_ref()
-                    .and_then(|c| c.user.as_deref())
-                    .unwrap_or("<user>")
-            );
-        } else {
-            warn_count += 1;
-            let conf_str = r
-                .gdm_conf_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "/etc/gdm3/custom.conf".to_string());
-            println!(
-                "[WARN] Cold-reboot auto-login + lock incomplete (GDM autologin={}, localdesk-autolock.service={autolock_enabled}); for headless reboot recovery, enable AutomaticLogin in {conf_str} and install --with-autolock",
-                if autologin_ok { "ok" } else { "not configured" }
-            );
-        }
-
-        println!("-----------------------------------------");
-        println!("Summary: {fail_count} blocking failure(s), {warn_count} warning(s)");
-        if fail_count > 0 {
-            anyhow::bail!("doctor found {fail_count} blocking issue(s)");
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let r = localdesk_capture_windows::inspect_windows_host_readiness();
-        let mut warn_count = 0usize;
-
-        println!("LocalDesk Windows Host Doctor");
-        println!("-----------------------------");
-
-        match r.integrity_level {
-            Some(il) if il.is_elevated_or_higher() => {
-                println!(
-                    "[PASS] Process integrity level: {il} (elevated apps such as v2rayN/Task Manager can receive input)"
-                );
-            }
-            Some(il) => {
-                warn_count += 1;
-                println!(
-                    "[WARN] Process integrity level: {il} (Windows UIPI will block SendInput to elevated windows such as v2rayN/Task Manager)"
-                );
-                println!(
-                    "       Fix: re-register logon task with -RunLevel Highest via scripts/install-win11-logon-task.ps1 or run as administrator"
-                );
-            }
-            None => {
-                warn_count += 1;
-                println!("[WARN] Process integrity level: unknown (failed to query process token)");
-            }
-        }
-
-        match &r.input_desktop {
-            localdesk_capture_windows::InputDesktopProbe::DefaultDesktop => {
-                println!("[PASS] Input desktop: Default (interactive user desktop active)");
-            }
-            localdesk_capture_windows::InputDesktopProbe::NonDefaultDesktop(name) => {
-                warn_count += 1;
-                println!(
-                    "[WARN] Input desktop: {} (Secure Desktop active; Option A interactive Host cannot inject into UAC/Winlogon)",
-                    localdesk_capture_windows::sanitize_ascii_label(name, 32)
-                );
-            }
-            localdesk_capture_windows::InputDesktopProbe::AccessDenied => {
-                warn_count += 1;
-                println!(
-                    "[WARN] Input desktop: AccessDenied (Secure Desktop / UAC / lock screen active)"
-                );
-            }
-            localdesk_capture_windows::InputDesktopProbe::Failed(err) => {
-                warn_count += 1;
-                println!("[WARN] Input desktop: OpenInputDesktop failed (win32_err={err})");
-            }
-        }
-
-        println!(
-            "[INFO] Scope note: interactive High IL covers elevated desktop apps; UAC Secure Desktop (Winlogon) requires a SYSTEM service."
-        );
-        println!("-----------------------------");
-        println!("Summary: {warn_count} warning(s)");
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        println!("`localdesk doctor` checks apply only to Linux and Windows.");
-        Ok(())
-    }
+    let report = doctor::collect_doctor_report().await;
+    print!("{}", doctor::format_doctor_report(&report));
+    anyhow::ensure!(report.blocking_count == 0, "doctor found {} blocking issue(s)", report.blocking_count);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use localdesk_transport::KnownHostEntry;
+
+    #[test]
+    fn token_stdin_excludes_argv_and_rejects_malformed_input() -> Result<()> {
+        for cmd in ["viewer", "unlock"] {
+            Cli::try_parse_from(["localdesk", cmd, "--token-stdin"])?;
+            let err = Cli::try_parse_from(["localdesk", cmd, "--token-stdin", "--token", "canary"])
+                .err().context("conflicting credentials accepted")?;
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert!(!err.to_string().contains("canary"));
+        }
+        for line in ["", "\n", " x\n", "a b\n", "a\r\r\n", "abc\t", "a\x01", "a\0", "x\r"] {
+            assert!(read_token(line.as_bytes()).is_err());
+        }
+        assert!(read_token("x".repeat(4097).as_bytes()).is_err());
+        assert!(read_token(b"ok\r\nnext".as_slice())? == "ok");
+        assert!(read_token(b"ok".as_slice())? == "ok");
+        Ok(())
+    }
 
     #[test]
     fn resolution_cli_opt_in_and_watchdog() -> Result<()> {
@@ -1380,6 +1209,7 @@ mod tests {
             "authorize-monitors",
             "doctor",
             "hosts",
+            "host-ctl status",
         ] {
             assert!(matches!(classify(args), Dispatch::Immediate(_)), "{args}");
         }
@@ -1400,6 +1230,7 @@ mod tests {
     #[test]
     fn only_json_output_reserves_stdout_for_benchmark_results() {
         for args in [
+            &["host-ctl", "status"][..],
             &["bench", "local"][..],
             &["bench", "local", "--out", "report.json"],
             &["bench", "remote", "127.0.0.1:9443", "--headless"],
