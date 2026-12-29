@@ -210,7 +210,7 @@ impl HostIdentity {
             (fresh.cert_der, fresh.key_der)
         };
 
-        let fingerprint_sha256 = hex_encode(&Sha256::digest(cert_der.as_ref()));
+        let fingerprint_sha256 = certificate_fingerprint(cert_der.as_ref());
 
         let pairing_token = if let Some(override_tok) = token_override {
             let trimmed = override_tok.trim();
@@ -522,6 +522,15 @@ impl KnownHosts {
         }
         write_private_file(&self.path, buf.as_bytes(), true)
     }
+}
+
+/// Fingerprint a stored DER certificate without loading the private key.
+pub fn certificate_fingerprint(der: &[u8]) -> String {
+    hex_encode(&Sha256::digest(der))
+}
+
+pub fn generate_pairing_token() -> String {
+    random_pairing_token()
 }
 
 fn random_pairing_token() -> String {
@@ -1628,6 +1637,7 @@ pub struct QuicHost {
     endpoint: quinn::Endpoint,
     settings: EndpointSettings,
     identity: HostIdentity,
+    pairing_token: RwLock<String>,
     host_info: RwLock<HostInfo>,
 }
 
@@ -1668,6 +1678,7 @@ impl QuicHost {
         Ok(Self {
             endpoint,
             settings,
+            pairing_token: RwLock::new(identity.pairing_token.clone()),
             identity,
             capabilities: HostCapabilities {
                 supported_profiles: vec![StreamProfile { codec: host_info.codec, chroma: host_info.chroma }],
@@ -1681,6 +1692,17 @@ impl QuicHost {
         Ok(self.endpoint.local_addr()?)
     }
 
+    pub fn current_pairing_token(&self) -> String {
+        self.pairing_token.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_pairing_token(&self, token: String) -> Result<()> {
+        validate_pairing_token(&token)?;
+        *self.pairing_token.write().unwrap_or_else(|e| e.into_inner()) = token;
+        Ok(())
+    }
+
+    /// Initial identity. Use current_pairing_token for live pairing.
     pub fn identity(&self) -> &HostIdentity {
         &self.identity
     }
@@ -1751,7 +1773,7 @@ impl QuicHost {
             };
             let info = self.host_info();
             let require_inline_headers = capabilities.as_ref().is_some_and(|caps| caps.require_inline_headers);
-            let result = if token != self.identity.pairing_token {
+            let result = if token != self.current_pairing_token() {
                 Err("invalid pairing token".to_owned())
             } else if let Some(caps) = capabilities {
                 if client_name == UNLOCK_CLIENT_NAME {
@@ -2805,6 +2827,27 @@ mod tests {
         assert!(!quic_use_bbr_from_env(Some(" CUBIC ")));
         assert!(quic_use_bbr_from_env(Some("bbr")));
         assert!(quic_use_bbr_from_env(Some(" BBR ")));
+    }
+
+    #[tokio::test]
+    async fn live_pairing_rotation() -> Result<()> {
+        let (host, identity, addr) = pointer_test_host(EndpointSettings::default())?;
+        host.set_pairing_token("135790".into())?;
+        for invalid in ["", " ", "a b", "a\x01"] {
+            assert!(host.set_pairing_token(invalid.into()).is_err());
+        }
+        assert!(host.current_pairing_token() == "135790");
+        assert!(host.identity().pairing_token == identity.pairing_token);
+        let (old, client) = tokio::join!(host.accept(),
+            QuicClient::connect(addr, &identity.fingerprint_sha256, &identity.pairing_token, "test"));
+        assert!(old.is_err(), "old credential still accepted");
+        let err = client.err().context("expected rejection")?;
+        assert_eq!(err.downcast_ref::<PairingRejectedError>().context("reject")?.reason, "invalid pairing token");
+        let (new, client) = tokio::join!(host.accept(),
+            QuicClient::connect(addr, &identity.fingerprint_sha256, "135790", "test"));
+        new?;
+        client?;
+        Ok(())
     }
 
     fn pointer_test_host(
