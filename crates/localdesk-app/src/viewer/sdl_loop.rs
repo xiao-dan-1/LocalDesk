@@ -4,30 +4,34 @@ use super::{
     clipboard::ViewerClipboardSync,
     compute_viewport_rect,
     display::{
-        collect_osd_snapshot, osd_renderer, present_frame_timed, render_osd_only,
+        collect_osd_snapshot, osd_renderer, present_frame_with_panels, render_osd_only,
         render_viewport_with_cursor, toggle_fullscreen, toggle_one_to_one, CachedOverlayCursor,
         CachedOverlayOsd, OsdViewState, ViewerCursorController, ViewerRenderPref,
     },
     fit_window_size, format_viewer_title,
     input::{emit_ephemeral_mouse_move, emit_key, sdl_mouse_button, MOUSE_COALESCE_INTERVAL},
-    viewer_shortcut, present_frame, push_recycled_frame_buf,
+    push_recycled_frame_buf,
     shared::{lock_unpoison, CursorSnapshot, SessionUiSnapshot, ViewerWakeEvent},
     should_forward_sdl_key, should_hide_local_cursor, should_stop_text_input,
+    toolbar::{Pointer, ToolbarAction, ToolbarContext, ToolbarRasterCache, ViewerToolbarState},
     ui_state::{OsdMode, SdlUiController, SessionChange},
-    viewer_event_wait_ms, viewer_sdl_hints,
-    window::{next_monitor_from_meta, refresh_viewer_title, ViewerKeyGrab, ViewerTitleState},
+    viewer_event_wait_ms, viewer_sdl_hints, viewer_shortcut,
+    window::{
+        active_monitor_position, next_monitor_from_meta, refresh_viewer_title, ViewerKeyGrab,
+        ViewerTitleState,
+    },
     window_pos_to_normalized, MouseCoalescer, OverlayPosition, SdlCreator, SdlTexTarget,
-    ViewCursorOverlay, ViewOsdOverlay, ViewerDisplay, ViewerRedrawState, ViewerTitleParams,
-    ViewerUiShared,
+    ViewCursorOverlay, ViewerDisplay, ViewerRedrawState, ViewerTitleParams, ViewerUiShared,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-use crate::cuda_gl::{GlCursorOverlay, GlHudOverlay};
+use crate::cuda_gl::{GlCursorOverlay, GlHudOverlay, GlOverlays};
 use crate::decode_profile::RenderTimes;
 use crate::osd::{
     choose_osd_scale, format_input_block_banner_rows, format_osd_lines, OsdRasterCache, OsdSampler,
 };
 use crate::pli::PliRequest;
 use anyhow::{anyhow, Result};
+use localdesk_control::shortcuts::ViewerShortcutAction as Shortcut;
 use localdesk_core::{LatencyStats, RawFrame};
 use localdesk_media::DecodedFrame;
 use localdesk_proto::keymap::{hid_to_evdev, HID_KEY_RIGHT_CTRL};
@@ -35,7 +39,6 @@ use localdesk_proto::{
     unix_now_us, ControlMsg, InputEvent, InputStateTracker, PixelFormat, PointerAction,
 };
 use sdl2::event::{Event, WindowEvent};
-use localdesk_control::shortcuts::ViewerShortcutAction as Shortcut;
 use sdl2::mouse::MouseWheelDirection;
 use sdl2::pixels::PixelFormatEnum;
 use std::sync::atomic::Ordering;
@@ -61,6 +64,9 @@ struct Desktop<'a> {
     wheel_has_position: bool,
     cursor_ctrl: ViewerCursorController<'a>,
     overlay_cursor: Option<CachedOverlayCursor<'a>>,
+    toolbar: ViewerToolbarState,
+    toolbar_cache: ToolbarRasterCache,
+    overlay_toolbar: Option<CachedOverlayOsd<'a>>,
     osd_sampler: OsdSampler,
     osd_cache: OsdRasterCache,
     overlay_osd: Option<CachedOverlayOsd<'a>>,
@@ -176,6 +182,9 @@ pub(super) fn run_sdl_inner(
         wheel_has_position,
         cursor_ctrl: ViewerCursorController::new(&mouse_util),
         overlay_cursor: None,
+        toolbar: ViewerToolbarState::default(),
+        toolbar_cache: ToolbarRasterCache::default(),
+        overlay_toolbar: None,
         osd_sampler: OsdSampler::new(),
         osd_cache: OsdRasterCache::new(),
         overlay_osd: None,
@@ -220,6 +229,7 @@ pub(super) fn run_sdl_inner(
             state.osd = desktop.ui.osd_mode() == OsdMode::Full;
         }
         desktop.poll_input();
+        desktop.sync_toolbar(Instant::now())?;
         let cursor = desktop.sync_cursor();
         desktop.sync_osd(Instant::now());
         if desktop.present(cursor)? == PresentStatus::Deferred {
@@ -337,6 +347,7 @@ impl Desktop<'_> {
     }
 
     fn lose_focus(&mut self, hidden: bool) {
+        self.toolbar.hide_immediately();
         let grabbed = self.ui.grabbed();
         if hidden {
             if self.ui.on_minimized_or_hidden() {
@@ -380,6 +391,7 @@ impl Desktop<'_> {
                 self.ui.on_window_resized_or_exposed();
             }
             WindowEvent::Leave => {
+                self.toolbar.hide_immediately();
                 self.ui.mouse_in_viewport = false;
                 self.ui.local_mouse_pos = None;
             }
@@ -447,9 +459,132 @@ impl Desktop<'_> {
         }
     }
 
+    fn apply_keyboard_grab(&mut self) {
+        let grabbed = self.ui.grabbed();
+        self.toolbar.hide_immediately();
+        self.key_grab
+            .set_grabbed(self.display.window_mut(), grabbed);
+        self.release_all();
+        info!(target: super::LOG_TARGET, grabbed, "viewer keyboard grab state changed");
+        self.sync_title();
+    }
+
+    fn drawable_size(&self) -> (u32, u32) {
+        match &self.display {
+            ViewerDisplay::Sdl(c) => c.output_size().unwrap_or_else(|_| c.window().size()),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            ViewerDisplay::CudaGl(gl) => gl.window().drawable_size(),
+        }
+    }
+
+    fn sync_toolbar_context(&mut self, now: Instant) {
+        let (monitor_count, active_monitor_pos) = {
+            let g = lock_unpoison(&self.shared.display.display_meta);
+            (
+                g.monitors.len(),
+                active_monitor_position(&g.monitors, g.active_monitor).unwrap_or(0),
+            )
+        };
+        let context = ToolbarContext {
+            enable_input: self.enable_input,
+            connected: self.ui.connected(),
+            grabbed: self.ui.grabbed(),
+            fullscreen: self.fullscreen,
+            one_to_one: self.one_to_one,
+            osd_enabled: self.ui.osd_mode() == OsdMode::Full,
+            monitor_count,
+            active_monitor_pos,
+        };
+        self.toolbar.sync_context(
+            context,
+            self.display.window().size(),
+            self.drawable_size(),
+            now,
+        );
+    }
+
+    fn sync_toolbar(&mut self, now: Instant) -> Result<()> {
+        self.toolbar.poll_timeout(now);
+        if self.toolbar.visible() {
+            self.sync_toolbar_context(now);
+        }
+        if self.toolbar_cache.update(&self.toolbar) {
+            if let Some((size, version, rgba)) = self.toolbar_cache.image() {
+                CachedOverlayOsd::sync(
+                    &mut self.overlay_toolbar,
+                    self.texture_creator,
+                    size,
+                    version,
+                    rgba,
+                )?;
+            } else {
+                self.overlay_toolbar = None;
+            }
+            self.redraw_state.request_redraw();
+        }
+        Ok(())
+    }
+
+    /// None forwards the event. Some owns the event locally and carries the quit flag.
+    fn handle_toolbar_event(&mut self, event: &Event, now: Instant) -> Option<bool> {
+        let (pointer, point) = match *event {
+            Event::MouseMotion { x, y, .. } => (Pointer::Motion, Some((x, y))),
+            Event::MouseButtonDown {
+                mouse_btn, x, y, ..
+            } => (
+                Pointer::Down {
+                    button: mouse_btn as u8,
+                    primary: mouse_btn == sdl2::mouse::MouseButton::Left,
+                },
+                Some((x, y)),
+            ),
+            Event::MouseButtonUp {
+                mouse_btn, x, y, ..
+            } => (Pointer::Up(mouse_btn as u8), Some((x, y))),
+            Event::MouseWheel {
+                mouse_x, mouse_y, ..
+            } => (
+                Pointer::Wheel,
+                self.wheel_has_position.then_some((mouse_x, mouse_y)),
+            ),
+            _ => return None,
+        };
+        if !self.toolbar.visible()
+            && !matches!(pointer, Pointer::Up(_))
+            && (self.ui.grabbed()
+                || !self.ui.focused()
+                || point.is_none_or(|(_, y)| !ViewerToolbarState::near_top(y)))
+        {
+            return None;
+        }
+        self.sync_toolbar_context(now);
+        let result = self
+            .toolbar
+            .pointer(pointer, point, self.tracker.has_pressed_buttons(), now);
+        if !result.consumed {
+            return None;
+        }
+        match result.action {
+            Some(ToolbarAction::SwitchMonitor) => self.shortcut(Shortcut::SwitchMonitor),
+            Some(ToolbarAction::ToggleFullscreen) => self.shortcut(Shortcut::ToggleFullscreen),
+            Some(ToolbarAction::ToggleOneToOne) => self.shortcut(Shortcut::ToggleOneToOne),
+            Some(ToolbarAction::ToggleOsd) => self.shortcut(Shortcut::ToggleOsd),
+            Some(ToolbarAction::GrabKeyboard) => {
+                self.ui.on_grab_toggled();
+                self.apply_keyboard_grab();
+            }
+            Some(ToolbarAction::Disconnect) => return Some(true),
+            None => {}
+        }
+        Some(false)
+    }
+
     // Return true only for a local quit request.
     fn handle_event(&mut self, event: Event) -> bool {
         let now = Instant::now();
+        if let Some(quit) = self.handle_toolbar_event(&event, now) {
+            return quit;
+        }
         let active = self.enable_input && self.ui.connected();
         match event {
             Event::Quit { .. } => return true,
@@ -462,8 +597,13 @@ impl Desktop<'_> {
                 ..
             } => {
                 let action = viewer_shortcut(
-                    keycode, keymod, scancode.is_some_and(|sc| sc as u32 == HID_KEY_RIGHT_CTRL),
-                    self.enable_input, self.ui.grabbed(), self.ui.connected(), repeat,
+                    keycode,
+                    keymod,
+                    scancode.is_some_and(|sc| sc as u32 == HID_KEY_RIGHT_CTRL),
+                    self.enable_input,
+                    self.ui.grabbed(),
+                    self.ui.connected(),
+                    repeat,
                 );
                 match action {
                     Some(Shortcut::ExitDisconnected) => return true,
@@ -475,13 +615,11 @@ impl Desktop<'_> {
                 }
                 if let Some(sc) = scancode.filter(|_| active && !repeat) {
                     let hid = sc as i32 as u32;
-                    if self.ui.on_key_pressed(action == Some(Shortcut::ToggleKeyboardGrab), now) {
-                        let grabbed = self.ui.grabbed();
-                        self.key_grab
-                            .set_grabbed(self.display.window_mut(), grabbed);
-                        self.release_all();
-                        info!(target: super::LOG_TARGET, grabbed, "viewer keyboard grab state changed");
-                        self.sync_title();
+                    if self
+                        .ui
+                        .on_key_pressed(action == Some(Shortcut::ToggleKeyboardGrab), now)
+                    {
+                        self.apply_keyboard_grab();
                     } else {
                         self.forward_key(hid, true);
                     }
@@ -643,7 +781,11 @@ impl Desktop<'_> {
             .then(|| {
                 Duration::from_millis(250).saturating_sub(now.duration_since(self.last_clip_poll))
             });
-        viewer_event_wait_ms(mouse_due, clip_due, self.ui.osd_due_in(now))
+        let panel_due = [self.ui.osd_due_in(now), self.toolbar.next_due_in(now)]
+            .into_iter()
+            .flatten()
+            .min();
+        viewer_event_wait_ms(mouse_due, clip_due, panel_due)
     }
 
     fn sync_cursor(&mut self) -> (CursorSnapshot, Option<OverlayPosition>) {
@@ -651,7 +793,7 @@ impl Desktop<'_> {
             lock_unpoison(&self.shared.remote_cursor).snapshot_and_clear_dirty();
         let control_remote_cursor = should_hide_local_cursor(
             self.enable_input && self.ui.connected(),
-            self.ui.mouse_in_viewport,
+            self.ui.mouse_in_viewport && !self.toolbar.captures_pointer(),
             self.ui.focused(),
             self.ui.host_locked(),
             cursor_snap.active,
@@ -672,6 +814,7 @@ impl Desktop<'_> {
             self.redraw_state.request_redraw();
         }
         let show_overlay_cursor = !using_native_cursor
+            && !self.toolbar.captures_pointer()
             && self.ui.connected()
             && cursor_snap.active
             && cursor_snap.visible
@@ -734,11 +877,7 @@ impl Desktop<'_> {
         }
         self.ui.mark_osd_refreshed(now);
         let (lw, lh) = self.display.window().size();
-        let (dw, dh) = match &self.display {
-            ViewerDisplay::Sdl(c) => c.output_size().unwrap_or((lw, lh)),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            ViewerDisplay::CudaGl(gl) => gl.window().drawable_size(),
-        };
+        let (dw, dh) = self.drawable_size();
         let scale = choose_osd_scale(dw, dh, lw, lh);
         let rows = if self.ui.osd_mode() == OsdMode::Full {
             let renderer = osd_renderer(&self.display, &self.rname, self.last_frame_zero_copy);
@@ -763,39 +902,15 @@ impl Desktop<'_> {
             format_input_block_banner_rows(self.ui.input_block().unwrap_or(""))
         };
         if self.osd_cache.update(rows, scale) {
-            if let Some(tc) = self.texture_creator.get() {
-                let (ow, oh) = self.osd_cache.dimensions();
-                if ow > 0 && oh > 0 {
-                    let reuse = self
-                        .overlay_osd
-                        .as_ref()
-                        .is_some_and(|c| c.width == ow && c.height == oh);
-                    if reuse {
-                        if let Some(c) = self.overlay_osd.as_mut() {
-                            if c.texture
-                                .update(None, self.osd_cache.rgba(), (ow as usize) * 4)
-                                .is_ok()
-                            {
-                                c.version = self.osd_cache.version();
-                            }
-                        }
-                    } else if let Ok(mut tex) =
-                        tc.create_texture_streaming(PixelFormatEnum::RGBA32, ow, oh)
-                    {
-                        if tex
-                            .update(None, self.osd_cache.rgba(), (ow as usize) * 4)
-                            .is_ok()
-                        {
-                            tex.set_blend_mode(sdl2::render::BlendMode::Blend);
-                            self.overlay_osd = Some(CachedOverlayOsd {
-                                version: self.osd_cache.version(),
-                                width: ow,
-                                height: oh,
-                                texture: tex,
-                            });
-                        }
-                    }
-                }
+            if let Err(error) = CachedOverlayOsd::sync(
+                &mut self.overlay_osd,
+                self.texture_creator,
+                self.osd_cache.dimensions(),
+                self.osd_cache.version(),
+                self.osd_cache.rgba(),
+            ) {
+                self.overlay_osd = None;
+                tracing::warn!(%error, "failed to update SDL OSD texture");
             }
             self.redraw_state.request_redraw();
         }
@@ -846,14 +961,21 @@ impl Desktop<'_> {
             _ => None,
         };
 
-        let osd_overlay_ref = match (show_osd, self.overlay_osd.as_ref()) {
-            (true, Some(c)) if c.width > 0 && c.height > 0 => Some(ViewOsdOverlay {
-                tex: &c.texture,
-                width: c.width,
-                height: c.height,
-            }),
-            _ => None,
-        };
+        let osd_overlay_ref = self
+            .overlay_osd
+            .as_ref()
+            .filter(|_| show_osd)
+            .map(CachedOverlayOsd::view);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let gl_toolbar = self
+            .toolbar_cache
+            .image()
+            .map(|((width, height), version, rgba)| GlHudOverlay {
+                width,
+                height,
+                version,
+                rgba,
+            });
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let gl_hud_overlay = if show_osd {
             let (ow, oh) = self.osd_cache.dimensions();
@@ -871,6 +993,12 @@ impl Desktop<'_> {
             None
         };
 
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let overlays = GlOverlays {
+            hud: gl_hud_overlay.as_ref(),
+            toolbar: gl_toolbar.as_ref(),
+            cursor: gl_overlay.as_ref(),
+        };
         let mut resolution_changed = false;
         if let Some((mut frame, mut ts, decode_start_us, mut sample)) = maybe_frame {
             let fw = frame.width();
@@ -912,14 +1040,14 @@ impl Desktop<'_> {
                 &self.shared.prefer_cuda_zero_copy,
                 |gl, frame| {
                     let times = sample.as_mut().map(|p| p.render());
-                    let hud = gl_hud_overlay.as_ref();
-                    let cursor = gl_overlay.as_ref();
                     match frame {
                         DecodedFrame::Cuda(cuda) => {
-                            busy = !gl.try_present_cuda(cuda, hud, cursor, times)?;
+                            busy = !gl.try_present_cuda(cuda, overlays, times)?;
                             Ok(())
                         }
-                        DecodedFrame::Cpu(raw) => gl.present_cpu(raw, hud, cursor, times),
+                        DecodedFrame::Cpu(raw) => {
+                            gl.present_cpu_with_overlays(raw, overlays, times)
+                        }
                     }
                 },
             )? {
@@ -928,6 +1056,15 @@ impl Desktop<'_> {
                 self.tex_h = fh;
                 self.tex_format = PixelFormat::I420;
                 self.texture = self.display.sdl_texture(self.texture_creator, fw, fh)?;
+                if let Some((size, version, rgba)) = self.toolbar_cache.image() {
+                    CachedOverlayOsd::sync(
+                        &mut self.overlay_toolbar,
+                        self.texture_creator,
+                        size,
+                        version,
+                        rgba,
+                    )?;
+                }
 
                 if self.ui.grabbed() {
                     self.coalescer
@@ -961,7 +1098,7 @@ impl Desktop<'_> {
                     let ok = if let (Some(tc), Some(tex)) =
                         (self.texture_creator.get(), self.texture.as_mut())
                     {
-                        present_frame_timed(
+                        present_frame_with_panels(
                             canvas,
                             &mut SdlTexTarget {
                                 creator: tc,
@@ -972,6 +1109,10 @@ impl Desktop<'_> {
                             },
                             &raw,
                             osd_overlay_ref.as_ref(),
+                            self.overlay_toolbar
+                                .as_ref()
+                                .map(CachedOverlayOsd::view)
+                                .as_ref(),
                             overlay_ref.as_ref(),
                             sample.as_mut().map(|p| p.render()),
                         )?
@@ -1037,9 +1178,10 @@ impl Desktop<'_> {
             match &mut self.display {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 ViewerDisplay::CudaGl(gl) => {
-                    gl.redraw_current_surface(gl_hud_overlay.as_ref(), gl_overlay.as_ref());
+                    gl.redraw_current_surface(overlays);
                 }
                 ViewerDisplay::Sdl(canvas) => {
+                    let toolbar = self.overlay_toolbar.as_ref().map(CachedOverlayOsd::view);
                     if let (Some(frame), Some(tc), Some(tex)) = (
                         self.last_frame.as_ref(),
                         self.texture_creator.get(),
@@ -1055,10 +1197,11 @@ impl Desktop<'_> {
                                 frame.width,
                                 frame.height,
                                 osd_overlay_ref.as_ref(),
+                                toolbar.as_ref(),
                                 overlay_ref.as_ref(),
                             )?;
                         } else {
-                            let _ = present_frame(
+                            let _ = present_frame_with_panels(
                                 canvas,
                                 &mut SdlTexTarget {
                                     creator: tc,
@@ -1069,11 +1212,13 @@ impl Desktop<'_> {
                                 },
                                 frame,
                                 osd_overlay_ref.as_ref(),
+                                toolbar.as_ref(),
                                 overlay_ref.as_ref(),
+                                None,
                             )?;
                         }
-                    } else if let Some(osd) = osd_overlay_ref.as_ref() {
-                        render_osd_only(canvas, osd)?;
+                    } else {
+                        render_osd_only(canvas, osd_overlay_ref.as_ref(), toolbar.as_ref())?;
                     }
                 }
             }

@@ -15,7 +15,7 @@ pub(super) struct Device<'a> {
 
 pub(super) struct Objects {
     pub programs: [u32; 2],
-    pub overlays: [u32; 2],
+    pub overlays: [u32; 3],
     pub vao: u32,
 }
 
@@ -54,7 +54,7 @@ impl Cleanup for Device<'_> {
             for program in objects.programs {
                 (self.gl.delete_program)(program);
             }
-            (self.gl.delete_textures)(2, objects.overlays.as_ptr());
+            (self.gl.delete_textures)(objects.overlays.len() as i32, objects.overlays.as_ptr());
             (self.gl.delete_vertex_arrays)(1, &objects.vao);
         }
     }
@@ -263,7 +263,8 @@ mod tests {
         fn delete_planes(&self, _: &GlCurrent<Self>, _: &[u32; 3]) {
             self.deletes.set(self.deletes.get() + 1);
         }
-        fn delete_objects(&self, _: &GlCurrent<Self>, _: &Objects) {
+        fn delete_objects(&self, _: &GlCurrent<Self>, objects: &Objects) {
+            assert_eq!(objects.overlays, [3, 4, 6]);
             self.deletes.set(self.deletes.get() + 1);
         }
         fn push(&self, _: Handle) -> Result<()> {
@@ -329,7 +330,7 @@ mod tests {
                 &mut self.ctx,
                 &Objects {
                     programs: [1, 2],
-                    overlays: [3, 4],
+                    overlays: [3, 4, 6],
                     vao: 5,
                 },
             )

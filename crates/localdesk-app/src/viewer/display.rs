@@ -393,7 +393,58 @@ pub(super) struct CachedOverlayOsd<'a> {
     pub(super) texture: sdl2::render::Texture<'a>,
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_variables))]
+impl<'a> CachedOverlayOsd<'a> {
+    pub(super) fn view(&self) -> ViewOsdOverlay<'a, '_> {
+        ViewOsdOverlay {
+            tex: &self.texture,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    pub(super) fn sync(
+        slot: &mut Option<Self>,
+        creator: &'a SdlCreator,
+        (width, height): (u32, u32),
+        version: u64,
+        rgba: &[u8],
+    ) -> Result<()> {
+        let Some(tc) = creator.get() else {
+            return Ok(());
+        };
+        if width == 0 || height == 0 {
+            *slot = None;
+            return Ok(());
+        }
+        let pitch = width as usize * 4;
+        if let Some(c) = slot
+            .as_mut()
+            .filter(|c| c.width == width && c.height == height)
+        {
+            if c.version != version {
+                c.texture.update(None, rgba, pitch)?;
+                c.version = version;
+            }
+        } else {
+            let mut texture =
+                tc.create_texture_streaming(PixelFormatEnum::RGBA32, width, height)?;
+            texture.update(None, rgba, pitch)?;
+            texture.set_blend_mode(sdl2::render::BlendMode::Blend);
+            *slot = Some(Self {
+                version,
+                width,
+                height,
+                texture,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows")),
+    allow(unused_variables)
+)]
 pub(super) fn osd_renderer(display: &ViewerDisplay, rname: &str, zero_copy: bool) -> OsdRenderer {
     match display {
         ViewerDisplay::Sdl(_) => OsdRenderer::Sdl(format!("SDL ({rname})")),
@@ -553,6 +604,26 @@ pub(super) fn present_frame_timed<'a, 'ov>(
     frame: &RawFrame,
     osd_overlay: Option<&ViewOsdOverlay<'a, 'ov>>,
     cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
+    times: Option<&mut RenderTimes>,
+) -> Result<bool> {
+    present_frame_with_panels(
+        canvas,
+        target,
+        frame,
+        osd_overlay,
+        None,
+        cursor_overlay,
+        times,
+    )
+}
+
+pub(super) fn present_frame_with_panels<'a, 'ov>(
+    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+    target: &mut SdlTexTarget<'a, '_>,
+    frame: &RawFrame,
+    osd_overlay: Option<&ViewOsdOverlay<'a, 'ov>>,
+    toolbar: Option<&ViewOsdOverlay<'a, 'ov>>,
+    cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
     mut times: Option<&mut RenderTimes>,
 ) -> Result<bool> {
     let SdlTexTarget {
@@ -666,6 +737,7 @@ pub(super) fn present_frame_timed<'a, 'ov>(
             frame.width,
             frame.height,
             osd_overlay,
+            toolbar,
             cursor_overlay,
         )?;
         if let (Some(p), Some(t)) = (times, draw) {
@@ -675,18 +747,39 @@ pub(super) fn present_frame_timed<'a, 'ov>(
     Ok(uploaded)
 }
 
-pub(super) fn render_osd_only<'a, 'ov>(
+fn draw_panels(
     canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
-    osd: &ViewOsdOverlay<'a, 'ov>,
+    (w, h): (u32, u32),
+    osd: Option<&ViewOsdOverlay<'_, '_>>,
+    toolbar: Option<&ViewOsdOverlay<'_, '_>>,
 ) -> Result<()> {
-    let (out_w, out_h) = canvas
+    let mut copy = |panel: &ViewOsdOverlay<'_, '_>, (x, y, width, height)| {
+        canvas
+            .copy(panel.tex, None, Some(Rect::new(x, y, width, height)))
+            .map_err(|e| anyhow!("SDL2 panel copy failed: {e}"))
+    };
+    if let Some(o) = osd {
+        copy(o, compute_osd_rect(w, h, o.width, o.height))?;
+    }
+    if let Some(t) = toolbar {
+        copy(
+            t,
+            crate::viewport::compute_toolbar_rect(w, h, t.width, t.height),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn render_osd_only(
+    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+    osd: Option<&ViewOsdOverlay<'_, '_>>,
+    toolbar: Option<&ViewOsdOverlay<'_, '_>>,
+) -> Result<()> {
+    let output = canvas
         .output_size()
         .unwrap_or_else(|_| canvas.window().size());
-    let (ox, oy, ow, oh) = compute_osd_rect(out_w, out_h, osd.width, osd.height);
     canvas.clear();
-    canvas
-        .copy(osd.tex, None, Some(Rect::new(ox, oy, ow, oh)))
-        .map_err(|e| anyhow!("SDL2 OSD overlay copy failed: {e}"))?;
+    draw_panels(canvas, output, osd, toolbar)?;
     canvas.present();
     Ok(())
 }
@@ -697,6 +790,7 @@ pub(super) fn render_viewport_with_cursor<'a, 'ov>(
     frame_w: u32,
     frame_h: u32,
     osd_overlay: Option<&ViewOsdOverlay<'a, 'ov>>,
+    toolbar: Option<&ViewOsdOverlay<'a, 'ov>>,
     cursor_overlay: Option<&ViewCursorOverlay<'a, 'ov>>,
 ) -> Result<()> {
     let (out_w, out_h) = canvas
@@ -707,12 +801,7 @@ pub(super) fn render_viewport_with_cursor<'a, 'ov>(
     canvas
         .copy(texture, None, Some(Rect::new(vx, vy, vw, vh)))
         .map_err(|e| anyhow!("SDL2 canvas copy failed: {e}"))?;
-    if let Some(osd) = osd_overlay {
-        let (ox, oy, ow, oh) = compute_osd_rect(out_w, out_h, osd.width, osd.height);
-        canvas
-            .copy(osd.tex, None, Some(Rect::new(ox, oy, ow, oh)))
-            .map_err(|e| anyhow!("SDL2 OSD overlay copy failed: {e}"))?;
-    }
+    draw_panels(canvas, (out_w, out_h), osd_overlay, toolbar)?;
     if let Some(ov) = cursor_overlay {
         let dst = ov.position.cursor_rect(
             (frame_w, frame_h),
@@ -789,4 +878,41 @@ pub(crate) fn fit_window_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) ->
         ((src_w as f64 * scale).round() as u32).max(320),
         ((src_h as f64 * scale).round() as u32).max(240),
     )
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "run separately with SDL_VIDEODRIVER=dummy"]
+fn toolbar_sdl_software_readback() -> Result<()> {
+    let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
+    let video = sdl.video().map_err(anyhow::Error::msg)?;
+    let window = video.window("toolbar", 800, 600).hidden().build()?;
+    let mut canvas = window.into_canvas().software().build()?;
+    let creator = OnceCell::from(canvas.texture_creator());
+    let mut cache = None;
+    let color = [255, 17, 191, 255];
+    CachedOverlayOsd::sync(&mut cache, &creator, (520, 34), 1, &color.repeat(520 * 34))?;
+    // A stable version must keep the original texture even with different input bytes.
+    CachedOverlayOsd::sync(&mut cache, &creator, (520, 34), 1, &[])?;
+    let bar = cache.as_ref().map(CachedOverlayOsd::view);
+    let pixel = |c: &sdl2::render::Canvas<sdl2::video::Window>, x, y| {
+        c.read_pixels(Rect::new(x, y, 1, 1), PixelFormatEnum::RGBA32)
+            .map_err(anyhow::Error::msg)
+    };
+    render_osd_only(&mut canvas, None, bar.as_ref())?;
+    assert_eq!(pixel(&canvas, 140, 0)?, color);
+    assert_ne!(pixel(&canvas, 139, 0)?, color);
+    assert_ne!(pixel(&canvas, 400, 34)?, color);
+    let frame = [31, 125, 142, 255];
+    let mut texture = creator
+        .get()
+        .context("texture creator")?
+        .create_texture_streaming(PixelFormatEnum::RGBA32, 8, 6)?;
+    texture.update(None, &frame.repeat(48), 32)?;
+    render_viewport_with_cursor(&mut canvas, &texture, 8, 6, None, bar.as_ref(), None)?;
+    assert_eq!(pixel(&canvas, 400, 0)?, color);
+    assert_eq!(pixel(&canvas, 400, 300)?, frame);
+    render_osd_only(&mut canvas, None, None)?;
+    assert_ne!(pixel(&canvas, 400, 0)?, color);
+    Ok(())
 }

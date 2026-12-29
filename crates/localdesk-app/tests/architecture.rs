@@ -138,6 +138,7 @@ const REQUIRED: &[(&str, &str, Definition)] = &[
     ("transport", "AdmittedIncoming", Definition::Struct),
     ("transport::auth_limit", "PairingAuthLimiter", Definition::Struct),
     ("transport::auth_limit", "constant_time_eq", Definition::Function),
+    ("app::viewer::toolbar", "ViewerToolbarState", Definition::Struct),
     ("app::viewer::shared", "ViewerUiShared", Definition::Struct),
     (
         "app::viewer::sdl_loop",
@@ -909,6 +910,7 @@ fn architecture_injection_self_check() {
     let r = analyze(repo());
     let mut files = 0;
     let mut hits = 0;
+    let mut toolbar_covered = false;
     for (path, (module, dir, offsets)) in r.files {
         let dep = match module.split("::").take(2).collect::<Vec<_>>().as_slice() {
             ["app", "host"] => "viewer",
@@ -916,6 +918,7 @@ fn architecture_injection_self_check() {
             _ => continue,
         };
         files += 1;
+        toolbar_covered |= module == "app::viewer::toolbar";
         let src = fs::read_to_string(&path).unwrap();
         for (position, offset) in ["head", "middle", "tail"].into_iter().zip(offsets) {
             let mut text = src.clone();
@@ -935,7 +938,8 @@ fn architecture_injection_self_check() {
         "ARCH_INJECTION files={files} attempted={total} intercepted={hits} rate={:.1}%",
         100. * hits as f64 / total as f64
     );
-    assert!(files >= 24, "Host/Viewer coverage shrank to {files}");
+    assert!(toolbar_covered, "toolbar missing from injection probes");
+    assert!(files >= 25, "Host/Viewer coverage shrank to {files}");
     assert_eq!(hits, total);
 }
 
@@ -987,7 +991,11 @@ fn architecture_controls() {
 fn structure_controls() {
     for &(from, to) in EDGES {
         let scope = format!("app::{from}");
-        assert!(!fixture(&scope, &format!("use crate::{to};")).is_empty());
+        let errors = fixture(&scope, &format!("use crate::{to};"));
+        assert!(!errors.is_empty());
+        if from == "cuda_gl" {
+            println!("rejected {errors:?}");
+        }
         assert!(fixture(&scope, "use crate::other;").is_empty());
     }
     let long = format!("fn run_sdl_inner(){{{}}}", "\n".repeat(401));
@@ -1022,7 +1030,11 @@ fn structure_controls() {
         ),
         ("session::reorder::inner", too_many.as_str()),
     ] {
-        assert!(!fixture(scope, src).is_empty(), "{src}");
+        let errors = fixture(scope, src);
+        assert!(!errors.is_empty(), "{src}");
+        if src == long || src == many {
+            println!("rejected {errors:?}");
+        }
         assert!(fixture(scope, &format!("#[cfg(test)] mod mock {{ {src} }}")).is_empty());
     }
     for id in TELEMETRY {

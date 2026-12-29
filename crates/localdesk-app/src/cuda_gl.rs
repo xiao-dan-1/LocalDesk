@@ -10,7 +10,7 @@ use localdesk_media::{gpu_driver::Library, CudaSwPixFmt, DecodedCudaFrame};
 use localdesk_proto::PixelFormat;
 use tracing::{debug, info, warn};
 
-use crate::viewport::{compute_osd_rect, compute_viewport_rect, OverlayPosition};
+use crate::viewport::{compute_osd_rect, compute_toolbar_rect, compute_viewport_rect, OverlayPosition};
 
 use crate::decode_profile::RenderTimes;
 
@@ -297,6 +297,105 @@ pub struct GlHudOverlay<'a> {
     pub rgba: &'a [u8],
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct GlOverlays<'a> {
+    pub hud: Option<&'a GlHudOverlay<'a>>,
+    pub toolbar: Option<&'a GlHudOverlay<'a>>,
+    pub cursor: Option<&'a GlCursorOverlay<'a>>,
+}
+
+#[derive(Default)]
+struct OverlayTexture {
+    id: u32,
+    version: u64,
+    width: u32,
+    height: u32,
+    #[cfg(test)]
+    uploads: u64,
+}
+impl OverlayTexture {
+    fn draw_rgba_overlay(
+        &mut self,
+        gl: &GlFns,
+        shader: (u32, i32),
+        panel: &GlHudOverlay<'_>,
+        drawable: (u32, u32),
+        rect: (i32, i32, u32, u32),
+    ) {
+        let (dw, dh) = drawable;
+        let (program, uniform) = shader;
+        unsafe {
+            let needed = (panel.width as usize)
+                .saturating_mul(panel.height as usize)
+                .saturating_mul(4);
+            if panel.width > 0 && panel.height > 0 && panel.rgba.len() >= needed {
+                (gl.active_texture)(GL_TEXTURE0);
+                (gl.bind_texture)(GL_TEXTURE_2D, self.id);
+                if self.version != panel.version
+                    || self.width != panel.width
+                    || self.height != panel.height
+                {
+                    #[cfg(test)]
+                    {
+                        self.uploads += 1;
+                    }
+                    (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
+                    (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
+                    if self.width != panel.width || self.height != panel.height {
+                        (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                        (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                        (gl.tex_image_2d)(
+                            GL_TEXTURE_2D,
+                            0,
+                            GL_RGBA8 as i32,
+                            panel.width as i32,
+                            panel.height as i32,
+                            0,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            panel.rgba.as_ptr().cast(),
+                        );
+                        self.width = panel.width;
+                        self.height = panel.height;
+                    } else {
+                        (gl.tex_sub_image_2d)(
+                            GL_TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            panel.width as i32,
+                            panel.height as i32,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            panel.rgba.as_ptr().cast(),
+                        );
+                    }
+                    self.version = panel.version;
+                }
+                let (hx, hy, dst_w, dst_h) = rect;
+                let filter = if dst_w == panel.width && dst_h == panel.height {
+                    GL_NEAREST
+                } else {
+                    GL_LINEAR
+                };
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                (gl.viewport)(0, 0, dw as i32, dh as i32);
+                let x0 = 2.0 * (hx as f32) / (dw.max(1) as f32) - 1.0;
+                let x1 = 2.0 * ((hx as f32) + (dst_w as f32)) / (dw.max(1) as f32) - 1.0;
+                let y0 = 1.0 - 2.0 * (hy as f32) / (dh.max(1) as f32);
+                let y1 = 1.0 - 2.0 * ((hy as f32) + (dst_h as f32)) / (dh.max(1) as f32);
+                (gl.enable)(GL_BLEND);
+                (gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                (gl.use_program)(program);
+                (gl.uniform4f)(uniform, x0, y0, x1, y1);
+                (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                (gl.disable)(GL_BLEND);
+            }
+        }
+    }
+}
+
 const SLOT_COUNT: usize = 3;
 const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
 const GL_ALREADY_SIGNALED: u32 = 0x911A;
@@ -471,10 +570,8 @@ pub struct CudaGlPresenter {
     tex_full_range: bool,
     cursor_tex: u32,
     cursor_shape_ver: u64,
-    hud_tex: u32,
-    hud_ver: u64,
-    hud_tex_w: u32,
-    hud_tex_h: u32,
+    hud: OverlayTexture,
+    toolbar: OverlayTexture,
 }
 
 fn compile_shader(gl: &GlFns, ty: u32, src: &str) -> Result<u32> {
@@ -688,14 +785,13 @@ impl CudaGlPresenter {
         })?;
         let mut vao = 0u32;
         let ring = Ring::new();
-        let mut cursor_tex = 0u32;
-        let mut hud_tex = 0u32;
+        let mut overlays = [0; 3];
         unsafe {
             (gl.gen_vertex_arrays)(1, &mut vao);
             (gl.bind_vertex_array)(vao);
-            (gl.gen_textures)(1, &mut cursor_tex);
-            (gl.gen_textures)(1, &mut hud_tex);
+            (gl.gen_textures)(overlays.len() as i32, overlays.as_mut_ptr());
         }
+        let [cursor_tex, hud_tex, toolbar_tex] = overlays;
         let u_filter = unsafe { (gl.get_uniform_location)(video_prog, c"u_filter".as_ptr()) };
         let u_mode = unsafe { (gl.get_uniform_location)(video_prog, c"u_mode".as_ptr()) };
         let u_full_range =
@@ -737,12 +833,10 @@ impl CudaGlPresenter {
             tex_full_range: false,
             cursor_tex,
             cursor_shape_ver: 0,
-            hud_tex,
-            hud_ver: 0,
-            hud_tex_w: 0,
-            hud_tex_h: 0,
+            hud: OverlayTexture { id: hud_tex, ..Default::default() },
+            toolbar: OverlayTexture { id: toolbar_tex, ..Default::default() },
         };
-        if vao == 0 || cursor_tex == 0 || hud_tex == 0 {
+        if vao == 0 || overlays.contains(&0) {
             bail!("OpenGL resource allocation failed");
         }
         Ok(presenter)
@@ -969,7 +1063,8 @@ impl CudaGlPresenter {
         cursor_overlay: Option<&GlCursorOverlay<'_>>,
         mut times: Option<&mut RenderTimes>,
     ) -> Result<()> {
-        while !self.try_present_cuda(frame, hud_overlay, cursor_overlay, times.as_deref_mut())? {
+        let overlays = GlOverlays { hud: hud_overlay, toolbar: None, cursor: cursor_overlay };
+        while !self.try_present_cuda(frame, overlays, times.as_deref_mut())? {
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
         Ok(())
@@ -979,8 +1074,7 @@ impl CudaGlPresenter {
     pub fn try_present_cuda(
         &mut self,
         frame: &DecodedCudaFrame,
-        hud_overlay: Option<&GlHudOverlay<'_>>,
-        cursor_overlay: Option<&GlCursorOverlay<'_>>,
+        overlays: GlOverlays<'_>,
         mut times: Option<&mut RenderTimes>,
     ) -> Result<bool> {
         let mode = match frame.sw_pix_fmt {
@@ -1025,7 +1119,7 @@ impl CudaGlPresenter {
         let draw = times.is_some().then(Instant::now);
         draw_and_fence(
             self, times.as_deref_mut(),
-            |p| p.draw_current_surface(hud_overlay, cursor_overlay),
+            |p| p.draw_surface(overlays),
             Self::fence_current,
         )?;
         measure(times.as_deref_mut().map(|t| &mut t.swap_us), || self.window.gl_swap_window());
@@ -1135,6 +1229,17 @@ impl CudaGlPresenter {
         cursor_overlay: Option<&GlCursorOverlay<'_>>,
         times: Option<&mut RenderTimes>,
     ) -> Result<()> {
+        self.present_cpu_with_overlays(frame, GlOverlays {
+            hud: hud_overlay, toolbar: None, cursor: cursor_overlay,
+        }, times)
+    }
+
+    pub fn present_cpu_with_overlays(
+        &mut self,
+        frame: &RawFrame,
+        overlays: GlOverlays<'_>,
+        times: Option<&mut RenderTimes>,
+    ) -> Result<()> {
         let mode = match frame.format {
             PixelFormat::Nv12 => GlSurfaceMode::Nv12,
             PixelFormat::I420 => GlSurfaceMode::I420,
@@ -1148,7 +1253,7 @@ impl CudaGlPresenter {
             |gl| gl.recreate_surface(w, h, mode, false, None),
             |gl| gl.upload_cpu(frame, mode),
             |gl| {
-                gl.draw_current_surface(hud_overlay, cursor_overlay);
+                gl.draw_surface(overlays);
                 gl.window.gl_swap_window();
             },
         )
@@ -1260,16 +1365,9 @@ impl CudaGlPresenter {
         Ok(())
     }
 
-    pub fn redraw_current_surface(
-        &mut self,
-        hud_overlay: Option<&GlHudOverlay<'_>>,
-        cursor_overlay: Option<&GlCursorOverlay<'_>>,
-    ) {
-        if (self.tex_mode.is_none() || self.tex_w == 0 || self.tex_h == 0) && hud_overlay.is_none()
-        {
-            return;
-        }
-        self.draw_current_surface(hud_overlay, cursor_overlay);
+    pub fn redraw_current_surface(&mut self, overlays: GlOverlays<'_>) {
+        // A redraw must also clear the last panel when there is no video yet.
+        self.draw_surface(overlays);
         if !self.cuda_ctx.is_null() {
             if let Err(err) = self.fence_current() {
                 // The previous fence cannot protect this extra draw.
@@ -1298,15 +1396,17 @@ impl CudaGlPresenter {
         self.scale_filter = pref;
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     fn draw_current_surface(
         &mut self,
         hud_overlay: Option<&GlHudOverlay<'_>>,
         cursor_overlay: Option<&GlCursorOverlay<'_>>,
     ) {
+        self.draw_surface(GlOverlays { hud: hud_overlay, toolbar: None, cursor: cursor_overlay });
+    }
+
+    fn draw_surface(&mut self, overlays: GlOverlays<'_>) {
         let has_video = self.tex_mode.is_some() && self.tex_w > 0 && self.tex_h > 0;
-        if !has_video && hud_overlay.is_none() {
-            return;
-        }
         let (dw, dh) = self.window.drawable_size();
         let (vx, vy, vw, vh) = if has_video {
             compute_viewport_rect(dw, dh, self.tex_w, self.tex_h)
@@ -1349,79 +1449,17 @@ impl CudaGlPresenter {
                 (self.gl.draw_arrays)(GL_TRIANGLES, 0, 3);
             }
 
-            if let Some(hud) = hud_overlay {
-                let needed = (hud.width as usize)
-                    .saturating_mul(hud.height as usize)
-                    .saturating_mul(4);
-                if hud.width > 0 && hud.height > 0 && hud.rgba.len() >= needed {
-                    (self.gl.active_texture)(GL_TEXTURE0);
-                    (self.gl.bind_texture)(GL_TEXTURE_2D, self.hud_tex);
-                    if self.hud_ver != hud.version {
-                        (self.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
-                        (self.gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
-                        if self.hud_tex_w != hud.width || self.hud_tex_h != hud.height {
-                            (self.gl.tex_parameteri)(
-                                GL_TEXTURE_2D,
-                                GL_TEXTURE_WRAP_S,
-                                GL_CLAMP_TO_EDGE,
-                            );
-                            (self.gl.tex_parameteri)(
-                                GL_TEXTURE_2D,
-                                GL_TEXTURE_WRAP_T,
-                                GL_CLAMP_TO_EDGE,
-                            );
-                            (self.gl.tex_image_2d)(
-                                GL_TEXTURE_2D,
-                                0,
-                                GL_RGBA8 as i32,
-                                hud.width as i32,
-                                hud.height as i32,
-                                0,
-                                GL_RGBA,
-                                GL_UNSIGNED_BYTE,
-                                hud.rgba.as_ptr().cast(),
-                            );
-                            self.hud_tex_w = hud.width;
-                            self.hud_tex_h = hud.height;
-                        } else {
-                            (self.gl.tex_sub_image_2d)(
-                                GL_TEXTURE_2D,
-                                0,
-                                0,
-                                0,
-                                hud.width as i32,
-                                hud.height as i32,
-                                GL_RGBA,
-                                GL_UNSIGNED_BYTE,
-                                hud.rgba.as_ptr().cast(),
-                            );
-                        }
-                        self.hud_ver = hud.version;
-                    }
-                    let (hx, hy, dst_w, dst_h) =
-                        compute_osd_rect(dw, dh, hud.width, hud.height);
-                    let filter = if dst_w == hud.width && dst_h == hud.height {
-                        GL_NEAREST
-                    } else {
-                        GL_LINEAR
-                    };
-                    (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-                    (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-                    (self.gl.viewport)(0, 0, dw as i32, dh as i32);
-                    let x0 = 2.0 * (hx as f32) / (dw.max(1) as f32) - 1.0;
-                    let x1 = 2.0 * ((hx as f32) + (dst_w as f32)) / (dw.max(1) as f32) - 1.0;
-                    let y0 = 1.0 - 2.0 * (hy as f32) / (dh.max(1) as f32);
-                    let y1 = 1.0 - 2.0 * ((hy as f32) + (dst_h as f32)) / (dh.max(1) as f32);
-                    (self.gl.enable)(GL_BLEND);
-                    (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                    (self.gl.use_program)(self.cursor_prog);
-                    (self.gl.uniform4f)(self.u_cursor_rect, x0, y0, x1, y1);
-                    (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
-                    (self.gl.disable)(GL_BLEND);
-                }
+            let shader = (self.cursor_prog, self.u_cursor_rect);
+            if let Some(hud) = overlays.hud {
+                self.hud.draw_rgba_overlay(&self.gl, shader, hud, (dw, dh),
+                    compute_osd_rect(dw, dh, hud.width, hud.height));
+            }
+            if let Some(toolbar) = overlays.toolbar {
+                self.toolbar.draw_rgba_overlay(&self.gl, shader, toolbar, (dw, dh),
+                    compute_toolbar_rect(dw, dh, toolbar.width, toolbar.height));
             }
 
-            if let Some(ov) = cursor_overlay.filter(|_| has_video) {
+            if let Some(ov) = overlays.cursor.filter(|_| has_video) {
                 if self.cursor_shape_ver != ov.shape_version && ov.width > 0 && ov.height > 0 {
                     (self.gl.active_texture)(GL_TEXTURE0);
                     (self.gl.bind_texture)(GL_TEXTURE_2D, self.cursor_tex);
@@ -1533,7 +1571,7 @@ impl Drop for CudaGlPresenter {
         };
         let objects = cleanup::Objects {
             programs: [self.video_prog, self.cursor_prog],
-            overlays: [self.cursor_tex, self.hud_tex],
+            overlays: [self.cursor_tex, self.hud.id, self.toolbar.id],
             vao: self.vao,
         };
         for attempt in 1..=2 {
@@ -1665,6 +1703,161 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires NVIDIA GL, NVDEC and NVENC"]
+    fn cuda_gl_toolbar_abba_latency_hardware() -> Result<()> {
+        use localdesk_core::{percentile_index, ScreenCapturer, SyntheticCapturer, VideoEncoder};
+        use localdesk_media::{
+            DecodedFrame, EncoderConfig, EncoderPreference, FfmpegH264Decoder, FfmpegH264Encoder,
+        };
+        use localdesk_proto::ChromaFormat;
+        const WARM: usize = 24;
+        const COUNT: usize = 120;
+        const MARKER: [u8; 4] = [255, 17, 191, 255];
+        fn report(label: &str, samples: &[RenderTimes]) -> [[i64; 3]; 3] {
+            let percentiles = |metric: fn(&RenderTimes) -> u64| {
+                let mut values: Vec<_> = samples.iter().map(metric).collect();
+                values.sort_unstable();
+                [0.50, 0.95, 0.99].map(|q| values[percentile_index(values.len(), q)] as i64)
+            };
+            let surface = percentiles(|t| t.draw_surface_us);
+            let draw = percentiles(|t| t.draw_us);
+            let ui = percentiles(|t| t.texture_update_us + t.draw_present_us);
+            eprintln!(
+                "{label} n={} us P50/P95/P99 draw_surface={surface:?} draw={draw:?} UI={ui:?}",
+                samples.len()
+            );
+            [surface, draw, ui]
+        }
+
+        let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
+        let video = sdl.video().map_err(anyhow::Error::msg)?;
+        let mut gl = CudaGlPresenter::open(&video, "4:4:4 toolbar ABBA", 1920, 1080, false, true)?;
+        let renderer = unsafe { gl_str(&gl.gl, GL_RENDERER) };
+        eprintln!("GL renderer: {renderer}");
+        assert!(renderer.contains("NVIDIA"));
+        let read: unsafe extern "system" fn(i32, i32, i32, i32, u32, u32, *mut c_void) =
+            unsafe { load_gl_sym(&video, "glReadPixels")? };
+        let rgba = MARKER.repeat(520 * 34);
+        let toolbar = GlHudOverlay {
+            version: 1,
+            width: 520,
+            height: 34,
+            rgba: &rgba,
+        };
+        let mut cap = SyntheticCapturer::new(1920, 1080);
+        let mut enc = FfmpegH264Encoder::new(EncoderConfig {
+            allow_intra_refresh: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            chroma: ChromaFormat::Yuv444,
+            preference: EncoderPreference::HevcNvenc,
+        })?;
+        assert_eq!(enc.name(), "hevc_nvenc");
+        let mut dec = FfmpegH264Decoder::new_for_codec(enc.codec())?;
+        eprintln!("1920x1080 hevc_nvenc NVDEC CUDA Yuv444p warmup={WARM} measured={COUNT} per segment");
+        let mut groups = [Vec::new(), Vec::new()];
+        for (label, visible) in [("A1", false), ("B1", true), ("B2", true), ("A2", false)] {
+            let overlays = GlOverlays {
+                toolbar: visible.then_some(&toolbar),
+                ..Default::default()
+            };
+            let mut segment = Vec::with_capacity(COUNT);
+            for i in 0..WARM + COUNT {
+                let mut raw = cap.next_frame()?.context("missing frame")?;
+                // A different color each frame also detects stale ring slots.
+                let patch = [
+                    [20, 20, 220, 255],
+                    [20, 220, 20, 255],
+                    [220, 20, 20, 255],
+                    [170; 4],
+                ][i % 4];
+                for row in &mut raw.data.as_chunks_mut::<{ 1920 * 4 }>().0[508..572] {
+                    for pixel in row[(960 - 32) * 4..(960 + 32) * 4].as_chunks_mut::<4>().0 {
+                        pixel.copy_from_slice(&patch);
+                    }
+                }
+                let packet = enc.encode(&raw, i == 0)?;
+                let (frame, _) = dec.decode_frame_with_timestamps(&packet, true)?;
+                let DecodedFrame::Cuda(cu) = frame else {
+                    bail!("missing NVDEC CUDA frame")
+                };
+                assert!(matches!(cu.sw_pix_fmt, CudaSwPixFmt::Yuv444p));
+                assert_eq!((cu.width, cu.height), (1920, 1080));
+                let mut t = RenderTimes::default();
+                assert!(
+                    gl.try_present_cuda(&cu, overlays, Some(&mut t))?,
+                    "{label} frame {i} busy"
+                );
+                if i >= WARM {
+                    assert_eq!(t.busy_retries, 0);
+                    assert_eq!(t.texture_recreate_us, 0);
+                    assert_eq!(t.draw_us, t.draw_surface_us + t.fence_create_us);
+                    segment.push(t);
+                    continue;
+                }
+                // Read the back buffer only during warmup, before swap. Readback synchronizes GL.
+                let expected = gl.sample_cuda_center_rgb(&cu)?;
+                gl.draw_surface(overlays);
+                let (w, h) = gl.window.drawable_size();
+                let pixel = |x, y| {
+                    let mut value = [0u8; 4];
+                    unsafe {
+                        read(
+                            x,
+                            y,
+                            1,
+                            1,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            value.as_mut_ptr().cast(),
+                        )
+                    };
+                    assert_eq!(unsafe { (gl.gl.get_error)() }, 0);
+                    value
+                };
+                let (x, y, bw, bh) = compute_toolbar_rect(w, h, toolbar.width, toolbar.height);
+                let top = pixel(x + (bw / 2) as i32, h as i32 - 1 - y - (bh / 2) as i32);
+                assert_eq!(top == MARKER, visible, "{label} top={top:?}");
+                let center = pixel((w / 2) as i32, (h / 2) as i32);
+                for (a, b) in center.into_iter().zip([expected.0, expected.1, expected.2]) {
+                    assert!(
+                        a.abs_diff(b) <= 4,
+                        "{label} frame {i}: {center:?} vs {expected:?}"
+                    );
+                }
+                if i == WARM - 1 {
+                    eprintln!("{label} readback top={top:?} center={center:?} decoded={expected:?} uploads={}",gl.toolbar.uploads);
+                }
+            }
+            assert_eq!(gl.toolbar.uploads, u64::from(label != "A1"));
+            assert_eq!(segment.len(), COUNT);
+            report(label, &segment);
+            groups[usize::from(visible)].extend(segment);
+        }
+        let [a, b] = groups;
+        assert_eq!((a.len(), b.len()), (240, 240));
+        let base = report("A", &a);
+        let shown = report("B", &b);
+        let diff = |i: usize| [0, 1, 2].map(|j| shown[i][j] - base[i][j]);
+        let (surface, draw, ui) = (diff(0), diff(1), diff(2));
+        eprintln!("B-A us P50/P95/P99 draw_surface={surface:?} draw={draw:?} UI={ui:?}");
+        eprintln!(
+            "480 samples busy_retries=0 texture_recreate_us=0 toolbar_uploads={}",
+            gl.toolbar.uploads
+        );
+        for (metric, delta) in [("draw", draw), ("UI", ui)] {
+            assert!(
+                delta[0] < 500 && delta[1] < 500,
+                "{metric} B-A P50/P95 must be < 500 us: {delta:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires NVIDIA GL, NVDEC and NVENC"]
     fn cuda_gl_async_hardware() -> Result<()> {
         use localdesk_core::{percentile_index, ScreenCapturer, SyntheticCapturer, VideoEncoder};
         use localdesk_media::{DecodedFrame, EncoderConfig, EncoderPreference, FfmpegH264Decoder, FfmpegH264Encoder};
@@ -1717,7 +1910,7 @@ mod tests {
                 } else {
                     // Readback belongs to the validation phase only.
                     let expected = gl.sample_cuda_center_rgb(&cu)?;
-                    gl.redraw_current_surface(Some(&hud), Some(&cursor));
+                    gl.redraw_current_surface(GlOverlays { hud: Some(&hud), toolbar: None, cursor: Some(&cursor) });
                     gl.draw_current_surface(Some(&hud), Some(&cursor));
                     let (w, h) = gl.window.drawable_size();
                     let pixel_at = |x, y| {
@@ -1726,7 +1919,7 @@ mod tests {
                         assert_eq!(unsafe { (gl.gl.get_error)() }, 0);
                         pixel
                     };
-                    let (hx, hy, _, _) = crate::osd::compute_osd_rect(w, h, hud.width, hud.height);
+                    let (hx, hy, _, _) = compute_osd_rect(w, h, hud.width, hud.height);
                     assert_eq!(pixel_at(hx + 4, h as i32 - hy - 4), [255; 4]);
                     assert_eq!(pixel_at((w / 4) as i32 + 4, (h * 3 / 4) as i32 - 4), [255; 4]);
                     let pixel = pixel_at((w / 2) as i32, (h / 2) as i32);

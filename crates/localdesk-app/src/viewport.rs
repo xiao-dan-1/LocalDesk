@@ -2,6 +2,34 @@
 
 use sdl2::rect::Rect;
 
+/// Top-aligned toolbar fitted inside the drawable, preserving its aspect ratio.
+pub fn compute_toolbar_rect(dw: u32, dh: u32, bw: u32, bh: u32) -> (i32, i32, u32, u32) {
+    if dw == 0 || dh == 0 || bw == 0 || bh == 0 {
+        return (0, 0, 0, 0);
+    }
+    let scale = (dw as f64 / bw as f64).min(dh as f64 / bh as f64).min(1.);
+    let w = ((bw as f64 * scale).round() as u32).clamp(1, dw);
+    let h = ((bh as f64 * scale).round() as u32).clamp(1, dh);
+    (((dw - w) / 2) as i32, 0, w, h)
+}
+
+/// Keep outside positions signed, including the pixel just beyond a window edge.
+pub fn window_pos_to_drawable(
+    x: i32,
+    y: i32,
+    logical: (u32, u32),
+    drawable: (u32, u32),
+) -> (i32, i32) {
+    fn map(p: i32, extent: u32, out: u32) -> i32 {
+        let scaled = (i64::from(p) * i64::from(out)).div_euclid(i64::from(extent.max(1)));
+        scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+    if logical.0 == 0 || logical.1 == 0 || drawable.0 == 0 || drawable.1 == 0 {
+        return (0, 0);
+    }
+    (map(x, logical.0, drawable.0), map(y, logical.1, drawable.1))
+}
+
 /// Computes the aspect-ratio-preserving centered viewport `(x, y, w, h)` inside a window.
 pub(crate) fn compute_viewport_rect(
     win_w: u32,
@@ -111,4 +139,31 @@ pub fn compute_osd_rect(
     let x = margin.min(dw.saturating_sub(dst_w)) as i32;
     let y = margin.min(dh.saturating_sub(dst_h)) as i32;
     (x, y, dst_w, dst_h)
+}
+
+#[test]
+fn toolbar_geometry_fits_and_centers() {
+    assert_eq!(compute_toolbar_rect(1920, 1080, 520, 34), (700, 0, 520, 34));
+    assert_eq!(compute_toolbar_rect(260, 300, 520, 34), (0, 0, 260, 17));
+    assert_eq!(compute_toolbar_rect(1920, 17, 520, 34), (830, 0, 260, 17));
+    assert_eq!(compute_toolbar_rect(0, 100, 520, 34), (0, 0, 0, 0));
+    assert_eq!(compute_toolbar_rect(1, 1, 0, 34), (0, 0, 0, 0));
+    assert_eq!(compute_toolbar_rect(u32::MAX, 1, 1, 1), (i32::MAX, 0, 1, 1));
+}
+
+#[test]
+fn toolbar_logical_pixels_map_to_drawable() {
+    let d = (1920, 1080);
+    for (size, x, y) in [(d, 900, 30), ((1280, 720), 600, 20), ((960, 540), 450, 15)] {
+        assert_eq!(window_pos_to_drawable(x, y, size, d), (900, 30));
+    }
+    assert_eq!(
+        window_pos_to_drawable(-1, -1, (100, 100), (50, 50)),
+        (-1, -1)
+    );
+    assert_eq!(window_pos_to_drawable(1, 1, (0, 0), d), (0, 0));
+    assert_eq!(
+        window_pos_to_drawable(i32::MAX, 0, (1, 1), (u32::MAX, 1)),
+        (i32::MAX, 0)
+    );
 }

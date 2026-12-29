@@ -213,7 +213,7 @@ pub(crate) struct ViewerTitleParams<'a> {
     pub report: Option<&'a LatencyReport>,
 }
 
-fn active_monitor_position(monitors: &[MonitorInfoMsg], active: u32) -> Option<usize> {
+pub(super) fn active_monitor_position(monitors: &[MonitorInfoMsg], active: u32) -> Option<usize> {
     if monitors.len() <= 1 {
         return None;
     }

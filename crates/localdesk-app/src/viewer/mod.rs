@@ -18,6 +18,7 @@ mod sdl_loop;
 mod session;
 mod shared;
 mod telemetry;
+mod toolbar;
 mod ui_state;
 mod unlock;
 mod window;
@@ -35,9 +36,11 @@ pub use unlock::{run_unlock, UnlockOptions};
 pub(crate) use bench::SmoothnessSummary;
 pub(crate) use bench::{BenchRemoteReport, LatencyPercentiles};
 use display::SdlCreator;
+#[cfg(test)]
+use display::ViewOsdOverlay;
 pub(crate) use display::{
     fit_window_size, present_frame, should_hide_local_cursor, SdlTexTarget, ViewCursorOverlay,
-    ViewOsdOverlay, ViewerDisplay,
+    ViewerDisplay,
 };
 pub(crate) use crate::viewport::{compute_viewport_rect, OverlayPosition};
 pub(crate) use input::{window_pos_to_normalized, MouseCoalescer};
