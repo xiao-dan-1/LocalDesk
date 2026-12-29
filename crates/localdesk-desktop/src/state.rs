@@ -90,6 +90,7 @@ pub enum Action {
     Confirm,
     Input(Sensitive),
     Connect(Option<SocketAddr>),
+    FocusViewer(u32),
     CloseViewer(u32),
     Host(Operation),
     Copy(String),
@@ -112,6 +113,7 @@ pub enum Effect {
     None,
     Save,
     Launch(ViewerLaunchRequest),
+    FocusViewer(u32),
     CloseViewer(u32),
     Alias(SocketAddr, String, Option<String>),
     Wake(SocketAddr),
@@ -423,6 +425,7 @@ impl Model {
                     return Effect::Host(Operation::Reveal);
                 }
             }
+            FocusViewer(pid) => return Effect::FocusViewer(pid),
             CloseViewer(pid) => return Effect::CloseViewer(pid),
             Copy(v) => return Effect::Clipboard(v),
             Doctor => return Effect::Doctor,

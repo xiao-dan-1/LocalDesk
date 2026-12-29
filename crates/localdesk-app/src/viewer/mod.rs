@@ -58,6 +58,7 @@ pub(crate) use localdesk_session::is_non_retryable_connect_error;
 
 #[derive(Clone)]
 pub struct ViewerOptions {
+    pub control_ipc: Option<String>,
     pub match_resolution: bool,
     pub addr: SocketAddr,
     pub fingerprint: Option<String>,

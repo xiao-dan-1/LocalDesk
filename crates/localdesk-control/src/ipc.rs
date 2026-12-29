@@ -415,3 +415,175 @@ mod activation_tests {
         Ok(())
     }
 }
+
+impl ControlEndpoint {
+    pub fn viewer_endpoint(tag: &str) -> Result<Self, IpcError> {
+        if !(1..=64).contains(&tag.len())
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(IpcError::BadRequest);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            platform::endpoint(&format!("viewer-{tag}"))
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self(format!(
+                "{}-{tag}",
+                platform::endpoint("viewer")?.as_str()
+            )))
+        }
+    }
+}
+pub struct ViewerControlClient;
+impl ViewerControlClient {
+    pub async fn call(
+        endpoint: &ControlEndpoint,
+        req: ViewerControlRequest,
+        deadline: Duration,
+    ) -> Result<ViewerControlResponse, IpcError> {
+        use ViewerControlPayload as P;
+        use ViewerControlRequest as R;
+        timeout(deadline.min(LIMIT), async {
+            let mut stream = platform::connect(endpoint).await?;
+            let sent = stream.write_all(&encode_viewer_request_line(&req)?).await;
+            let line = read_bounded_line(BufReader::new(stream)).await;
+            if line.is_err() {
+                sent?;
+            }
+            let response = decode_viewer_response_line(&line?)?;
+            if let ViewerControlResponse::Ok(payload) = &response {
+                if !matches!(
+                    (req, payload),
+                    (R::Focus, P::Focused) | (R::Close, P::Closing) | (R::GetState, P::State(_))
+                ) {
+                    return Err(IpcError::BadRequest);
+                }
+            }
+            Ok(response)
+        })
+        .await?
+    }
+}
+pub struct ViewerConnection(platform::ServerStream);
+impl ViewerConnection {
+    pub async fn respond(mut self, response: ViewerControlResponse) -> Result<(), IpcError> {
+        let line = encode_viewer_response_line(&response)?;
+        timeout(LIMIT, self.0.write_all(&line)).await??;
+        platform::finish_reply(&mut self.0).await
+    }
+}
+pub struct ViewerControlListener(HostControlListener);
+impl ViewerControlListener {
+    pub fn bind_current(endpoint: ControlEndpoint) -> Result<Self, IpcError> {
+        #[cfg(target_os = "linux")]
+        {
+            HostControlListener::bind_viewer(endpoint).map(Self)
+        }
+        #[cfg(windows)]
+        {
+            HostControlListener::bind_current(endpoint).map(Self)
+        }
+    }
+    pub async fn accept_request(
+        &mut self,
+    ) -> Result<Option<(ViewerConnection, ViewerControlRequest)>, IpcError> {
+        let (mut stream, authorized) = self.0.accept_peer().await?;
+        let code = if authorized {
+            if let Ok(Ok(line)) =
+                timeout(LIMIT, read_bounded_line(BufReader::new(&mut stream))).await
+            {
+                if let Ok(req) = decode_viewer_request_line(&line) {
+                    return Ok(Some((ViewerConnection(stream), req)));
+                }
+            }
+            ERR_BAD_REQUEST
+        } else {
+            ERR_UNAUTHORIZED
+        };
+        ViewerConnection(stream)
+            .respond(ViewerControlResponse::Err {
+                code: code.into(),
+                message: "request rejected".into(),
+            })
+            .await?;
+        Ok(None)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod viewer_tests {
+    use super::*;
+    #[test]
+    fn reject_bad_tags_and_payloads() {
+        for tag in [
+            "",
+            "../escape",
+            "a.b",
+            "x/y",
+            "a b",
+            "测试",
+            &"x".repeat(65),
+        ] {
+            assert!(ControlEndpoint::viewer_endpoint(tag).is_err());
+        }
+        assert!(ControlEndpoint::viewer_endpoint(&"x".repeat(64)).is_ok());
+        for line in [
+            "[\"close\"]\n",
+            "{\"op\":\"close\",\"x\":0}\n",
+            "{\"op\":\"close\",\"op\":\"focus\"}\n",
+        ] {
+            assert!(decode_viewer_request_line(line.as_bytes()).is_err());
+        }
+        assert!(decode_viewer_response_line(
+            b"{\"ok\":{\"state\":[1,\"127.0.0.1:1\",true,true,true]}}\n"
+        )
+        .is_err());
+    }
+    #[tokio::test]
+    async fn viewer_rejects_arrays_oversize_unauthorized_and_mismatch() -> anyhow::Result<()> {
+        let ep = ControlEndpoint::viewer_endpoint(&format!("negative-{}", std::process::id()))?;
+        let mut listener = ViewerControlListener::bind_current(ep.clone())?;
+        for (body, code) in [
+            (b"[\"focus\"]\n".to_vec(), ERR_BAD_REQUEST),
+            (
+                format!("{{\"op\":\"focus\"}}{}\n", " ".repeat(4096)).into_bytes(),
+                ERR_BAD_REQUEST,
+            ),
+            (vec![], ERR_UNAUTHORIZED),
+        ] {
+            if code == ERR_UNAUTHORIZED {
+                drop(listener);
+                listener = ViewerControlListener(HostControlListener::bind(ep.clone(), u32::MAX)?);
+            }
+            let mut stream = platform::connect(&ep).await?;
+            stream.write_all(&body).await?;
+            assert!(timeout(Duration::from_secs(1), listener.accept_request())
+                .await??
+                .is_none());
+            let reply =
+                decode_viewer_response_line(&read_bounded_line(BufReader::new(stream)).await?)?;
+            assert!(matches!(reply,ViewerControlResponse::Err{code:c,..} if c==code));
+        }
+        drop(listener);
+        let mut listener = ViewerControlListener::bind_current(ep.clone())?;
+        let server = async {
+            let (conn, _) = listener.accept_request().await.unwrap().unwrap();
+            conn.respond(ViewerControlResponse::Ok(ViewerControlPayload::Closing))
+                .await
+                .unwrap();
+        };
+        let (_, reply) = tokio::join!(
+            server,
+            ViewerControlClient::call(&ep, ViewerControlRequest::Focus, LIMIT)
+        );
+        assert!(matches!(reply, Err(IpcError::BadRequest)));
+        drop(listener);
+        assert!(!std::path::Path::new(ep.as_str()).exists());
+        assert!(!std::path::Path::new(&format!("{}.lock", ep.as_str())).exists());
+        Ok(())
+    }
+}

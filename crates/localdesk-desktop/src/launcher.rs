@@ -35,6 +35,7 @@ pub struct ViewerLaunchRequest {
 
 #[derive(Debug)]
 pub struct LaunchSpec {
+    pub control: ControlEndpoint,
     pub args: Vec<String>,
     pub stdin_secret: Option<SecretToken>,
 }
@@ -50,7 +51,12 @@ pub fn build_viewer_launch_spec(request: ViewerLaunchRequest) -> Result<LaunchSp
         view_only,
     } = request;
     ensure!(addr.port() != 0 && ! addr.ip().is_unspecified(), "无效地址");
-    let mut args = vec!["viewer".to_owned(), addr.to_string()];
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tag = format!("d{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    let control = ControlEndpoint::viewer_endpoint(&tag)?;
+    let mut args = vec![
+        "viewer".to_owned(), addr.to_string(), "--control-ipc".into(), control.as_str().into(),
+    ];
     if let Some(fp) = fingerprint {
         args.extend(["--fingerprint".into(), normalize_fingerprint(&fp)?]);
     } else {
@@ -80,6 +86,7 @@ pub fn build_viewer_launch_spec(request: ViewerLaunchRequest) -> Result<LaunchSp
         );
     }
     Ok(LaunchSpec {
+        control,
         args,
         stdin_secret: token,
     })
@@ -102,6 +109,116 @@ async fn launch(bin: PathBuf, spec: LaunchSpec) -> Result<Child> {
         pipe.write_all(b"\n").await?;
     }
     Ok(child)
+}
+
+use localdesk_control::{
+    ipc::{ControlEndpoint, ViewerControlClient},
+    protocol::{ViewerControlRequest as Request, ViewerControlResponse as Response},
+};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+const IPC_TIMEOUT: Duration = Duration::from_millis(1500);
+const EXIT_TIMEOUT: Duration = Duration::from_millis(2500);
+
+pub struct Viewer {
+    pub target: SocketAddr,
+    pub fingerprint: Option<String>,
+    pub control: ControlEndpoint,
+    pub force_kill: Option<oneshot::Sender<()>>,
+    pub focus_when_ready: bool,
+}
+impl Viewer {
+    pub fn matches(&self, req: &ViewerLaunchRequest) -> bool {
+        self.target == req.addr
+            || self
+                .fingerprint
+                .as_ref()
+                .zip(req.fingerprint.as_ref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+}
+pub enum LaunchDecision {
+    Focus(ControlEndpoint),
+    Pending,
+    Start(Viewer, LaunchSpec),
+}
+// Reserve the identity before scheduling spawn so rapid clicks cannot race.
+pub fn plan_launch<'a>(
+    req: ViewerLaunchRequest,
+    mut active: impl Iterator<Item = &'a Viewer>,
+    mut pending: impl Iterator<Item = &'a mut Viewer>,
+) -> Result<LaunchDecision> {
+    if let Some(v) = active.find(|v| v.matches(&req)) {
+        return Ok(LaunchDecision::Focus(v.control.clone()));
+    }
+    if let Some(v) = pending.find(|v| v.matches(&req)) {
+        v.focus_when_ready = true;
+        return Ok(LaunchDecision::Pending);
+    }
+    let target = req.addr;
+    let fingerprint = req.fingerprint.clone();
+    let spec = build_viewer_launch_spec(req)?;
+    Ok(LaunchDecision::Start(
+        Viewer {
+            target,
+            fingerprint,
+            control: spec.control.clone(),
+            force_kill: None,
+            focus_when_ready: false,
+        },
+        spec,
+    ))
+}
+
+pub async fn focus(control: ControlEndpoint) -> Result<()> {
+    // The process may still be connecting to QUIC before its socket is bound.
+    tokio::time::timeout(IPC_TIMEOUT, async {
+        loop {
+            match ViewerControlClient::call(&control, Request::Focus, IPC_TIMEOUT).await {
+                Ok(Response::Ok(_)) => return Ok(()),
+                Err(localdesk_control::ipc::IpcError::Io(_)) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                _ => anyhow::bail!("无法唤醒查看器"),
+            }
+        }
+    })
+    .await?
+}
+
+pub async fn close(control: ControlEndpoint, mut force_kill: oneshot::Sender<()>) {
+    let accepted = matches!(
+        ViewerControlClient::call(&control, Request::Close, IPC_TIMEOUT).await,
+        Ok(Response::Ok(_))
+    );
+    if !accepted
+        || tokio::time::timeout(EXIT_TIMEOUT, force_kill.closed())
+            .await
+            .is_err()
+    {
+        let _ = force_kill.send(());
+    }
+}
+
+pub async fn watch(
+    mut child: Child,
+    force: oneshot::Receiver<()>,
+) -> std::io::Result<std::process::ExitStatus> {
+    tokio::select! {
+        biased;
+        status = child.wait() => status,
+        Ok(()) = force => {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            child.start_kill()?;
+            child.wait().await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -170,6 +287,121 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(2), c.wait()). await
             ??.success()
         );
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod controller_tests {
+    use super::*;
+    use crate::state::{Action, Effect, Model};
+    use localdesk_control::{
+        ipc::ViewerControlListener, protocol::ViewerControlPayload as Payload,
+    };
+    use std::os::unix::process::ExitStatusExt;
+    fn connection(target: &str) -> Result<ViewerLaunchRequest> {
+        let mut m = Model::new(Prefs::default(), true);
+        m.target = target.into();
+        m.pin = "ab".repeat(32);
+        m.token.0 = "test-canary".into();
+        let Effect::Launch(req) = m.update(Action::Connect(None)) else {
+            anyhow::bail!("launch not dispatched")
+        };
+        Ok(req)
+    }
+    #[tokio::test]
+    async fn dedup_by_address_or_pin_focus_once() -> Result<()> {
+        let mut active = Vec::new();
+        let mut pending = Vec::new();
+        let mut spawns = 0;
+        let addr = "127.0.0.1:9900";
+        let mut listener = None;
+        for n in 0..4 {
+            let mut req = connection(if n == 3 { "127.0.0.1:9901" } else { addr })?;
+            if n == 2 {
+                req.fingerprint = None;
+            }
+            match plan_launch(req, active.iter(), pending.iter_mut())? {
+                LaunchDecision::Start(v, spec) => {
+                    spawns += 1;
+                    assert_eq!(spawns, 1);
+                    assert!(spec
+                        .args
+                        .windows(2)
+                        .any(|w| w[0] == "--control-ipc" && w[1] == v.control.as_str()));
+                    listener = Some(ViewerControlListener::bind_current(v.control.clone())?);
+                    pending.push(v);
+                }
+                LaunchDecision::Pending => {
+                    assert_eq!(n, 1);
+                    let v = pending.pop().context("reservation")?;
+                    assert!(v.focus_when_ready);
+                    active.push(v);
+                }
+                LaunchDecision::Focus(ep) => {
+                    let server = async {
+                        let (client, request) = listener
+                            .as_mut()
+                            .context("listener")?
+                            .accept_request()
+                            .await?
+                            .context("request")?;
+                        assert_eq!(request, Request::Focus);
+                        client.respond(Response::Ok(Payload::Focused)).await?;
+                        Ok::<_, anyhow::Error>(())
+                    };
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        tokio::try_join!(server, focus(ep))
+                    })
+                    .await??;
+                }
+            }
+        }
+        assert_eq!(spawns, 1);
+        eprintln!(
+            "same target + same pin at changed target: spawn count={spawns}, Focus acknowledged"
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn close_before_kill_only_hung_child_is_killed() -> Result<()> {
+        for hung in [false, true] {
+            let ep = build_viewer_launch_spec(connection("127.0.0.1:9911")?)?.control;
+            let mut listener = ViewerControlListener::bind_current(ep.clone())?;
+            let mut child = command("/bin/sh")
+                .args(["-c", "read -r line && test \"$line\" = close"])
+                .stdin(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let mut input = child.stdin.take().context("child stdin")?;
+            let (tx, rx) = oneshot::channel();
+            let server = async {
+                let (client, req) = listener.accept_request().await?.context("no request")?;
+                assert_eq!(req, Request::Close);
+                client.respond(Response::Ok(Payload::Closing)).await?;
+                if !hung {
+                    input.write_all(b"close\n").await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let start = tokio::time::Instant::now();
+            let (status, _, reply) = tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(watch(child, rx), close(ep, tx), server)
+            })
+            .await?;
+            reply?;
+            let status = status?;
+            if hung {
+                assert!(start.elapsed() >= Duration::from_millis(2500));
+                assert_eq!(status.signal(), Some(9));
+            } else {
+                assert_eq!(status.code(), Some(0));
+            }
+            eprintln!(
+                "Close acknowledged, hung={hung}, child={status}, elapsed={:?}",
+                start.elapsed()
+            );
+        }
         Ok(())
     }
 }

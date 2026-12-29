@@ -16,7 +16,7 @@ use localdesk_control::{
 };
 use state::{Action, Model, Effect, Page};
 use std::{
-    sync::Arc, net::SocketAddr, collections::BTreeMap, path::PathBuf, time::Duration,
+    sync::Arc, collections::BTreeMap, path::PathBuf, time::Duration,
 };
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tray::{Event, Events, Tray};
@@ -175,9 +175,19 @@ fn load_hosts() -> Hosts {
     )
 }
 
-struct Viewer {
-    target: SocketAddr,
-    close: oneshot::Sender<()>,
+use launcher::{LaunchDecision, Viewer};
+
+fn focus_viewer(endpoint: ControlEndpoint) -> Task<Msg> {
+    Task::perform(launcher::focus(endpoint), |result| {
+        Msg::Finished(result, "该主机窗口已打开，已切回前台")
+    })
+}
+
+fn close_viewer(viewer: &mut Viewer) -> Task<Msg> {
+    match viewer.force_kill.take() {
+        Some(force) => Task::perform(launcher::close(viewer.control.clone(), force), |_| Msg::Tick),
+        None => Task::none(),
+    }
 }
 
 struct App {
@@ -186,6 +196,7 @@ struct App {
     snapshot: Snapshot,
     doctor: Option<DoctorReport>,
     viewers: BTreeMap<u32, Viewer>,
+    pending: BTreeMap<String, Viewer>,
     window: Option<window::Id>,
     tray: Option<Tray>,
     events: Events,
@@ -207,7 +218,7 @@ enum Msg {
     Discovered(Result<Vec<localdesk_transport::lan_mdns::MdnsServiceInfo>>),
     Report(DoctorReport),
     HostResult(state::Operation, Result<Outcome>),
-    Launched(SocketAddr, Result<Box<tokio::process::Child>>),
+    Launched(String, Result<Box<tokio::process::Child>>),
     Ended(u32, bool),
     Finished(Result<()>, &'static str),
     Capture(window::Id),
@@ -259,6 +270,7 @@ impl App {
             tray,
             snapshot: Snapshot::default(),
             viewers: BTreeMap::new(),
+            pending: BTreeMap::new(),
             window: None,
             doctor: None,
             refreshing: false,
@@ -323,7 +335,7 @@ impl App {
         )
     }
     fn update(&mut self, msg: Msg) -> Task<Msg> {
-        if self.exiting && !matches!(msg, Msg::Quit) {
+        if self.exiting && !matches!(msg, Msg::Quit | Msg::Ended(..) | Msg::Launched(..)) {
             return Task::none();
         }
         let task = self.dispatch(msg);
@@ -398,7 +410,13 @@ impl App {
                 }
                 self.snapshot = *s;
                 match hosts {
-                    Ok(h) => self.model.hosts = h,
+                    Ok(h) => {
+                        for v in self.viewers.values_mut().filter(|v| v.fingerprint.is_none()) {
+                            v.fingerprint = h.iter().find(|host| host.addrs.contains(&v.target))
+                                .map(|host| host.fingerprint.clone());
+                        }
+                        self.model.hosts = h;
+                    }
                     Err(_) => self.model.notice = Some("无法读取已保存主机"),
                 }
                 if std::mem::take(&mut self.refresh_queued) {
@@ -450,29 +468,40 @@ impl App {
                     refresh
                 };
             }
-            Msg::Launched(target, Ok(mut child)) => {
-                if let Some(pid) = child.id() {
-                    let (close, rx) = oneshot::channel();
-                    self.viewers.insert(pid, Viewer { target, close });
-                    return Task::perform(
-                        async move {
-                            tokio::select! {
-                                result = child.wait() => result.is_ok_and(| s | s
-                                .success()), _ = rx => child.kill(). await .is_ok(),
-                            }
-                        },
-                        move |ok| Msg::Ended(pid, ok),
-                    );
+            Msg::Launched(key, result) => {
+                let Some(mut viewer) = self.pending.remove(&key) else { return Task::none() };
+                if let Ok(child) = result {
+                    if let Some(pid) = child.id() {
+                        let (force, rx) = oneshot::channel();
+                        viewer.force_kill = Some(force);
+                        let action = if self.exiting {
+                            close_viewer(&mut viewer)
+                        } else if viewer.focus_when_ready {
+                            focus_viewer(viewer.control.clone())
+                        } else {
+                            Task::none()
+                        };
+                        self.viewers.insert(pid, viewer);
+                        return Task::batch([
+                            action,
+                            Task::perform(launcher::watch(*child, rx), move |status| {
+                                Msg::Ended(pid, status.is_ok_and(|s| s.success()))
+                            }),
+                            later(1200, Msg::Tick),
+                        ]);
+                    }
                 }
-            }
-            Msg::Launched(_, Err(_)) => {
-                self.model.notice = Some(
-                    "无法启动查看器，请检查同目录的 localdesk 程序",
-                );
+                if self.exiting {
+                    return self.apply(Effect::Exit);
+                }
+                self.model.notice = Some("无法启动查看器，请检查同目录的 localdesk 程序");
                 return self.open();
             }
             Msg::Ended(pid, ok) => {
                 self.viewers.remove(&pid);
+                if self.exiting {
+                    return self.apply(Effect::Exit);
+                }
                 if !ok {
                     self.model.notice = Some(
                         "连接异常结束，请核对地址、指纹和配对码",
@@ -547,21 +576,26 @@ impl App {
                 Task::none()
             }
             Effect::Launch(req) => {
-                let addr = req.addr;
-                Task::perform(
-                    async move {
-                        launcher::spawn_viewer(launcher::build_viewer_launch_spec(req)?)
-                            .await
-                    },
-                    move |r| Msg::Launched(addr, r.map(Box::new)),
-                )
-            }
-            Effect::CloseViewer(pid) => {
-                if let Some(viewer) = self.viewers.remove(&pid) {
-                    let _ = viewer.close.send(());
+                match launcher::plan_launch(req, self.viewers.values(), self.pending.values_mut()) {
+                    Ok(LaunchDecision::Focus(endpoint)) => focus_viewer(endpoint),
+                    Ok(LaunchDecision::Pending) => Task::none(),
+                    Ok(LaunchDecision::Start(viewer, spec)) => {
+                        let key = viewer.control.as_str().to_owned();
+                        self.pending.insert(key.clone(), viewer);
+                        Task::perform(launcher::spawn_viewer(spec), move |r| {
+                            Msg::Launched(key.clone(), r.map(Box::new))
+                        })
+                    }
+                    Err(_) => {
+                        self.model.notice = Some("查看器参数或控制端点无效");
+                        Task::none()
+                    }
                 }
-                Task::none()
             }
+            Effect::FocusViewer(pid) => self.viewers.get(&pid)
+                .map_or_else(Task::none, |viewer| focus_viewer(viewer.control.clone())),
+            Effect::CloseViewer(pid) => self.viewers.get_mut(&pid)
+                .map_or_else(Task::none, close_viewer),
             Effect::Alias(..) | Effect::Forget(_) | Effect::Wake(_) => {
                 let done = if matches!(effect, Effect::Wake(_)) {
                     "已发送唤醒包"
@@ -645,6 +679,9 @@ impl App {
             Effect::Activate => self.open(),
             Effect::Exit => {
                 self.exiting = true;
+                if !self.viewers.is_empty() || !self.pending.is_empty() {
+                    return Task::batch(self.viewers.values_mut().map(close_viewer).collect::<Vec<_>>());
+                }
                 Task::perform(
                     async move {
                         let _ = backend.lock().await.exit().await;
@@ -669,6 +706,7 @@ mod refresh_tests {
             snapshot: Snapshot::default(),
             doctor: None,
             viewers: BTreeMap::new(),
+            pending: BTreeMap::new(),
             window: None,
             tray: None,
             events: Events::new(rx),

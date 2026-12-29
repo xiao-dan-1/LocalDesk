@@ -138,6 +138,40 @@ pub(crate) fn viewer_event_wait_ms(
     (millis as u32).clamp(1, 100)
 }
 
+use localdesk_control::shortcuts::{
+    match_viewer_shortcut, ModifierMask, ShortcutKey, ViewerShortcutAction,
+};
+
+pub(super) fn viewer_shortcut(
+    keycode: Option<Keycode>,
+    keymod: Mod,
+    right_ctrl: bool,
+    enable_input: bool,
+    grabbed: bool,
+    connected: bool,
+    repeat: bool,
+) -> Option<ViewerShortcutAction> {
+    let key = if right_ctrl {
+        ShortcutKey::RightCtrl
+    } else {
+        match keycode? {
+            Keycode::I => ShortcutKey::Letter('I'),
+            Keycode::K => ShortcutKey::Letter('K'),
+            Keycode::M => ShortcutKey::Letter('M'),
+            Keycode::F => ShortcutKey::Letter('F'),
+            Keycode::Num1 => ShortcutKey::Digit(1),
+            Keycode::Escape => ShortcutKey::Escape,
+            _ => return None,
+        }
+    };
+    let mods = ModifierMask {
+        ctrl: keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD),
+        shift: keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD),
+    };
+    match_viewer_shortcut(key, mods, enable_input, grabbed, connected, repeat)
+}
+
+#[cfg(test)]
 pub(crate) fn is_osd_toggle_shortcut(
     enable_input: bool,
     grabbed: bool,
@@ -145,15 +179,8 @@ pub(crate) fn is_osd_toggle_shortcut(
     keycode: Option<Keycode>,
     keymod: Mod,
 ) -> bool {
-    if repeat || !matches!(keycode, Some(Keycode::I)) {
-        return false;
-    }
-    if !enable_input {
-        return true;
-    }
-    !grabbed
-        && keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
-        && keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD)
+    viewer_shortcut(keycode, keymod, false, enable_input, grabbed, true, repeat)
+        == Some(ViewerShortcutAction::ToggleOsd)
 }
 
 /// Filters SDL2 keyboard events for mode isolation and Windows hook deduplication.

@@ -398,6 +398,49 @@ pub(super) async fn supervise_session_lifecycle(
     .await;
 }
 
+async fn serve_viewer_control(
+    mut listener: localdesk_control::ipc::ViewerControlListener,
+    shared: Arc<ViewerUiShared>,
+) {
+    use localdesk_control::protocol::{
+        ViewerControlPayload as Payload, ViewerControlRequest as Request, ViewerControlResponse,
+    };
+    let Some(state) = &shared.display.viewer_state else { return };
+    loop {
+        let (client, request) = match listener.accept_request().await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => continue,
+            Err(err) => {
+                warn!(%err, "viewer control IPC failed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let payload = match request {
+            Request::GetState => {
+                let mut current = *lock_unpoison(state);
+                current.connected = matches!(
+                    shared.session_snapshot(), super::shared::SessionUiSnapshot::Connected { .. }
+                );
+                Payload::State(current)
+            }
+            Request::Focus => {
+                shared.display.focus_requested.store(true, Ordering::Release);
+                shared.latest.notify_sdl_only();
+                Payload::Focused
+            }
+            Request::Close => Payload::Closing,
+        };
+        // Deliver the acknowledgement before SDL teardown can abort this listener.
+        let _ = client.respond(ViewerControlResponse::Ok(payload)).await;
+        if request == Request::Close {
+            shared.mark_closed();
+            shared.latest.notify_sdl_only();
+            return;
+        }
+    }
+}
+
 pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
     let profile = Profile::from_env()?;
     // Pre-initialize shared HW decode device (e.g. CUDA/D3D11VA) before handshake
@@ -462,7 +505,23 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
 
     let pref = ViewerRenderPref::from_env();
     shared.prepare_desktop(pref);
+    let listener = if let Some(path) = &opts.control_ipc {
+        use localdesk_control::ipc::{ControlEndpoint, ViewerControlListener};
+        shared.display.viewer_state = Some(Mutex::new(localdesk_control::protocol::ViewerControlState {
+            pid: std::process::id(),
+            target: opts.addr,
+            connected: false,
+            fullscreen: opts.fullscreen,
+            osd: opts.osd,
+        }));
+        Some(ViewerControlListener::bind_current(ControlEndpoint::custom(path))?)
+    } else {
+        None
+    };
     let shared = Arc::new(shared);
+    let control = listener.map(|listener| {
+        tokio::spawn(serve_viewer_control(listener, Arc::clone(&shared)))
+    });
     let (ui_closed_tx, ui_closed_rx) = tokio::sync::watch::channel(false);
     let enable_input = opts.enable_input;
     let initial_fullscreen = opts.fullscreen;
@@ -495,10 +554,14 @@ pub async fn run_viewer(opts: ViewerOptions) -> Result<()> {
         None,
     ));
 
-    let sdl_res = (&mut sdl_handle).await.context("join SDL2 viewer thread")?;
+    let sdl_res = (&mut sdl_handle).await;
+    if let Some(task) = control {
+        task.abort();
+        let _ = task.await;
+    }
     shared.mark_closed();
     let _ = (&mut sup_handle).await;
-    sdl_res
+    sdl_res.context("join SDL2 viewer thread")?
 }
 
 struct HeadlessLoopConfig {

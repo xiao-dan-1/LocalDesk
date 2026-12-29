@@ -10,7 +10,7 @@ use super::{
     },
     fit_window_size, format_viewer_title,
     input::{emit_ephemeral_mouse_move, emit_key, sdl_mouse_button, MOUSE_COALESCE_INTERVAL},
-    is_osd_toggle_shortcut, present_frame, push_recycled_frame_buf,
+    viewer_shortcut, present_frame, push_recycled_frame_buf,
     shared::{lock_unpoison, CursorSnapshot, SessionUiSnapshot, ViewerWakeEvent},
     should_forward_sdl_key, should_hide_local_cursor, should_stop_text_input,
     ui_state::{OsdMode, SdlUiController, SessionChange},
@@ -35,7 +35,7 @@ use localdesk_proto::{
     unix_now_us, ControlMsg, InputEvent, InputStateTracker, PixelFormat, PointerAction,
 };
 use sdl2::event::{Event, WindowEvent};
-use sdl2::keyboard::{Keycode, Mod};
+use localdesk_control::shortcuts::ViewerShortcutAction as Shortcut;
 use sdl2::mouse::MouseWheelDirection;
 use sdl2::pixels::PixelFormatEnum;
 use std::sync::atomic::Ordering;
@@ -199,6 +199,11 @@ pub(super) fn run_sdl_inner(
         if snapshot == SessionUiSnapshot::Closed {
             break;
         }
+        if shared.take_focus_request() {
+            let window = desktop.display.window_mut();
+            window.restore();
+            window.raise();
+        }
         desktop.sync_session(snapshot);
         for event in pending_first_event
             .take()
@@ -208,6 +213,11 @@ pub(super) fn run_sdl_inner(
             if desktop.handle_event(event) {
                 break 'main;
             }
+        }
+        if let Some(state) = &shared.display.viewer_state {
+            let mut state = lock_unpoison(state);
+            state.fullscreen = desktop.fullscreen;
+            state.osd = desktop.ui.osd_mode() == OsdMode::Full;
         }
         desktop.poll_input();
         let cursor = desktop.sync_cursor();
@@ -379,34 +389,18 @@ impl Desktop<'_> {
         }
     }
 
-    fn shortcut(&mut self, key: Option<Keycode>, keymod: Mod, repeat: bool) -> bool {
-        if is_osd_toggle_shortcut(self.enable_input, self.ui.grabbed(), repeat, key, keymod) {
-            if self.enable_input && self.ui.connected() {
-                self.release_all();
-            }
-            self.ui.toggle_osd();
-            if self.ui.osd_mode() != OsdMode::Full {
-                self.osd_sampler.reset();
-            }
-            return true;
-        }
-        if repeat
-            || !self.ui.connected()
-            || (self.enable_input
-                && (self.ui.grabbed()
-                    || !keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
-                    || !keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD)))
-        {
-            return false;
-        }
-        let Some(key @ (Keycode::K | Keycode::Num1 | Keycode::F | Keycode::M)) = key else {
-            return false;
-        };
-        if self.enable_input {
+    fn shortcut(&mut self, action: Shortcut) {
+        if self.enable_input && self.ui.connected() {
             self.release_all();
         }
-        match key {
-            Keycode::K => {
+        match action {
+            Shortcut::ToggleOsd => {
+                self.ui.toggle_osd();
+                if self.ui.osd_mode() != OsdMode::Full {
+                    self.osd_sampler.reset();
+                }
+            }
+            Shortcut::RequestKeyframe => {
                 let pli = if self.enable_input {
                     PliRequest::UserShortcut
                 } else {
@@ -414,14 +408,15 @@ impl Desktop<'_> {
                 };
                 self.shared.send_control_msg(pli.message());
             }
-            Keycode::M => {
+            Shortcut::SwitchMonitor => {
                 if let Some(index) = next_monitor_from_meta(&self.shared.display.display_meta) {
                     self.shared
                         .send_control_msg(ControlMsg::SwitchMonitor { index });
                 }
             }
-            _ => {
-                if key == Keycode::Num1 {
+            Shortcut::ToggleKeyboardGrab | Shortcut::ExitDisconnected => {}
+            Shortcut::ToggleOneToOne | Shortcut::ToggleFullscreen => {
+                if action == Shortcut::ToggleOneToOne {
                     toggle_one_to_one(
                         self.display.window_mut(),
                         &mut self.one_to_one,
@@ -442,7 +437,6 @@ impl Desktop<'_> {
                 self.sync_title();
             }
         }
-        true
     }
 
     fn forward_key(&mut self, hid: u32, pressed: bool) {
@@ -467,15 +461,21 @@ impl Desktop<'_> {
                 repeat,
                 ..
             } => {
-                if self.shortcut(keycode, keymod, repeat) {
-                    return false;
+                let action = viewer_shortcut(
+                    keycode, keymod, scancode.is_some_and(|sc| sc as u32 == HID_KEY_RIGHT_CTRL),
+                    self.enable_input, self.ui.grabbed(), self.ui.connected(), repeat,
+                );
+                match action {
+                    Some(Shortcut::ExitDisconnected) => return true,
+                    Some(Shortcut::ToggleKeyboardGrab) | None => {}
+                    Some(other) => {
+                        self.shortcut(other);
+                        return false;
+                    }
                 }
-                if !active {
-                    return keycode == Some(Keycode::Escape);
-                }
-                if let Some(sc) = scancode.filter(|_| !repeat) {
+                if let Some(sc) = scancode.filter(|_| active && !repeat) {
                     let hid = sc as i32 as u32;
-                    if self.ui.on_key_pressed(hid == HID_KEY_RIGHT_CTRL, now) {
+                    if self.ui.on_key_pressed(action == Some(Shortcut::ToggleKeyboardGrab), now) {
                         let grabbed = self.ui.grabbed();
                         self.key_grab
                             .set_grabbed(self.display.window_mut(), grabbed);

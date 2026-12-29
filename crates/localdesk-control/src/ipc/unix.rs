@@ -57,10 +57,29 @@ pub(super) fn endpoint(role: &str) -> Result<ControlEndpoint, IpcError> {
     )
 }
 
-pub struct SingleInstanceLock(File);
+pub struct SingleInstanceLock(File, Option<PathBuf>);
+
+impl Drop for SingleInstanceLock {
+    fn drop(&mut self) {
+        // Only per-viewer locks are temporary. Unlink our inode while still
+        // holding flock, including when binding the socket itself failed.
+        if let Some(path) = &self.1 {
+            if let (Ok(held), Ok(current)) = (self.0.metadata(), fs::symlink_metadata(path)) {
+                if id(&held) == id(&current) && current.len() == 0 {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
 impl SingleInstanceLock {
     pub fn try_acquire(path: impl AsRef<Path>) -> Result<Self, IpcError> {
-        let lock = Self(
+        Self::acquire(path.as_ref(), false)
+    }
+
+    fn acquire(path: &Path, temporary: bool) -> Result<Self, IpcError> {
+        let mut lock = Self(
             OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -69,9 +88,13 @@ impl SingleInstanceLock {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
                 .open(path)?,
+            None,
         );
         let stat = lock.0.metadata()?;
         if !stat.is_file() || stat.uid() != uid() || stat.nlink() != 1 {
+            return Err(IpcError::Unauthorized);
+        }
+        if temporary && stat.len() != 0 {
             return Err(IpcError::Unauthorized);
         }
         lock.0.set_permissions(Permissions::from_mode(0o600))?;
@@ -83,6 +106,12 @@ impl SingleInstanceLock {
                 return Err(IpcError::AlreadyRunning);
             }
             return Err(e.into());
+        }
+        if temporary {
+            if id(&fs::symlink_metadata(path)?) != id(&stat) {
+                return Err(IpcError::AlreadyRunning);
+            }
+            lock.1 = Some(path.into());
         }
         Ok(lock)
     }
@@ -139,9 +168,17 @@ fn refused(path: &str) -> io::Result<bool> {
 }
 
 impl HostControlListener {
+    pub(super) fn bind_viewer(endpoint: ControlEndpoint) -> Result<Self, IpcError> {
+        Self::bind_with_lock(endpoint, uid(), true)
+    }
+
     pub fn bind(endpoint: ControlEndpoint, expected_uid: u32) -> Result<Self, IpcError> {
+        Self::bind_with_lock(endpoint, expected_uid, false)
+    }
+
+    fn bind_with_lock(endpoint: ControlEndpoint, expected_uid: u32, temporary: bool) -> Result<Self, IpcError> {
         let path = endpoint.0;
-        let lock = SingleInstanceLock::try_acquire(format!("{path}.lock"))?;
+        let lock = SingleInstanceLock::acquire(Path::new(&format!("{path}.lock")), temporary)?;
         if let Ok(old) = fs::symlink_metadata(&path) {
             if !old.file_type().is_socket() || old.uid() != uid() {
                 return Err(IpcError::Unauthorized);

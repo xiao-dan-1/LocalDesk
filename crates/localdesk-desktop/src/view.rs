@@ -226,7 +226,7 @@ fn viewer(app: &App) -> Ui<'_> {
     if app.viewers.is_empty() {
         sessions = sessions
             .push(
-                small("尚未打开远端桌面。每次连接会打开独立窗口。"),
+                small("尚未打开远端桌面。重复连接将切回已有窗口。"),
             );
     }
     for (pid, v) in &app.viewers {
@@ -234,7 +234,8 @@ fn viewer(app: &App) -> Ui<'_> {
             .push(
                 row![
                     tag("运行中", GREEN), text(v.target.to_string()),
-                    small(format!("PID {pid}")), space::horizontal(), btn("关闭窗口",
+                    small(format!("PID {pid}")), space::horizontal(),
+                    btn("切到窗口", A::FocusViewer(*pid), true), btn("关闭窗口",
                     A::CloseViewer(* pid), false)
                 ]
                     .spacing(12)
@@ -479,7 +480,21 @@ fn settings(app: &App) -> Ui<'_> {
                 .push(row![container(tag(label, color)).width(82), detail].spacing(7));
         }
     }
-    column![card(prefs), card(checks)].spacing(14).into()
+    let mut keys = column![
+        title("查看器快捷键"),
+        small("输入模式下请先释放键盘抓取，再使用组合键。"),
+        row![container(small("操作")).width(130), container(small("输入")).width(175), container(small("仅查看")).width(100), small("条件")]
+    ].spacing(8);
+    for spec in localdesk_control::shortcuts::DEFAULT_VIEWER_SHORTCUTS {
+        let label = |binding: Option<localdesk_control::shortcuts::ShortcutBinding>| {
+            binding.map_or_else(|| "—".to_owned(), |b| b.to_string())
+        };
+        keys = keys.push(row![
+            container(small(spec.name)).width(130), container(small(label(spec.input))).width(175),
+            container(small(label(spec.view))).width(100), small(spec.when)
+        ]);
+    }
+    column![card(prefs), card(keys), card(checks)].spacing(14).into()
 }
 
 fn modal(m: &Model, d: Dialog) -> Ui<'_> {

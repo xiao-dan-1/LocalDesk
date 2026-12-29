@@ -6,3 +6,4 @@ pub mod ipc;
 pub mod doctor;
 pub mod monitors;
 pub mod supervisor;
+pub mod shortcuts;

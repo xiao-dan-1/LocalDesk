@@ -187,6 +187,8 @@ pub(crate) use localdesk_session::state::{lock_unpoison, CursorSnapshot, RemoteC
 pub(super) use localdesk_session::state::ResolutionRequest;
 use localdesk_session::state::{SessionState,SessionPhase,ConnectedSession};
 pub(super) struct DisplayState {
+    pub(super) focus_requested: AtomicBool,
+    pub(super) viewer_state: Option<Mutex<localdesk_control::protocol::ViewerControlState>>,
     pub(super) display_meta: Mutex<ViewerDisplayMeta>,
     pub(super) monitor_meta_dirty: AtomicBool,
 }
@@ -214,6 +216,8 @@ impl ViewerUiShared {
             recycle_pool: Arc::new(Mutex::new(Vec::with_capacity(2))),
             prefer_cuda_zero_copy: Arc::default(),
             display: DisplayState {
+                focus_requested: AtomicBool::new(false),
+                viewer_state: None,
                 display_meta: Mutex::new(ViewerDisplayMeta {
                     host_name,
                     encoder_label,
@@ -287,6 +291,10 @@ impl ViewerUiShared {
             *banner = next.into();
         }
         self.latest.notify(false);
+    }
+
+    pub(super) fn take_focus_request(&self) -> bool {
+        self.display.focus_requested.swap(false, Ordering::AcqRel)
     }
 
     pub(super) fn mark_closed(&self) {

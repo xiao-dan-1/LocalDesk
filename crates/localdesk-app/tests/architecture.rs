@@ -130,6 +130,8 @@ impl Definition {
 }
 
 const REQUIRED: &[(&str, &str, Definition)] = &[
+    ("control::shortcuts", "ViewerShortcutAction", Definition::Enum),
+    ("control::shortcuts", "validate_shortcuts", Definition::Function),
     ("transport::lan_mdns", "MdnsServiceInfo", Definition::Struct),
     ("transport", "AdmittedIncoming", Definition::Struct),
     ("transport::auth_limit", "PairingAuthLimiter", Definition::Struct),
@@ -269,7 +271,7 @@ fn parse(src: &str) -> syn::File {
 }
 fn analyze(root: &Path) -> Report {
     let mut r = Report::default();
-    for name in ["app", "session", "web", "ffi", "desktop", "transport"] {
+    for name in ["app", "session", "web", "ffi", "desktop", "transport", "control"] {
         let dir = root.join(format!("crates/localdesk-{name}/src"));
         for path in [
             dir.join("lib.rs"),

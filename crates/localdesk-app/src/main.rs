@@ -342,6 +342,9 @@ struct HostArgs {
 
 #[derive(Args)]
 struct ViewerArgs {
+    /// Bind an authenticated local control socket or named pipe.
+    #[arg(long, value_name = "PATH")]
+    control_ipc: Option<String>,
     /// Read the pairing token from the first line of standard input.
     #[arg(long, default_value_t = false, conflicts_with = "token")]
     token_stdin: bool,
@@ -868,6 +871,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
                 kh.as_ref(),
             )?;
             run_viewer(ViewerOptions {
+                control_ipc: args.control_ipc,
                 addr,
                 fingerprint: args.fingerprint,
                 token: if args.token_stdin { Some(read_token_from_stdin()?) } else { args.token },
@@ -936,6 +940,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
             });
 
             let viewer_res = run_viewer(ViewerOptions {
+                control_ipc: None,
                 addr,
                 fingerprint: Some(fingerprint),
                 token: Some(token),

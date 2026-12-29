@@ -284,3 +284,74 @@ mod tests {
         );
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewerControlRequest {
+    Focus,
+    Close,
+    GetState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewerControlState {
+    pub pid: u32,
+    pub target: SocketAddr,
+    pub connected: bool,
+    pub fullscreen: bool,
+    pub osd: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewerControlPayload {
+    Focused,
+    Closing,
+    State(ViewerControlState),
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewerControlResponse {
+    Ok(ViewerControlPayload),
+    Err { code: String, message: String },
+}
+
+pub fn encode_viewer_request_line(req: &ViewerControlRequest) -> Result<Vec<u8>, BadRequest> {
+    encode(req)
+}
+pub fn encode_viewer_response_line(
+    response: &ViewerControlResponse,
+) -> Result<Vec<u8>, BadRequest> {
+    encode(response)
+}
+
+pub fn decode_viewer_request_line(line: &[u8]) -> Result<ViewerControlRequest, BadRequest> {
+    let body = check(line)?;
+    // Internally tagged unit variants can otherwise silently accept extra data.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OpOnly {
+        #[serde(rename = "op")]
+        _op: String,
+    }
+    if body.trim_ascii_start().first() != Some(&b'{') {
+        return Err(BadRequest);
+    }
+    serde_json::from_slice::<OpOnly>(body).map_err(|_| BadRequest)?;
+    serde_json::from_slice(body).map_err(|_| BadRequest)
+}
+
+pub fn decode_viewer_response_line(line: &[u8]) -> Result<ViewerControlResponse, BadRequest> {
+    let body = check(line)?;
+    // Struct deserializers also accept positional arrays, including nested state.
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| BadRequest)?;
+    if !value.is_object()
+        || value.get("err").is_some_and(|v| !v.is_object())
+        || value.pointer("/ok/state").is_some_and(|v| !v.is_object())
+    {
+        return Err(BadRequest);
+    }
+    serde_json::from_slice(body).map_err(|_| BadRequest)
+}
