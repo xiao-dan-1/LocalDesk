@@ -1,2 +1,613 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-fn main() {}
+mod host_backend;
+mod launcher;
+mod prefs;
+mod probe;
+mod state;
+mod tray;
+mod view;
+use anyhow::{Context, Result, bail};
+use host_backend::{Backend, Snapshot, Outcome};
+use iced::{window, Element, Size, Subscription, Task, Theme};
+use localdesk_control::{
+    doctor::{self, DoctorReport},
+    hosts::{self, HostSummary},
+    ipc::{ControlEndpoint, DesktopActivationListener, send_desktop_activate, IpcError},
+};
+use state::{Action, Model, Effect, Page};
+use std::{
+    sync::Arc, net::SocketAddr, collections::BTreeMap, path::PathBuf, time::Duration,
+};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tray::{Event, Events, Tray};
+#[derive(Default, Clone)]
+struct Options {
+    ipc: Option<String>,
+    host: Option<String>,
+    minimized: bool,
+    probe: Option<PathBuf>,
+}
+
+impl Options {
+    fn parse() -> Result<Self> {
+        let mut args = std::env::args().skip(1);
+        let mut opts = Self::default();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--ipc" => opts.ipc = Some(args.next().context("缺少激活路径")?),
+                "--host-ipc" => {
+                    opts.host = Some(args.next().context("缺少 Host 路径")?);
+                }
+                "--start-minimized" => opts.minimized = true,
+                "--smoke-probe-dir" => {
+                    opts.probe = Some(args.next().context("缺少截图目录")?.into());
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "localdesk-desktop [--start-minimized] [--ipc PATH] [--host-ipc PATH] [--smoke-probe-dir DIR]"
+                    );
+                    std::process::exit(0)
+                }
+                _ => bail!("未知参数，请查看 --help"),
+            }
+        }
+        Ok(opts)
+    }
+}
+
+fn main() -> Result<()> {
+    let opts = Options::parse()?;
+    let endpoint = match opts.ipc.clone() {
+        Some(p) => ControlEndpoint::custom(p),
+        None => ControlEndpoint::default_desktop_endpoint()?,
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut listener = match rt
+        .block_on(async { DesktopActivationListener::bind(endpoint.clone()) })
+    {
+        Ok(l) => l,
+        Err(IpcError::AlreadyRunning) => {
+            let token = std::env::var("XDG_ACTIVATION_TOKEN")
+                .ok()
+                .filter(|s| s.len() <= 512 && !s.chars().any(char::is_control));
+            rt.block_on(async {
+                for retry in 0..5 {
+                    match send_desktop_activate(
+                            &endpoint,
+                            token.clone(),
+                            Duration::from_secs(2),
+                        )
+                        .await
+                    {
+                        Err(IpcError::Io(_)) if retry < 4 => {
+                            tokio::time::sleep(Duration::from_millis(40)).await
+                        }
+                        other => return other,
+                    }
+                }
+                Err(IpcError::Timeout)
+            })?;
+            eprintln!("Activate acknowledged");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let sender = tx.clone();
+    let server = rt
+        .spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok(_) => {
+                        if sender.send(Event::Act(Action::Activate)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(IpcError::Io(_)) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+    let host = match opts.host.clone() {
+        Some(p) => ControlEndpoint::custom(p),
+        None => ControlEndpoint::default_host_endpoint()?,
+    };
+    let backend = Arc::new(Mutex::new(Backend::new(host, opts.host.is_some())));
+    let events = Events::new(rx);
+    #[cfg(target_os = "linux")]
+    let available = rt
+        .block_on(async {
+            matches!(
+                tokio::time::timeout(Duration::from_secs(2), tray::watcher(tx.clone())).
+                await, Ok(Ok(()))
+            )
+        });
+    #[cfg(windows)]
+    let available = true;
+    if opts.probe.is_some() {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(12));
+            eprintln!("smoke timeout");
+            std::process::exit(99)
+        });
+    }
+    // ksni owns a blocking service thread. Let zbus select its async-io
+    // executor before iced enters Tokio, so shutdown also works on that thread.
+    let tray = std::cell::RefCell::new(
+        available.then(|| Tray::create(tx).ok()).flatten(),
+    );
+    let result = iced::daemon(
+            move || App::boot(
+                opts.clone(),
+                backend.clone(),
+                events.clone(),
+                tray.take(),
+            ),
+            App::update,
+            App::view,
+        )
+        .title(|_: &App, _| String::from("LocalDesk"))
+        .theme(|_: &App, _| Theme::Light)
+        .subscription(App::subscription)
+        .default_font(
+            iced::Font::with_name(
+                if cfg!(windows) { "Microsoft YaHei UI" } else { "Noto Sans CJK SC" },
+            ),
+        )
+        .run();
+    server.abort();
+    let _ = rt.block_on(server);
+    result?;
+    Ok(())
+}
+
+type Hosts = Result<Vec<HostSummary>>;
+fn load_hosts() -> Hosts {
+    Ok(
+        hosts::load_default_known_hosts()?
+            .map(|k| hosts::list_hosts(&k))
+            .unwrap_or_default(),
+    )
+}
+
+struct Viewer {
+    target: SocketAddr,
+    close: oneshot::Sender<()>,
+}
+
+struct App {
+    model: Model,
+    backend: Arc<Mutex<Backend>>,
+    snapshot: Snapshot,
+    doctor: Option<DoctorReport>,
+    viewers: BTreeMap<u32, Viewer>,
+    window: Option<window::Id>,
+    tray: Option<Tray>,
+    events: Events,
+    refreshing: bool,
+    working: bool,
+    exiting: bool,
+    opts: Options,
+    shot: u8,
+    checking: bool,
+}
+
+enum Msg {
+    Act(Action),
+    Event(Event),
+    Opened(window::Id),
+    Tick,
+    Refreshed(Box<Snapshot>, Hosts),
+    Report(DoctorReport),
+    HostResult(Result<Outcome>),
+    Launched(SocketAddr, Result<Box<tokio::process::Child>>),
+    Ended(u32, bool),
+    Finished(Result<()>, &'static str),
+    Capture(window::Id),
+    Captured(window::Screenshot),
+    Closed(Option<window::Id>),
+    Reopen,
+    Quit,
+}
+
+impl std::fmt::Debug for Msg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DesktopMessage")
+    }
+}
+
+fn later(ms: u64, msg: Msg) -> Task<Msg> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            msg
+        },
+        std::convert::identity,
+    )
+}
+
+impl App {
+    fn boot(
+        opts: Options,
+        backend: Arc<Mutex<Backend>>,
+        events: Events,
+        tray: Option<Tray>,
+    ) -> (Self, Task<Msg>) {
+        eprintln!("tray_available={}", tray.is_some());
+        let prefs = prefs::Prefs::load();
+        let failed = prefs.is_err();
+        let mut model = Model::new(prefs.unwrap_or_default(), tray.is_some());
+        if failed {
+            model.notice = Some("偏好文件无效，已使用默认选项");
+        }
+        if tray.is_none() {
+            eprintln!("no usable tray host; close exits and minimized start disabled")
+        }
+        let show = !opts.minimized || !model.tray_available;
+        let mut app = Self {
+            model,
+            backend,
+            events,
+            opts,
+            tray,
+            snapshot: Snapshot::default(),
+            viewers: BTreeMap::new(),
+            window: None,
+            doctor: None,
+            refreshing: false,
+            working: false,
+            exiting: false,
+            shot: 0,
+            checking: false,
+        };
+        let task = if show { app.open() } else { app.refresh() };
+        (app, task)
+    }
+    fn open(&mut self) -> Task<Msg> {
+        if let Some(id) = self.window {
+            return window::minimize(id, false)
+                .chain(window::gain_focus(id))
+                .chain(self.refresh());
+        }
+        let (id, task) = window::open(window::Settings {
+            size: Size::new(920., 640.),
+            min_size: Some(Size::new(800., 540.)),
+            exit_on_close_request: false,
+            icon: window::icon::from_rgba(tray::rgba(), 32, 32).ok(),
+            ..Default::default()
+        });
+        self.window = Some(id);
+        Task::batch([task.map(Msg::Opened), self.refresh()])
+    }
+    fn subscription(&self) -> Subscription<Msg> {
+        let mut subscriptions = vec![self.events.subscription().map(Msg::Event)];
+        if self.window.is_some() {
+            subscriptions
+                .push(window::close_requests().map(|_| Msg::Act(Action::Close)));
+            subscriptions
+                .push(iced::time::every(Duration::from_secs(2)).map(|_| Msg::Tick));
+        }
+        Subscription::batch(subscriptions)
+    }
+    fn view(&self, _: window::Id) -> Element<'_, Msg> {
+        view::root(self).map(Msg::Act)
+    }
+    fn refresh(&mut self) -> Task<Msg> {
+        if self.refreshing {
+            return Task::none();
+        }
+        self.refreshing = true;
+        let backend = self.backend.clone();
+        Task::perform(
+            async move {
+                let s = backend.lock().await.refresh().await;
+                (Box::new(s), load_hosts())
+            },
+            |(s, h)| Msg::Refreshed(s, h),
+        )
+    }
+    fn update(&mut self, msg: Msg) -> Task<Msg> {
+        if self.exiting && !matches!(msg, Msg::Quit) {
+            return Task::none();
+        }
+        let task = self.dispatch(msg);
+        if let Some(t) = &mut self.tray {
+            t.sync(
+                self.window.is_some() && self.model.prefs.close_to_tray,
+                self.snapshot.running(),
+                &self.model.hosts,
+            );
+        }
+        task
+    }
+    fn dispatch(&mut self, msg: Msg) -> Task<Msg> {
+        match msg {
+            Msg::Act(a) | Msg::Event(Event::Act(a)) => {
+                // iced disconnects the clipboard when the last window is destroyed.
+                if self.window.is_none()
+                    && matches!(a, Action::Host(state::Operation::CopyToken))
+                {
+                    return self.open().chain(Task::done(Msg::Act(a)));
+                }
+                if matches!(a, Action::Activate) {
+                    eprintln!("Activate received")
+                }
+                let effect = self.model.update(a);
+                return self.apply(effect);
+            }
+            #[cfg(target_os = "linux")]
+            Msg::Event(Event::Lost) => {
+                self.model.tray_available = false;
+                self.tray = None;
+                self.model.notice = Some(
+                    "托盘宿主已断开，关闭窗口将退出应用",
+                );
+                if self.window.is_none() {
+                    return self.open();
+                }
+            }
+            Msg::Opened(id) => {
+                if self.opts.probe.is_some() {
+                    eprintln!("window_opened {id:?}");
+                    if self.shot == 0 || self.model.page == Page::Host {
+                        return later(850, Msg::Capture(id));
+                    }
+                }
+            }
+            Msg::Tick => return self.refresh(),
+            Msg::Refreshed(s, hosts) => {
+                self.refreshing = false;
+                if self.opts.probe.is_some() {
+                    if let Some(status) = &s.status {
+                        eprintln!(
+                            "Host connected pid={} monitors={}", status.pid, status
+                            .monitors.len()
+                        );
+                    }
+                }
+                if self.snapshot.status.as_ref().map(|h| h.pid)
+                    != s.status.as_ref().map(|h| h.pid)
+                {
+                    self.model.revealed = None;
+                }
+                self.snapshot = *s;
+                match hosts {
+                    Ok(h) => self.model.hosts = h,
+                    Err(_) => self.model.notice = Some("无法读取已保存主机"),
+                }
+            }
+            Msg::Report(report) => {
+                self.doctor = Some(report);
+                self.checking = false;
+            }
+            Msg::HostResult(result) => {
+                self.working = false;
+                match result {
+                    Ok(Outcome::Done(s)) => self.model.notice = Some(s),
+                    #[cfg(windows)]
+                    Ok(Outcome::ElevationRequired) => {
+                        self.model.dialog = Some(state::Dialog::Elevation);
+                        return self.open();
+                    }
+                    Ok(Outcome::Reveal(token)) => {
+                        if self.window.is_some() && self.model.page == Page::Host {
+                            self.model.revealed = Some(token);
+                        }
+                    }
+                    Ok(Outcome::Copy(token)) => {
+                        self.model.notice = Some(
+                            "配对码已复制，请注意剪贴板隐私",
+                        );
+                        return iced::clipboard::write(token.as_str().into());
+                    }
+                    Err(_) => {
+                        self.model.notice = Some(
+                            "操作失败，请查看设置与诊断，确认权限和本机 Host 版本",
+                        );
+                        if self.window.is_none() {
+                            return self.open();
+                        }
+                    }
+                }
+                return later(350, Msg::Tick);
+            }
+            Msg::Launched(target, Ok(mut child)) => {
+                if let Some(pid) = child.id() {
+                    let (close, rx) = oneshot::channel();
+                    self.viewers.insert(pid, Viewer { target, close });
+                    return Task::perform(
+                        async move {
+                            tokio::select! {
+                                result = child.wait() => result.is_ok_and(| s | s
+                                .success()), _ = rx => child.kill(). await .is_ok(),
+                            }
+                        },
+                        move |ok| Msg::Ended(pid, ok),
+                    );
+                }
+            }
+            Msg::Launched(_, Err(_)) => {
+                self.model.notice = Some(
+                    "无法启动查看器，请检查同目录的 localdesk 程序",
+                );
+                return self.open();
+            }
+            Msg::Ended(pid, ok) => {
+                self.viewers.remove(&pid);
+                if !ok {
+                    self.model.notice = Some(
+                        "连接异常结束，请核对地址、指纹和配对码",
+                    );
+                    return self.open();
+                }
+                return self.refresh();
+            }
+            Msg::Finished(result, done) => {
+                self.model.notice = Some(
+                    if result.is_ok() {
+                        done
+                    } else {
+                        "操作失败，请核对远端状态、密码或本地文件权限"
+                    },
+                );
+                return self.refresh();
+            }
+            Msg::Capture(id) => {
+                if self.window == Some(id) {
+                    return window::screenshot(id).map(Msg::Captured);
+                }
+            }
+            Msg::Captured(s) => {
+                self.shot += 1;
+                if let Some(dir) = &self.opts.probe {
+                    if probe::save(dir, self.shot, &s).is_err() {
+                        eprintln!("screenshot failed");
+                        return self.apply(Effect::Exit);
+                    }
+                    eprintln!("shot{} {}x{}", self.shot, s.size.width, s.size.height);
+                    if self.shot == 1 {
+                        let close = self.model.update(Action::Close);
+                        if matches!(close, Effect::Hide) {
+                            return self
+                                .apply(close)
+                                .chain(window::latest().map(Msg::Closed));
+                        }
+                        return self.apply(close);
+                    }
+                    return self.apply(Effect::Exit);
+                }
+            }
+            Msg::Closed(None) => {
+                eprintln!("resident windows=0 polling=off");
+                return later(1200, Msg::Reopen);
+            }
+            Msg::Closed(Some(_)) => {
+                eprintln!("probe window still open");
+                return self.apply(Effect::Exit);
+            }
+            Msg::Reopen => {
+                eprintln!("resident gap ended");
+                self.model.page = Page::Host;
+                if let Some(id) = self.window {
+                    return later(650, Msg::Capture(id));
+                }
+                return self.open();
+            }
+            Msg::Quit => return iced::exit(),
+        }
+        Task::none()
+    }
+    fn apply(&mut self, effect: Effect) -> Task<Msg> {
+        let backend = self.backend.clone();
+        match effect {
+            Effect::None => Task::none(),
+            Effect::Save => {
+                if self.model.prefs.save().is_err() {
+                    self.model.notice = Some("偏好设置写入失败");
+                }
+                Task::none()
+            }
+            Effect::Launch(req) => {
+                let addr = req.addr;
+                Task::perform(
+                    async move {
+                        launcher::spawn_viewer(launcher::build_viewer_launch_spec(req)?)
+                            .await
+                    },
+                    move |r| Msg::Launched(addr, r.map(Box::new)),
+                )
+            }
+            Effect::CloseViewer(pid) => {
+                if let Some(viewer) = self.viewers.remove(&pid) {
+                    let _ = viewer.close.send(());
+                }
+                Task::none()
+            }
+            Effect::Alias(..) | Effect::Forget(_) => {
+                Task::perform(
+                    async move {
+                        let mut kh = hosts::load_default_known_hosts()?
+                            .context("无法读取主机")?;
+                        match effect {
+                            Effect::Alias(addr, name) if name.is_empty() => {
+                                hosts::remove_host_alias(&mut kh, addr)
+                            }
+                            Effect::Alias(addr, name) => {
+                                hosts::set_host_alias(&mut kh, addr, name)
+                            }
+                            Effect::Forget(addr) => hosts::forget_host(&mut kh, addr),
+                            _ => bail!("无效的主机操作"),
+                        }
+                    },
+                    |r| Msg::Finished(r, "已更新主机列表"),
+                )
+            }
+            Effect::Unlock(addr, password) => {
+                self.model.notice = Some("正在请求远端解锁…");
+                Task::perform(
+                    async move {
+                        let opts = localdesk_session::UnlockOptions {
+                            addr,
+                            fingerprint: None,
+                            token: None,
+                            alias: None,
+                            tofu: false,
+                            persist_known_host: true,
+                        };
+                        localdesk_session::run_unlock_with_password(
+                                opts,
+                                move |_| Ok(password.0.clone()),
+                            )
+                            .await
+                            .map(|_| ())
+                    },
+                    |r| Msg::Finished(r, "远端已解锁"),
+                )
+            }
+            Effect::Host(op) => {
+                if self.working {
+                    self.model.notice = Some("正在处理上一项操作");
+                    return Task::none();
+                }
+                self.working = true;
+                Task::perform(
+                    async move { backend.lock().await.execute(op).await },
+                    Msg::HostResult,
+                )
+            }
+            Effect::Clipboard(value) => {
+                self.model.notice = Some("已复制");
+                iced::clipboard::write(value)
+            }
+            Effect::Doctor => {
+                if self.checking {
+                    return Task::none();
+                }
+                self.checking = true;
+                Task::perform(doctor::collect_doctor_report(), Msg::Report)
+            }
+            Effect::Refresh => self.refresh(),
+            Effect::Hide => {
+                if let Some(id) = self.window.take() {
+                    return window::close(id);
+                }
+                Task::none()
+            }
+            Effect::Activate => self.open(),
+            Effect::Exit => {
+                self.exiting = true;
+                Task::perform(
+                    async move {
+                        let _ = backend.lock().await.exit().await;
+                    },
+                    |_| Msg::Quit,
+                )
+            }
+        }
+    }
+}
