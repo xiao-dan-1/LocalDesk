@@ -21,7 +21,7 @@ pub fn build_host_pipe_sddl(user_sid: &str) -> anyhow::Result<String> {
         s.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     });
     anyhow::ensure!(valid, "invalid user SID");
-    Ok(format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)"))
+    Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)"))
 }
 
 pub fn evaluate_windows_client_policy(
@@ -43,17 +43,30 @@ pub fn evaluate_windows_client_policy(
     Ok(())
 }
 
+// Win32 ACCESS_ALLOWED_ACE_TYPE, also needed by the cross-platform policy tests.
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
 pub fn evaluate_windows_server_policy(
     client_session: u32,
     server_session: u32,
     expected_user_sid: &str,
-    server_sid: &str,
+    owner_sid: &str,
+    dacl_aces: &[(u8, String)],
 ) -> Result<(), &'static str> {
     if server_session != client_session {
         return Err("foreign session");
     }
-    if ![expected_user_sid, "S-1-5-18", "S-1-5-32-544"].contains(&server_sid) {
-        return Err("untrusted server");
+    let trusted = [expected_user_sid, "S-1-5-18", "S-1-5-32-544"];
+    if !trusted.contains(&owner_sid) {
+        return Err("untrusted pipe owner");
+    }
+    if dacl_aces.is_empty() {
+        return Err("missing pipe permissions");
+    }
+    for (kind, sid) in dacl_aces {
+        if *kind != ACCESS_ALLOWED_ACE_TYPE || !trusted.contains(&sid.as_str()) {
+            return Err("untrusted pipe ACE");
+        }
     }
     Ok(())
 }
@@ -153,6 +166,15 @@ impl HostControlClient {
     }
 }
 
+#[cfg(any(windows, test))]
+async fn wait_for_pipe_reader(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    use tokio::io::AsyncReadExt;
+    // A single-shot client closes its handle after reading the reply line.
+    // A silent client must not keep the session owner waiting indefinitely.
+    let mut drain = [0u8; 1];
+    let _ = timeout(Duration::from_millis(250), stream.read(&mut drain)).await;
+}
+
 pub struct Connection(platform::ServerStream);
 impl Connection {
     pub async fn respond(mut self, response: ControlResponse) -> Result<(), IpcError> {
@@ -161,7 +183,7 @@ impl Connection {
                 &ControlResponse::error(ERR_BAD_REQUEST, "oversized response"),
             ))?;
         timeout(LIMIT, self.0.write_all(&bytes)).await??;
-        Ok(())
+        platform::finish_reply(&mut self.0).await
     }
 }
 
@@ -196,16 +218,27 @@ impl HostControlListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pipe_reply_waits_for_close_but_bounds_silent_clients() {
+        let (mut server, client) = tokio::io::duplex(1);
+        let wait = wait_for_pipe_reader(&mut server);
+        tokio::pin!(wait);
+        assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err(),
+            "reply returned while client still reading");
+        drop(client);
+        timeout(Duration::from_secs(1), wait).await.unwrap();
+
+        let (mut server, _silent) = tokio::io::duplex(1);
+        timeout(Duration::from_secs(1), wait_for_pipe_reader(&mut server))
+            .await.expect("silent reader blocked the server");
+    }
+
     #[test]
     fn m6_windows_policy() {
         let sid = "S-1-5-21-123";
         for bad in ["S-1-5;SY", "S-1-5)", "S-1--1", "", "S-1-1\0"] {
             assert!(build_host_pipe_sddl(bad).is_err());
         }
-        assert_eq!(
-            build_host_pipe_sddl(sid).unwrap(),
-            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;S-1-5-21-123)S:(ML;;NW;;;ME)"
-        );
         for il in [0, 0x1000] {
             assert!(evaluate_windows_client_policy(1, 1, sid, sid, il).is_err());
         }
@@ -214,10 +247,43 @@ mod tests {
         }
         assert!(evaluate_windows_client_policy(1, 2, sid, sid, 0x3000).is_err());
         assert!(evaluate_windows_client_policy(1, 1, sid, "S-1-5-18", 0x3000).is_err());
-        assert!(evaluate_windows_server_policy(1, 1, sid, "S-1-5-21-124").is_err());
-        assert!(evaluate_windows_server_policy(1, 2, sid, sid).is_err());
-        for server in [sid, "S-1-5-18", "S-1-5-32-544"] {
-            assert!(evaluate_windows_server_policy(1, 1, sid, server).is_ok());
+    }
+
+    #[test]
+    fn m6b_protected_dacl_sddl() {
+        let sid = "S-1-5-21-123";
+        assert_eq!(
+            build_host_pipe_sddl(sid).unwrap(),
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;S-1-5-21-123)S:(ML;;NW;;;ME)"
+        );
+    }
+
+    #[test]
+    fn m6b_server_owner_session_and_every_ace() {
+        let user = "S-1-5-21-123";
+        let trusted = [user, "S-1-5-18", "S-1-5-32-544"];
+        let aces = trusted.map(|sid| (0, sid.to_owned()));
+        for owner in trusted {
+            assert!(evaluate_windows_server_policy(1, 1, user, owner, &aces).is_ok());
         }
+        assert!(evaluate_windows_server_policy(1, 2, user, user, &aces).is_err());
+        assert!(evaluate_windows_server_policy(1, 1, user, "S-1-5-21-124", &aces).is_err());
+        for (kind, sid) in [
+            (0, "S-1-1-0"), (0, "S-1-5-11"), (0, "S-1-5-21-124"),
+            (1, user), (0xff, "S-1-5-18"),
+        ] {
+            let mut mixed = aces.clone();
+            mixed[1] = (kind, sid.to_owned());
+            assert!(
+                evaluate_windows_server_policy(1, 1, user, user, &mixed).is_err(),
+                "permitted ACE type {kind} for {sid} between two trusted entries"
+            );
+        }
+    }
+
+    #[test]
+    fn m6b_empty_dacl_is_not_trusted() {
+        let sid = "S-1-5-21-123";
+        assert!(evaluate_windows_server_policy(1, 1, sid, sid, &[]).is_err());
     }
 }

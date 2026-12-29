@@ -12,6 +12,11 @@ use std::{
 use tokio::net::{UnixListener, UnixStream};
 pub(super) type ServerStream = UnixStream;
 
+pub(super) async fn finish_reply(stream: &mut ServerStream) -> Result<(), IpcError> {
+    timeout(LIMIT, stream.shutdown()).await??;
+    Ok(())
+}
+
 fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }

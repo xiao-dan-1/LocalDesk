@@ -5,20 +5,30 @@ use ::windows::{
         Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, ERROR_PIPE_BUSY},
         Security::{
             Authorization::{
-                ConvertSidToStringSidW,
+                ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
-            GetTokenInformation, GetSidSubAuthority, GetSidSubAuthorityCount, TokenUser,
+            GetAce, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+            IsValidAcl, IsValidSid, ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION, PSID, SID, TokenUser,
             TokenIntegrityLevel, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
             TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
         },
         System::{
-            Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
-            Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+            Pipes::{
+                GetNamedPipeClientProcessId, GetNamedPipeClientSessionId, GetNamedPipeServerSessionId,
+            },
+            Threading::{
+                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
         },
     },
 };
-use std::{mem::size_of, os::windows::io::AsRawHandle};
+use std::{
+    mem::{offset_of, size_of},
+    os::windows::io::AsRawHandle,
+    ptr,
+};
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
@@ -46,10 +56,9 @@ impl Drop for Local {
     }
 }
 
-struct Peer {
+struct PipeUser {
     session: u32,
     sid: String,
-    integrity: u32,
 }
 
 fn token_info(
@@ -76,35 +85,112 @@ fn token_info(
     }
 }
 
-fn peer(pid: u32) -> anyhow::Result<Peer> {
-    // SAFETY: retain both handles and backing buffers until all returned
-    // pointers have been copied. SID strings are freed via LocalFree.
-    unsafe {
-        let process = Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?);
-        let mut session = 0;
-        anyhow::ensure!(ProcessIdToSessionId(pid, &mut session) != 0);
-        let mut token = HANDLE::default();
-        OpenProcessToken(process.0, TOKEN_QUERY, &mut token)?;
-        let token = Owned(token);
-        let user = token_info(&token, TokenUser)?;
-        let mut raw = PWSTR::null();
-        ConvertSidToStringSidW(
-            (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-            &mut raw,
-        )?;
-        let _string = Local(HLOCAL(raw.0.cast()));
-        let sid = raw.to_string()?;
-        let level = token_info(&token, TokenIntegrityLevel)?;
-        let label = (*level.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-        let count = *GetSidSubAuthorityCount(label);
-        anyhow::ensure!(count > 0);
-        let integrity = *GetSidSubAuthority(label, u32::from(count - 1));
-        Ok(Peer { session, sid, integrity })
-    }
+// SAFETY: sid must point to a complete SID in a live token or descriptor buffer.
+unsafe fn sid_string(sid: PSID) -> anyhow::Result<String> {
+    anyhow::ensure!(!sid.is_invalid() && unsafe { IsValidSid(sid) }.as_bool());
+    let mut raw = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(sid, &mut raw)? };
+    let _string = Local(HLOCAL(raw.0.cast()));
+    Ok(unsafe { raw.to_string()? })
 }
 
-fn current() -> Result<Peer, IpcError> {
-    peer(std::process::id()).map_err(|_| IpcError::Unauthorized)
+fn token_user(process: HANDLE) -> anyhow::Result<(Owned, String)> {
+    // SAFETY: the process is borrowed. Only the new token handle is owned.
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token)? };
+    let token = Owned(token);
+    let data = token_info(&token, TokenUser)?;
+    let sid = unsafe { sid_string((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid)? };
+    Ok((token, sid))
+}
+
+fn current() -> Result<PipeUser, IpcError> {
+    let mut session = 0;
+    // GetCurrentProcess returns a pseudo-handle which must not be closed.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+        return Err(IpcError::Unauthorized);
+    }
+    let (_, sid) = token_user(unsafe { GetCurrentProcess() }).map_err(|_| IpcError::Unauthorized)?;
+    Ok(PipeUser { session, sid })
+}
+
+fn authorize_client(pipe: &ServerStream, owner: &PipeUser) -> anyhow::Result<()> {
+    let handle = HANDLE(pipe.as_raw_handle());
+    let mut session = 0;
+    let mut pid = 0;
+    // SAFETY: the connected pipe is borrowed throughout both identity queries.
+    let process = unsafe {
+        GetNamedPipeClientSessionId(handle, &mut session)?;
+        GetNamedPipeClientProcessId(handle, &mut pid)?;
+        Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?)
+    };
+    let (token, sid) = token_user(process.0)?;
+    let level = token_info(&token, TokenIntegrityLevel)?;
+    // SAFETY: the mandatory label and its SID remain backed by level.
+    let integrity = unsafe {
+        let label = (*level.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        anyhow::ensure!(!label.is_invalid() && IsValidSid(label).as_bool());
+        let count = *GetSidSubAuthorityCount(label);
+        anyhow::ensure!(count > 0);
+        *GetSidSubAuthority(label, u32::from(count - 1))
+    };
+    evaluate_windows_client_policy(owner.session, session, &owner.sid, &sid, integrity)
+        .map_err(anyhow::Error::msg)
+}
+
+// SAFETY: ace points into a live, validated ACL returned by GetSecurityInfo.
+unsafe fn allowed_ace(ace: *mut std::ffi::c_void) -> anyhow::Result<(u8, String)> {
+    anyhow::ensure!(!ace.is_null());
+    let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
+    // Other ACE types may not have a SID at this offset.
+    anyhow::ensure!(header.AceType == ACCESS_ALLOWED_ACE_TYPE);
+    let size = usize::from(header.AceSize);
+    const START: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+    const FIXED: usize = START + offset_of!(SID, SubAuthority);
+    anyhow::ensure!(size >= FIXED);
+    let sid = unsafe { ace.cast::<u8>().add(START) };
+    let count = unsafe { *sid.add(offset_of!(SID, SubAuthorityCount)) };
+    anyhow::ensure!(FIXED + usize::from(count) * size_of::<u32>() <= size);
+    let trustee = unsafe { sid_string(PSID(sid.cast()))? };
+    Ok((header.AceType, trustee))
+}
+
+fn authorize_server(pipe: &NamedPipeClient, me: &PipeUser) -> anyhow::Result<()> {
+    // Authenticate the already-open object. A Medium IL client must not need
+    // permission to query an elevated server process or its access token.
+    let handle = HANDLE(pipe.as_raw_handle());
+    let mut session = 0;
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let mut owner = PSID::default();
+    let mut dacl = ptr::null_mut();
+    // SAFETY: the descriptor owns the returned owner SID, ACL and ACEs.
+    // Keep it alive until all SIDs have been copied, including on early errors.
+    unsafe {
+        GetNamedPipeServerSessionId(handle, &mut session)?;
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut descriptor),
+        ).ok()?;
+        anyhow::ensure!(!descriptor.is_invalid());
+        let _descriptor = Local(HLOCAL(descriptor.0));
+        let owner_sid = sid_string(owner)?;
+        anyhow::ensure!(!dacl.is_null() && IsValidAcl(dacl).as_bool());
+        let count = (*dacl).AceCount;
+        let mut entries = Vec::with_capacity(usize::from(count));
+        for index in 0..count {
+            let mut ace = ptr::null_mut();
+            GetAce(dacl, u32::from(index), &mut ace)?;
+            entries.push(allowed_ace(ace)?);
+        }
+        evaluate_windows_server_policy(me.session, session, &me.sid, &owner_sid, &entries)
+            .map_err(anyhow::Error::msg)
+    }
 }
 
 pub(super) fn endpoint(role: &str) -> Result<ControlEndpoint, IpcError> {
@@ -125,7 +211,7 @@ fn validate(endpoint: &ControlEndpoint) -> Result<(), IpcError> {
 pub(super) type ServerStream = NamedPipeServer;
 pub struct HostControlListener {
     pipe: NamedPipeServer,
-    owner: Peer,
+    owner: PipeUser,
     endpoint: ControlEndpoint,
 }
 
@@ -144,7 +230,7 @@ pub(super) fn bind_current(
 
 fn create(
     endpoint: &ControlEndpoint,
-    owner: &Peer,
+    owner: &PipeUser,
     first: bool,
 ) -> Result<NamedPipeServer, IpcError> {
     let sddl = build_host_pipe_sddl(&owner.sid).map_err(|_| IpcError::Unauthorized)?;
@@ -190,22 +276,7 @@ impl HostControlListener {
         // Keep ownership of the pipe name continuously, including while replying.
         let next = create(&self.endpoint, &self.owner, false)?;
         let stream = std::mem::replace(&mut self.pipe, next);
-        let mut pid = 0;
-        let authorized = unsafe {
-            GetNamedPipeClientProcessId(HANDLE(stream.as_raw_handle()), &mut pid)
-        }
-            .is_ok()
-            && peer(pid)
-                .is_ok_and(|client| {
-                    evaluate_windows_client_policy(
-                            self.owner.session,
-                            client.session,
-                            &self.owner.sid,
-                            &client.sid,
-                            client.integrity,
-                        )
-                        .is_ok()
-                });
+        let authorized = authorize_client(&stream, &self.owner).is_ok();
         Ok((stream, authorized))
     }
 }
@@ -224,11 +295,12 @@ pub(super) async fn connect(
             Err(e) => return Err(e.into()),
         }
     };
-    let mut pid = 0;
-    unsafe { GetNamedPipeServerProcessId(HANDLE(stream.as_raw_handle()), &mut pid) }
-        .map_err(|_| IpcError::Unauthorized)?;
-    let server = peer(pid).map_err(|_| IpcError::Unauthorized)?;
-    evaluate_windows_server_policy(me.session, server.session, &me.sid, &server.sid)
-        .map_err(|_| IpcError::Unauthorized)?;
+    authorize_server(&stream, &me).map_err(|_| IpcError::Unauthorized)?;
     Ok(stream)
+}
+
+pub(super) async fn finish_reply(stream: &mut ServerStream) -> Result<(), IpcError> {
+    wait_for_pipe_reader(stream).await;
+    let _ = stream.disconnect();
+    Ok(())
 }

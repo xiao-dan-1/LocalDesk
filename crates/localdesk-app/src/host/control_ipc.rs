@@ -274,11 +274,14 @@ impl ControlPlane {
                 ControlResponse::error(code, "host command failed")
             }
         };
+        // Reply before stopping. A lost acknowledgement cannot undo an accepted command.
+        let stopping = matches!(response, ControlResponse::Ok(ControlPayload::Shutdown(
+            ShutdownResult { stopping: true }
+        )));
         if let Err(err) = conn.respond(response).await {
             warn!(%err, "could not send local control reply");
-            return false;
         }
-        req == ControlRequest::Shutdown
+        stopping
     }
 }
 
@@ -293,6 +296,47 @@ mod tests {
         assert_eq!(HostControlIpcMode::resolve(None, false), DefaultUser);
         assert_eq!(HostControlIpcMode::resolve(Some("off".into()), false), Disabled);
         assert_eq!(HostControlIpcMode::resolve(Some("one".into()), true), Custom("one".into()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn m9_authorized_shutdown_survives_client_close() -> Result<()> {
+        use localdesk_core::SyntheticCapturer;
+        use localdesk_proto::{ChromaFormat, VideoCodec};
+        use localdesk_transport::{HostIdentity, HostInfo};
+        use tokio::io::AsyncWriteExt;
+
+        let info = HostInfo {
+            host_name: "shutdown-test".into(),
+            width: 320, height: 180,
+            codec: VideoCodec::H264, chroma: ChromaFormat::Yuv420,
+            encoder_name: "test".into(),
+        };
+        let host = QuicHost::bind("127.0.0.1:0".parse()?, HostIdentity::generate()?, info)?;
+        let path = std::env::temp_dir().join(format!("d1-early-{}.sock", std::process::id()));
+        let config = ControlConfig {
+            mode: HostControlIpcMode::Custom(path.to_string_lossy().into_owned()),
+            config_dir: None,
+        };
+        let (mut plane, _capture) = ControlPlane::start(
+            config, Arc::new(host), Default::default(), Default::default(),
+            &SyntheticCapturer::new(320, 180),
+        )?;
+        let guard = Arc::new(Mutex::new(InputGuard::new(None)));
+        let mut active = None;
+        for req in [ControlRequest::GetStatus, ControlRequest::Shutdown] {
+            let mut client = tokio::net::UnixStream::connect(&path).await?;
+            client.write_all(&encode_request_line(&req)?).await?;
+            // The client is gone before the session owner can attempt the reply.
+            drop(client);
+            let cmd = tokio::time::timeout(Duration::from_secs(3), plane.recv()).await?;
+            assert_eq!(cmd.1, req);
+            let stopping = plane.handle(cmd, &mut active, &guard).await;
+            assert_eq!(stopping, req == ControlRequest::Shutdown, "early close after {req:?}");
+        }
+        plane.close().await;
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

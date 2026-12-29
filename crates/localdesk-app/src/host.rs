@@ -132,6 +132,8 @@ pub async fn run_host(opts: HostOptions) -> Result<()> {
     if print_ephemeral {
         // Existing ephemeral, IPC-free consumers pair via the parent's stdout pipe.
         println!("Pairing Token: {}", prepared.pairing_token());
+    } else if persistent {
+        println!("Pairing Token: <hidden; run 'localdesk host-ctl pairing' to display>");
     }
     let stop = Arc::new(AtomicBool::new(false));
     let stop_sig = Arc::clone(&stop);
