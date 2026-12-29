@@ -5,6 +5,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Prefs {
+    pub mdns_broadcast: bool,
     pub close_to_tray: bool,
     pub fullscreen: bool,
     pub osd: bool,
@@ -15,6 +16,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            mdns_broadcast: true,
             close_to_tray: true,
             fullscreen: false,
             osd: false,
@@ -51,7 +53,8 @@ impl Prefs {
 fn only_non_sensitive_preferences() -> Result<()> {
     let data = serde_json::to_value(Prefs::default())?;
     let obj = data.as_object().context("object")?;
-    assert_eq!(obj.len(), 5);
+    assert_eq!(obj.len(), 6);
+    assert!(serde_json::from_str::<Prefs>("{}")?.mdns_broadcast);
     assert!(obj.values().all(serde_json::Value::is_boolean));
     assert!(serde_json::from_str::< Prefs > (r#"{"password":"canary"}"#).is_err());
     Ok(())

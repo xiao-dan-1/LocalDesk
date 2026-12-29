@@ -259,7 +259,8 @@ mod tests {
                     alias: None,
                     fingerprint: "ab".repeat(32),
                 },
-            );
+            )
+            .unwrap();
         let secret = SecretToken::new(marker.into()).unwrap();
         let mut text = format!(
             "{secret:?} {:?} {}", list_hosts(&hosts), format_hosts_table(&hosts)

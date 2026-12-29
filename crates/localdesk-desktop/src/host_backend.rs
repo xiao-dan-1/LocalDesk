@@ -56,6 +56,7 @@ pub enum Outcome {
 }
 
 pub struct Backend {
+    pub mdns_broadcast: bool,
     endpoint: ControlEndpoint,
     custom: bool,
     child: Option<Child>,
@@ -68,6 +69,7 @@ impl Backend {
             endpoint,
             custom,
             child: None,
+            mdns_broadcast: true,
             host_command: || Ok(command(sibling()?)),
         }
     }
@@ -152,9 +154,16 @@ impl Backend {
 
     async fn spawn(&mut self) -> Result<Outcome> {
         self.reap()?;
-        ensure!(self.child.is_none() && self.status().await?.is_none(), "已有 Host");
-        let mut child = (self.host_command)()?
-            .args(["host", "--control-ipc", self.endpoint.as_str()])
+        ensure!(
+            self.child.is_none() && self.status().await?.is_none(),
+            "已有 Host"
+        );
+        let mut cmd = (self.host_command)()?;
+        cmd.args(["host", "--control-ipc", self.endpoint.as_str()]);
+        if !self.mdns_broadcast {
+            cmd.arg("--no-mdns");
+        }
+        let mut child = cmd
             .env("LOCALDESK_HOST_RUN_MODE", "managed_child")
             .kill_on_drop(true)
             .spawn()?;

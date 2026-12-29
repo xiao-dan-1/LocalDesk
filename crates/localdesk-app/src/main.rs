@@ -155,6 +155,18 @@ struct HostsArgs {
 
 #[derive(Subcommand)]
 enum HostsAction {
+    /// List LAN address hints. Always verify the full certificate before pairing.
+    Discover {
+        #[arg(long,default_value_t=1500,value_parser=clap::value_parser!(u64).range(1..=30000))]
+        timeout_ms: u64,
+    },
+    SetMac {
+        target: String,
+        mac: String,
+    },
+    Wake {
+        target: String,
+    },
     /// List saved hosts, aliases, and SHA-256 certificate fingerprints (default).
     List,
     /// Assign a friendly alias to a saved host (e.g. `localdesk hosts alias 10.1.2.3:9443 msi`).
@@ -289,6 +301,9 @@ enum HostCtlAction {
 
 #[derive(Args)]
 struct HostArgs {
+    /// Do not announce this host on the local network.
+    #[arg(long)]
+    no_mdns: bool,
     /// Local control socket or pipe. Use off to disable.
     #[arg(long, value_name = "PATH|off")]
     control_ipc: Option<String>,
@@ -783,7 +798,7 @@ async fn run_immediate(command: ImmediateCommand, log_dir: Option<PathBuf>) -> R
         ImmediateCommand::AuthorizeMonitors(args) => run_authorize_monitors(args.view_only).await,
         ImmediateCommand::Doctor => run_doctor().await,
         ImmediateCommand::HostCtl(args) => run_host_ctl(args).await,
-        ImmediateCommand::Hosts(args) => run_hosts(args),
+        ImmediateCommand::Hosts(args) => run_hosts(args).await,
     }
 }
 
@@ -821,22 +836,28 @@ async fn run_gdm_unlock_helper() -> Result<()> {
 async fn run_observed(command: ObservedCommand) -> Result<()> {
     match command {
         ObservedCommand::Host(args) => {
-            run_host(HostOptions {
-                bind: args.bind,
-                source: args.source.into(),
-                width: args.width,
-                height: args.height,
-                encoder: args.encoder.into(),
-                chroma: args.chroma.into(),
-                bitrate_kbps: args.bitrate,
-                fps: args.fps,
-                enable_input: !args.no_input,
-                token_override: args.token,
-                control_ipc: host::HostControlIpcMode::resolve(args.control_ipc, args.ephemeral),
-                ephemeral: args.ephemeral,
-                monitor: args.monitor,
-                unattended: args.unattended,
-            })
+            run_host(
+                HostOptions {
+                    bind: args.bind,
+                    source: args.source.into(),
+                    width: args.width,
+                    height: args.height,
+                    encoder: args.encoder.into(),
+                    chroma: args.chroma.into(),
+                    bitrate_kbps: args.bitrate,
+                    fps: args.fps,
+                    enable_input: !args.no_input,
+                    token_override: args.token,
+                    control_ipc: host::HostControlIpcMode::resolve(
+                        args.control_ipc,
+                        args.ephemeral,
+                    ),
+                    ephemeral: args.ephemeral,
+                    monitor: args.monitor,
+                    unattended: args.unattended,
+                },
+                args.no_mdns,
+            )
             .await
         }
         ObservedCommand::Viewer(args) => {
@@ -1082,10 +1103,36 @@ pub(crate) fn resolve_host_target(
     }
 }
 
-fn run_hosts(args: HostsArgs) -> Result<()> {
+async fn run_hosts(args: HostsArgs) -> Result<()> {
+    if let Some(HostsAction::Discover { timeout_ms }) = &args.action {
+        for info in hosts::discover(std::time::Duration::from_millis(*timeout_ms)).await? {
+            for ip in info.ipv4_addrs {
+                println!(
+                    "{}  {ip}:{}  {}",
+                    info.host_name,
+                    info.port,
+                    info.short_fingerprint.as_str()
+                );
+            }
+        }
+        return Ok(());
+    }
     let mut kh = load_default_known_hosts()?
         .ok_or_else(|| anyhow::anyhow!("unable to determine config directory for known_hosts"))?;
     match args.action.unwrap_or(HostsAction::List) {
+        HostsAction::Discover { .. } => Ok(()),
+        HostsAction::SetMac { target, mac } => {
+            let addr = resolve_host_target(Some(&target), None, Some(&kh))?;
+            hosts::set_host_mac(&mut kh, addr, mac)?;
+            println!("Saved MAC for {addr}");
+            Ok(())
+        }
+        HostsAction::Wake { target } => {
+            let addr = resolve_host_target(Some(&target), None, Some(&kh))?;
+            hosts::wake_host(&kh, addr)?;
+            println!("Sent Wake-on-LAN packet for {addr}");
+            Ok(())
+        }
         HostsAction::List => {
             print!("{}", format_hosts_table(&kh));
             Ok(())
@@ -1264,7 +1311,8 @@ mod tests {
                 token: "SECRET_991122".to_string(),
                 alias: Some("msi".to_string()),
             },
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             resolve_host_target(Some("msi"), None, Some(&kh)).unwrap(),

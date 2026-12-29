@@ -114,21 +114,20 @@ pub trait KnownHostStore: Send + Sync {
 
 #[derive(Default)]
 pub struct MemoryKnownHostStore {
-    entries: std::sync::Mutex<std::collections::BTreeMap<String, KnownHostEntry>>,
+    entries: std::sync::Mutex<Option<KnownHosts>>,
 }
 
 impl KnownHostStore for MemoryKnownHostStore {
     fn load(&self) -> Result<Option<KnownHosts>> {
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if entries.is_empty() {
-            return Ok(None);
-        }
-        KnownHosts::from_entries("", entries.clone()).map(Some)
+        Ok(self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
     }
 
     fn save(&self, hosts: &KnownHosts) -> Result<()> {
-        let validated = KnownHosts::from_entries("", hosts.entries().clone())?;
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clone_from(validated.entries());
+        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = Some(hosts.clone());
         Ok(())
     }
 }
@@ -159,7 +158,7 @@ pub async fn connect_with_store(
     caps: localdesk_proto::ClientCapabilities,
     store: &dyn KnownHostStore,
 ) -> Result<(ClientSession, ControlMsg)> {
-    let addr = opts.addr;
+    let mut addr = opts.addr;
     let fingerprint = opts.fingerprint.as_deref();
     let token_opt = opts.token.as_deref();
     let alias_override = opts.alias.as_deref();
@@ -184,6 +183,16 @@ pub async fn connect_with_store(
             ));
         }
     }
+    // An address hint can reuse credentials only through a full, explicit pin.
+    let saved_entry = saved_entry.or_else(|| {
+        Some(
+            known_hosts
+                .as_ref()?
+                .find_by_fingerprint(explicit.as_deref()?)?
+                .entry
+                .clone(),
+        )
+    });
     let pin = explicit.or_else(|| saved_entry.as_ref().map(|e| e.fingerprint.clone()));
     if pin.is_none() && !tofu {
         return Err(SessionConfigError::UnknownHost(addr.to_string())).with_context(|| format!(
@@ -194,16 +203,55 @@ pub async fn connect_with_store(
         .or_else(|| saved_entry.as_ref().map(|e| e.token.clone()))
         .ok_or(SessionConfigError::MissingToken(addr))?;
     let (sess, welcome, fingerprint) = if let Some(fp) = pin {
-        let (sess, welcome) = QuicClient::connect_with_capabilities(addr, &fp, &token, client_name, caps)
-            .await.context("connect to LocalDesk host")?;
+        let mut alternatives = known_hosts
+            .as_ref()
+            .and_then(|kh| kh.find_by_fingerprint(&fp))
+            .filter(|h| h.primary_addr == addr)
+            .into_iter()
+            .flat_map(|h| h.addrs.iter().copied().skip(1));
+        let (sess, welcome) = loop {
+            match QuicClient::connect_with_capabilities(
+                addr,
+                &fp,
+                &token,
+                client_name,
+                caps.clone(),
+            )
+            .await
+            {
+                Ok(session) => break session,
+                Err(err) => {
+                    if !is_non_retryable_connect_error(&err) {
+                        if let Some(next) = alternatives.next() {
+                            addr = next;
+                            continue;
+                        }
+                    }
+                    return Err(err).context("connect to LocalDesk host");
+                }
+            }
+        };
         (sess, welcome, fp)
     } else {
         QuicClient::connect_tofu_with_capabilities(addr, &token, client_name, caps)
             .await.context("TOFU connect to LocalDesk host")?
     };
     if let Some(kh) = &mut known_hosts {
-        let alias = resolve_entry_alias(kh, addr, alias_override, saved_entry.and_then(|e| e.alias), &welcome)?;
-        kh.upsert(addr, KnownHostEntry { fingerprint, token, alias });
+        let alias = resolve_entry_alias(
+            kh,
+            addr,
+            alias_override,
+            saved_entry.and_then(|e| e.alias),
+            &welcome,
+        )?;
+        kh.upsert(
+            addr,
+            KnownHostEntry {
+                fingerprint,
+                token,
+                alias,
+            },
+        )?;
         if let Err(err) = store.save(kh) {
             sess.close("known_hosts save failed");
             return Err(err).with_context(|| format!("save known_hosts to {}", store_name(kh)));
@@ -310,6 +358,60 @@ mod tests {
         assert!(matches!(err.downcast_ref::<SessionConfigError>(), Some(SessionConfigError::FingerprintConflict(_))));
         assert!(err.to_string().contains("<memory-store>"));
         assert!(FileKnownHostStore.save(&KnownHosts::empty_in_memory()).is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn dhcp_only_promotes_after_full_pin() -> Result<()> {
+        let id = HostIdentity::generate()?;
+        let host = QuicHost::bind(
+            "127.0.0.1:0".parse()?,
+            id.clone(),
+            HostInfo {
+                host_name: "new".into(),
+                width: 320,
+                height: 180,
+                codec: VideoCodec::H264,
+                chroma: ChromaFormat::Yuv420,
+                encoder_name: "test".into(),
+            },
+        )?;
+        let old = "127.0.0.1:1".parse()?;
+        let store = MemoryKnownHostStore::default();
+        let mut kh = KnownHosts::empty_in_memory();
+        kh.upsert(
+            old,
+            KnownHostEntry {
+                fingerprint: id.fingerprint_sha256.clone(),
+                token: id.pairing_token.clone(),
+                alias: Some("desk".into()),
+            },
+        )?;
+        store.save(&kh)?;
+        let mut opts = UnlockOptions {
+            addr: host.local_addr()?,
+            fingerprint: Some(id.fingerprint_sha256[..12].into()),
+            token: None,
+            alias: None,
+            tofu: false,
+            persist_known_host: true,
+        };
+        assert!(
+            connect_with_store(&opts, "test", ClientCapabilities::desktop(), &store)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.load()?.unwrap().find_by_alias("desk").unwrap().0, old);
+        opts.fingerprint = Some(id.fingerprint_sha256.clone());
+        let (server, client) = tokio::join!(
+            host.accept(),
+            connect_with_store(&opts, "test", ClientCapabilities::desktop(), &store)
+        );
+        let _session = server?;
+        client?.0.close("done");
+        let kh = store.load()?.unwrap();
+        assert_eq!(kh.entries().len(), 1);
+        assert_eq!(kh.find_by_alias("desk").unwrap().0, opts.addr);
+        assert_eq!(kh.candidate_addrs(&id.fingerprint_sha256), [opts.addr, old]);
         Ok(())
     }
 }

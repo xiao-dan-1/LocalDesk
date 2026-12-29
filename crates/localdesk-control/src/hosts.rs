@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 #[derive(Debug, PartialEq, Eq)]
 pub struct HostSummary {
     pub addr: SocketAddr,
+    pub addrs: Vec<SocketAddr>,
+    pub mac: Option<String>,
     pub alias: Option<String>,
     pub fingerprint: String,
     pub fingerprint_short: String,
@@ -14,6 +16,12 @@ pub enum TargetResolveError {
     MissingTarget,
     ConflictingTarget { target: String, addr: String },
     UnknownHost(String),
+}
+
+pub async fn discover(
+    window: std::time::Duration,
+) -> Result<Vec<localdesk_transport::lan_mdns::MdnsServiceInfo>> {
+    localdesk_transport::lan_mdns::MdnsBrowser::discover(window).await
 }
 
 pub fn load_default_known_hosts() -> Result<Option<KnownHosts>> {
@@ -39,6 +47,7 @@ pub fn resolve_host_target(
     };
     raw.parse()
         .ok()
+        .or_else(|| Some(kh?.find_by_fingerprint(raw)?.primary_addr))
         .or_else(|| kh?.find_by_alias(raw).map(|p| p.0))
         .ok_or_else(|| TargetResolveError::UnknownHost(raw.into()))
 }
@@ -61,15 +70,43 @@ pub fn short_fingerprint(fp: &str) -> String {
 }
 
 pub fn list_hosts(kh: &KnownHosts) -> Vec<HostSummary> {
-    kh.entries()
-        .iter()
-        .filter_map(|(addr, e)| Some(HostSummary {
-            addr: addr.parse().ok()?,
-            alias: e.alias.clone(),
-            fingerprint: e.fingerprint.clone(),
-            fingerprint_short: short_fingerprint(&e.fingerprint),
-        }))
+    kh.identities()
+        .map(|h| HostSummary {
+            addr: h.primary_addr,
+            addrs: h.addrs.clone(),
+            mac: h.mac.clone(),
+            alias: h.entry.alias.clone(),
+            fingerprint: h.entry.fingerprint.clone(),
+            fingerprint_short: short_fingerprint(&h.entry.fingerprint),
+        })
         .collect()
+}
+
+pub fn set_host_mac(kh: &mut KnownHosts, addr: SocketAddr, mac: String) -> Result<()> {
+    edit(kh, |k| k.set_mac(addr, Some(mac)))
+}
+pub fn remove_host_mac(kh: &mut KnownHosts, addr: SocketAddr) -> Result<()> {
+    edit(kh, |k| k.set_mac(addr, None))
+}
+pub fn edit_host(
+    kh: &mut KnownHosts,
+    addr: SocketAddr,
+    alias: Option<String>,
+    mac: Option<String>,
+) -> Result<()> {
+    edit(kh, |k| {
+        k.set_mac(addr, mac)?;
+        k.set_alias(addr, alias)
+    })
+}
+pub fn wake_host(kh: &KnownHosts, addr: SocketAddr) -> Result<()> {
+    use localdesk_transport::wol;
+    let mac = kh
+        .get(&addr)
+        .and_then(|e| kh.find_by_fingerprint(&e.fingerprint))
+        .and_then(|h| h.mac.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("MAC not configured"))?;
+    wol::send_magic_packet(wol::parse_mac(mac)?, wol::BROADCAST)
 }
 
 pub fn format_hosts_table(kh: &KnownHosts) -> String {
@@ -141,7 +178,7 @@ mod tests {
                 token: "test-only".into(),
                 alias: None,
             },
-        );
+        )?;
         set_host_alias(&mut kh, addr, "desk".into())?;
         assert!(kh.find_by_alias("desk").is_some());
         remove_host_alias(&mut kh, addr)?;

@@ -70,6 +70,7 @@ pub enum Flag {
     ViewOnly,
     Reconnect,
     Tray,
+    Mdns,
     Kick,
 }
 
@@ -78,6 +79,9 @@ pub enum Action {
     Page(Page),
     Target(String),
     Alias(String),
+    Mac(String),
+    Discovered(SocketAddr, String),
+    Wake(SocketAddr),
     Pin(String),
     Token(Sensitive),
     Toggle(Flag, bool),
@@ -109,7 +113,8 @@ pub enum Effect {
     Save,
     Launch(ViewerLaunchRequest),
     CloseViewer(u32),
-    Alias(SocketAddr, String),
+    Alias(SocketAddr, String, Option<String>),
+    Wake(SocketAddr),
     Forget(SocketAddr),
     Unlock(SocketAddr, Sensitive),
     Host(Operation),
@@ -126,6 +131,9 @@ pub struct Model {
     pub prefs: Prefs,
     pub tray_available: bool,
     pub hosts: Vec<HostSummary>,
+    pub discovered: Vec<localdesk_transport::lan_mdns::MdnsServiceInfo>,
+    pub discovering: bool,
+    pub mac: String,
     pub target: String,
     pub alias: String,
     pub pin: String,
@@ -147,6 +155,9 @@ impl Model {
             prefs,
             tray_available,
             hosts: vec![],
+            discovered: vec![],
+            discovering: false,
+            mac: String::new(),
             target: String::new(),
             alias: String::new(),
             pin: String::new(),
@@ -187,6 +198,14 @@ impl Model {
         }
         Ok(())
     }
+    pub fn match_hint(&self, prefix: &str) -> Option<&HostSummary> {
+        let mut matches = self
+            .hosts
+            .iter()
+            .filter(|h| prefix.len() == 12 && h.fingerprint.starts_with(prefix));
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
     fn connect(
         &self,
         saved: Option<SocketAddr>,
@@ -207,7 +226,7 @@ impl Model {
         if addr.port() == 0 || addr.ip().is_unspecified() {
             return Err("请输入有效的地址与端口");
         }
-        let known = self.hosts.iter().find(|h| h.addr == addr);
+        let known = self.hosts.iter().find(|h| h.addrs.contains(&addr));
         if saved.is_some() && known.is_none() {
             return Err("该主机已被移除");
         }
@@ -279,6 +298,26 @@ impl Model {
                 self.token = Sensitive::default();
             }
             Alias(s) => self.alias = s,
+            Mac(value) => self.mac = value,
+            Wake(addr) => return Effect::Wake(addr),
+            Discovered(addr, prefix) => {
+                self.clear_private();
+                if let Some(h) = self.match_hint(&prefix) {
+                    if self.hosts.iter().any(|other| {
+                        other.addrs.contains(&addr) && other.fingerprint != h.fingerprint
+                    }) {
+                        self.notice = Some("地址与已保存指纹冲突，连接已阻止");
+                    } else if let Ok(mut req) = self.connect(Some(h.addr)) {
+                        req.addr = addr;
+                        return Effect::Launch(req);
+                    }
+                } else {
+                    self.target = addr.to_string();
+                    self.pin.clear();
+                    self.alias.clear();
+                    self.notice = Some("请核对完整指纹后连接");
+                }
+            }
             Pin(s) => {
                 self.pin = s;
                 self.tofu = false;
@@ -294,11 +333,17 @@ impl Model {
                     Flag::Osd => self.prefs.osd = on,
                     Flag::Match => self.prefs.match_resolution = on,
                     Flag::Reconnect => self.prefs.auto_reconnect = on,
+                    Flag::Mdns => self.prefs.mdns_broadcast = on,
                     Flag::Tray => self.prefs.close_to_tray = on,
                 }
                 if matches!(
-                    flag, Flag::Fullscreen | Flag::Osd | Flag::Match | Flag::Reconnect |
-                    Flag::Tray
+                    flag,
+                    Flag::Fullscreen
+                        | Flag::Osd
+                        | Flag::Match
+                        | Flag::Reconnect
+                        | Flag::Tray
+                        | Flag::Mdns
                 ) {
                     return Effect::Save;
                 }
@@ -307,6 +352,12 @@ impl Model {
                 self.dialog = Some(d);
                 self.input = Sensitive::default();
                 if let Dialog::Edit(addr) = d {
+                    self.mac = self
+                        .hosts
+                        .iter()
+                        .find(|h| h.addr == addr)
+                        .and_then(|h| h.mac.clone())
+                        .unwrap_or_default();
                     self.input.0 = self
                         .hosts
                         .iter()
@@ -332,16 +383,24 @@ impl Model {
                         self.notice = Some("请输入远端登录密码");
                     }
                     Dialog::Forget(addr) => return Effect::Forget(addr),
-                    Dialog::Edit(addr) => {
-                        match self.validate_alias(addr, &input.0) {
-                            Ok(()) => return Effect::Alias(addr, input.0.clone()),
-                            Err(e) => {
-                                self.dialog = Some(d);
-                                self.input = input;
-                                self.notice = Some(e);
+                    Dialog::Edit(addr) => match self.validate_alias(addr, &input.0) {
+                        Ok(()) => {
+                            let mac = (!self.mac.is_empty())
+                                .then(|| localdesk_transport::wol::normalize_mac(&self.mac))
+                                .transpose();
+                            if let Ok(mac) = mac {
+                                return Effect::Alias(addr, input.0.clone(), mac);
                             }
+                            self.dialog = Some(d);
+                            self.input = input;
+                            self.notice = Some("MAC 地址无效");
                         }
-                    }
+                        Err(e) => {
+                            self.dialog = Some(d);
+                            self.input = input;
+                            self.notice = Some(e);
+                        }
+                    },
                     Dialog::Elevation => return Effect::Host(Operation::Elevate),
                 }
             }
@@ -449,16 +508,51 @@ mod action_tests {
     use super::*;
     use anyhow::Result;
     #[test]
+    fn mdns_hint_requires_unique_full_pin() -> Result<()> {
+        let mut m = Model::new(Prefs::default(), true);
+        let old = "192.0.2.1:9".parse()?;
+        let next = "192.0.2.2:9".parse()?;
+        let fp = "ab".repeat(32);
+        let action = Action::Discovered(next, fp[..12].into());
+        for n in 0..2 {
+            m.hosts.push(HostSummary {
+                addr: old,
+                addrs: vec![old],
+                mac: None,
+                alias: None,
+                fingerprint: if n == 0 {
+                    fp.clone()
+                } else {
+                    format!("{}cc", &fp[..62])
+                },
+                fingerprint_short: String::new(),
+            });
+            if n == 0 {
+                let Effect::Launch(req) = m.update(action.clone()) else {
+                    anyhow::bail!("missing launch")
+                };
+                assert_eq!(req.addr, next);
+                assert_eq!(req.fingerprint.as_ref(), Some(&fp));
+                assert!(!req.tofu && req.token.is_none());
+            }
+        }
+        assert!(matches!(m.update(action), Effect::None));
+        assert_eq!(m.target, next.to_string());
+        Ok(())
+    }
+
+    #[test]
     fn saved_alias_never_reuses_quick_connect_secret() -> Result<()> {
         let mut m = Model::new(Prefs::default(), true);
         let addr = "127.0.0.1:9443".parse()?;
-        m.hosts
-            .push(HostSummary {
-                addr,
-                alias: Some("Desk".into()),
-                fingerprint: "ab".repeat(32),
-                fingerprint_short: String::new(),
-            });
+        m.hosts.push(HostSummary {
+            addrs: vec![addr],
+            mac: None,
+            addr,
+            alias: Some("Desk".into()),
+            fingerprint: "ab".repeat(32),
+            fingerprint_short: String::new(),
+        });
         m.target = "desk".into();
         m.token = Sensitive("unrelated".into());
         m.pin = "cd".repeat(32);
@@ -512,7 +606,9 @@ mod action_tests {
         assert!(matches!(m.update(Action::Confirm), Effect::None));
         assert!(m.dialog == Some(Dialog::Edit(addr)) && m.notice.is_some());
         m.update(Action::Input(Sensitive("desk".into())));
-        assert!(matches!(m.update(Action::Confirm), Effect::Alias(a,n) if a==addr && n=="desk"));
+        assert!(
+            matches!(m.update(Action::Confirm), Effect::Alias(a,n,None) if a==addr && n=="desk")
+        );
         m.update(Action::Open(Dialog::Unlock(addr)));
         assert!(matches!(m.update(Action::Confirm), Effect::None));
         assert!(m.notice.is_some());

@@ -1,4 +1,6 @@
 mod auth_limit;
+pub mod lan_mdns;
+pub mod wol;
 pub use auth_limit::AuthLimitConfig;
 use auth_limit::{constant_time_eq, AuthDecision, PairingAuthLimiter};
 use std::time::Instant;
@@ -346,184 +348,302 @@ impl std::fmt::Debug for KnownHostEntry {
     }
 }
 
-/// Persistent `known_hosts` store (`<addr> <sha256_hex> <token> [alias]` per line).
+/// A single authenticated identity. Only its primary address crosses the v1 FFI.
+#[derive(Debug, Clone)]
+pub struct KnownHost {
+    pub primary_addr: SocketAddr,
+    pub addrs: Vec<SocketAddr>,
+    pub entry: KnownHostEntry,
+    pub mac: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct KnownHosts {
     path: PathBuf,
-    entries: BTreeMap<String, KnownHostEntry>,
+    records: BTreeMap<String, KnownHost>,
+    primary_view: std::sync::OnceLock<BTreeMap<String, KnownHostEntry>>,
 }
 
 impl KnownHosts {
     pub fn empty_in_memory() -> Self {
-        Self { path: PathBuf::new(), entries: BTreeMap::new() }
-    }
-
-    pub fn from_entries(path: impl Into<PathBuf>, entries: BTreeMap<String, KnownHostEntry>) -> Result<Self> {
-        let mut normalized = BTreeMap::new();
-        for (key, mut entry) in entries {
-            let addr = key.parse::<SocketAddr>().context("invalid known host address")?;
-            if entry.fingerprint.len() != 64 || !entry.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!("invalid SHA-256 fingerprint for {addr}");
-            }
-            entry.fingerprint.make_ascii_lowercase();
-            validate_pairing_token(&entry.token)?;
-            if let Some(alias) = &entry.alias {
-                validate_host_alias(alias)?;
-            }
-            if normalized.insert(addr.to_string(), entry).is_some() {
-                bail!("duplicate address {addr}");
-            }
+        Self {
+            path: PathBuf::new(),
+            records: BTreeMap::new(),
+            primary_view: Default::default(),
         }
-        Ok(Self { path: path.into(), entries: normalized })
     }
-
-    pub fn remove(&mut self, addr: &SocketAddr) -> Option<KnownHostEntry> {
-        self.entries.remove(&addr.to_string())
+    pub fn from_entries(
+        path: impl Into<PathBuf>,
+        entries: BTreeMap<String, KnownHostEntry>,
+    ) -> Result<Self> {
+        let mut hosts = Self {
+            path: path.into(),
+            ..Self::empty_in_memory()
+        };
+        for (key, entry) in entries {
+            let addr = key.parse().context("invalid known host address")?;
+            anyhow::ensure!(hosts.get(&addr).is_none(), "duplicate address {addr}");
+            hosts.upsert(addr, entry)?;
+        }
+        Ok(hosts)
     }
-
     pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        let mut entries = BTreeMap::new();
-        if path.is_file() {
-            let raw = fs::read_to_string(&path)
-                .with_context(|| format!("read known_hosts {}", path.display()))?;
-            for line in raw.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let mut parts = line.split_whitespace();
-                if let (Some(addr), Some(fp), Some(tok)) =
-                    (parts.next(), parts.next(), parts.next())
-                {
-                    if hex_decode_32(fp).is_ok() {
-                        let alias = parts
-                            .next()
-                            .filter(|a| validate_host_alias(a).is_ok())
-                            .map(str::to_string);
-                        entries.insert(
-                            addr.to_string(),
-                            KnownHostEntry {
-                                fingerprint: fp.to_ascii_lowercase(),
-                                token: tok.to_string(),
-                                alias,
-                            },
+        let mut hosts = Self {
+            path: path.into(),
+            ..Self::empty_in_memory()
+        };
+        let raw = match fs::read_to_string(&hosts.path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(hosts),
+            Err(e) => return Err(e).context("read known_hosts"),
+        };
+        for (i, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            hosts
+                .read_line(line)
+                .with_context(|| format!("invalid known_hosts line {}", i + 1))?;
+        }
+        Ok(hosts)
+    }
+
+    fn read_line(&mut self, line: &str) -> Result<()> {
+        let mut parts = line.split_whitespace();
+        let first = parts.next().context("missing address")?;
+        let fp = parts
+            .next()
+            .context("missing fingerprint")?
+            .to_ascii_lowercase();
+        let v2 = first == "v2";
+        let addr = if v2 {
+            parts.next().context("missing primary")?
+        } else {
+            first
+        }
+        .parse::<SocketAddr>()?;
+        let token = parts.next().context("missing token")?.to_owned();
+        let mut alias = None;
+        let mut mac = None;
+        let mut extra = None;
+        if v2 {
+            anyhow::ensure!(
+                line.trim() == line
+                    && !line.contains("  ")
+                    && !line
+                        .chars()
+                        .any(|c| c.is_control() || (c.is_whitespace() && c != ' ')),
+                "invalid separators"
+            );
+            for field in parts {
+                match field.split_once('=') {
+                    Some(("alias", v)) if alias.is_none() => alias = Some(v.to_owned()),
+                    Some(("mac", v)) if mac.is_none() => mac = Some(wol::normalize_mac(v)?),
+                    Some(("addrs", v)) if extra.is_none() => {
+                        let mut list = Vec::new();
+                        for s in v.split(',') {
+                            let a = s.parse::<SocketAddr>()?;
+                            anyhow::ensure!(
+                                a.port() != 0 && !a.ip().is_unspecified() && !list.contains(&a),
+                                "invalid candidate"
+                            );
+                            list.push(a);
+                        }
+                        anyhow::ensure!(
+                            list.len() + usize::from(!list.contains(&addr)) <= 8,
+                            "too many candidates"
                         );
+                        extra = Some(list);
                     }
+                    _ => bail!("invalid v2 field"),
                 }
             }
+        } else {
+            alias = parts.next().map(str::to_owned);
+            anyhow::ensure!(parts.next().is_none(), "extra fields");
         }
-        Ok(Self { path, entries })
+        let entry = KnownHostEntry {
+            fingerprint: fp,
+            token,
+            alias,
+        };
+        if let Some(list) = extra {
+            for a in list.into_iter().rev().filter(|a| *a != addr) {
+                self.upsert(a, entry.clone())?;
+            }
+        }
+        self.upsert(addr, entry)?;
+        if mac.is_some() {
+            self.set_mac(addr, mac)?;
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn entries(&self) -> &BTreeMap<String, KnownHostEntry> {
-        &self.entries
-    }
-
-    pub fn get(&self, addr: &SocketAddr) -> Option<&KnownHostEntry> {
-        self.entries.get(&addr.to_string())
-    }
-
-    pub fn find_by_alias(&self, alias: &str) -> Option<(SocketAddr, &KnownHostEntry)> {
-        let needle = alias.trim();
-        if needle.is_empty() {
-            return None;
-        }
-        self.entries.iter().find_map(|(addr_str, entry)| {
-            let entry_alias = entry.alias.as_deref()?;
-            if entry_alias.eq_ignore_ascii_case(needle) {
-                addr_str.parse::<SocketAddr>().ok().map(|addr| (addr, entry))
-            } else {
-                None
-            }
+        self.primary_view.get_or_init(|| {
+            self.records
+                .values()
+                .map(|h| (h.primary_addr.to_string(), h.entry.clone()))
+                .collect()
         })
     }
-
+    pub fn identities(&self) -> impl Iterator<Item = &KnownHost> {
+        self.records.values()
+    }
+    fn by_addr(&self, addr: &SocketAddr) -> Option<&KnownHost> {
+        self.identities().find(|h| h.addrs.contains(addr))
+    }
+    pub fn get(&self, addr: &SocketAddr) -> Option<&KnownHostEntry> {
+        Some(&self.by_addr(addr)?.entry)
+    }
+    pub fn find_by_fingerprint(&self, fp: &str) -> Option<&KnownHost> {
+        self.records.get(&fp.to_ascii_lowercase())
+    }
+    pub fn find_by_fingerprint_prefix(&self, prefix: &str) -> Option<&KnownHost> {
+        if prefix.len() != 12 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let prefix = prefix.to_ascii_lowercase();
+        let mut iter = self
+            .records
+            .range(prefix.clone()..)
+            .take_while(|(fp, _)| fp.starts_with(&prefix));
+        let (_, first) = iter.next()?;
+        iter.next().is_none().then_some(first)
+    }
+    pub fn candidate_addrs(&self, target: impl ToString) -> &[SocketAddr] {
+        let target = target.to_string();
+        self.find_by_fingerprint(&target)
+            .or_else(|| self.by_addr(&target.parse().ok()?))
+            .map_or(&[], |h| h.addrs.as_slice())
+    }
+    pub fn find_by_alias(&self, alias: &str) -> Option<(SocketAddr, &KnownHostEntry)> {
+        self.identities()
+            .find(|h| {
+                h.entry
+                    .alias
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(alias.trim()))
+            })
+            .map(|h| (h.primary_addr, &h.entry))
+    }
+    pub fn remove(&mut self, addr: &SocketAddr) -> Option<KnownHostEntry> {
+        let key = self.get(addr)?.fingerprint.clone();
+        self.primary_view.take();
+        Some(self.records.remove(&key)?.entry)
+    }
+    pub fn set_mac(&mut self, target: impl ToString, mac: Option<String>) -> Result<()> {
+        let addr = *self
+            .candidate_addrs(target)
+            .first()
+            .context("unknown host")?;
+        let h = self
+            .records
+            .values_mut()
+            .find(|h| h.primary_addr == addr)
+            .context("unknown host")?;
+        h.mac = mac.as_deref().map(wol::normalize_mac).transpose()?;
+        Ok(())
+    }
     pub fn set_alias(&mut self, addr: SocketAddr, alias: Option<String>) -> Result<()> {
-        let normalized = match alias {
-            Some(a) => {
-                let trimmed = a.trim().to_string();
-                validate_host_alias(&trimmed)?;
-                Some(trimmed)
-            }
-            None => None,
-        };
-        let target_key = addr.to_string();
-        if !self.entries.contains_key(&target_key) {
-            bail!("host {target_key} is not in known_hosts");
+        if let Some(a) = &alias {
+            validate_host_alias(a)?;
         }
-        if let Some(ref next_alias) = normalized {
-            for (k, entry) in &mut self.entries {
-                if k != &target_key
-                    && entry
-                        .alias
-                        .as_deref()
-                        .is_some_and(|existing| existing.eq_ignore_ascii_case(next_alias))
-                {
-                    entry.alias = None;
-                }
+        let key = self.get(&addr).context("unknown host")?.fingerprint.clone();
+        self.primary_view.take();
+        for (fp, h) in &mut self.records {
+            if fp == &key {
+                h.entry.alias = alias.clone();
+            } else if alias
+                .as_ref()
+                .zip(h.entry.alias.as_ref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                h.entry.alias = None;
             }
-        }
-        if let Some(entry) = self.entries.get_mut(&target_key) {
-            entry.alias = normalized;
         }
         Ok(())
     }
-
-    pub fn upsert(&mut self, addr: SocketAddr, entry: KnownHostEntry) {
-        let alias = entry
-            .alias
-            .map(|a| a.trim().to_string())
-            .filter(|a| !a.is_empty());
-        if let Some(ref next_alias) = alias {
-            let target_key = addr.to_string();
-            for (k, existing) in &mut self.entries {
-                if k != &target_key
-                    && existing
-                        .alias
-                        .as_deref()
-                        .is_some_and(|a| a.eq_ignore_ascii_case(next_alias))
-                {
-                    existing.alias = None;
-                }
-            }
+    pub fn upsert(&mut self, addr: SocketAddr, mut entry: KnownHostEntry) -> Result<()> {
+        anyhow::ensure!(
+            addr.port() != 0 && !addr.ip().is_unspecified(),
+            "invalid address"
+        );
+        anyhow::ensure!(
+            entry.fingerprint.len() == 64
+                && entry.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid fingerprint"
+        );
+        entry.fingerprint.make_ascii_lowercase();
+        validate_pairing_token(&entry.token)?;
+        if let Some(alias) = &entry.alias {
+            validate_host_alias(alias)?;
         }
-        self.entries.insert(
-            addr.to_string(),
-            KnownHostEntry {
-                fingerprint: entry.fingerprint.to_ascii_lowercase(),
-                token: entry.token,
-                alias,
+        anyhow::ensure!(
+            self.get(&addr)
+                .is_none_or(|e| e.fingerprint == entry.fingerprint),
+            "fingerprint conflict for {addr}"
+        );
+        self.primary_view.take();
+        let mut addrs = vec![addr];
+        let mut mac = None;
+        if let Some(old) = self.records.remove(&entry.fingerprint) {
+            addrs.extend(old.addrs.into_iter().filter(|a| *a != addr).take(7));
+            entry.alias = entry.alias.or(old.entry.alias);
+            mac = old.mac;
+        }
+        let alias = entry.alias.clone();
+        self.records.insert(
+            entry.fingerprint.clone(),
+            KnownHost {
+                primary_addr: addr,
+                entry,
+                addrs,
+                mac,
             },
         );
-    }
-
-    pub fn save(&self) -> Result<()> {
-        if self.path.as_os_str().is_empty() {
-            bail!("cannot save memory known_hosts to disk without a path");
+        if alias.is_some() {
+            self.set_alias(addr, alias)?;
         }
+        Ok(())
+    }
+    pub fn save(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.path.as_os_str().is_empty(),
+            "missing known_hosts path"
+        );
         if let Some(parent) = self.path.parent() {
             ensure_private_dir(parent)?;
         }
-        let mut buf =
-            String::from("# LocalDesk TOFU known_hosts: <addr> <sha256> <token> [alias]\n");
-        for (addr, entry) in &self.entries {
-            validate_pairing_token(&entry.token)
-                .with_context(|| format!("invalid token for known_hosts entry {addr}"))?;
-            if let Some(ref alias) = entry.alias {
-                validate_host_alias(alias)
-                    .with_context(|| format!("invalid alias for known_hosts entry {addr}"))?;
-                buf.push_str(&format!(
-                    "{addr} {} {} {alias}\n",
-                    entry.fingerprint, entry.token
-                ));
-            } else {
-                buf.push_str(&format!("{addr} {} {}\n", entry.fingerprint, entry.token));
+        let mut buf = String::from("# LocalDesk TOFU known_hosts v2\n");
+        for h in self.records.values() {
+            let e = &h.entry;
+            validate_pairing_token(&e.token)?;
+            buf.push_str(&format!(
+                "v2 {} {} {}",
+                e.fingerprint, h.primary_addr, e.token
+            ));
+            if let Some(alias) = &e.alias {
+                validate_host_alias(alias)?;
+                buf.push_str(&format!(" alias={alias}"));
             }
+            if h.addrs.len() > 1 {
+                buf.push_str(&format!(
+                    " addrs={}",
+                    h.addrs[1..]
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+            if let Some(mac) = &h.mac {
+                buf.push_str(&format!(" mac={mac}"));
+            }
+            buf.push('\n');
         }
         write_private_file(&self.path, buf.as_bytes(), true)
     }
@@ -2550,7 +2670,8 @@ mod tests {
                 token: "123456".to_string(),
                 alias: None,
             },
-        );
+        )
+        .unwrap();
         kh.save().expect("save known_hosts");
 
         let reloaded = KnownHosts::load(&path).expect("reload known_hosts");
@@ -2585,7 +2706,8 @@ mod tests {
                 token: "654321".to_string(),
                 alias: Some("win11".to_string()),
             },
-        );
+        )
+        .unwrap();
         kh.set_alias(addr2, Some("MSI".to_string())).unwrap();
         assert_eq!(kh.get(&addr1).unwrap().alias, None);
         assert_eq!(kh.get(&addr2).unwrap().alias.as_deref(), Some("MSI"));
@@ -2636,7 +2758,19 @@ mod tests {
                 token: "123 456\n0.0.0.0:1 ab".to_string(),
                 alias: None,
             },
-        );
+        )
+        .unwrap_err();
+        // Also enforce validation at the persistence boundary.
+        kh.upsert(
+            addr,
+            KnownHostEntry {
+                fingerprint: "ab".repeat(32),
+                token: "valid".into(),
+                alias: None,
+            },
+        )
+        .unwrap();
+        kh.records.get_mut(&"ab".repeat(32)).unwrap().entry.token = "bad\nvalue".into();
         assert!(kh.save().is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3503,6 +3637,113 @@ mod mobile_tests {
         client.control_tx.send_control(&ControlMsg::RequestKeyframe { reason: "probe".into() }).await?;
         assert!(matches!(tokio::time::timeout(Duration::from_secs(2), first.control_rx.recv_control()).await??,
             ControlMsg::RequestKeyframe { .. }));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    #[test]
+    fn v1_dhcp_merge_and_v2_reopen() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("ld-v2-{}", std::process::id()));
+        ensure_private_dir(&dir)?;
+        let file = dir.join("known_hosts");
+        let fp = "ab".repeat(32);
+        let a: SocketAddr = "192.0.2.1:8".parse()?;
+        let b: SocketAddr = "192.0.2.2:8".parse()?;
+        fs::write(
+            &file,
+            format!("{a} {fp} old desk\n{b} {} new\n", fp.to_uppercase()),
+        )?;
+        let kh = KnownHosts::load(&file)?;
+        assert_eq!(kh.entries().len(), 1);
+        assert_eq!(kh.find_by_alias("Desk").map(|p| p.0), Some(b));
+        assert_eq!(kh.get(&a).map(|e| e.token.as_str()), Some("new"));
+        kh.save()?;
+        assert!(fs::read_to_string(&file)?
+            .lines()
+            .any(|s| s.starts_with("v2 ")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+    #[test]
+    fn candidates_mac_conflicts_and_ambiguous_prefix() -> Result<()> {
+        let mut kh = KnownHosts::empty_in_memory();
+        let addr = |i| SocketAddr::from(([192, 0, 2, i], 9443));
+        let fp = "ab".repeat(32);
+        let mut entry = KnownHostEntry {
+            fingerprint: fp.clone(),
+            alias: Some("home".into()),
+            token: "one".into(),
+        };
+        kh.upsert(addr(1), entry.clone())?;
+        kh.set_mac(&fp, Some("aa-bb-cc-dd-ee-ff".into()))?;
+        entry.alias = None;
+        for i in 2..=12 {
+            kh.upsert(addr(i), entry.clone())?;
+        }
+        assert_eq!(
+            kh.candidate_addrs(&fp),
+            (5..=12).rev().map(addr).collect::<Vec<_>>()
+        );
+        assert!(kh.get(&addr(4)).is_none());
+        assert_eq!(
+            kh.find_by_fingerprint_prefix(&fp[..12])
+                .and_then(|r| r.mac.as_deref()),
+            Some("AA:BB:CC:DD:EE:FF")
+        );
+        assert_eq!(kh.find_by_alias("HOME").map(|v| v.0), Some(addr(12)));
+        entry.fingerprint.replace_range(62.., "cc");
+        assert!(kh.upsert(addr(12), entry.clone()).is_err());
+        assert!(kh.upsert(addr(6), entry.clone()).is_err());
+        kh.upsert(addr(13), entry)?;
+        assert!(kh.find_by_fingerprint_prefix(&fp[..12]).is_none());
+        assert_eq!(kh.entries().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn v2_validation_and_metadata_roundtrip() -> Result<()> {
+        let mut kh = KnownHosts::empty_in_memory();
+        let line = format!("v2 {} 192.0.2.2:9 tok", "ab".repeat(32));
+        for bad in [
+            " bad",
+            "\talias=a",
+            " alias=bad alias",
+            " mac=00:00:00:00:00:00",
+            " alias=one alias=two",
+            " alias=x\n",
+            " addrs=no",
+            " alias=bad\u{0007}",
+            " bogus=yes",
+        ] {
+            assert!(kh.read_line(&format!("{line}{bad}")).is_err());
+        }
+        let dir = std::env::temp_dir().join(format!("ld-mac-{}", std::process::id()));
+        kh.path = dir.join("known_hosts");
+        kh.read_line(&format!(
+            "{line} alias=desk addrs=192.0.2.1:9,192.0.2.3:9 mac=aa-bb-cc-dd-ee-ff"
+        ))?;
+        kh.save()?;
+        let saved = KnownHosts::load(kh.path())?;
+        let host = saved
+            .find_by_fingerprint(&"ab".repeat(32))
+            .context("missing host")?;
+        assert_eq!(host.addrs.len(), 3);
+        assert_eq!(host.addrs[1].to_string(), "192.0.2.1:9");
+        assert_eq!(host.mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

@@ -12,7 +12,7 @@ mod video_link;
 mod tests;
 mod unlock;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use capture_loop::serve_sessions_inner;
 use localdesk_core::{ClipboardBackend, InputInjector, ScreenCapturer, VideoEncoder};
 use localdesk_media::{DesktopEncoder, EncoderConfig, EncoderPreference};
@@ -119,8 +119,41 @@ impl PreparedHost {
     }
 }
 
-pub async fn run_host(opts: HostOptions) -> Result<()> {
-    let config_dir = if opts.ephemeral { None } else { localdesk_transport::default_config_dir() };
+fn announce(
+    prepared: &PreparedHost,
+    addr: SocketAddr,
+) -> Result<localdesk_transport::lan_mdns::MdnsResponder> {
+    use localdesk_transport::lan_mdns::{
+        MdnsResponder, MdnsServiceInfo, ShortFingerprint, BIND, MULTICAST,
+    };
+    let mut ips = localdesk_control::identity::detect_lan_ipv4_addrs();
+    ips.retain(|ip| addr.ip().is_unspecified() || addr.ip() == *ip);
+    ips.truncate(8);
+    let fp = ShortFingerprint::new(
+        prepared
+            .fingerprint()
+            .get(..12)
+            .context("missing fingerprint")?,
+    )?;
+    let info = MdnsServiceInfo::new(
+        &prepared.quic_host.host_info().host_name,
+        addr.port(),
+        fp,
+        ips,
+    )?;
+    MdnsResponder::start(info, BIND, MULTICAST)
+}
+
+pub async fn run_host(opts: HostOptions, no_mdns: bool) -> Result<()> {
+    let broadcast = !opts.ephemeral
+        && !opts.bind.ip().is_loopback()
+        && !no_mdns
+        && std::env::var_os("LOCALDESK_NO_MDNS").is_none_or(|v| v != "1");
+    let config_dir = if opts.ephemeral {
+        None
+    } else {
+        localdesk_transport::default_config_dir()
+    };
     let persistent = config_dir.is_some();
     let control = control_ipc::ControlConfig { mode: opts.control_ipc.clone(), config_dir };
     let print_ephemeral = opts.ephemeral && control.mode == HostControlIpcMode::Disabled;
@@ -163,7 +196,18 @@ pub async fn run_host(opts: HostOptions) -> Result<()> {
         }
         stop_sig.store(true, Ordering::Release);
     });
-    serve_sessions_inner(prepared, stop, false, control).await
+    let responder = broadcast
+        .then(|| announce(&prepared, addr))
+        .and_then(|result| {
+            result
+                .map_err(|e| tracing::warn!(%e,"mDNS unavailable"))
+                .ok()
+        });
+    let result = serve_sessions_inner(prepared, stop, false, control).await;
+    if let Some(server) = responder {
+        server.shutdown().await;
+    }
+    result
 }
 
 pub async fn serve_single_session(prepared: PreparedHost, stop: Arc<AtomicBool>) -> Result<()> {

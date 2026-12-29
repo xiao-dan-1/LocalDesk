@@ -150,19 +150,73 @@ fn viewer(app: &App) -> Ui<'_> {
             .push(small("首次连接成功后，主机将自动保存在这里。"));
     }
     for h in &m.hosts {
-        hosts = hosts
-            .push(
+        let mut actions = row![
+            column![
+                text(h.alias.clone().unwrap_or_else(|| h.addr.to_string())).size(16),
+                small(format!("{}  ·  {}", h.addr, h.fingerprint_short)),
+                small(format!(
+                    "历史地址 {}  ·  MAC {}",
+                    h.addrs.len().saturating_sub(1),
+                    h.mac.as_deref().unwrap_or("未设置")
+                ))
+            ]
+            .spacing(4)
+            .width(Fill),
+            btn("连接", A::Connect(Some(h.addr)), true),
+            btn("远程解锁", A::Open(Dialog::Unlock(h.addr)), false)
+        ]
+        .align_y(Center)
+        .spacing(7);
+        if h.mac.is_some() {
+            actions = actions.push(btn("唤醒", A::Wake(h.addr), false));
+        }
+        hosts = hosts.push(
+            actions
+                .push(btn("编辑", A::Open(Dialog::Edit(h.addr)), false))
+                .push(btn("忘记", A::Open(Dialog::Forget(h.addr)), false)),
+        );
+    }
+    let mut lan = column![row![
+        title("局域网发现"),
+        space::horizontal(),
+        btn("刷新", A::Refresh, false)
+    ]
+    .align_y(Center)]
+    .spacing(10);
+    if m.discovering {
+        lan = lan.push(small("正在查找局域网主机…"));
+    } else if m.discovered.is_empty() {
+        lan = lan.push(small("尚未发现主机，可手动输入地址。"));
+    }
+    for service in &m.discovered {
+        let fp = service.short_fingerprint.as_str();
+        for ip in &service.ipv4_addrs {
+            let addr = std::net::SocketAddr::from((*ip, service.port));
+            let hint = m.match_hint(fp);
+            let mut details = column![
+                text(service.host_name.clone()),
+                small(format!("{addr}  ·  {fp}"))
+            ]
+            .width(Fill);
+            if let Some(h) = hint.filter(|h| h.addr != addr) {
+                details = details.push(small(format!("IP 已更新（{} → {addr}）", h.addr)));
+            }
+            lan = lan.push(
                 row![
-                    column![text(h.alias.clone().unwrap_or_else(|| h.addr.to_string()))
-                    .size(16), small(format!("{}  ·  {}", h.addr, h.fingerprint_short))]
-                    .spacing(4).width(Fill), btn("连接", A::Connect(Some(h.addr)),
-                    true), btn("远程解锁", A::Open(Dialog::Unlock(h.addr)), false),
-                    btn("别名", A::Open(Dialog::Edit(h.addr)), false), btn("忘记",
-                    A::Open(Dialog::Forget(h.addr)), false)
+                    details,
+                    btn(
+                        if hint.is_some() {
+                            "连接"
+                        } else {
+                            "填入连接"
+                        },
+                        A::Discovered(addr, fp.to_owned()),
+                        hint.is_some()
+                    )
                 ]
-                    .align_y(Center)
-                    .spacing(7),
+                .align_y(Center),
             );
+        }
     }
     let mut sessions = column![
         row![title("活跃窗口"), tag(app.viewers.len().to_string(), GREEN)]
@@ -187,7 +241,9 @@ fn viewer(app: &App) -> Ui<'_> {
                     .align_y(Center),
             );
     }
-    column![card(form), card(hosts), card(sessions)].spacing(14).into()
+    column![card(form), card(hosts), card(lan), card(sessions)]
+        .spacing(14)
+        .into()
 }
 
 fn status(app: &App) -> Ui<'_> {
@@ -346,8 +402,19 @@ fn host(app: &App) -> Ui<'_> {
 fn settings(app: &App) -> Ui<'_> {
     let m = &app.model;
     let mut prefs = column![
-        title("窗口与连接"), toggle("关闭主窗口时保留系统托盘", m.prefs
-        .close_to_tray, Flag::Tray), options(m)
+        title("窗口与连接"),
+        toggle(
+            "关闭主窗口时保留系统托盘",
+            m.prefs.close_to_tray,
+            Flag::Tray
+        ),
+        options(m),
+        toggle(
+            "局域网 mDNS 广播发现（仅广播主机名与短指纹，不含配对码）",
+            m.prefs.mdns_broadcast,
+            Flag::Mdns
+        ),
+        small("下次启动受控 Host 时生效。")
     ]
         .spacing(13);
     if !m.tray_available {
@@ -417,35 +484,26 @@ fn settings(app: &App) -> Ui<'_> {
 
 fn modal(m: &Model, d: Dialog) -> Ui<'_> {
     let (caption, detail, confirm) = match d {
-        Dialog::Edit(a) => {
-            ("编辑主机别名", format!("{a}  ·  留空可移除别名"), "保存")
-        }
-        Dialog::Forget(a) => {
-            (
-                "忘记这台主机？",
-                format!(
-                    "将删除 {a} 的本地配对信息，再次连接需要重新配对。"
-                ),
-                "确认忘记",
-            )
-        }
-        Dialog::Unlock(a) => {
-            (
-                "远程解锁",
-                format!(
-                    "输入 {a} 上的 GDM 登录密码。密码仅用于本次解锁。"
-                ),
-                "解锁",
-            )
-        }
-        Dialog::Elevation => {
-            (
-                "启动需要更高权限",
-                "可通过 UAC 启动计划任务，或使用普通权限 Host。普通权限受 UIPI 限制。"
-                    .to_owned(),
-                "请求 UAC",
-            )
-        }
+        Dialog::Edit(a) => (
+            "编辑主机别名与 MAC",
+            format!("{a}  ·  留空可移除对应设置"),
+            "保存",
+        ),
+        Dialog::Forget(a) => (
+            "忘记这台主机？",
+            format!("将删除 {a} 的本地配对信息，再次连接需要重新配对。"),
+            "确认忘记",
+        ),
+        Dialog::Unlock(a) => (
+            "远程解锁",
+            format!("输入 {a} 上的 GDM 登录密码。密码仅用于本次解锁。"),
+            "解锁",
+        ),
+        Dialog::Elevation => (
+            "启动需要更高权限",
+            "可通过 UAC 启动计划任务，或使用普通权限 Host。普通权限受 UIPI 限制。".to_owned(),
+            "请求 UAC",
+        ),
     };
     let mut content = column![title(caption), small(detail)].spacing(15);
     if matches!(d, Dialog::Edit(_) | Dialog::Unlock(_)) {
@@ -461,6 +519,14 @@ fn modal(m: &Model, d: Dialog) -> Ui<'_> {
                     .on_input(|v| A::Input(Sensitive(v)))
                     .on_submit(A::Confirm),
             );
+    }
+    if matches!(d, Dialog::Edit(_)) {
+        content = content.push(
+            text_input("MAC（可选）", &m.mac)
+                .padding(10)
+                .on_input(A::Mac)
+                .on_submit(A::Confirm),
+        );
     }
     if let Some(n) = m.notice {
         content = content.push(text(n).color(AMBER).size(14));

@@ -130,6 +130,7 @@ impl Definition {
 }
 
 const REQUIRED: &[(&str, &str, Definition)] = &[
+    ("transport::lan_mdns", "MdnsServiceInfo", Definition::Struct),
     ("transport", "AdmittedIncoming", Definition::Struct),
     ("transport::auth_limit", "PairingAuthLimiter", Definition::Struct),
     ("transport::auth_limit", "constant_time_eq", Definition::Function),
@@ -468,6 +469,23 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         match item {
             Item::Struct(s) => {
                 let name = s.ident.to_string();
+                if self.module == "transport::lan_mdns" && name == "MdnsServiceInfo" {
+                    let fields: BTreeSet<_> = s
+                        .fields
+                        .iter()
+                        .filter_map(|f| f.ident.as_ref().map(ToString::to_string))
+                        .collect();
+                    let public = [
+                        "instance_name",
+                        "host_name",
+                        "port",
+                        "short_fingerprint",
+                        "ipv4_addrs",
+                    ];
+                    if fields != public.map(str::to_owned).into_iter().collect() {
+                        self.fail("unexpected mDNS fields");
+                    }
+                }
                 if self.inside("app::viewer") && name == "VideoReorderBuffer" {
                     self.fail("duplicate VideoReorderBuffer")
                 }

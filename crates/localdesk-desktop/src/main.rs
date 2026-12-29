@@ -204,6 +204,7 @@ enum Msg {
     Opened(window::Id),
     Tick,
     Refreshed(Box<Snapshot>, Hosts),
+    Discovered(Result<Vec<localdesk_transport::lan_mdns::MdnsServiceInfo>>),
     Report(DoctorReport),
     HostResult(state::Operation, Result<Outcome>),
     Launched(SocketAddr, Result<Box<tokio::process::Child>>),
@@ -284,7 +285,7 @@ impl App {
             ..Default::default()
         });
         self.window = Some(id);
-        Task::batch([task.map(Msg::Opened), self.refresh()])
+        Task::batch([task.map(Msg::Opened), self.refresh(), self.discover()])
     }
     fn subscription(&self) -> Subscription<Msg> {
         let mut subscriptions = vec![self.events.subscription().map(Msg::Event)];
@@ -298,6 +299,13 @@ impl App {
     }
     fn view(&self, _: window::Id) -> Element<'_, Msg> {
         view::root(self).map(Msg::Act)
+    }
+    fn discover(&mut self) -> Task<Msg> {
+        if self.window.is_none() || self.model.page != Page::Viewer || self.model.discovering {
+            return Task::none();
+        }
+        self.model.discovering = true;
+        Task::perform(hosts::discover(Duration::from_millis(900)), Msg::Discovered)
     }
     fn refresh(&mut self) -> Task<Msg> {
         if self.refreshing {
@@ -359,6 +367,16 @@ impl App {
                     eprintln!("window_opened {id:?}");
                     if self.shot == 0 || self.model.page == Page::Host {
                         return later(850, Msg::Capture(id));
+                    }
+                }
+            }
+            Msg::Discovered(result) => {
+                self.model.discovering = false;
+                match result {
+                    Ok(list) => self.model.discovered = list,
+                    Err(_) => {
+                        self.model.discovered.clear();
+                        self.model.notice = Some("局域网发现不可用，可手动输入地址");
                     }
                 }
             }
@@ -544,23 +562,28 @@ impl App {
                 }
                 Task::none()
             }
-            Effect::Alias(..) | Effect::Forget(_) => {
+            Effect::Alias(..) | Effect::Forget(_) | Effect::Wake(_) => {
+                let done = if matches!(effect, Effect::Wake(_)) {
+                    "已发送唤醒包"
+                } else {
+                    "已更新主机列表"
+                };
                 Task::perform(
                     async move {
-                        let mut kh = hosts::load_default_known_hosts()?
-                            .context("无法读取主机")?;
+                        let mut kh = hosts::load_default_known_hosts()?.context("无法读取主机")?;
                         match effect {
-                            Effect::Alias(addr, name) if name.is_empty() => {
-                                hosts::remove_host_alias(&mut kh, addr)
-                            }
-                            Effect::Alias(addr, name) => {
-                                hosts::set_host_alias(&mut kh, addr, name)
-                            }
+                            Effect::Alias(addr, name, mac) => hosts::edit_host(
+                                &mut kh,
+                                addr,
+                                (!name.is_empty()).then_some(name),
+                                mac,
+                            ),
                             Effect::Forget(addr) => hosts::forget_host(&mut kh, addr),
+                            Effect::Wake(addr) => hosts::wake_host(&kh, addr),
                             _ => bail!("无效的主机操作"),
                         }
                     },
-                    |r| Msg::Finished(r, "已更新主机列表"),
+                    move |r| Msg::Finished(r, done),
                 )
             }
             Effect::Unlock(addr, password) => {
@@ -591,8 +614,13 @@ impl App {
                     return Task::none();
                 }
                 self.working = true;
+                let mdns = self.model.prefs.mdns_broadcast;
                 Task::perform(
-                    async move { backend.lock().await.execute(op).await },
+                    async move {
+                        let mut backend = backend.lock().await;
+                        backend.mdns_broadcast = mdns;
+                        backend.execute(op).await
+                    },
                     move |result| Msg::HostResult(op, result),
                 )
             }
@@ -607,7 +635,7 @@ impl App {
                 self.checking = true;
                 Task::perform(doctor::collect_doctor_report(), Msg::Report)
             }
-            Effect::Refresh => self.refresh(),
+            Effect::Refresh => Task::batch([self.refresh(), self.discover()]),
             Effect::Hide => {
                 if let Some(id) = self.window.take() {
                     return window::close(id);
