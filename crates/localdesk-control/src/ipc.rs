@@ -315,6 +315,10 @@ impl Activation {
     }
 
     fn parse(line: &[u8]) -> Result<Self, IpcError> {
+        // Struct deserialization also accepts positional arrays. Require the protocol object.
+        if !line.trim_ascii_start().starts_with(b"{") {
+            return Err(IpcError::BadRequest);
+        }
         let request: Self = serde_json::from_slice(line).map_err(|_| IpcError::BadRequest)?;
         request.validate()?;
         Ok(request)
@@ -373,7 +377,7 @@ mod activation_tests {
 
     #[test]
     fn strict_activation() {
-        for bad in [r#"{"op":"shutdown"}"#, r#"{"op":"activate","extra":1}"#,
+        for bad in [r#"["activate",null]"#,r#"{"op":"shutdown"}"#, r#"{"op":"activate","extra":1}"#,
             r#"{"op":"activate","activation_token":"x\n"}"#, r#"{"op":"activate","op":"activate"}"#] {
             assert!(Activation::parse(bad.as_bytes()).is_err());
         }
