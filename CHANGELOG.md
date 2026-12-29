@@ -4,6 +4,21 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-29
+
+### Added
+- **Auto-hiding Viewer toolbar (Phase D3d)** (`e95d563`). Move the pointer to the top edge to switch displays, toggle fullscreen, restore 1:1 sizing, show the OSD, grab the keyboard or disconnect. Guards prevent accidental activation during remote drags and keyboard grabs. Both the CUDA-GL 4:4:4 zero-copy path and the SDL renderer skip all GPU work for the hidden toolbar. The 4:4:4 path passed the ABBA latency check.
+- **Pairing QR codes and Android deep links (Phase D3a)** (`519c8ac`, `4dec8d0`). The desktop Host lets you choose a network interface and display a collapsible QR code. It clears sensitive pairing state when hidden. Android can open or paste a `localdesk://pair` link to fill in the connection form and waits for confirmation. This requires no camera access or additional system permissions. The canonical URI lives in `localdesk-transport::pairing_uri` and the pure Rust QR encoder in `localdesk-control::qr`.
+- **LAN discovery and Wake-on-LAN (E2)** (`2e6f691`, `d43b937`). Hosts advertise `_localdesk._udp.local.` over mDNS without credentials unless started with `--no-mdns`. Find them in the desktop app or with `localdesk hosts discover`. Automatic migration to `known_hosts` v2 groups changing DHCP addresses by the certificate's 64-digit hexadecimal fingerprint and still rejects conflicting identities. Bind a MAC address with `localdesk hosts set-mac` and wake a saved computer with `localdesk hosts wake`.
+- **Desktop themes, tray and OS integration (Phases D3b and D3c)** (`4dec8d0`, `4f3aca3`). Choose the system, light or dark theme. The adaptive HiDPI tray icon uses 4×4 supersampling and Windows 11 supports a native dark tray menu. Use `install-linux-desktop-entry.sh` for a Linux desktop entry and SVG icon or `install-win11-shortcuts.ps1` for Windows shortcuts. The Windows desktop build embeds six PNG sizes in its ICO and a `PerMonitorV2` manifest. Windows scheduled tasks now support Host restart from the desktop app.
+- **Viewer shortcuts and session controls (E4)** (`f2a183b`). The desktop app displays shortcuts from the same registry the Viewer uses. It can focus an existing Viewer to avoid a duplicate launch or request a graceful close. Authenticated local controls use a mode `0600` Unix socket on Linux and a protected named pipe across integrity levels on Windows.
+
+### Changed
+- **QUIC and pairing limits (E1)** (`bbe6a8a`). The Host limits concurrent QUIC handshakes to 16 by default and throttles each source. Repeated pairing failures trigger exponential backoff both per source IP and globally. Rotating the pairing code preserves these limits.
+
+### Fixed
+- **Adaptive bitrate under encoder backpressure (E3)** (`89ebfac`). The controller now counts frames skipped under encoder backpressure so it no longer mistakes an overloaded encoder for low utilization. A deterministic closed-loop simulation in `crates/abr_sim.rs` checks the controller across multiple seeds.
+
 ## [1.17.0] - 2026-12-29
 
 ### Added

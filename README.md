@@ -22,7 +22,9 @@ One question guides our architecture, performance optimizations, and feature cho
 
 ## Release status
 
-The current Linux and Windows release is [v1.17.0](CHANGELOG.md#1170---2026-12-29). Use `localdesk-desktop` to launch the native Viewer, manage the local Host and switch displays from one app. The desktop app and `localdesk host-ctl` share authenticated local controls through `localdesk-control`.
+The current release is [v1.18.0](CHANGELOG.md#1180---2026-12-29). Pair with a QR code or open a pairing link on Android. Find computers over mDNS, track them by fingerprint in `known_hosts` and wake them over the LAN. The Viewer adds an auto-hiding top toolbar. The desktop app can focus or gracefully close an existing Viewer and adds light and dark themes, a HiDPI tray, native shortcuts and an embedded Windows icon. The Host limits handshakes and pairing attempts, and adaptive bitrate control now accounts for encoder backpressure.
+
+[v1.17.0](CHANGELOG.md#1170---2026-12-29) introduced the Linux and Windows desktop app. Use `localdesk-desktop` to launch the native Viewer, manage the local Host and switch displays from one app. The desktop app and `localdesk host-ctl` share authenticated local controls through `localdesk-control`.
 
 [v1.16.1](CHANGELOG.md#1161---2026-12-29) builds on [v1.16.0](CHANGELOG.md#1160---2026-12-28). It unifies end-to-end video recovery, gives Web and FFI clients a shared bounded mailbox, and expands the release gate to 10 stages with `syn` AST boundary checks, QuickJS browser tests and Android verification.
 
