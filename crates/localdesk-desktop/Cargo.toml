@@ -13,7 +13,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["process"] }
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "wayland", "x11", "crisp", "linux-theme-detection", "thread-pool"] }
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "wayland", "x11", "crisp", "linux-theme-detection", "thread-pool", "advanced"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.29.0", default-features = false, features = ["ksni"] }
@@ -21,7 +21,7 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.29.0", default-features = false }
-windows = { version = "0.58", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Globalization"] }
+windows = { version = "0.58", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Registry"] }
 
 [lints]
 workspace = true

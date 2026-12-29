@@ -130,6 +130,8 @@ impl Definition {
 }
 
 const REQUIRED: &[(&str, &str, Definition)] = &[
+    ("transport::pairing_uri", "PairingUri", Definition::Struct),
+    ("control::qr", "QrCode", Definition::Struct),
     ("control::shortcuts", "ViewerShortcutAction", Definition::Enum),
     ("control::shortcuts", "validate_shortcuts", Definition::Function),
     ("transport::lan_mdns", "MdnsServiceInfo", Definition::Struct),
@@ -718,9 +720,7 @@ fn workspace_contract() {
                     | "localdesk-proto" | "anyhow" | "serde" | "serde_json" | "tokio"
                     | "tracing" | "tracing-subscriber" => true,
                     "iced" => dep["uses_default_features"] == false
-                        && dep["features"].as_array().unwrap().iter().all(|f| matches!(
-                            f.as_str(), Some("tiny-skia" | "tokio" | "wayland" | "x11" | "crisp"
-                            | "linux-theme-detection" | "thread-pool"))),
+                        && dep["features"].as_array().unwrap().iter().all(|f| desktop_iced_feature(f.as_str())),
                     "tray-icon" => dep["uses_default_features"] == false && (
                         (linux && dep["features"] == serde_json::json!(["ksni"])) ||
                         (windows && dep["features"] == serde_json::json!([]))),
@@ -1058,6 +1058,19 @@ fn structure_controls() {
     }
     for &(owner, _, _) in REQUIRED {
         assert!(!fixture(owner, "").is_empty())
+    }
+}
+
+fn desktop_iced_feature(feature: Option<&str>) -> bool {
+    matches!(feature, Some("tiny-skia" | "tokio" | "wayland" | "x11" | "crisp"
+        | "linux-theme-detection" | "thread-pool" | "advanced"))
+}
+
+#[test]
+fn desktop_iced_forbidden_feature_injections() {
+    assert!(desktop_iced_feature(Some("advanced")));
+    for feature in ["wgpu", "image", "qr_code", "svg", "canvas", "default"] {
+        assert!(!desktop_iced_feature(Some(feature)), "{feature}");
     }
 }
 

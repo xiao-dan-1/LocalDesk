@@ -1,6 +1,6 @@
 //! Host supervision descriptions only. No services or tasks are started here.
+use anyhow::{ensure, Result};
 use std::path::{Path, PathBuf};
-use anyhow::{Result, ensure};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostBackendKind {
     SystemdUser,
@@ -21,7 +21,9 @@ pub fn systemd_user_unit_path(config_home: &Path) -> PathBuf {
 }
 
 pub fn render_systemd_user_unit(exe: &Path) -> Result<String> {
-    let path = exe.to_str().ok_or_else(|| anyhow::anyhow!("non-UTF8 executable path"))?;
+    let path = exe
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF8 executable path"))?;
     ensure!(
         path.starts_with('/') && !path.chars().any(char::is_control),
         "invalid executable path"
@@ -31,18 +33,16 @@ pub fn render_systemd_user_unit(exe: &Path) -> Result<String> {
         .replace('"', "\\\"")
         .replace('%', "%%")
         .replace('$', "$$");
-    Ok(
-        include_str!("../../../scripts/localdesk-host.service")
-            .lines()
-            .map(|line| {
-                if line.starts_with("ExecStart=") {
-                    format!("ExecStart=\"{escaped}\" host --unattended\n")
-                } else {
-                    format!("{line}\n")
-                }
-            })
-            .collect(),
-    )
+    Ok(include_str!("../../../scripts/localdesk-host.service")
+        .lines()
+        .map(|line| {
+            if line.starts_with("ExecStart=") {
+                format!("ExecStart=\"{escaped}\" host --unattended\n")
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect())
 }
 
 pub fn systemd_user_state(load: &str, active: &str) -> HostServiceState {
@@ -55,8 +55,32 @@ pub fn systemd_user_state(load: &str, active: &str) -> HostServiceState {
     }
 }
 
+pub fn windows_register_task_script(exe: &Path) -> Result<String> {
+    let path = exe
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("程序路径无效"))?
+        .trim_start_matches(r"\\?\")
+        .replace('\'', "''");
+    ensure!(
+        !path.is_empty() && !path.chars().any(char::is_control) && !path.contains('"'),
+        "程序路径无效"
+    );
+    Ok(format!(
+        r#"-NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $exe='{path}'; $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name; $a=New-ScheduledTaskAction -Execute $exe -Argument 'host' -WorkingDirectory (Split-Path -LiteralPath $exe); $t=New-ScheduledTaskTrigger -AtLogOn -User $user; $p=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); $s.Priority = 3; Register-ScheduledTask -TaskName LocalDeskHost -Action $a -Trigger $t -Principal $p -Settings $s -Force""#
+    ))
+}
+
 pub fn windows_task_query() -> [&'static str; 8] {
-    ["schtasks.exe", "/Query", "/TN", "LocalDeskHost", "/FO", "CSV", "/NH", "/V"]
+    [
+        "schtasks.exe",
+        "/Query",
+        "/TN",
+        "LocalDeskHost",
+        "/FO",
+        "CSV",
+        "/NH",
+        "/V",
+    ]
 }
 
 pub fn parse_windows_task_state(success: bool, output: &str) -> HostServiceState {
@@ -92,10 +116,9 @@ mod tests {
             systemd_user_unit_path(Path::new("/config")),
             Path::new("/config/systemd/user/localdesk-host.service")
         );
-        assert!(
-            render_systemd_user_unit(Path::new("/foo %h$bar")).unwrap()
-            .contains("ExecStart=\"/foo %%h$$bar\" host --unattended\n")
-        );
+        assert!(render_systemd_user_unit(Path::new("/foo %h$bar"))
+            .unwrap()
+            .contains("ExecStart=\"/foo %%h$$bar\" host --unattended\n"));
         for bad in ["foo", "/foo\nExecStart=x"] {
             assert!(render_systemd_user_unit(Path::new(bad)).is_err());
         }
@@ -123,15 +146,40 @@ mod tests {
             ("?", Unknown),
         ] {
             assert_eq!(
-                parse_windows_task_state(true,&
-                format!(r#""PC","\LocalDeskHost","N/A","{s}","data""#)), expected
+                parse_windows_task_state(
+                    true,
+                    &format!(r#""PC","\LocalDeskHost","N/A","{s}","data""#)
+                ),
+                expected
             );
         }
         assert_eq!(parse_windows_task_state(false, "Access denied"), Unknown);
         assert_eq!(
-            parse_windows_task_state(false,
-            "The system cannot find the file specified."), NotInstalled
+            parse_windows_task_state(false, "The system cannot find the file specified."),
+            NotInstalled
         );
         assert_eq!(parse_windows_task_state(true, ""), Unknown);
     }
+}
+
+#[test]
+fn registration_parity_and_quoting() -> Result<()> {
+    let script = windows_register_task_script(Path::new(r"\\?\C:\O'Brien\localdesk.exe"))?;
+    for arg in [
+        r"C:\O''Brien\localdesk.exe",
+        "-RestartCount 3",
+        "-RestartInterval (New-TimeSpan -Minutes 1)",
+        "$s.Priority = 3",
+        "-LogonType Interactive -RunLevel Highest",
+        "-AllowStartIfOnBatteries",
+        "-DontStopIfGoingOnBatteries",
+        "-ExecutionTimeLimit ([TimeSpan]::Zero)",
+    ] {
+        assert!(script.contains(arg), "{arg}");
+    }
+    assert!(!script.contains(r"\\?\"));
+    for bad in ["", "bad\npath", "bad\tpath", "bad\"exe", "bad\0"] {
+        assert!(windows_register_task_script(Path::new(bad)).is_err())
+    }
+    Ok(())
 }

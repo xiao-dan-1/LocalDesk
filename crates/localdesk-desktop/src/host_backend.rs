@@ -3,18 +3,22 @@ use crate::{
     launcher::{command, sibling},
     state::Operation,
 };
-use anyhow::{Context, Result, ensure, bail};
+use anyhow::{bail, ensure, Context, Result};
 use localdesk_control::{
-    identity::{SecretToken, detect_lan_ipv4_addrs}, ipc::{ControlEndpoint, HostControlClient, IpcError},
-    monitors::{LocalMonitorInfo, list_local_monitors},
+    identity::{detect_lan_ipv4_addrs, SecretToken},
+    ipc::{ControlEndpoint, HostControlClient, IpcError},
+    monitors::{list_local_monitors, LocalMonitorInfo},
     protocol::{
-        ControlPayload as Payload, ControlRequest as Request, ControlResponse,
-        HostRunMode, HostStatusSnapshot,
+        ControlPayload as Payload, ControlRequest as Request, ControlResponse, HostRunMode,
+        HostStatusSnapshot,
     },
     supervisor::{self, HostServiceState as Service},
 };
 use std::time::Duration;
-use tokio::{process::Child, time::{timeout, sleep}};
+use tokio::{
+    process::Child,
+    time::{sleep, timeout},
+};
 #[derive(Default)]
 pub struct Snapshot {
     pub status: Option<HostStatusSnapshot>,
@@ -34,7 +38,8 @@ impl Snapshot {
             Some(HostRunMode::SystemdUser) => "systemd --user",
             Some(HostRunMode::ScheduledTask) => "Windows 高权限计划任务",
             _ if matches!(self.service, Some(Service::Running | Service::Stopped))
-                && (self.status.is_none() || self.service == Some(Service::Running)) => {
+                && (self.status.is_none() || self.service == Some(Service::Running)) =>
+            {
                 if cfg!(windows) {
                     "Windows 高权限计划任务"
                 } else {
@@ -50,6 +55,7 @@ impl Snapshot {
 pub enum Outcome {
     Done(&'static str),
     Reveal(SecretToken),
+    Qr(localdesk_control::protocol::PairingInfoSnapshot),
     Copy(SecretToken),
     #[cfg(windows)]
     ElevationRequired,
@@ -74,9 +80,7 @@ impl Backend {
         }
     }
     async fn call(&self, req: Request) -> Result<Payload> {
-        match HostControlClient::call(&self.endpoint, req, Duration::from_millis(1800))
-            .await?
-        {
+        match HostControlClient::call(&self.endpoint, req, Duration::from_millis(1800)).await? {
             ControlResponse::Ok(data) => Ok(data),
             _ => bail!("Host 拒绝操作"),
         }
@@ -84,13 +88,15 @@ impl Backend {
     async fn status(&self) -> Result<Option<HostStatusSnapshot>> {
         match self.call(Request::GetStatus).await {
             Ok(Payload::Status(s)) => Ok(Some(s)),
-            Err(
-                e,
-            ) if matches!(
-                e.downcast_ref::< IpcError > (), Some(IpcError::Io(io)) if matches!(io
-                .kind(), std::io::ErrorKind::NotFound |
-                std::io::ErrorKind::ConnectionRefused)
-            ) => Ok(None),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::< IpcError > (), Some(IpcError::Io(io)) if matches!(io
+                    .kind(), std::io::ErrorKind::NotFound |
+                    std::io::ErrorKind::ConnectionRefused)
+                ) =>
+            {
+                Ok(None)
+            }
             _ => bail!("本机控制通道不可用"),
         }
     }
@@ -132,9 +138,7 @@ impl Backend {
             if snap.addresses.is_empty() {
                 snap.addresses = s.addr.to_string();
             }
-        } else if let Ok(Ok(ms)) = timeout(Duration::from_secs(2), list_local_monitors())
-            .await
-        {
+        } else if let Ok(Ok(ms)) = timeout(Duration::from_secs(2), list_local_monitors()).await {
             snap.local = ms
         }
         snap
@@ -149,7 +153,9 @@ impl Backend {
                     _ => sleep(Duration::from_millis(100)).await,
                 }
             }
-        }).await.is_ok()
+        })
+        .await
+        .is_ok()
     }
 
     async fn spawn(&mut self) -> Result<Outcome> {
@@ -193,7 +199,9 @@ impl Backend {
     async fn wait_and_clear_owned_child(&mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             match timeout(Duration::from_secs(4), child.wait()).await {
-                Ok(result) => { result?; }
+                Ok(result) => {
+                    result?;
+                }
                 Err(_) => {
                     child.kill().await?;
                     child.wait().await?;
@@ -233,31 +241,32 @@ impl Backend {
                 self.call(req).await?;
                 return Ok(Outcome::Done("Host 操作已完成"));
             }
-            CopyToken | Reveal => {
-                let Payload::Pairing(p) = self.call(self::Request::GetPairingInfo).await?
-                else { bail!("配对信息不可用") };
-                return Ok(
-                    if op == Reveal {
-                        Outcome::Reveal(p.pairing_token)
-                    } else {
-                        Outcome::Copy(p.pairing_token)
-                    },
-                );
+            CopyToken | Reveal | RevealQr => {
+                let Payload::Pairing(p) = self.call(self::Request::GetPairingInfo).await? else {
+                    bail!("配对信息不可用")
+                };
+                return Ok(if op == RevealQr {
+                    Outcome::Qr(p)
+                } else if op == Reveal {
+                    Outcome::Reveal(p.pairing_token)
+                } else {
+                    Outcome::Copy(p.pairing_token)
+                });
             }
             Install | Elevate => {
-                ensure!(! self.custom, "自定义控制端点禁用服务变更");
+                ensure!(!self.custom, "自定义控制端点禁用服务变更");
                 return configure(op).await;
             }
             Authorize => {
                 ensure!(cfg!(target_os = "linux"), "仅 Linux 支持屏幕授权");
                 let status = timeout(
-                        Duration::from_secs(120),
-                        command(sibling()?)
-                            .arg("authorize-monitors")
-                            .kill_on_drop(true)
-                            .status(),
-                    )
-                    .await??;
+                    Duration::from_secs(120),
+                    command(sibling()?)
+                        .arg("authorize-monitors")
+                        .kill_on_drop(true)
+                        .status(),
+                )
+                .await??;
                 ensure!(status.success(), "授权失败");
                 return Ok(Outcome::Done("已更新共享授权，请重启 Host"));
             }
@@ -276,7 +285,9 @@ impl Backend {
                 _ => "restart",
             };
             systemctl(&[cmd, "localdesk-host.service"]).await?;
-            let ready = self.wait_for_endpoint(op != Stop, None, Duration::from_millis(2500)).await;
+            let ready = self
+                .wait_for_endpoint(op != Stop, None, Duration::from_millis(2500))
+                .await;
             return Ok(Outcome::Done(if ready {
                 "用户服务操作完成"
             } else {
@@ -292,13 +303,14 @@ impl Backend {
             }
             self.wait_and_clear_owned_child().await?;
             if status.is_some() {
-                self.wait_for_endpoint(false, None, Duration::from_secs(4)).await;
+                self.wait_for_endpoint(false, None, Duration::from_secs(4))
+                    .await;
             }
             if op == Stop {
                 return Ok(Outcome::Done("已请求停止 Host"));
             }
         }
-        ensure!(self.status(). await ?.is_none(), "Host 已运行");
+        ensure!(self.status().await?.is_none(), "Host 已运行");
         #[cfg(windows)]
         if service != Service::NotInstalled {
             for _ in 0..30 {
@@ -325,10 +337,15 @@ async fn service_state() -> Service {
         ])
         .kill_on_drop(true)
         .output()
-        .await else { return Service::Unknown };
+        .await
+    else {
+        return Service::Unknown;
+    };
     let text = String::from_utf8_lossy(&out.stdout);
     let prop = |prefix: &str| {
-        text.lines().find_map(|s| s.strip_prefix(prefix)).unwrap_or("")
+        text.lines()
+            .find_map(|s| s.strip_prefix(prefix))
+            .unwrap_or("")
     };
     supervisor::systemd_user_state(prop("LoadState="), prop("ActiveState="))
 }
@@ -336,10 +353,14 @@ async fn service_state() -> Service {
 #[cfg(target_os = "linux")]
 async fn systemctl(args: &[&str]) -> Result<()> {
     let status = timeout(
-            Duration::from_secs(20),
-            command("systemctl").arg("--user").args(args).kill_on_drop(true).status(),
-        )
-        .await??;
+        Duration::from_secs(20),
+        command("systemctl")
+            .arg("--user")
+            .args(args)
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await??;
     ensure!(status.success(), "用户服务操作失败");
     Ok(())
 }
@@ -347,15 +368,14 @@ async fn systemctl(args: &[&str]) -> Result<()> {
 #[cfg(target_os = "linux")]
 async fn configure(_: Operation) -> Result<Outcome> {
     use std::{fs, time::SystemTime};
-    let dir = localdesk_transport::default_config_dir()
-        .context("找不到配置目录")?;
-    let unit = supervisor::systemd_user_unit_path(
-        dir.parent().context("配置目录无效")?,
-    );
+    let dir = localdesk_transport::default_config_dir().context("找不到配置目录")?;
+    let unit = supervisor::systemd_user_unit_path(dir.parent().context("配置目录无效")?);
     let text = supervisor::render_systemd_user_unit(&sibling()?.canonicalize()?)?;
     fs::create_dir_all(unit.parent().context("服务目录无效")?)?;
     if unit.try_exists()? {
-        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos();
         let backup = unit.with_extension(format!("service.bak.{stamp}"));
         fs::copy(&unit, backup)?;
     }
@@ -366,7 +386,7 @@ async fn configure(_: Operation) -> Result<Outcome> {
 
 #[cfg(windows)]
 fn decode_code_page(bytes: &[u8], page: u32) -> Option<String> {
-    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+    use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
     let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
     // SAFETY: the input is live for both calls. Query the exact UTF-16 length first,
     // then pass a writable slice of that length and check how many units were written.
@@ -402,13 +422,20 @@ fn task_access_denied(code: Option<i32>, message: &str) -> bool {
 #[cfg(windows)]
 async fn service_state() -> Service {
     let args = supervisor::windows_task_query();
-    let Ok(out) = command(args[0]).args(&args[1..]).kill_on_drop(true).output().await
-    else { return Service::Unknown };
-    let data = if out.status.success() { out.stdout } else { out.stderr };
-    supervisor::parse_windows_task_state(
-        out.status.success(),
-        &decode_windows_console_bytes(&data),
-    )
+    let Ok(out) = command(args[0])
+        .args(&args[1..])
+        .kill_on_drop(true)
+        .output()
+        .await
+    else {
+        return Service::Unknown;
+    };
+    let data = if out.status.success() {
+        out.stdout
+    } else {
+        out.stderr
+    };
+    supervisor::parse_windows_task_state(out.status.success(), &decode_windows_console_bytes(&data))
 }
 
 #[cfg(windows)]
@@ -430,29 +457,20 @@ async fn run_task() -> Result<Outcome> {
 #[cfg(windows)]
 async fn configure(op: Operation) -> Result<Outcome> {
     use windows::{
-        core::{HSTRING, w, PCWSTR},
+        core::{w, HSTRING, PCWSTR},
         Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE},
     };
-    let system = std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").context("Windows 目录不可用")?,
-        )
-        .join("System32");
+    let system =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").context("Windows 目录不可用")?)
+            .join("System32");
     let (program, params) = if op == Operation::Elevate {
-        (system.join("schtasks.exe"), "/Run /TN LocalDeskHost".to_owned())
+        (
+            system.join("schtasks.exe"),
+            "/Run /TN LocalDeskHost".to_owned(),
+        )
     } else {
         let exe = sibling()?.canonicalize()?;
-        let path = exe
-            .to_str()
-            .context("程序路径无效")?
-            .trim_start_matches(r"\\?\")
-            .replace('\'', "''");
-        ensure!(
-            ! path.chars().any(char::is_control) && ! path.contains('"'),
-            "程序路径无效"
-        );
-        let script = format!(
-            r#"-NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $exe='{path}'; $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name; $a=New-ScheduledTaskAction -Execute $exe -Argument 'host' -WorkingDirectory (Split-Path -LiteralPath $exe); $t=New-ScheduledTaskTrigger -AtLogOn -User $user; $p=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); Register-ScheduledTask -TaskName LocalDeskHost -Action $a -Trigger $t -Principal $p -Settings $s -Force""#
-        );
+        let script = supervisor::windows_register_task_script(&exe)?;
         (system.join("WindowsPowerShell/v1.0/powershell.exe"), script)
     };
     // SAFETY: all three null-terminated strings remain alive for ShellExecuteW.
@@ -474,19 +492,20 @@ async fn configure(op: Operation) -> Result<Outcome> {
 mod tests {
     use super::*;
     use localdesk_control::{
-        ipc::HostControlListener, protocol::{CONTROL_PROTOCOL_VERSION, ShutdownResult},
+        ipc::HostControlListener,
+        protocol::{ShutdownResult, CONTROL_PROTOCOL_VERSION},
     };
     #[tokio::test]
     async fn shutdown_is_scoped_to_the_owned_child() -> Result<()> {
-        let path = std::env::temp_dir()
-            .join(format!("desktop-owner-{}.sock", std::process::id()));
+        let path = std::env::temp_dir().join(format!("desktop-owner-{}.sock", std::process::id()));
         let ep = ControlEndpoint::custom(path.to_string_lossy());
         let mut listener = HostControlListener::bind_current(ep.clone())?;
         let mut backend = Backend::new(ep, true);
         backend.exit().await?;
         assert!(
-            timeout(Duration::from_millis(30), listener.accept_request()). await
-            .is_err()
+            timeout(Duration::from_millis(30), listener.accept_request())
+                .await
+                .is_err()
         );
         let mut child = command("/bin/cat")
             .stdin(std::process::Stdio::piped())
@@ -498,48 +517,40 @@ mod tests {
         let server = async {
             let (conn, req) = listener.accept_request().await?.context("status")?;
             assert_eq!(req, Request::GetStatus);
-            conn.respond(
-                    ControlResponse::Ok(
-                        Payload::Status(HostStatusSnapshot {
-                            version: CONTROL_PROTOCOL_VERSION,
-                            pid,
-                            addr: "127.0.0.1:9443".parse()?,
-                            fingerprint: String::new(),
-                            run_mode: HostRunMode::ManagedChild,
-                            persistent: false,
-                            monitors: vec![],
-                            active_monitor: 0,
-                            active_viewer: None,
-                            capture_state: String::new(),
-                            encoder: String::new(),
-                        }),
-                    ),
-                )
-                .await?;
+            conn.respond(ControlResponse::Ok(Payload::Status(HostStatusSnapshot {
+                version: CONTROL_PROTOCOL_VERSION,
+                pid,
+                addr: "127.0.0.1:9443".parse()?,
+                fingerprint: String::new(),
+                run_mode: HostRunMode::ManagedChild,
+                persistent: false,
+                monitors: vec![],
+                active_monitor: 0,
+                active_viewer: None,
+                capture_state: String::new(),
+                encoder: String::new(),
+            })))
+            .await?;
             let (conn, req) = listener.accept_request().await?.context("shutdown")?;
             assert_eq!(req, Request::Shutdown);
-            conn.respond(
-                    ControlResponse::Ok(
-                        Payload::Shutdown(ShutdownResult { stopping: true }),
-                    ),
-                )
-                .await?;
+            conn.respond(ControlResponse::Ok(Payload::Shutdown(ShutdownResult {
+                stopping: true,
+            })))
+            .await?;
             drop(pipe);
             Ok::<_, anyhow::Error>(())
         };
-        timeout(
-                Duration::from_secs(5),
-                async { tokio::try_join!(backend.exit(), server) },
-            )
-            .await??;
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(backend.exit(), server)
+        })
+        .await??;
         assert!(backend.child.is_none());
         drop(listener);
         std::fs::remove_file(path.with_extension("sock.lock"))?;
         Ok(())
     }
     fn fixture(case: &str) -> (std::path::PathBuf, Backend) {
-        let path = std::env::temp_dir()
-            .join(format!("desktop-{case}-{}.sock", std::process::id()));
+        let path = std::env::temp_dir().join(format!("desktop-{case}-{}.sock", std::process::id()));
         let ep = ControlEndpoint::custom(path.to_string_lossy());
         (path, Backend::new(ep, true))
     }
@@ -559,7 +570,8 @@ mod tests {
             active_viewer: None,
             capture_state: String::new(),
             encoder: String::new(),
-        }))).await?;
+        })))
+        .await?;
         Ok(())
     }
 
@@ -568,7 +580,10 @@ mod tests {
         let (_, mut backend) = fixture("early-exit");
         backend.host_command = || Ok(command("/bin/false"));
         let result = backend.spawn().await;
-        assert!(result.is_err(), "reported success for an immediately exiting host");
+        assert!(
+            result.is_err(),
+            "reported success for an immediately exiting host"
+        );
         assert!(backend.child.is_none());
     }
 
@@ -593,18 +608,23 @@ mod tests {
         };
         let server = async move {
             answer_status(&mut listener, old_pid).await?;
-            let (conn, req) = listener.accept_request().await?.context("missing shutdown")?;
+            let (conn, req) = listener
+                .accept_request()
+                .await?
+                .context("missing shutdown")?;
             assert_eq!(req, Request::Shutdown);
-            conn.respond(ControlResponse::Ok(Payload::Shutdown(
-                ShutdownResult { stopping: true }
-            ))).await?;
+            conn.respond(ControlResponse::Ok(Payload::Shutdown(ShutdownResult {
+                stopping: true,
+            })))
+            .await?;
             drop(listener);
             drop(pipe);
             Ok::<_, anyhow::Error>(())
         };
         let (result, ()) = timeout(Duration::from_secs(6), async {
             tokio::try_join!(backend.execute(Operation::Restart), server)
-        }).await??;
+        })
+        .await??;
         assert!(matches!(result, Outcome::Done(_)));
         let child = backend.child.as_mut().context("replacement missing")?;
         assert_ne!(child.id().context("new pid")?, old_pid);
@@ -612,6 +632,40 @@ mod tests {
         assert!(!std::path::Path::new(&format!("/proc/{old_pid}")).exists());
         child.kill().await?;
         std::fs::remove_file(path.with_extension("sock.lock"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reveal_qr_reads_pairing_once() -> Result<()> {
+        let (path, mut backend) = fixture("qr-once");
+        let mut listener = HostControlListener::bind_current(backend.endpoint.clone())?;
+        let server = async {
+            let (conn, request) = listener
+                .accept_request()
+                .await?
+                .context("missing pairing request")?;
+            assert_eq!(request, Request::GetPairingInfo);
+            conn.respond(ControlResponse::Ok(Payload::Pairing(
+                localdesk_control::protocol::PairingInfoSnapshot {
+                    addr: "0.0.0.0:9443".parse()?,
+                    fingerprint: "aa".repeat(32),
+                    pairing_token: SecretToken::new("private".into())?,
+                    lan_ips: vec![],
+                },
+            )))
+            .await?;
+            assert!(
+                timeout(Duration::from_millis(200), listener.accept_request())
+                    .await
+                    .is_err()
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let (outcome, result) = tokio::join!(backend.execute(Operation::RevealQr), server);
+        drop(listener);
+        std::fs::remove_file(path.with_extension("sock.lock"))?;
+        result?;
+        assert!(matches!(outcome?, Outcome::Qr(_)));
         Ok(())
     }
 
@@ -644,7 +698,10 @@ fn r3_elevation_requires_explicit_denial() {
     assert!(task_access_denied(Some(1), "Access DENIED"));
     assert!(task_access_denied(Some(1), "拒绝访问"));
     assert!(!task_access_denied(Some(1), "找不到指定的文件"));
-    assert!(!task_access_denied(Some(1), &char::REPLACEMENT_CHARACTER.to_string()));
+    assert!(!task_access_denied(
+        Some(1),
+        &char::REPLACEMENT_CHARACTER.to_string()
+    ));
 }
 
 #[cfg(all(windows, test))]
@@ -653,6 +710,8 @@ fn r3_console_utf8_and_cp936() {
     for text in ["正在运行", "就绪", "找不到指定的文件", "拒绝访问"] {
         assert_eq!(decode_windows_console_bytes(text.as_bytes()), text);
     }
-    assert_eq!(decode_code_page(&[0xbe, 0xdc, 0xbe, 0xf8, 0xb7, 0xc3, 0xce, 0xca], 936)
-        .as_deref(), Some("拒绝访问"));
+    assert_eq!(
+        decode_code_page(&[0xbe, 0xdc, 0xbe, 0xf8, 0xb7, 0xc3, 0xce, 0xca], 936).as_deref(),
+        Some("拒绝访问")
+    );
 }
