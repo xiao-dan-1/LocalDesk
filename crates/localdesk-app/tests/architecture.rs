@@ -265,7 +265,7 @@ fn parse(src: &str) -> syn::File {
 }
 fn analyze(root: &Path) -> Report {
     let mut r = Report::default();
-    for name in ["app", "session", "web", "ffi"] {
+    for name in ["app", "session", "web", "ffi", "desktop"] {
         let dir = root.join(format!("crates/localdesk-{name}/src"));
         for path in [
             dir.join("lib.rs"),
@@ -312,6 +312,9 @@ impl<'a> Scan<'a> {
         self.bad.push(format!("{}: {reason}", self.module))
     }
     fn ident(&mut self, name: &str) {
+        if self.inside("desktop") && matches!(name.trim_start_matches("r#"), "sdl2" | "localdesk_media") {
+            self.fail(name)
+        }
         if (self.inside("app::host::telemetry") && TELEMETRY.contains(&name))
             || (self.inside("session::reorder") && name == "MAX_PLI_ATTEMPTS")
             || (self.inside("ffi") && name == "unsafe")
@@ -388,6 +391,11 @@ impl<'a> Scan<'a> {
         while let Some(tok) = it.next() {
             match tok {
                 TokenTree::Group(g) => self.tokens(g.stream()),
+                TokenTree::Literal(lit) if self.inside("desktop") => {
+                    if let Ok(s) = syn::parse_str::<syn::LitStr>(&lit.to_string()) {
+                        self.visit_lit_str(&s);
+                    }
+                }
                 TokenTree::Ident(id) => {
                     if id == "fn"
                         && (self.inside("web") || self.inside("ffi"))
@@ -425,6 +433,11 @@ impl<'a> Scan<'a> {
     }
 }
 impl<'ast> Visit<'ast> for Scan<'_> {
+    fn visit_lit_str(&mut self, lit: &syn::LitStr) {
+        if self.inside("desktop") && lit.value() == "--token" {
+            self.fail("forbidden desktop --token");
+        }
+    }
     fn visit_item(&mut self, item: &'ast Item) {
         if test_only(item.attrs()) {
             return;
@@ -603,6 +616,7 @@ fn workspace_contract() {
         "localdesk-session",
         "localdesk-app",
         "localdesk-control",
+        "localdesk-desktop",
         "localdesk-proto",
         "localdesk-core",
         "localdesk-transport",
@@ -628,6 +642,27 @@ fn workspace_contract() {
                 target, "localdesk-ffi",
                 "forbidden reverse dependency {name} -> {target}"
             );
+            if name == "localdesk-desktop" {
+                let linux = dep["target"] == r#"cfg(target_os = "linux")"#;
+                let windows = dep["target"] == "cfg(windows)";
+                let permitted = match target {
+                    "localdesk-control" | "localdesk-session" | "localdesk-transport"
+                    | "localdesk-proto" | "anyhow" | "serde" | "serde_json" | "tokio"
+                    | "tracing" | "tracing-subscriber" => true,
+                    "iced" => dep["uses_default_features"] == false
+                        && dep["features"].as_array().unwrap().iter().all(|f| matches!(
+                            f.as_str(), Some("tiny-skia" | "tokio" | "wayland" | "x11" | "crisp"
+                            | "linux-theme-detection" | "thread-pool"))),
+                    "tray-icon" => dep["uses_default_features"] == false && (
+                        (linux && dep["features"] == serde_json::json!(["ksni"])) ||
+                        (windows && dep["features"] == serde_json::json!([]))),
+                    "zbus" => linux,
+                    "windows" => windows,
+                    _ => false,
+                };
+                assert!(permitted, "forbidden dependency {name} -> {target}");
+                continue;
+            }
             if name == "localdesk-control" {
                 let permitted = match target {
                     "localdesk-proto" | "localdesk-core" | "localdesk-transport" | "anyhow"
@@ -752,14 +787,20 @@ fn workspace_contract() {
         .unwrap()
         .parse::<toml::Table>()
         .unwrap();
+    let mut zbus = 0;
     for pkg in lock["package"].as_array().unwrap() {
         let name = pkg["name"].as_str().unwrap();
+        if name == "zbus" {
+            zbus += 1;
+            assert!(pkg["version"].as_str().unwrap().starts_with("5."), "expected zbus 5");
+        }
         assert!(
             !["aws-lc-rs", "wtransport", "str0m", "rustls-pemfile",
-              "wgpu", "gtk-sys", "webkit2gtk-sys", "webview2-com-sys"].contains(&name),
+              "wgpu", "naga", "gtk-sys", "webkit2gtk-sys", "webview2-com-sys"].contains(&name),
             "forbidden package {name}"
         )
     }
+    assert_eq!(zbus, 1, "expected a single zbus version");
     let config = fs::read_to_string(repo().join(".cargo/config.toml"))
         .unwrap()
         .parse::<toml::Table>()
@@ -950,4 +991,17 @@ fn structure_controls() {
     for &(owner, _, _) in REQUIRED {
         assert!(!fixture(owner, "").is_empty())
     }
+}
+
+#[test]
+fn desktop_controls() {
+    for src in [
+        r#"fn f(){ cmd.arg("--token"); }"#,
+        r##"fn f(){ vec![r#"--token"#]; }"##,
+        "use localdesk_media as media;",
+        "fn f(){ sdl2::init(); }",
+    ] {
+        assert!(!fixture("desktop::launcher", src).is_empty(), "{src}");
+    }
+    assert!(fixture("desktop", r#"#[cfg(test)] fn t(){f("--token")} fn f(){ g("--token-stdin") }"#).is_empty());
 }

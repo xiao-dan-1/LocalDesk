@@ -4,6 +4,7 @@ members = [
     "crates/localdesk-proto",
     "crates/localdesk-core",
     "crates/localdesk-control",
+    "crates/localdesk-desktop",
     "crates/localdesk-transport",
     "crates/localdesk-media",
     "crates/localdesk-capture-linux",

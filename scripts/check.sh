@@ -192,22 +192,40 @@ run_checked_tests workspace --locked --offline --workspace
 
 echo "[check 4/10] Linux release"
 cargo build --release --locked --offline
+desktop="$CARGO_TARGET_DIR/release/localdesk-desktop"
+if [[ ! -x "$desktop" ]] || ! LC_ALL=C ldd "$desktop" > "$work/desktop.ldd" || [[ ! -s "$work/desktop.ldd" ]]; then
+  echo "ERROR: missing desktop executable or ldd output" >&2
+  exit 1
+fi
+if grep -Ei 'lib(SDL2|gtk|webkit|GLX_nvidia|cuda)|not found' "$work/desktop.ldd" >&2; then
+  echo "ERROR: forbidden desktop linkage or unresolved library" >&2
+  exit 1
+fi
+echo "PASS: desktop ELF dependencies"
 
 echo "[check 5/10] Windows x64 workspace --tests and release bundle"
 ./scripts/build-win64.sh --check-tests
 
 echo "[check 6/10] Windows driver imports and bundled DLLs"
 bundle="$LOCALDESK_WIN64_OUT_DIR"
-LC_ALL=C x86_64-w64-mingw32-objdump -p "$bundle/localdesk.exe" > "$work/pe.txt"
-awk '/DLL Name:/ { print tolower($3) }' "$work/pe.txt" > "$work/imports"
-if [[ ! -s "$work/imports" ]]; then
-  echo "ERROR: No PE imports found" >&2
+for exe in localdesk localdesk-desktop; do
+  LC_ALL=C x86_64-w64-mingw32-objdump -p "$bundle/$exe.exe" > "$work/$exe.pe"
+  awk '/DLL Name:/ { print tolower($3) }' "$work/$exe.pe" > "$work/$exe.imports"
+  if [[ ! -s "$work/$exe.imports" ]]; then
+    echo "ERROR: No PE imports found for $exe" >&2
+    exit 1
+  fi
+  if grep -Ex 'nvcuda\.dll|nvencodeapi64\.dll' "$work/$exe.imports" >&2; then
+    echo "ERROR: NVIDIA driver DLLs must be loaded dynamically ($exe)" >&2
+    exit 1
+  fi
+done
+if ! grep -Eq '^Subsystem[[:space:]]+00000002([[:space:]]|$)' "$work/localdesk-desktop.pe"; then
+  echo "ERROR: expected Windows GUI subsystem for localdesk-desktop" >&2
   exit 1
 fi
-if grep -Ex 'nvcuda\.dll|nvencodeapi64\.dll' "$work/imports" >&2; then
-  echo "ERROR: NVIDIA driver DLLs must be loaded dynamically" >&2
-  exit 1
-fi
+cat "$work"/localdesk{,-desktop}.imports > "$work/imports"
+echo "PASS: desktop Windows GUI subsystem 00000002"
 
 # Compare the actual bundle, including extra runtime DLLs pulled in by MinGW.
 printf '%s\n' SDL2.dll avcodec-62.dll avdevice-62.dll avfilter-11.dll \

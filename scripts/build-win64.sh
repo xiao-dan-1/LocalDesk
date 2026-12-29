@@ -38,7 +38,7 @@ cargo build \
   --release \
   --manifest-path "$ROOT/Cargo.toml" \
   --target "$TARGET" \
-  --bin localdesk
+  --bin localdesk --bin localdesk-desktop
 
 EXE="$CARGO_TARGET_DIR/$TARGET/release/localdesk.exe"
 # Only the original bundle directory is disposable. Never recursively clear
@@ -47,11 +47,12 @@ if [[ "$OUT_DIR" == "$ROOT/dist/localdesk-win64" ]]; then
   rm -rf -- "$OUT_DIR"
 fi
 mkdir -p "$OUT_DIR"
-cp "$EXE" "$OUT_DIR/localdesk.exe"
+DESKTOP="$CARGO_TARGET_DIR/$TARGET/release/localdesk-desktop.exe"
+cp "$EXE" "$DESKTOP" "$OUT_DIR/"
 cp "$SDL2_DIR/bin/SDL2.dll" "$OUT_DIR/SDL2.dll"
 cp "$FFMPEG_DIR"/bin/*.dll "$OUT_DIR/"
 
-# Copy any non-system MinGW runtime DLLs referenced by localdesk.exe (e.g., libgcc_s_seh-1.dll).
+# Copy any non-system MinGW runtime DLLs referenced by either executable (e.g., libgcc_s_seh-1.dll).
 while IFS= read -r dll; do
   if [[ -n "$dll" && ! -f "$OUT_DIR/$dll" ]]; then
     src="$(x86_64-w64-mingw32-gcc -print-file-name="$dll" || true)"
@@ -64,7 +65,7 @@ while IFS= read -r dll; do
       fi
     fi
   fi
-done < <(x86_64-w64-mingw32-objdump -p "$EXE" | awk '/DLL Name:/ { print $3 }')
+done < <(x86_64-w64-mingw32-objdump -p "$EXE" "$DESKTOP" | awk '/DLL Name:/ { print $3 }')
 
 ls -lh "$OUT_DIR"
 echo "WIN64_BUNDLE_READY: $OUT_DIR"

@@ -666,12 +666,21 @@ cat > "$hw_repo/scripts/build-win64.sh" <<'WIN'
 set -eu
 [[ ! -e "$LOCALDESK_WIN64_OUT_DIR/fake-poison.dll" ]]
 mkdir -p "$LOCALDESK_WIN64_OUT_DIR"
+touch "$LOCALDESK_WIN64_OUT_DIR"/{localdesk,localdesk-desktop}.exe
 touch "$LOCALDESK_WIN64_OUT_DIR"/{SDL2,avcodec-62,avdevice-62,avfilter-11,avformat-62,avutil-60,swresample-6,swscale-9}.dll
 WIN
 cat > "$MOCK/bin/x86_64-w64-mingw32-objdump" <<'PE'
 #!/usr/bin/env bash
 echo "DLL Name: kernel32.dll"
+echo "Subsystem ${MOCK_SUBSYSTEM:-00000002}"
 PE
+cat > "$MOCK/bin/ldd" <<'LDD'
+#!/usr/bin/env bash
+[[ $1 == */release/localdesk-desktop ]] || exit 1
+echo "libc.so.6 => /lib/libc.so.6"
+echo "${MOCK_GUI_LINK-}"
+LDD
+chmod +x "$MOCK/bin/ldd"
 cat > "$MOCK/bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
 set -eu
@@ -687,6 +696,7 @@ case "$1" in
 echo "${*:3}" >> "$MOCK/hardware"
 VERIFY
     chmod +x "$CARGO_TARGET_DIR/release/localdesk"
+    cp "$CARGO_TARGET_DIR/release/localdesk" "$CARGO_TARGET_DIR/release/localdesk-desktop"
     ;;
   test)
     if [[ $* == *' --workspace' ]]; then
@@ -772,6 +782,24 @@ for bad in '' "$HOME" /var/tmp/localdesk-dev-inner /var/tmp/other \
   [[ $(cat "$work/protected/sentinel") == intact && -L "$work/slot-link" && -L "$work/slot-linked.lock" ]]
 done
 pass_case 'unsafe paths and symlinked slots or locks fail closed'
+
+reject_desktop() {
+  local reason=$1 rc=0
+  shift
+  env "$@" LOCALDESK_CHECK_SLOT_DIR="$work/slot-desktop" "${check[@]}" > "$work/desktop.log" 2>&1 || rc=$?
+  echo "desktop guard $* rc=$rc"
+  if [[ $rc == 0 ]] || ! grep -F "$reason" "$work/desktop.log"; then
+    cat "$work/desktop.log" >&2
+    echo "FAILED to reject $*" >&2
+    exit 1
+  fi
+}
+reject_desktop 'expected Windows GUI' MOCK_SUBSYSTEM=00000003
+pass_case 'desktop console subsystem rejected'
+for lib in libgtk-3.so.0 libSDL2-2.0.so.0; do
+  reject_desktop 'forbidden desktop linkage' MOCK_GUI_LINK="$lib"
+done
+pass_case 'desktop GTK and SDL2 linkage rejected'
 
 dirty="$work/slot-dirty"
 mkdir -p "$dirty"/{tmp/readonly,target,win64}
