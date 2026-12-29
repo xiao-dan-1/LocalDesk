@@ -158,6 +158,69 @@ pass_case() {
   echo "PASS: $1"
 }
 
+# Keep all XDG destinations private even if an installer ignores its overrides.
+(
+  export XDG_DATA_HOME="$work/xdg"
+  base="$work/install dir"
+  mkdir "$base"
+  bin="$base/Local Desk"
+  cp /bin/true "$bin"
+  install_entry=("$ROOT/scripts/install-linux-desktop-entry.sh" --applications-dir "$base/apps" --icons-dir "$base/icons" --bin "$bin")
+  "${install_entry[@]}" > "$work/dry"
+  "${install_entry[@]}" --dry-run > "$work/dry"
+  [[ ! -e $base/apps && ! -e $base/icons && ! -e $XDG_DATA_HOME ]]
+  "${install_entry[@]}" --install
+  entry="$base/apps/localdesk-desktop.desktop"
+  image="$base/icons/hicolor/scalable/apps/localdesk.svg"
+  grep -Fx "Exec=\"$bin\"" "$entry"
+  cmp "$ROOT/assets/localdesk.svg" "$image"
+  if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$entry"; fi
+  "${install_entry[@]}" --dry-run --bin "$base/"'a%"b\$' > "$work/quoted"
+  grep -F 'a%%\\"b\\\\\\$' "$work/quoted"
+  for flag in --bin --icon; do
+    if "${install_entry[@]}" --install "$flag" $'bad\nname' > "$work/control" 2>&1; then exit 1; fi
+    grep -F 'control character' "$work/control"
+  done
+  grep -Fx "Exec=\"$bin\"" "$entry"
+  "${install_entry[@]}" --uninstall
+  "${install_entry[@]}" --uninstall
+  [[ ! -e $entry && ! -e $image ]]
+)
+pass_case 'Linux desktop dry-run, escaped Exec, validator, control paths, idempotent uninstall'
+python3 - "$ROOT/scripts" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for name, required in (
+    ('shortcuts', ['$DesktopExe', '$StartMenu', '$Desktop', '$StartMinimized', '$StartMenuDir',
+                   '$DesktopDir', '$DryRun', '$Uninstall', 'Test-Path -LiteralPath $DesktopExe',
+                   'WScript.Shell', '$shortcut.TargetPath = $DesktopExe', '--start-minimized',
+                   'IconLocation = "$DesktopExe,0"', 'Remove-Item -LiteralPath $link']),
+    ('logon-task', ['$BinaryPath', '$HostArgs', '$TaskName', '$RunLevel', '$DryRun',
+                    '-LogonType Interactive', '-RestartCount 3', '-RestartInterval (New-TimeSpan -Minutes 1)',
+                    '$Settings.Priority = 3', 'Test-Path -LiteralPath $BinaryPath'])):
+    script = (root / f'install-win11-{name}.ps1').read_text()
+    for marker in required:
+        if marker not in script:
+            sys.exit(f'{name}: missing {marker}')
+    if not script.startswith('param(') or any(x in script.lower() for x in (
+            'invoke-expression', ' -recurse', 'start-process', ' -encodedcommand')):
+        sys.exit(f'{name}: unsafe installer')
+    for left, right in [('(', ')'), ('{', '}'), ('[', ']')]:
+        if script.count(left) != script.count(right):
+            sys.exit(f'{name}: unbalanced {left}')
+    write = '$shortcut.Save()' if name == 'shortcuts' else 'Register-ScheduledTask'
+    if script.index('if ($DryRun)') > script.index(write):
+        sys.exit(f'{name}: unguarded write')
+PY
+if command -v pwsh >/dev/null; then
+  for ps in "$ROOT/scripts/"install-win11-{logon-task,shortcuts}.ps1; do
+    PS_FILE="$ps" pwsh -NoProfile -NonInteractive -Command \
+      '$errors=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:PS_FILE,[ref]$null,[ref]$errors); if ($errors.Count) { throw $errors[0] }'
+  done
+fi
+pass_case 'Windows shortcut and logon task parameters, syntax and write boundaries'
+
 run_bench_case() {
   local script=$1 scenario=$2 expected=$3 order=$4 rc=0
   : > "$MOCK/events"
@@ -658,7 +721,7 @@ hw_repo="$work/hardware"
 git init -q "$hw_repo"
 mkdir -p "$hw_repo/scripts/"{lib,tests}
 cp "$ROOT/scripts/check.sh" "$hw_repo/scripts/"
-cp "$ROOT/scripts/lib/check-gates.sh" "$hw_repo/scripts/lib/"
+cp "$ROOT/scripts/lib/"{check-gates.sh,check-win64-rsrc.py} "$hw_repo/scripts/lib/"
 touch "$hw_repo/scripts/lib/check-markdown.py"
 ln -s /bin/true "$hw_repo/scripts/tests/isolated-gates.sh"
 cat > "$hw_repo/scripts/build-win64.sh" <<'WIN'
@@ -666,7 +729,66 @@ cat > "$hw_repo/scripts/build-win64.sh" <<'WIN'
 set -eu
 [[ ! -e "$LOCALDESK_WIN64_OUT_DIR/fake-poison.dll" ]]
 mkdir -p "$LOCALDESK_WIN64_OUT_DIR"
-touch "$LOCALDESK_WIN64_OUT_DIR"/{localdesk,localdesk-desktop}.exe
+touch "$LOCALDESK_WIN64_OUT_DIR/localdesk.exe"
+python3 - "$LOCALDESK_WIN64_OUT_DIR/localdesk-desktop.exe" <<'PY'
+# Synthetic PE32+, with real PNGs and a three-level resource tree.
+import os, struct, sys, zlib
+from pathlib import Path
+
+fault = os.getenv('MOCK_RSRC')
+def chunk(tag, data):
+    return struct.pack('>I', len(data))+tag+data+struct.pack('>I', zlib.crc32(tag+data))
+
+def png(n):
+    ihdr = struct.pack('>IIBBBBB', n, n, 8, 6, 0, 0, 0)
+    return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR', ihdr)
+            +chunk(b'IDAT', zlib.compress(bytes((4*n+1)*n)))+chunk(b'IEND', b''))
+
+icons = {}
+group = struct.pack('<HHH', 0, 1, 4)
+for i, size in enumerate([16, 24, 32, 48], 1):
+    frame = png(size)
+    icons[i] = {1033: frame}
+    group += struct.pack('<BBBBHHIH', size, size, 0, 0, 1, 32, len(frame), i)
+level = 'requireAdministrator' if fault == 'admin' else 'asInvoker'
+dpi = 'System' if fault == 'dpi' else 'PerMonitorV2'
+manifest = f"""<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>
+<requestedExecutionLevel level="{level}" uiAccess="false"/>
+</requestedPrivileges></security></trustInfo>
+<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>
+<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">{dpi}</dpiAwareness>
+</windowsSettings></application></assembly>"""
+tree = {3: icons, 14: {1: {1033: group}}, 24: {1: {1033: manifest.encode()}}}
+if fault in ('3', '14', '24'):
+    del tree[int(fault)]
+rsrc = bytearray()
+def write(node):
+    pos = len(rsrc)
+    if isinstance(node, bytes):
+        rsrc.extend(struct.pack('<IIII', 4096+pos+16, len(node), 0, 0)+node)
+        rsrc.extend(bytes(-len(rsrc) % 4))
+        return pos
+    rsrc.extend(struct.pack('<14xH', len(node))+bytes(8*len(node)))
+    for index, (key, child) in enumerate(node.items()):
+        pointer = write(child)
+        struct.pack_into('<II', rsrc, pos+16+index*8, key, pointer)
+    return pos | (1 << 31)
+
+write(tree)
+header = bytearray(512)
+header[:2] = b'MZ'
+struct.pack_into('<I', header, 60, 128)
+struct.pack_into('<4sHH12xHH', header, 128, b'PE\0\0', 0x8664, 1, 240, 0x22)
+struct.pack_into('<H', header, 152, 0x20b)
+struct.pack_into('<QII', header, 176, 0x140000000, 4096, 512)
+struct.pack_into('<II4xH', header, 208, 8192, 512, 2)
+struct.pack_into('<I16xII', header, 260, 16, 4096, len(rsrc))
+size = (len(rsrc)+511) & ~511
+struct.pack_into('<8sIIII12xI', header, 392, b'.rsrc', len(rsrc), 4096, size, 512, 0x40000040)
+Path(sys.argv[1]).write_bytes(header+rsrc+bytes(size-len(rsrc)))
+PY
+
 touch "$LOCALDESK_WIN64_OUT_DIR"/{SDL2,avcodec-62,avdevice-62,avfilter-11,avformat-62,avutil-60,swresample-6,swscale-9}.dll
 WIN
 cat > "$MOCK/bin/x86_64-w64-mingw32-objdump" <<'PE'
@@ -796,6 +918,10 @@ reject_desktop() {
 }
 reject_desktop 'expected Windows GUI' MOCK_SUBSYSTEM=00000003
 pass_case 'desktop console subsystem rejected'
+for defect in '3:missing RT_ICON' '14:missing RT_GROUP_ICON' '24:missing RT_MANIFEST' 'dpi:missing PerMonitorV2' 'admin:forbidden requireAdministrator'; do
+  reject_desktop "PE resources: ${defect#*:}" "MOCK_RSRC=${defect%%:*}"
+  pass_case "Windows resource defect rejected: ${defect#*:}"
+done
 for lib in libgtk-3.so.0 libSDL2-2.0.so.0; do
   reject_desktop 'forbidden desktop linkage' MOCK_GUI_LINK="$lib"
 done

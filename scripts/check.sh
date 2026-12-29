@@ -226,6 +226,7 @@ if ! grep -Eq '^Subsystem[[:space:]]+00000002([[:space:]]|$)' "$work/localdesk-d
 fi
 cat "$work"/localdesk{,-desktop}.imports > "$work/imports"
 echo "PASS: desktop Windows GUI subsystem 00000002"
+python3 "$ROOT/scripts/lib/check-win64-rsrc.py" "$bundle/localdesk-desktop.exe"
 
 # Compare the actual bundle, including extra runtime DLLs pulled in by MinGW.
 printf '%s\n' SDL2.dll avcodec-62.dll avdevice-62.dll avfilter-11.dll \

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=LocalDesk
+GenericName=Remote Desktop
+GenericName[zh_CN]=远程桌面
+Comment=Connect to and share desktops on your local network
+Comment[zh_CN]=在局域网内连接和共享桌面
+Exec=localdesk-desktop
+Icon=localdesk
+Terminal=false
+StartupNotify=true
+StartupWMClass=localdesk-desktop
+Categories=Network;RemoteAccess;Utility;

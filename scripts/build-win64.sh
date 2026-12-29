@@ -49,6 +49,7 @@ fi
 mkdir -p "$OUT_DIR"
 DESKTOP="$CARGO_TARGET_DIR/$TARGET/release/localdesk-desktop.exe"
 cp "$EXE" "$DESKTOP" "$OUT_DIR/"
+cp "$ROOT/scripts/"install-win11-{logon-task,shortcuts}.ps1 "$OUT_DIR/"
 cp "$SDL2_DIR/bin/SDL2.dll" "$OUT_DIR/SDL2.dll"
 cp "$FFMPEG_DIR"/bin/*.dll "$OUT_DIR/"
 
