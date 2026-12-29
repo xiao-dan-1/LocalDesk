@@ -287,3 +287,127 @@ mod tests {
         assert!(evaluate_windows_server_policy(1, 1, sid, sid, &[]).is_err());
     }
 }
+
+const ACTIVATED: &[u8] = b"{\"ok\":true}\n";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activation {
+    op: Activate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activation_token: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Activate {
+    #[serde(rename = "activate")]
+    Activate,
+}
+
+impl Activation {
+    fn validate(&self) -> Result<(), IpcError> {
+        if self.activation_token.as_ref().is_some_and(|t| {
+            t.len() > 512 || t.chars().any(char::is_control)
+        }) {
+            return Err(IpcError::BadRequest);
+        }
+        Ok(())
+    }
+
+    fn parse(line: &[u8]) -> Result<Self, IpcError> {
+        let request: Self = serde_json::from_slice(line).map_err(|_| IpcError::BadRequest)?;
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+/// Separate protocol, sharing the Host listener's exclusive bind and peer authentication.
+pub struct DesktopActivationListener(HostControlListener);
+
+impl DesktopActivationListener {
+    pub fn bind(endpoint: ControlEndpoint) -> Result<Self, IpcError> {
+        HostControlListener::bind_current(endpoint).map(Self)
+    }
+
+    pub async fn accept(&mut self) -> Result<Option<String>, IpcError> {
+        let (mut stream, authorized) = self.0.accept_peer().await?;
+        if !authorized {
+            Connection(stream).respond(ControlResponse::error(ERR_UNAUTHORIZED, "unauthorized")).await?;
+            return Err(IpcError::Unauthorized);
+        }
+        let line = timeout(LIMIT, read_bounded_line(BufReader::new(&mut stream))).await??;
+        let activation = Activation::parse(&line)?;
+        timeout(LIMIT, stream.write_all(ACTIVATED)).await??;
+        platform::finish_reply(&mut stream).await?;
+        Ok(activation.activation_token)
+    }
+}
+
+pub async fn send_desktop_activate(
+    endpoint: &ControlEndpoint,
+    activation_token: Option<String>,
+    deadline: Duration,
+) -> Result<(), IpcError> {
+    let request = Activation { op: Activate::Activate, activation_token };
+    request.validate()?;
+    let mut bytes = serde_json::to_vec(&request).map_err(|_| IpcError::BadRequest)?;
+    bytes.push(b'\n');
+    timeout(deadline, async {
+        let mut stream = platform::connect(endpoint).await?;
+        let sent = stream.write_all(&bytes).await;
+        let line = read_bounded_line(BufReader::new(stream)).await?;
+        if line == ACTIVATED {
+            sent?;
+            return Ok(());
+        }
+        if matches!(decode_response_line(&line)?, ControlResponse::Err {code, ..} if code == ERR_UNAUTHORIZED) {
+            return Err(IpcError::Unauthorized);
+        }
+        Err(IpcError::BadRequest)
+    }).await?
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn strict_activation() {
+        for bad in [r#"{"op":"shutdown"}"#, r#"{"op":"activate","extra":1}"#,
+            r#"{"op":"activate","activation_token":"x\n"}"#, r#"{"op":"activate","op":"activate"}"#] {
+            assert!(Activation::parse(bad.as_bytes()).is_err());
+        }
+        for (size, valid) in [(512,true),(513,false)] {
+            let bytes = format!(r#"{{"op":"activate","activation_token":"{}"}}"#, "a".repeat(size));
+            assert_eq!(Activation::parse(bytes.as_bytes()).is_ok(),valid);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_single_instance() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("d2-{}.sock",std::process::id()));
+        let endpoint = ControlEndpoint::custom(path.to_string_lossy());
+        let mut first = DesktopActivationListener::bind(endpoint.clone())?;
+        assert!(matches!(DesktopActivationListener::bind(endpoint.clone()),Err(IpcError::AlreadyRunning)));
+        let mut wrong = tokio::net::UnixStream::connect(&path).await?;
+        wrong.write_all(b"{\"op\":\"shutdown\"}\n").await?;
+        assert!(matches!(first.accept().await,Err(IpcError::BadRequest)));
+        for token in [Some("activation".to_owned()),None] {
+            let (rx,tx) = tokio::join!(first.accept(), send_desktop_activate(&endpoint, token.clone(), LIMIT));
+            tx?;
+            assert_eq!(rx?,token);
+        }
+        drop(first);
+        assert!(!path.exists());
+        use std::os::unix::fs::MetadataExt;
+        let wrong_uid = std::fs::metadata(path.with_extension("sock.lock"))?.uid().wrapping_add(1);
+        let mut other = DesktopActivationListener(HostControlListener::bind(endpoint.clone(),wrong_uid)?);
+        let (rx,tx) = tokio::join!(other.accept(), send_desktop_activate(&endpoint,None,LIMIT));
+        assert!(matches!(rx,Err(IpcError::Unauthorized)));
+        assert!(matches!(tx,Err(IpcError::Unauthorized)));
+        drop(other);
+        std::fs::remove_file(path.with_extension("sock.lock"))?;
+        Ok(())
+    }
+}
