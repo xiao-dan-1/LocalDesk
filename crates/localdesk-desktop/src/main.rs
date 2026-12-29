@@ -190,6 +190,7 @@ struct App {
     tray: Option<Tray>,
     events: Events,
     refreshing: bool,
+    refresh_queued: bool,
     working: bool,
     exiting: bool,
     opts: Options,
@@ -204,7 +205,7 @@ enum Msg {
     Tick,
     Refreshed(Box<Snapshot>, Hosts),
     Report(DoctorReport),
-    HostResult(Result<Outcome>),
+    HostResult(state::Operation, Result<Outcome>),
     Launched(SocketAddr, Result<Box<tokio::process::Child>>),
     Ended(u32, bool),
     Finished(Result<()>, &'static str),
@@ -260,6 +261,7 @@ impl App {
             window: None,
             doctor: None,
             refreshing: false,
+            refresh_queued: false,
             working: false,
             exiting: false,
             shot: 0,
@@ -299,6 +301,7 @@ impl App {
     }
     fn refresh(&mut self) -> Task<Msg> {
         if self.refreshing {
+            self.refresh_queued = true;
             return Task::none();
         }
         self.refreshing = true;
@@ -380,12 +383,19 @@ impl App {
                     Ok(h) => self.model.hosts = h,
                     Err(_) => self.model.notice = Some("无法读取已保存主机"),
                 }
+                if std::mem::take(&mut self.refresh_queued) {
+                    return self.refresh();
+                }
             }
             Msg::Report(report) => {
                 self.doctor = Some(report);
                 self.checking = false;
             }
-            Msg::HostResult(result) => {
+            Msg::HostResult(op, result) => {
+                use state::Operation::{Elevate, Fallback, Restart, Start};
+                let follow_up = self.window.is_none()
+                    && matches!(op, Start | Restart | Fallback | Elevate)
+                    && matches!(result, Ok(Outcome::Done(_)));
                 self.working = false;
                 match result {
                     Ok(Outcome::Done(s)) => self.model.notice = Some(s),
@@ -414,7 +424,13 @@ impl App {
                         }
                     }
                 }
-                return later(350, Msg::Tick);
+                // A scheduled task or portal may still be starting without a window timer.
+                let refresh = self.refresh();
+                return if follow_up {
+                    Task::batch([refresh, later(1000, Msg::Tick)])
+                } else {
+                    refresh
+                };
             }
             Msg::Launched(target, Ok(mut child)) => {
                 if let Some(pid) = child.id() {
@@ -577,7 +593,7 @@ impl App {
                 self.working = true;
                 Task::perform(
                     async move { backend.lock().await.execute(op).await },
-                    Msg::HostResult,
+                    move |result| Msg::HostResult(op, result),
                 )
             }
             Effect::Clipboard(value) => {
@@ -609,5 +625,40 @@ impl App {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn r1_refresh_during_inflight_runs_once_after_completion() {
+        let (_, rx) = mpsc::unbounded_channel();
+        let mut app = App {
+            model: Model::new(prefs::Prefs::default(), true),
+            backend: Arc::new(Mutex::new(Backend::new(ControlEndpoint::custom("unused"), true))),
+            snapshot: Snapshot::default(),
+            doctor: None,
+            viewers: BTreeMap::new(),
+            window: None,
+            tray: None,
+            events: Events::new(rx),
+            refreshing: false,
+            refresh_queued: false,
+            working: false,
+            exiting: false,
+            opts: Options::default(),
+            shot: 0,
+            checking: false,
+        };
+        let _first = app.refresh();
+        let _second = app.refresh();
+        let _third = app.refresh();
+        let complete = || Msg::Refreshed(Box::default(), Ok(vec![]));
+        let _follow_up = app.update(complete());
+        assert!(app.refreshing, "a pending refresh was lost");
+        let _done = app.update(complete());
+        assert!(!app.refreshing, "requests must coalesce, not start polling");
     }
 }

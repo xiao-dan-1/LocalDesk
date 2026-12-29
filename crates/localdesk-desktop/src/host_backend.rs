@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure, bail};
 use localdesk_control::{
-    identity::SecretToken, ipc::{ControlEndpoint, HostControlClient, IpcError},
+    identity::{SecretToken, detect_lan_ipv4_addrs}, ipc::{ControlEndpoint, HostControlClient, IpcError},
     monitors::{LocalMonitorInfo, list_local_monitors},
     protocol::{
         ControlPayload as Payload, ControlRequest as Request, ControlResponse,
@@ -59,6 +59,7 @@ pub struct Backend {
     endpoint: ControlEndpoint,
     custom: bool,
     child: Option<Child>,
+    host_command: fn() -> Result<tokio::process::Command>,
 }
 
 impl Backend {
@@ -67,6 +68,7 @@ impl Backend {
             endpoint,
             custom,
             child: None,
+            host_command: || Ok(command(sibling()?)),
         }
     }
     async fn call(&self, req: Request) -> Result<Payload> {
@@ -118,12 +120,8 @@ impl Backend {
         if let Some(s) = &snap.status {
             if s.addr.ip().is_loopback() {
                 snap.addresses = s.addr.to_string();
-            } else if let Ok(Payload::Pairing(p)) = self
-                .call(Request::GetPairingInfo)
-                .await
-            {
-                snap.addresses = p
-                    .lan_ips
+            } else {
+                snap.addresses = detect_lan_ipv4_addrs()
                     .iter()
                     .map(|ip| format!("{ip}:{}", s.addr.port()))
                     .collect::<Vec<_>>()
@@ -139,25 +137,63 @@ impl Backend {
         }
         snap
     }
+    // Bound the whole wait, including IPC on an endpoint that accepts but never replies.
+    async fn wait_for_endpoint(&self, running: bool, owner: Option<u32>, limit: Duration) -> bool {
+        timeout(limit, async {
+            loop {
+                match self.status().await {
+                    Ok(Some(s)) if running && owner.is_none_or(|pid| pid == s.pid) => return,
+                    Ok(None) if !running => return,
+                    _ => sleep(Duration::from_millis(100)).await,
+                }
+            }
+        }).await.is_ok()
+    }
+
     async fn spawn(&mut self) -> Result<Outcome> {
         self.reap()?;
-        ensure!(self.child.is_none() && self.status(). await ?.is_none(), "已有 Host");
-        let child = command(sibling()?)
+        ensure!(self.child.is_none() && self.status().await?.is_none(), "已有 Host");
+        let mut child = (self.host_command)()?
             .args(["host", "--control-ipc", self.endpoint.as_str()])
             .env("LOCALDESK_HOST_RUN_MODE", "managed_child")
             .kill_on_drop(true)
             .spawn()?;
+        // Do not publish the handle until the child has survived startup. Observe exit
+        // even while a status request is blocked; portal consent may outlive the deadline.
+        ensure!(child.try_wait()?.is_none(), "本机 Host 启动失败");
+        let pid = child.id().context("本机 Host 启动失败")?;
+        let ready = tokio::select! {
+            result = child.wait() => {
+                result?;
+                bail!("本机 Host 启动失败");
+            }
+            ready = self.wait_for_endpoint(true, Some(pid), Duration::from_secs(3)) => ready,
+        };
+        ensure!(child.try_wait()?.is_none(), "本机 Host 启动失败");
         self.child = Some(child);
-        Ok(
-            Outcome::Done(
-                if cfg!(windows) {
-                    "已启动普通权限 Host，UIPI 限制对高权限窗口的输入"
-                } else {
-                    "已请求启动本机 Host"
-                },
-            ),
-        )
+        Ok(Outcome::Done(if cfg!(windows) {
+            "已请求启动普通权限 Host，UIPI 限制对高权限窗口的输入"
+        } else if ready {
+            "本机 Host 已启动"
+        } else {
+            "本机 Host 正在启动，请检查屏幕共享授权"
+        }))
     }
+
+    // The control socket can disappear before the capture thread finishes joining.
+    async fn wait_and_clear_owned_child(&mut self) -> Result<()> {
+        if let Some(mut child) = self.child.take() {
+            match timeout(Duration::from_secs(4), child.wait()).await {
+                Ok(result) => { result?; }
+                Err(_) => {
+                    child.kill().await?;
+                    child.wait().await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Exit is deliberately separate from the user's explicit Stop command.
     pub async fn exit(&mut self) -> Result<()> {
         self.reap()?;
@@ -179,12 +215,7 @@ impl Backend {
             }
             sleep(Duration::from_millis(100)).await;
         }
-        if let Some(mut c) = self.child.take() {
-            if timeout(Duration::from_secs(4), c.wait()).await.is_err() {
-                c.kill().await?;
-            }
-        }
-        Ok(())
+        self.wait_and_clear_owned_child().await
     }
     pub async fn execute(&mut self, op: Operation) -> Result<Outcome> {
         use Operation::*;
@@ -236,20 +267,23 @@ impl Backend {
                 _ => "restart",
             };
             systemctl(&[cmd, "localdesk-host.service"]).await?;
-            return Ok(Outcome::Done("用户服务操作完成"));
+            let ready = self.wait_for_endpoint(op != Stop, None, Duration::from_millis(2500)).await;
+            return Ok(Outcome::Done(if ready {
+                "用户服务操作完成"
+            } else {
+                "已提交用户服务操作，等待控制通道更新"
+            }));
         }
         let status = status?;
         if op != Start {
             if status.is_some() {
                 self.call(self::Request::Shutdown).await?;
-                for _ in 0..40 {
-                    sleep(Duration::from_millis(100)).await;
-                    if matches!(self.status(). await, Ok(None)) {
-                        break;
-                    }
-                }
-            } else if service == Service::Running {
+            } else if service == Service::Running && self.child.is_none() {
                 bail!("控制端点未响应")
+            }
+            self.wait_and_clear_owned_child().await?;
+            if status.is_some() {
+                self.wait_for_endpoint(false, None, Duration::from_secs(4)).await;
             }
             if op == Stop {
                 return Ok(Outcome::Done("已请求停止 Host"));
@@ -322,6 +356,41 @@ async fn configure(_: Operation) -> Result<Outcome> {
 }
 
 #[cfg(windows)]
+fn decode_code_page(bytes: &[u8], page: u32) -> Option<String> {
+    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+    // SAFETY: the input is live for both calls. Query the exact UTF-16 length first,
+    // then pass a writable slice of that length and check how many units were written.
+    let count = unsafe { MultiByteToWideChar(page, flags, bytes, None) };
+    if count <= 0 {
+        return None;
+    }
+    let mut utf16 = vec![0; count as usize];
+    // SAFETY: the slices do not overlap, and the binding derives both lengths from them.
+    let written = unsafe { MultiByteToWideChar(page, flags, bytes, Some(&mut utf16)) };
+    if written != count {
+        return None;
+    }
+    String::from_utf16(&utf16).ok()
+}
+
+#[cfg(windows)]
+fn decode_windows_console_bytes(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{CP_ACP, CP_OEMCP};
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    decode_code_page(bytes, CP_OEMCP)
+        .or_else(|| decode_code_page(bytes, CP_ACP))
+        .unwrap_or_default()
+}
+
+#[cfg(any(windows, test))]
+fn task_access_denied(code: Option<i32>, message: &str) -> bool {
+    code == Some(5) || message.to_ascii_lowercase().contains("denied") || message.contains("拒绝")
+}
+
+#[cfg(windows)]
 async fn service_state() -> Service {
     let args = supervisor::windows_task_query();
     let Ok(out) = command(args[0]).args(&args[1..]).kill_on_drop(true).output().await
@@ -329,7 +398,7 @@ async fn service_state() -> Service {
     let data = if out.status.success() { out.stdout } else { out.stderr };
     supervisor::parse_windows_task_state(
         out.status.success(),
-        &String::from_utf8_lossy(&data),
+        &decode_windows_console_bytes(&data),
     )
 }
 
@@ -342,10 +411,8 @@ async fn run_task() -> Result<Outcome> {
     if out.status.success() {
         return Ok(Outcome::Done("已请求启动高权限 Host"));
     }
-    let text = String::from_utf8_lossy(&out.stderr).to_lowercase();
-    if out.status.code() == Some(5) || text.contains("denied") || text.contains("拒绝")
-        || text.contains('\u{fffd}')
-    {
+    let message = decode_windows_console_bytes(&out.stderr);
+    if task_access_denied(out.status.code(), &message) {
         return Ok(Outcome::ElevationRequired);
     }
     bail!("计划任务启动失败")
@@ -461,4 +528,122 @@ mod tests {
         std::fs::remove_file(path.with_extension("sock.lock"))?;
         Ok(())
     }
+    fn fixture(case: &str) -> (std::path::PathBuf, Backend) {
+        let path = std::env::temp_dir()
+            .join(format!("desktop-{case}-{}.sock", std::process::id()));
+        let ep = ControlEndpoint::custom(path.to_string_lossy());
+        (path, Backend::new(ep, true))
+    }
+
+    async fn answer_status(listener: &mut HostControlListener, pid: u32) -> Result<()> {
+        let (conn, req) = listener.accept_request().await?.context("missing status")?;
+        assert_eq!(req, Request::GetStatus);
+        conn.respond(ControlResponse::Ok(Payload::Status(HostStatusSnapshot {
+            version: CONTROL_PROTOCOL_VERSION,
+            pid,
+            addr: "0.0.0.0:9443".parse()?,
+            fingerprint: String::new(),
+            run_mode: HostRunMode::ManagedChild,
+            persistent: false,
+            monitors: vec![],
+            active_monitor: 0,
+            active_viewer: None,
+            capture_state: String::new(),
+            encoder: String::new(),
+        }))).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r1_failed_start_is_reaped() {
+        let (_, mut backend) = fixture("early-exit");
+        backend.host_command = || Ok(command("/bin/false"));
+        let result = backend.spawn().await;
+        assert!(result.is_err(), "reported success for an immediately exiting host");
+        assert!(backend.child.is_none());
+    }
+
+    #[tokio::test]
+    async fn r2_restart_waits_for_process_after_socket_closes() -> Result<()> {
+        use std::process::Stdio;
+        let (path, mut backend) = fixture("restart");
+        let mut listener = HostControlListener::bind_current(backend.endpoint.clone())?;
+        // EOF represents completion of plane.close(). The capture thread still needs 200 ms.
+        let mut old = command("/bin/sh")
+            .args(["-c", "read -r line; exec sleep 0.2"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let old_pid = old.id().context("missing pid")?;
+        let pipe = old.stdin.take();
+        backend.child = Some(old);
+        backend.host_command = || {
+            let mut cmd = command("/bin/sh");
+            cmd.args(["-c", "exec sleep 10"]);
+            Ok(cmd)
+        };
+        let server = async move {
+            answer_status(&mut listener, old_pid).await?;
+            let (conn, req) = listener.accept_request().await?.context("missing shutdown")?;
+            assert_eq!(req, Request::Shutdown);
+            conn.respond(ControlResponse::Ok(Payload::Shutdown(
+                ShutdownResult { stopping: true }
+            ))).await?;
+            drop(listener);
+            drop(pipe);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = timeout(Duration::from_secs(6), async {
+            tokio::try_join!(backend.execute(Operation::Restart), server)
+        }).await??;
+        assert!(matches!(result, Outcome::Done(_)));
+        let child = backend.child.as_mut().context("replacement missing")?;
+        assert_ne!(child.id().context("new pid")?, old_pid);
+        assert!(child.try_wait()?.is_none());
+        assert!(!std::path::Path::new(&format!("/proc/{old_pid}")).exists());
+        child.kill().await?;
+        std::fs::remove_file(path.with_extension("sock.lock"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r4_refresh_reads_only_status() -> Result<()> {
+        let (path, mut backend) = fixture("status-only");
+        let mut listener = HostControlListener::bind_current(backend.endpoint.clone())?;
+        let server = async {
+            answer_status(&mut listener, 123).await?;
+            if let Ok(Ok(Some((_, request)))) =
+                timeout(Duration::from_millis(200), listener.accept_request()).await
+            {
+                anyhow::bail!("unexpected periodic IPC: {request:?}");
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (snapshot, result) = tokio::join!(backend.refresh(), server);
+        drop(listener);
+        std::fs::remove_file(path.with_extension("sock.lock"))?;
+        result?;
+        assert!(snapshot.running());
+        assert!(snapshot.addresses.contains(":9443"));
+        Ok(())
+    }
+}
+
+#[test]
+fn r3_elevation_requires_explicit_denial() {
+    assert!(task_access_denied(Some(5), ""));
+    assert!(task_access_denied(Some(1), "Access DENIED"));
+    assert!(task_access_denied(Some(1), "拒绝访问"));
+    assert!(!task_access_denied(Some(1), "找不到指定的文件"));
+    assert!(!task_access_denied(Some(1), &char::REPLACEMENT_CHARACTER.to_string()));
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn r3_console_utf8_and_cp936() {
+    for text in ["正在运行", "就绪", "找不到指定的文件", "拒绝访问"] {
+        assert_eq!(decode_windows_console_bytes(text.as_bytes()), text);
+    }
+    assert_eq!(decode_code_page(&[0xbe, 0xdc, 0xbe, 0xf8, 0xb7, 0xc3, 0xce, 0xca], 936)
+        .as_deref(), Some("拒绝访问"));
 }
