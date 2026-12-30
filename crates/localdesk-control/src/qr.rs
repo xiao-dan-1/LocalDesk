@@ -385,3 +385,20 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_qr_capacity() {
+    crate::pbt::check(|c| {
+        let bytes = c.bytes();
+        let payload = &bytes[..bytes.len().min((c.at(0) % 350) as usize)];
+        let code = QrCode::encode(payload);
+        assert_eq!(code.is_ok(), payload.len() <= 287);
+        if let Ok(code) = code {
+            let (w, h, pixels) = code.render_rgba(1, 4);
+            assert_eq!((w, h), ((code.size() + 8) as u32, (code.size() + 8) as u32));
+            assert_eq!(pixels.len(), 4 * (w * h) as usize);
+            assert!(pixels[..4 * w as usize].iter().all(|&b| b == 255));
+        }
+    });
+}

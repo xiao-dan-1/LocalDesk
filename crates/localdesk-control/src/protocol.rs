@@ -389,3 +389,50 @@ fn ce_object_only() {
         assert!(decode_viewer_response_line(line.as_bytes()).is_err());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_object_lines() {
+    crate::pbt::check(|c| {
+        let text = c.text();
+        let req = ControlRequest::SwitchMonitor {
+            index: c.at(0) as u32,
+        };
+        assert_eq!(
+            decode_request_line(&encode_request_line(&req).unwrap()).unwrap(),
+            req
+        );
+        let resp = ControlResponse::error("test", &text);
+        let line = encode_response_line(&resp).unwrap();
+        assert_eq!(
+            encode_response_line(&decode_response_line(&line).unwrap()).unwrap(),
+            line
+        );
+        let viewer = ViewerControlRequest::GetState;
+        assert_eq!(
+            decode_viewer_request_line(&encode_viewer_request_line(&viewer).unwrap()).unwrap(),
+            viewer
+        );
+        let v = ViewerControlResponse::Err {
+            code: "e".into(),
+            message: text.clone(),
+        };
+        assert_eq!(
+            decode_viewer_response_line(&encode_viewer_response_line(&v).unwrap()).unwrap(),
+            v
+        );
+        let frame = |value: serde_json::Value| format!("{value}\n").into_bytes();
+        assert!(
+            decode_request_line(&frame(serde_json::json!({"op":"shutdown","extra":text}))).is_err()
+        );
+        assert!(
+            decode_viewer_request_line(&frame(serde_json::json!({"op":"close","extra":text})))
+                .is_err()
+        );
+        if let Some(n) = c.0.first() {
+            let bad = frame(serde_json::json!({"err":[n.to_string(),text]}));
+            assert!(decode_response_line(&bad).is_err(), "{bad:?}");
+            assert!(decode_viewer_response_line(&bad).is_err());
+        }
+    });
+}

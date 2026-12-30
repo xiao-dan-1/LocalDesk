@@ -430,6 +430,24 @@ mod tests {
             vec![Ipv4Addr::new(192, 0, 2, 1)],
         )
     }
+    #[cfg(test)]
+    #[test]
+    fn pbt_mdns_identity() {
+        crate::pbt::check(|c| {
+            let _ = decode(&c.bytes());
+            let mut old = sample().unwrap();
+            old.ipv4_addrs[0] = Ipv4Addr::new(192, 0, 2, c.at(0) as u8);
+            let mut new = old.clone();
+            new.ipv4_addrs.push(Ipv4Addr::new(10, 1, 1, c.at(1) as u8));
+            let mut found = Vec::new();
+            update_services(&mut found, old.clone(), false);
+            update_services(&mut found, new.clone(), false);
+            assert_eq!(found, [new]);
+            update_services(&mut found, old, true);
+            assert!(found.is_empty());
+        });
+    }
+
     #[test]
     fn ce_goodbye() -> Result<()> {
         let mut list = vec![sample()?];

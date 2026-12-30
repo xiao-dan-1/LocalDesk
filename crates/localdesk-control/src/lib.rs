@@ -8,3 +8,7 @@ pub mod monitors;
 pub mod supervisor;
 pub mod shortcuts;
 pub mod qr;
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;

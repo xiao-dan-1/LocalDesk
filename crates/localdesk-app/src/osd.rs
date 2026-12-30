@@ -1643,3 +1643,42 @@ fn ce_scale_clamped() {
     assert_eq!(cache.rgba.len(), (cache.width * cache.height * 4) as usize);
     assert!(!cache.update(vec![OsdRow::Divider], 4));
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_osd_reset() {
+    crate::pbt::check(|c| {
+        let now = Instant::now();
+        let mut s = OsdSampler::new();
+        let sample = |now, n| OsdCounterSample {
+            now,
+            session_id: c.at(0),
+            video_bytes: n,
+            udp_rx_bytes: n,
+            udp_tx_bytes: n,
+            presented_frames: n,
+            frames_dropped: n,
+            pli_requests: n,
+            codec_errors: n,
+        };
+        let n = c.at(1).max(1);
+        s.sample_rates(sample(now, n));
+        s.record_presented(now, Default::default(), 0, 0);
+        let dt = Duration::from_millis(c.at(2) % 4001);
+        assert_eq!(
+            s.latency_report(now + dt).is_some(),
+            dt <= OSD_WINDOW_DURATION
+        );
+        assert_eq!(s.sample_rates(sample(now + dt, n - 1)), OsdRates::default());
+        assert!(s.latency_report(now + dt).is_none());
+        let scale = choose_osd_scale(n as u32, c.at(2) as u32, c.at(3) as u32, c.at(4) as u32);
+        assert!((1..=2).contains(&scale));
+        let mut cache = OsdRasterCache::new();
+        assert!(cache.update(vec![OsdRow::Divider], scale));
+        assert_eq!(
+            cache.rgba().len(),
+            (cache.width * cache.height * 4) as usize
+        );
+        assert!(!cache.update(vec![OsdRow::Divider], scale));
+    });
+}

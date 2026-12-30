@@ -15,3 +15,7 @@ pub use stats::*;
 pub use state::{SessionPhase, SessionPhaseSnapshot};
 use localdesk_transport::{deadline, pli};
 const LOG_TARGET: &str = "localdesk_session";
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;

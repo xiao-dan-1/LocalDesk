@@ -1209,3 +1209,24 @@ mod tests {
         assert_eq!(report.max_loss_rate_pct, 0.0);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_analysis_bounds() {
+    crate::pbt::check(|c| {
+        let mut data: Vec<_> = c.0.iter().map(|v| (v % 10000) as f64).collect();
+        let mid = median(&data);
+        let p95 = percentile_nearest(&data, 95.);
+        data.sort_by(f64::total_cmp);
+        let n = data.len();
+        assert_eq!(
+            p95,
+            data.get((95 * n).div_ceil(100).saturating_sub(1)).copied()
+        );
+        if n == 0 {
+            assert!(mid.is_none());
+        } else {
+            assert_eq!(mid, Some((data[(n - 1) / 2] + data[n / 2]) / 2.));
+        }
+    });
+}

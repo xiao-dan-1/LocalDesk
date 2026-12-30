@@ -1330,3 +1330,42 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_quality_oracle() {
+    crate::pbt::check(|c| {
+        let (w, h) = (c.at(0) as usize % 144, c.at(1) as usize % 141);
+        let mut a = vec![0; w * h * 4];
+        for (i, b) in a.iter_mut().enumerate() {
+            *b = (i as u64).wrapping_mul(c.at(2) | 1).rotate_left(19) as u8;
+        }
+        let mut b = a.clone();
+        if !b.is_empty() {
+            let last = b.len() - 2;
+            b[last] ^= 255;
+        }
+        for full in [false, true] {
+            if full {
+                for (i, p) in b.iter_mut().enumerate() {
+                    *p ^= i as u8;
+                }
+            }
+            let m = evaluate_bgra_quality(&a, &b, w as u32, h as u32);
+            let r = reference_quality(&a, &b, w, h);
+            if !full && !b.is_empty() {
+                assert!(m.psnr_rgb_db < 99.);
+            }
+            assert_eq!(m.psnr_rgb_db, r.psnr_rgb_db);
+            assert_eq!(m.stroke_retention, r.stroke_retention);
+            for (x, y) in [
+                (m.psnr_luma_db, r.psnr_luma_db),
+                (m.ssim_luma, r.ssim_luma),
+                (m.psnr_chroma_db, r.psnr_chroma_db),
+                (m.psnr_colored_chroma_db, r.psnr_colored_chroma_db),
+            ] {
+                assert!((x - y).abs() <= 1e-9);
+            }
+        }
+    });
+}

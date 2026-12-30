@@ -403,6 +403,42 @@ mod tests {
     use super::*;
     use localdesk_proto::{ChromaFormat, FrameTimestamps, VideoCodec};
 
+    #[cfg(test)]
+    #[test]
+    fn pbt_reorder_exhaustion() {
+        crate::pbt::check(|c| {
+            let mut q = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+            let mut now = Instant::now();
+            let mut last = None;
+            for &op in &c.0 {
+                now += Duration::from_millis(op % 300);
+                let i = op % 32;
+                match (op >> 8) % 8 {
+                    0 => q.consumer_lost(i, now),
+                    1 => q.read_failed(i, now),
+                    2 => {
+                        let _ = q.poll_stall(now);
+                    }
+                    _ => {
+                        let key = op & 128 != 0;
+                        for packet in q.push(mk_pkt(i, key), i, i, now).ready {
+                            assert!(last.is_none_or(|l| packet.header.seq > l));
+                            last = Some(packet.header.seq);
+                            if packet.header.is_keyframe {
+                                q.accepted_idr(packet.header.seq, now);
+                            }
+                        }
+                    }
+                }
+                assert!(q.pending.len() <= MAX_REORDER_QUEUE);
+            }
+            let top = u64::MAX;
+            assert_eq!(q.push(mk_pkt(top, true), top, 0, now).ready.len(), 1);
+            assert_eq!(q.push(mk_pkt(top, true), top, 0, now).dropped, 1);
+            assert!(q.push(mk_pkt(top, false), top, 0, now).ready.is_empty());
+        });
+    }
+
     #[test]
     fn ce_last_frame() {
         let now = Instant::now();

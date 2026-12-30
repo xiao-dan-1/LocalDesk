@@ -823,3 +823,66 @@ fn ce_plane_spans() {
     assert!(yuv444p_to_bgra_bt601(p,p,p,(1,2),false,&mut [0;8]).is_err());
     assert!(yuv444p_to_bgra_bt601(p,p,p,(usize::MAX,1),false,&mut []).is_err());
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_worker_stripes() {
+    crate::pbt::check(|c| {
+        let h = c.at(0) as usize % 2000;
+        let mut ids = vec![0];
+        let mut mask = c.0.iter();
+        let n = spawn_workers(c.0.len() + 1, |id| {
+            let ok = mask.next().is_some_and(|x| x & 1 != 0);
+            if ok {
+                ids.push(id);
+            }
+            ok
+        });
+        assert_eq!(ids, (0..n).collect::<Vec<_>>());
+        assert!(ids.iter().flat_map(|&i| stripe(h, i, n)).eq(0..h));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_color_planes() {
+    crate::pbt::check(|c| {
+        let w = 2 + 2 * (c.at(0) as usize % 64);
+        let h = 2 + 2 * (c.at(1) as usize % 12);
+        let n = w * h;
+        let mut data = vec![235; n];
+        data.extend(vec![248 + c.at(2) as u8 % 8; n / 4]);
+        data.extend(vec![128; n / 4]);
+        let mut f = RawFrame {
+            width: w as u32,
+            height: h as u32,
+            stride: w as u32,
+            format: PixelFormat::I420,
+            data,
+            seq: 0,
+            dirty_rects: vec![],
+            capture_us: 0,
+        };
+        let a = raw_frame_to_bgra(&f).unwrap();
+        assert!(a.chunks(4).all(|p| p[0] == 255));
+        f.format = PixelFormat::Nv12;
+        for pair in f.data[n..].chunks_mut(2) {
+            pair.copy_from_slice(&[248 + c.at(2) as u8 % 8, 128]);
+        }
+        assert_eq!(a, raw_frame_to_bgra(&f).unwrap());
+        f.data.pop();
+        assert!(raw_frame_to_bgra(&f).is_err());
+        let y: Vec<_> = (0..w).map(|x| c.at(x % 10) as u8).collect();
+        let u = vec![c.at(4) as u8; w];
+        let v = vec![c.at(5) as u8; w];
+        let [yp, up, vp] = [&y, &u, &v].map(|data| YuvPlane { data, stride: w });
+        for full in [false, true] {
+            let mut scalar = vec![0; 4 * w];
+            let mut actual = scalar.clone();
+            yuv444p_row_to_bgra_scalar(&y, &u, &v, full, &mut scalar);
+            yuv444p_to_bgra_bt601(yp, up, vp, (w, 1), full, &mut actual).unwrap();
+            assert_eq!(actual, scalar);
+            assert!(yuv444p_to_bgra_bt601(yp, up, vp, (w, 2), full, &mut actual).is_err());
+        }
+    });
+}

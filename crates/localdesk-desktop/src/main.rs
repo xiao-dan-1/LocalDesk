@@ -854,3 +854,7 @@ mod refresh_tests {
         assert!(!app.refreshing, "requests must coalesce, not start polling");
     }
 }
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;

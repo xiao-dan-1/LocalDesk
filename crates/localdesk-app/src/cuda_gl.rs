@@ -2143,3 +2143,28 @@ fn ce_cpu_texture() {
     frame.stride = 9;
     assert!(validate_upload_cpu_frame(&frame, GlSurfaceMode::Bgra).is_err());
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_upload_span() {
+    crate::pbt::check(|c| {
+        let (w, h) = (1 + c.at(0) as u32 % 64, 1 + c.at(1) as u32 % 64);
+        let stride = 4 * (w + c.at(2) as u32 % 8);
+        let need = ((h - 1) * stride + w * 4) as usize;
+        let mut frame = RawFrame {
+            seq: 0,
+            width: w,
+            height: h,
+            stride,
+            format: PixelFormat::Bgra,
+            data: vec![0; need],
+            dirty_rects: vec![],
+            capture_us: 0,
+        };
+        assert!(validate_upload_cpu_frame(&frame, GlSurfaceMode::Bgra).is_ok());
+        frame.data.pop();
+        assert!(validate_upload_cpu_frame(&frame, GlSurfaceMode::Bgra).is_err());
+        frame.stride = 4 * w - 1;
+        assert!(validate_upload_cpu_frame(&frame, GlSurfaceMode::Bgra).is_err());
+    });
+}

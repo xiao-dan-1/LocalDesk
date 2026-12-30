@@ -181,3 +181,49 @@ pub(super) fn save_restore_token(path: &Path, token: &str) -> Result<()> {
 pub(super) fn clear_restore_token(path: &Path) {
     let _ = fs::remove_file(path);
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_restore_token() {
+    crate::pbt::check(|c| {
+        let token = format!("token-{}", c.at(0));
+        let path = std::env::temp_dir().join(format!(
+            "localdesk-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("token");
+        handle_portal_token_after_start(
+            Some(&token),
+            Some(&file),
+            false,
+            false,
+            false,
+            None,
+            "test",
+        );
+        assert_eq!(load_restore_token(&file).as_ref(), Some(&token));
+        let (allow, unattended) = (c.at(1) & 1 == 0, c.at(2) & 1 == 0);
+        handle_portal_token_after_start(
+            None,
+            Some(&file),
+            true,
+            allow,
+            unattended,
+            Some(PortalStartFailureKind::ConsentRequired),
+            "test",
+        );
+        assert_eq!(
+            load_restore_token(&file),
+            (!allow || unattended).then_some(token)
+        );
+        if file.exists() {
+            std::fs::remove_file(&file).unwrap();
+        }
+        std::fs::remove_dir(path).unwrap();
+    });
+}

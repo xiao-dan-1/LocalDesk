@@ -92,3 +92,34 @@ fn n8_header() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_wire_bounds() {
+    crate::pbt::check(|c| {
+        let h = WireHeader {
+            codec: if c.at(0) & 1 == 0 {
+                VideoCodec::H264
+            } else {
+                VideoCodec::Hevc
+            },
+            chroma: if c.at(1) & 1 == 0 {
+                ChromaFormat::Yuv420
+            } else {
+                ChromaFormat::Yuv444
+            },
+            is_keyframe: c.at(2) & 1 == 0,
+            is_avcc: c.at(3) & 1 == 0,
+            seq: c.at(4),
+            width: c.at(5) as u32,
+            height: c.at(6) as u32,
+            capture_us: c.at(7),
+        };
+        let bytes = c.bytes();
+        let mut packet = h.encode(&bytes);
+        assert_eq!(WireHeader::decode(&packet).unwrap(), (h, bytes.as_slice()));
+        assert!(WireHeader::decode(&packet[..c.at(8) as usize % 32]).is_err());
+        packet[c.at(9) as usize % 8] ^= 128;
+        assert!(WireHeader::decode(&packet).is_err());
+    });
+}

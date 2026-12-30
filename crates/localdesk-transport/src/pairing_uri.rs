@@ -291,3 +291,22 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_uri_redaction() {
+    crate::pbt::check(|c| {
+        let u = PairingUri {
+            addr: format!("192.0.2.1:{}", 1 + c.at(0) % 65535)
+                .parse()
+                .unwrap(),
+            fingerprint: format!("{:064x}", c.at(1)),
+            token: Some(PairingSecret(format!("secret_{}+%=", c.at(2)))),
+            alias: Some(format!("desk{}", c.at(3) % 100)),
+        };
+        let s = format_pairing_uri(&u).unwrap();
+        assert_eq!(parse_pairing_uri(&s).unwrap(), u);
+        assert!(!format!("{u:?}").contains("secret_"));
+        assert!(parse_pairing_uri(&(s + "&v=1")).is_err());
+    });
+}

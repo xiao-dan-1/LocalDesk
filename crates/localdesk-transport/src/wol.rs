@@ -70,3 +70,18 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_magic_packet() {
+    crate::pbt::check(|c| {
+        let mut mac: [u8; 6] = std::array::from_fn(|i| c.at(i) as u8);
+        mac[0] |= 2;
+        let raw = mac.map(|x| format!("{x:02x}")).join("-");
+        assert_eq!(parse_mac(&raw).unwrap(), mac);
+        assert!(parse_mac(&raw[..16]).is_err());
+        let p = build_magic_packet(mac);
+        assert_eq!(&p[..6], &[255; 6]);
+        assert_eq!(p[6..], mac.repeat(16));
+    });
+}

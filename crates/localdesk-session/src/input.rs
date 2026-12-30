@@ -971,3 +971,33 @@ async fn recovery_signal_is_bounded_and_pause_orders_controls() {
 fn ce_viewport_overflow() {
     assert!(window_pos_to_normalized(i32::MAX, 1, (i32::MAX - 1, 0, 99, 2)).is_some());
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_window_and_mouse() {
+    crate::pbt::check(|c| {
+        let (x, y) = (c.at(0) as i32, c.at(1) as i32);
+        let (w, h) = (c.at(2) as u32, c.at(3) as u32);
+        let mx = if c.at(4) & 1 == 0 { x } else { c.at(5) as i32 };
+        let my = if c.at(6) & 1 == 0 { y } else { c.at(7) as i32 };
+        let inside =
+            |p: i32, o: i32, len: u32| u32::try_from(p as i128 - o as i128).is_ok_and(|k| k < len);
+        let v = window_pos_to_normalized(mx, my, (x, y, w, h));
+        assert_eq!(v.is_some(), inside(mx, x, w) && inside(my, y, h));
+        if let Some((a, b)) = v {
+            assert!((0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b));
+        }
+        let mut m = MouseCoalescer::new(Duration::from_millis(1));
+        let t = Instant::now();
+        assert!(m.push_move(0., 0., t).is_some());
+        for &n in &c.0 {
+            assert!(m.push_move(n as f32, 1., t).is_none());
+        }
+        assert_eq!(
+            m.flush_pending(t + Duration::from_millis(2)),
+            c.0.last()
+                .map(|&v| InputEvent::MouseMoveAbs { x: v as f32, y: 1. })
+        );
+        assert!(m.flush_pending(t + Duration::from_millis(3)).is_none());
+    });
+}

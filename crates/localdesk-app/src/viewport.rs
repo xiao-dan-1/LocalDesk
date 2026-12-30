@@ -176,3 +176,40 @@ fn ce_overlay_saturation() {
     let p = OverlayPosition::Reported(1e30, 1e30);
     assert_eq!(p.in_viewport((u32::MAX,u32::MAX), (0,i32::MAX,1920,100)), (1919,i32::MAX));
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_geometry() {
+    crate::pbt::check(|c| {
+        let (w, h, a, b) = (
+            c.at(0) as u32,
+            c.at(1) as u32,
+            c.at(2) as u32,
+            c.at(3) as u32,
+        );
+        let vp = compute_viewport_rect(w, h, a, b);
+        for (x, y, r, s) in [
+            vp,
+            compute_toolbar_rect(w, h, a, b),
+            compute_osd_rect(w, h, a, b),
+        ] {
+            assert!(x >= 0 && y >= 0 && r <= w.max(1) - x as u32 && s <= h.max(1) - y as u32);
+        }
+        let (x, y) = (c.at(4) as i32, c.at(5) as i32);
+        let mapped = window_pos_to_drawable(x, y, (w, h), (w, h));
+        assert_eq!(mapped, if w == 0 || h == 0 { (0, 0) } else { (x, y) });
+        let pos = Some((c.float(6), c.float(7)));
+        for predicted in [true, false] {
+            let overlay = OverlayPosition::resolve(predicted, pos, pos).unwrap();
+            let (cx, cy) = overlay.in_viewport((a, b), vp);
+            assert!(
+                cx >= vp.0
+                    && cy >= vp.1
+                    && ((cx - vp.0) as u32) < vp.2
+                    && ((cy - vp.1) as u32) < vp.3
+            );
+            let rect = overlay.cursor_rect((a, b), vp, (w, h), (x, y));
+            assert!(rect.width() > 0 && rect.height() > 0);
+        }
+    });
+}

@@ -3196,3 +3196,35 @@ mod gate_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_verify_order_idle() {
+    crate::pbt::check(|c| {
+        let expected = verification_inputs();
+        let mut events = expected.clone();
+        let mut idle = IdleFrames {
+            in_flight: (0..8).collect(),
+            unexpected: 0,
+        };
+        let mut seen = [false; 8];
+        let mut extras = 0;
+        for &v in &c.0 {
+            let idx = (v % 16) as usize;
+            if idx >= 8 || seen[idx] {
+                extras += 1;
+            } else {
+                seen[idx] = true;
+            }
+            idle.observe(idx as u64);
+            assert_eq!(idle.unexpected, extras);
+            events.swap(v as usize % expected.len(), idx);
+        }
+        assert_eq!(
+            input_order_check(&expected, &events).passed,
+            events == expected
+        );
+        events.pop();
+        assert!(!input_order_check(&expected, &events).passed);
+    });
+}

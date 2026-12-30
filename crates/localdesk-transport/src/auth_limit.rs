@@ -460,3 +460,60 @@ fn ce_cooldown_longer_than_window() {
     f.record(now + Duration::from_nanos(1), 2, &cfg);
     assert_eq!(f.cooldown, Duration::ZERO);
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_quiet_window() {
+    crate::pbt::check(|c| {
+        let cfg = AuthLimitConfig {
+            failure_window: Duration::from_secs(60 + c.at(0) % 900),
+            ..Default::default()
+        };
+        let mut f = Failures::default();
+        let t = Instant::now();
+        let limit = 2 + (c.at(1) % 12) as usize;
+        for _ in 0..limit {
+            f.record(t, limit, &cfg);
+        }
+        assert_eq!(f.cooldown, cfg.base_cooldown);
+        f.record(t + cfg.failure_window, limit, &cfg);
+        assert_eq!(f.recent.len(), 1);
+        assert_eq!(f.cooldown, Duration::ZERO);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_source_rotation() {
+    crate::pbt::check(|c| {
+        let v4 = std::net::Ipv4Addr::new(192, 0, 2, c.at(0) as u8);
+        let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+        let other = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let t = Instant::now();
+        let limit = 1 + (c.at(1) % 10) as usize;
+        let limiter = PairingAuthLimiter::new(AuthLimitConfig {
+            source_failure_limit: limit,
+            target_failure_limit: limit,
+            ..Default::default()
+        });
+        for i in 0..limit {
+            assert_eq!(
+                limiter.verify_token(if i % 2 == 0 { mapped } else { v4.into() }, t, || false),
+                AuthDecision::Rejected
+            );
+        }
+        assert!(matches!(
+            limiter.verify_token(other, t, || true),
+            AuthDecision::RateLimited { .. }
+        ));
+        limiter.on_token_rotated();
+        assert_eq!(
+            limiter.verify_token(other, t, || true),
+            AuthDecision::Accepted
+        );
+        assert!(matches!(
+            limiter.verify_token(v4.into(), t, || true),
+            AuthDecision::RateLimited { .. }
+        ));
+    });
+}

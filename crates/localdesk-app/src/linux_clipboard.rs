@@ -1890,3 +1890,46 @@ mod tests {
         drop(owner);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_mime_order() {
+    crate::pbt::check(|c| {
+        let a = X11Atoms {
+            selection: 1,
+            targets: 2,
+            timestamp: 3,
+            incr: 4,
+            utf8_string: 5,
+            text_plain_utf8: 6,
+            text_plain: 7,
+            image_png: 8,
+            image_bmp: 9,
+            image_xbmp: 10,
+            image_msbmp: 11,
+            image_jpeg: 12,
+            image_jpg: 13,
+            image_webp: 14,
+            data_prop: 15,
+            ts_prop: 16,
+        };
+        let targets: Vec<_> = c.0.iter().map(|v| (v % 40) as Atom).collect();
+        let (text, image) = select_x11_targets(&a, &targets);
+        assert_eq!(
+            text,
+            targets
+                .iter()
+                .copied()
+                .filter(|v| matches!(*v, 5..=7 | XA_STRING))
+                .min()
+        );
+        assert_eq!(
+            image.map(|x| x.0),
+            targets
+                .iter()
+                .copied()
+                .filter(|v| (8..=14).contains(v))
+                .min()
+        );
+    });
+}

@@ -570,3 +570,21 @@ fn ce_object_login() {
     assert!(!valid_login(br#"["test"]"#, "test"));
     assert!(valid_login(br#"{"token":"test"}"#, "test"));
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_login_shape() {
+    crate::pbt::check(|c| {
+        let token = c.text();
+        let make = |v: serde_json::Value| v.to_string().into_bytes();
+        assert!(valid_login(
+            &make(serde_json::json!({"token":token})),
+            &token
+        ));
+        assert!(!valid_login(&make(serde_json::json!([token])), &token));
+        assert!(!valid_login(
+            &make(serde_json::json!({"token":token,"x":1})),
+            &token
+        ));
+    });
+}

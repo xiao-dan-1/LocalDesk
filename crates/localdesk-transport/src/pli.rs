@@ -145,3 +145,27 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_repair_deadline() {
+    crate::pbt::check(|c| {
+        let mut throttle = PliThrottle::default();
+        let t = Instant::now();
+        let index = c.at(0) % 10000;
+        assert_eq!(throttle.admit(PliOrigin::Recovery, t, 0), Admission::Send);
+        for &n in &c.0 {
+            assert_eq!(
+                throttle.admit(PliOrigin::FailedStream(n % 10000), t, 0),
+                Admission::Deferred
+            );
+            assert_eq!(throttle.deadline(), Some(t + PLI_MIN_INTERVAL));
+        }
+        let max = c.0.iter().map(|x| x % 10000).max();
+        assert_eq!(
+            throttle.retry_due(t + PLI_MIN_INTERVAL, index),
+            max.is_some_and(|m| index <= m)
+        );
+        assert!(throttle.deadline().is_none());
+    });
+}

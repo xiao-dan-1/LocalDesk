@@ -1502,3 +1502,18 @@ mod tests {
         assert!(err.to_string().contains("recursion limit"));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_stage_bounds() {
+    crate::pbt::check(|c| {
+        let mut values: Vec<_> = c.0.iter().map(|&v| v as f64).collect();
+        let agg = aggregate_stage(&values);
+        values.sort_by(f64::total_cmp);
+        assert_eq!(agg.as_ref().map(|a| a.worst), values.last().copied());
+        if let Some(agg) = agg {
+            assert_eq!(agg.median, values[(values.len() - 1) / 2]);
+        }
+        assert!(TelemetryRecord::from_json_line(&c.text()).is_err());
+    });
+}

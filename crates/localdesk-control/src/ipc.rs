@@ -587,3 +587,36 @@ mod viewer_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_activation_pipe() {
+    crate::pbt::check(|c| {
+        let n = c.at(0) as u32;
+        let token = "a".repeat(n as usize % 600);
+        let data = serde_json::json!({"op":"activate","activation_token":token});
+        assert_eq!(
+            Activation::parse(data.to_string().as_bytes()).is_ok(),
+            token.len() <= 512
+        );
+        for bad in [
+            serde_json::json!(["activate", token]),
+            serde_json::json!({"op":"activate","bad":n}),
+        ] {
+            assert!(Activation::parse(bad.to_string().as_bytes()).is_err());
+        }
+        let sid = format!("S-1-5-21-{n}");
+        assert!(build_host_pipe_sddl(&sid).unwrap().contains(&sid));
+        assert!(build_host_pipe_sddl(&format!("{sid})")).is_err());
+        let level = c.at(1) as u32;
+        assert_eq!(
+            evaluate_windows_client_policy(n, n, &sid, &sid, level).is_ok(),
+            level >= 0x2000
+        );
+        assert!(evaluate_windows_client_policy(n, !n, &sid, &sid, 0x3000).is_err());
+        let mut aces = vec![(0, sid.clone())];
+        assert!(evaluate_windows_server_policy(n, n, &sid, &sid, &aces).is_ok());
+        aces.push((0, format!("S-1-5-21-{}", !n)));
+        assert!(evaluate_windows_server_policy(n, n, &sid, &sid, &aces).is_err());
+    });
+}

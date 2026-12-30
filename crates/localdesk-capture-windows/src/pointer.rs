@@ -190,3 +190,27 @@ pub fn pointer_shape_to_rgba(shape: &PointerShape) -> Option<ConvertedCursorBitm
         rgba,
     })
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_cursor_bitmap() {
+    crate::pbt::check(|c| {
+        let width = 1 + c.at(0) as u32 % 256;
+        let mut shape = PointerShape {
+            kind: PointerShapeKind::Color,
+            width,
+            height: 1,
+            pitch: width * 4,
+            hotspot_x: c.at(1) as i32,
+            hotspot_y: c.at(2) as i32,
+            data: (c.at(3) as u32).to_le_bytes().repeat(width as usize),
+        };
+        let cursor = pointer_shape_to_rgba(&shape).unwrap();
+        assert_eq!(cursor.hotspot_x, shape.hotspot_x.clamp(0, width as i32 - 1));
+        assert_eq!(cursor.hotspot_y, 0);
+        shape.data.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+        assert_eq!(cursor.rgba, shape.data);
+        shape.data.pop();
+        assert!(pointer_shape_to_rgba(&shape).is_none());
+    });
+}

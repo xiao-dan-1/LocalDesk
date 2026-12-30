@@ -229,3 +229,30 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_shortcut_modes() {
+    crate::pbt::check(|c| {
+        let bit = |i| c.at(i) & 1 != 0;
+        let (input, grab, connected, repeat) = (bit(0), bit(1), bit(2), bit(3));
+        let m = ModifierMask {
+            ctrl: bit(4),
+            shift: bit(5),
+        };
+        let action = |key| match_viewer_shortcut(key, m, input, grab, connected, repeat);
+        assert_eq!(
+            action(ShortcutKey::Letter('I')),
+            (!repeat && (!input || !grab && m.ctrl && m.shift)).then_some(ToggleOsd)
+        );
+        assert_eq!(
+            action(ShortcutKey::RightCtrl),
+            (input && connected && !repeat).then_some(ToggleKeyboardGrab)
+        );
+        assert_eq!(
+            action(ShortcutKey::Digit(1)),
+            (connected && !repeat && (!input || !grab && m.ctrl && m.shift))
+                .then_some(ToggleOneToOne)
+        );
+    });
+}

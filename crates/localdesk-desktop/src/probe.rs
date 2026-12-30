@@ -70,3 +70,17 @@ fn ce_png_dimensions() {
         assert!(encode_rgba_png(w,h,&[]).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_png_bounds() {
+    crate::pbt::check(|c| {
+        let (w, h) = (1 + c.at(0) as u32 % 64, 1 + c.at(1) as u32 % 64);
+        let data = vec![c.at(2) as u8; (w * h * 4) as usize];
+        let png = encode_rgba_png(w, h, &data).unwrap();
+        assert_eq!(&png[16..20], &w.to_be_bytes());
+        assert_eq!(&png[20..24], &h.to_be_bytes());
+        assert!(encode_rgba_png(w, h, &data[1..]).is_err());
+        assert!(encode_rgba_png(c.at(3) as u32, c.at(4) as u32, &[]).is_err());
+    });
+}

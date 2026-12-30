@@ -6,3 +6,7 @@ pub mod http;
 mod tls;
 pub mod wire;
 pub mod ws;
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;

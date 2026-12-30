@@ -37,3 +37,7 @@ pub use win_impl::{
     list_dxgi_monitors, probe_input_desktop, DxgiCapturer, GrabbedKeyEvent, WinClipboardChange,
     WindowsClipboard, WindowsInputInjector, WindowsKeyGrabHook,
 };
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;

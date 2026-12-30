@@ -38,3 +38,7 @@ use backend::BackendChoice;
 use desktop_encoder::ActiveEncoder;
 #[cfg(test)]
 use localdesk_core::VideoEncoder;
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;

@@ -296,3 +296,27 @@ mod transition_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_mode_retry() {
+    crate::pbt::check(|c| {
+        let failures = c.at(0) % 10;
+        let mut tries = 0;
+        let mut waits = Vec::new();
+        let result = acquire_after_mode_change(
+            (1, 1),
+            || {
+                tries += 1;
+                Ok((tries, if tries > failures { (1, 1) } else { (2, 2) }))
+            },
+            |d| waits.push(d.as_millis()),
+        );
+        assert_eq!(result.ok(), (failures < 7).then_some(failures + 1));
+        assert_eq!(tries, (failures + 1).min(7));
+        assert_eq!(
+            waits,
+            &[40, 80, 160, 240, 320, 400][..failures.min(6) as usize]
+        );
+    });
+}

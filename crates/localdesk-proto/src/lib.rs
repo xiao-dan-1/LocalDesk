@@ -2098,3 +2098,143 @@ mod tests {
         println!("CHECKSUMS: framing={chk_fix} keymap={chk_key}");
     }
 }
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;
+
+#[cfg(test)]
+#[test]
+fn pbt_framed_header_gate() {
+    crate::pbt::check(|c| {
+        let h = VideoFrameHeader {
+            seq: c.at(0),
+            width: c.at(1) as u32,
+            height: c.at(2) as u32,
+            codec: VideoCodec::H264,
+            chroma: ChromaFormat::Yuv420,
+            is_keyframe: true,
+            timestamps: FrameTimestamps {
+                capture_us: c.at(3),
+                present_us: c.at(4),
+                ..Default::default()
+            },
+            payload_len: (c.at(5) % 65536) as u32,
+        };
+        let fixed = encode_video_header_fixed(&h);
+        assert_eq!(fixed.len(), 81);
+        assert_eq!(encode_framed(&h, 77).unwrap(), fixed);
+        assert_eq!(decode_framed::<VideoFrameHeader>(&fixed, 77).unwrap(), h);
+        assert_eq!(
+            decode_video_header_body(fixed[4..].try_into().unwrap()).unwrap(),
+            h
+        );
+        assert!(decode_framed::<VideoFrameHeader>(&fixed[..80], 77).is_err());
+        let mut gate = bitstream::FrameGate::default();
+        let key = bitstream::AnnexBFrame::parse(
+            &[0, 0, 1, 103, 66, 0, 42, 0, 0, 1, 104, 1, 0, 0, 1, 101, 8],
+            h.codec,
+        );
+        assert!(matches!(
+            gate.accept(&key, &h),
+            Ok(Some(bitstream::GateOutput::Config { .. }))
+        ));
+        assert!(matches!(
+            gate.accept(&key, &h),
+            Ok(Some(bitstream::GateOutput::Frame))
+        ));
+        let delta = bitstream::AnnexBFrame::parse(&[0, 0, 1, 65, 1], h.codec);
+        let mut p = h;
+        p.is_keyframe = false;
+        assert!(gate.accept(&delta, &p).unwrap().is_some());
+        p.width ^= 1;
+        assert!(gate.accept(&delta, &p).unwrap().is_none() && gate.awaiting_keyframe());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_pointer_boundaries() {
+    crate::pbt::check(|c| {
+        let mut order = PointerOrder::default();
+        let mut guard = DatagramSeqGuard::default();
+        let mut last: Option<u32> = None;
+        for (i, &v) in c.0.iter().enumerate() {
+            let epoch = i as u32;
+            let seq = v as u32;
+            let mv = PointerMove {
+                epoch,
+                seq,
+                x: (v % 100) as f32 / 100.,
+                y: 0.5,
+            };
+            let msg = DatagramMsg::MouseMoveAbs(mv);
+            let (buf, n) = encode_datagram(msg);
+            assert_eq!(decode_datagram(&buf[..n]), Some(msg));
+            assert!(decode_datagram(&buf[..n - 1]).is_none());
+            let newer = last.is_none_or(|n| (1..(1 << 31)).contains(&seq.wrapping_sub(n)));
+            assert_eq!(guard.accept(seq), newer);
+            if newer {
+                last = Some(seq);
+            }
+            let early = PointerMove {
+                epoch: epoch + 1,
+                seq: seq.wrapping_add(1),
+                ..mv
+            };
+            assert!(order.motion(early).is_none());
+            assert!(order.advance(epoch, None).is_err());
+            let out = order.advance(epoch + 1, Some(mv)).unwrap();
+            if i == 0 {
+                assert_eq!(out.before, Some(mv));
+            }
+            assert_eq!(out.after, Some(early));
+            assert!(order.motion(mv).is_none() && order.motion(early).is_none());
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_keys_clipboard() {
+    crate::pbt::check(|c| {
+        let mut tracker = InputStateTracker::new();
+        let mut held = std::collections::HashSet::new();
+        for &n in &c.0 {
+            let key = n as u32 % 256;
+            let pressed = n & 256 != 0;
+            tracker.apply(&InputEvent::Key {
+                scancode: key,
+                pressed,
+            });
+            if pressed {
+                held.insert(key);
+            } else {
+                held.remove(&key);
+            }
+            assert_eq!(tracker.active_count(), held.len());
+            if let Some(scan) = keymap::hid_to_win_scancode(key) {
+                let hid = keymap::win_scancode_to_hid(scan.code, scan.extended).unwrap();
+                assert_eq!(keymap::hid_to_win_scancode(hid), Some(scan));
+            }
+            assert_eq!(keymap::is_gui_key(key), matches!(key, 227 | 231));
+        }
+        assert_eq!(tracker.release_all().len(), held.len());
+        assert!(tracker.release_all().is_empty());
+        let mut guard = ClipboardGuard::new();
+        let text = format!("abc{}", c.at(0));
+        assert!(guard.accept_remote(&text).is_some() && guard.should_send_local(&text).is_none());
+        assert!(!should_prefer_clipboard_image_over_text(Some(&text)));
+        assert!(should_prefer_clipboard_image_over_text(Some(&format!(
+            "file:///{text}.png"
+        ))));
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend(c.bytes());
+        png.push(1);
+        let mut image = ClipboardImageGuard::new();
+        assert!(image.accept_remote(&png) && !image.should_send_local(&png));
+        let i = 8 + c.at(1) as usize % (png.len() - 8);
+        png[i] ^= 1;
+        assert!(image.should_send_local(&png) && !image.accept_remote(&png));
+    });
+}

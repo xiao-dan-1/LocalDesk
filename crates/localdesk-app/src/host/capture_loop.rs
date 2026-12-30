@@ -844,3 +844,54 @@ pub(super) async fn serve_sessions_inner(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_capture_epoch() {
+    crate::pbt::check(|c| {
+        let link = HostVideoLink::new(12000);
+        let mut prev = None;
+        for &seq in &c.0 {
+            let mut header = VideoFrameHeader {
+                seq,
+                width: 640,
+                height: 360,
+                codec: localdesk_proto::VideoCodec::H264,
+                chroma: localdesk_proto::ChromaFormat::Yuv420,
+                is_keyframe: true,
+                timestamps: Default::default(),
+                payload_len: 1,
+            };
+            let old = prev;
+            ensure_monotonic_frame_seq(&mut prev, &mut header);
+            assert_eq!(prev, Some(header.seq));
+            assert!(
+                header.seq >= seq && old.is_none_or(|last| header.seq > last || last == u64::MAX)
+            );
+            let epoch = link.video_epoch();
+            let req = link.frame_request();
+            if seq & 1 != 0 {
+                link.request_keyframe(KeyframeCause::ExternalPli);
+            }
+            assert_eq!(link.video_epoch(), epoch + (seq & 1));
+            req.complete(EncodedPacket {
+                header,
+                payload: vec![1].into(),
+            })
+            .unwrap();
+            assert_eq!(link.frame_request().needs_keyframe(), seq & 1 != 0);
+        }
+        let now = Instant::now();
+        let interval = Duration::from_micros(c.at(0) % 100000);
+        let dt = Duration::from_micros(c.at(1) % 100000);
+        let mut p = ContinuousRedrawPacer::new(interval);
+        p.mark_encoded(now);
+        assert_eq!(
+            p.sleep_duration(now + dt, false, false),
+            (interval > dt).then(|| interval - dt)
+        );
+        assert!(p.sleep_duration(now + dt, false, true).is_none());
+        p.reset();
+        assert!(p.sleep_duration(now, false, false).is_none());
+    });
+}

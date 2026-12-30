@@ -221,3 +221,38 @@ pub(super) fn pipewire_max_fps_for_target_with(
     target
 }
 
+
+#[cfg(test)]
+#[test]
+fn pbt_chunk_and_cursor() {
+    crate::pbt::check(|c| {
+        let (w, h) = (1 + c.at(0) as u32 % 4096, 1 + c.at(1) as u32 % 4096);
+        let stride = 4 * w + (c.at(2) % 16) as u32;
+        let size = (stride * h) as usize;
+        let off = c.at(3) as usize;
+        assert_eq!(
+            validate_pipewire_chunk(w, h, off, size, stride as i32, usize::MAX),
+            off.checked_add(size).map(|_| (stride, size))
+        );
+        assert!(validate_pipewire_chunk(w, h, 0, size - 1, stride as i32, size).is_none());
+        assert!(validate_pipewire_chunk(w, h, 0, size, -1, size).is_none());
+        let mut slot = None;
+        for (i, n) in c.0.iter().enumerate() {
+            let validity = classify_pipewire_video_buffer(
+                None,
+                if n & 1 != 0 {
+                    spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32
+                } else {
+                    0
+                },
+                size,
+                n & 2 != 0,
+            );
+            assert_eq!(
+                select_latest_valid_video_buffer(&mut slot, i, validity).is_some(),
+                n & 3 != 0
+            );
+        }
+        assert_eq!(slot, c.0.iter().rposition(|n| n & 3 == 0));
+    });
+}

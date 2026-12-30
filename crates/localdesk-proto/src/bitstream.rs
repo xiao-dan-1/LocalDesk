@@ -672,3 +672,93 @@ fn ce_temporal_layers() {
         .is_ok_and(|d| d[16..22] == [253,250,250,0,0,19]));
     assert!(parse_hevc_sps(&sps[..20]).is_err());
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_annex_padding() {
+    crate::pbt::check(|c| {
+        let mut data = vec![0, 0, 1, 103];
+        data.extend(std::iter::repeat_n(6, c.at(0) as usize % 64));
+        data.extend([0, 0, 3, 1]);
+        let end = data.len();
+        data.extend(std::iter::repeat_n(0, 2 + c.at(1) as usize % 16));
+        data.extend([1, 101, 4]);
+        data.extend(std::iter::repeat_n(0, c.at(2) as usize % 13));
+        let parsed = AnnexBFrame::parse(&data, VideoCodec::H264);
+        assert_eq!(parsed.nals().len(), 2);
+        assert_eq!(parsed.nals()[0].data, &data[3..end]);
+        assert_eq!(parsed.nals()[1].data, [101, 4]);
+        let mut input = c.bytes();
+        input.extend([0, 0, 3, 3, 0, 0, 3, 1]);
+        let mut expected = Vec::new();
+        let mut zeros = 0;
+        for &x in &input {
+            if zeros < 2 || x != 3 {
+                expected.push(x);
+            }
+            zeros = if x == 0 { zeros + 1 } else { 0 };
+        }
+        assert_eq!(rbsp_from_nal(&input), expected);
+        let mut swar = vec![];
+        scan_words(&input, 1, |i| swar.push(i));
+        assert_eq!(
+            swar,
+            input
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &x)| (x == 1).then_some(i))
+                .collect::<Vec<_>>()
+        );
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_profile_244() {
+    crate::pbt::check(|c| {
+        let mut sps = vec![103, 244, c.at(0) as u8, c.at(1) as u8, 0x90, 0xd8];
+        sps.extend(c.bytes());
+        let description = build_avcc_description(&sps, &[104, 1]).unwrap();
+        assert!(description.ends_with(&[255, 250, 250, 0]));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_hevc_layers() {
+    crate::pbt::check(|c| {
+        let count = 1 + (c.at(0) % 6) as u8;
+        let nested = c.at(1) as u8 & 1;
+        let flags = (c.at(2) as u16) & (u16::MAX << (16 - 2 * count));
+        let mut sps = vec![66, 1, (count << 1) | nested];
+        sps.extend([1; 12]);
+        sps.extend(flags.to_be_bytes());
+        for i in 0..count {
+            let f = flags >> (14 - 2 * i);
+            if f & 2 != 0 {
+                sps.extend([1; 11]);
+            }
+            if f & 1 != 0 {
+                sps.push(42);
+            }
+        }
+        let l = c.at(3) % 7;
+        let b = c.at(4) % 7;
+        let ue = |v: u64| {
+            let x = format!("{:b}", v + 1);
+            format!("{}{}", "0".repeat(x.len() - 1), x)
+        };
+        let mut bits = format!("1{}0{}{}11111{}{}1", ue(3), ue(1), ue(1), ue(l), ue(b));
+        // SPS id=0, chroma=3, separate plane=0, 1x1, crop present with four zero offsets.
+
+        while bits.len() % 8 != 0 {
+            bits.push('0');
+        }
+        for byte in bits.as_bytes().chunks(8) {
+            sps.push(byte.iter().fold(0, |a, v| a * 2 + (v - b'0')));
+        }
+        let d = build_hvcc_description(&[64, 1], &sps, &[68, 1]).unwrap();
+        assert_eq!(&d[16..19], &[255, 248 + l as u8, 248 + b as u8]);
+        assert_eq!(d[21], ((count + 1) << 3) | (nested << 2) | 3);
+    });
+}

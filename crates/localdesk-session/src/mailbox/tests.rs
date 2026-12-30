@@ -300,3 +300,52 @@ fn seeded_mailbox_invariants() {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_mailbox_lifecycle() {
+    crate::pbt::check(|c| {
+        let mut q = open();
+        let mut paused = false;
+        for (i, &op) in c.0.iter().enumerate() {
+            match op % 8 {
+                0 | 1 => {
+                    paused = op & 1 != 0;
+                    q.pause(paused);
+                    assert!(q.frames.is_empty());
+                }
+                2 => {
+                    q.invalidate();
+                    assert!(q.gate.awaiting_keyframe());
+                }
+                3 => {
+                    q.put(Slot::Position, Event::Latest(Slot::Position, 1, op));
+                    assert!(q.latest.len() <= 1);
+                }
+                4 => {
+                    let _ = q.video();
+                }
+                5 => {
+                    q.transition(Transition::Close, Event::Ordered(op)).unwrap();
+                    assert!(q.video().is_none());
+                    q = open();
+                    paused = false;
+                }
+                _ if q.active(1) => {
+                    let key = op % 8 == 6;
+                    q.reserve(Batch {
+                        len: 1,
+                        first_idr: key.then_some(0),
+                    });
+                    push(&mut q, i as u64, key, 1280);
+                }
+                _ => {}
+            }
+            assert_eq!(q.active(1), !paused);
+            assert!(q.frames.len() <= FRAME_LIMIT);
+            if paused {
+                assert!(q.video().is_none());
+            }
+        }
+    });
+}

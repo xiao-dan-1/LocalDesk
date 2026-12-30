@@ -715,3 +715,37 @@ fn r3_console_utf8_and_cp936() {
         Some("拒绝访问")
     );
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_backend_snapshot() {
+    crate::pbt::check(|c| {
+        let mut state = Snapshot::default();
+        for &event in &c.0 {
+            state.service = match event % 3 {
+                0 => None,
+                1 => Some(Service::Stopped),
+                _ => Some(Service::Running),
+            };
+            state.unreachable = event & 4 != 0;
+            state.status = (event & 8 != 0).then(|| HostStatusSnapshot {
+                version: 1,
+                pid: event as u32,
+                addr: "127.0.0.1:1".parse().unwrap(),
+                fingerprint: String::new(),
+                run_mode: HostRunMode::ManagedChild,
+                persistent: false,
+                monitors: vec![],
+                active_monitor: 0,
+                active_viewer: None,
+                capture_state: String::new(),
+                encoder: String::new(),
+            });
+            assert_eq!(state.running(), event & 8 != 0 || event % 3 == 2);
+            assert_eq!(
+                state.mode() == "受控子进程",
+                event & 8 != 0 || event % 3 == 0
+            );
+        }
+    });
+}

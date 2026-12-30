@@ -41,3 +41,7 @@ use gdm_state::{
 
 // Keep the original tracing target when moving call sites into private modules.
 const LOG_TARGET: &str = module_path!();
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;

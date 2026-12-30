@@ -294,3 +294,18 @@ pub(super) unsafe fn copy_staging_rows(src: *const u8, pitch: usize, row_bytes: 
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_dib_bounds() {
+    crate::pbt::check(|c| {
+        let w = 1 + c.at(0) as u32 % 16;
+        let h = 1 + c.at(1) as u32 % 16;
+        let mut raw = vec![c.at(2) as u8; (w * h * 4) as usize];
+        raw[0] = 3;
+        raw[3] = 255;
+        let data = bgra_to_cf_dib(w, h, &raw).unwrap();
+        assert_eq!(cf_dib_to_bgra(&data).unwrap(), (w, h, raw));
+        assert!(cf_dib_to_bgra(&data[..data.len() - 1]).is_err());
+    });
+}

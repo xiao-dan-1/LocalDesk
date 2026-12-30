@@ -195,3 +195,35 @@ async fn check_bounded_read(len: usize) -> usize {
 async fn ce_bounded_read() {
     assert_eq!(check_bounded_read(MAX_FRAME_BYTES).await, 256 * 1024);
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_fragmented_read() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    crate::pbt::check(|c| {
+        rt.block_on(async {
+            let mut wire = Vec::new();
+            let mut frame = |op: u8, data: &[u8], mask: [u8; 4]| {
+                wire.extend([op, 128 | data.len() as u8]);
+                wire.extend(mask);
+                wire.extend(data.iter().enumerate().map(|(i, v)| v ^ mask[i % 4]));
+            };
+            let mut bytes = c.bytes();
+            bytes.truncate(125);
+            let split = c.at(0) as usize % (bytes.len() + 1);
+            let key = |i| (c.at(i) as u32).to_le_bytes();
+            frame(2, &bytes[..split], key(1));
+            frame(137, &bytes, key(2));
+            frame(128, &bytes[split..], key(3));
+            let mut messages = Messages::new(&wire[..]);
+            assert!(matches!(messages.next().await.unwrap(),Frame::Ping(p) if p==bytes));
+            assert!(matches!(messages.next().await.unwrap(),Frame::Binary(p) if p==bytes));
+            if let Some(n) = c.0.first() {
+                let len = 262145 + *n as usize % (MAX_FRAME_BYTES - 262144);
+                assert_eq!(check_bounded_read(len).await, 262144, "len={len}");
+            }
+        });
+    });
+}

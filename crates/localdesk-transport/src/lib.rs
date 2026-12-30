@@ -3768,3 +3768,39 @@ fn ce_relative_hosts() -> Result<()> {
     std::fs::remove_dir(dir)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;
+
+#[cfg(test)]
+#[test]
+fn pbt_hosts_roundtrip() {
+    crate::pbt::check(|c| {
+        let fp = format!("{:064x}", c.at(0));
+        let first: SocketAddr = format!("192.0.2.1:{}", 1 + c.at(1) % 65535)
+            .parse()
+            .unwrap();
+        let second: SocketAddr = "192.0.2.2:9443".parse().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ld-hosts-pbt-{}-{}",
+            std::process::id(),
+            localdesk_proto::unix_now_us()
+        ));
+        fs::create_dir(&root).unwrap();
+        let p = root.join("hosts");
+        fs::write(&p, format!("{first} {fp} abcdef1234\n")).unwrap();
+        let mut kh = KnownHosts::load(&p).unwrap();
+        let mut entry = kh.get(&first).unwrap().clone();
+        entry.alias = Some(format!("desk{}", c.at(2) % 100));
+        kh.upsert(second, entry.clone()).unwrap();
+        entry.fingerprint = "ff".repeat(32);
+        assert!(kh.upsert(first, entry).is_err());
+        kh.save().unwrap();
+        let reloaded = KnownHosts::load(&p).unwrap();
+        assert_eq!(reloaded.candidate_addrs(&fp), [second, first]);
+        assert_eq!(reloaded.get(&first).unwrap().fingerprint, fp);
+        fs::remove_file(p).unwrap();
+        fs::remove_dir(root).unwrap();
+    });
+}

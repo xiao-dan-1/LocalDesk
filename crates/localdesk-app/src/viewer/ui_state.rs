@@ -299,3 +299,31 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_osd_schedule() {
+    crate::pbt::check(|c| {
+        let now = Instant::now();
+        let mut ui = SdlUiController::new(false);
+        for n in &c.0 {
+            match n % 6 {
+                0 => ui.toggle_osd(),
+                1 => {
+                    ui.on_minimized_or_hidden();
+                }
+                2 => {
+                    ui.on_restored_or_shown();
+                }
+                3 => ui.on_window_resized_or_exposed(),
+                4 => ui.mark_osd_refreshed(now),
+                _ => ui.on_resolution_or_monitor_changed(),
+            }
+            if ui.stream_paused || ui.osd_mode() == OsdMode::Disabled {
+                assert!(!ui.needs_immediate_iteration());
+                assert!(!ui.should_refresh_osd(now + OSD_REFRESH_INTERVAL));
+                assert!(ui.osd_due_in(now).is_none());
+            }
+        }
+    });
+}

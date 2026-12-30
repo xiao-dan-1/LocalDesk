@@ -3063,3 +3063,118 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+mod pbt;
+
+#[cfg(test)]
+#[test]
+fn pbt_vfr_spike() {
+    crate::pbt::check(|c| {
+        let mut abr = AbrController::new(12000);
+        let s = AbrSample {
+            cadence: Some(AbrCadence {
+                max_fps: 60,
+                interval_us: 500000,
+            }),
+            active_frames: 3 + c.at(0) % 9,
+            measured_kbps: 2700 + (c.at(1) % 3000) as u32,
+            rtt_us: 20000,
+            min_rtt_us: 5000,
+            sent_packets: 120,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            assert!(abr.update(s).is_none());
+        }
+        assert!(abr
+            .update(AbrSample {
+                rtt_us: 150000 + c.at(2) % 50000,
+                queue_backpressure: c.at(3) % 9,
+                ..s
+            })
+            .is_none());
+        assert_eq!(abr.current_bitrate_kbps(), 12000);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_congestion_policy() {
+    crate::pbt::check(|c| {
+        let mut abr = AbrController::new(500 + (c.at(0) % 60000) as u32);
+        for &x in &c.0 {
+            let before = abr.current_bitrate_kbps();
+            let s = AbrSample {
+                active_frames: x % 32,
+                sent_packets: 150,
+                lost_packets: (x >> 12) % 4,
+                rtt_us: x % 200000,
+                queue_backpressure: (x >> 9) % 8,
+                measured_kbps: (x >> 4) as u32 % 60000,
+                cadence: Some(AbrCadence {
+                    max_fps: 60,
+                    interval_us: 500000,
+                }),
+                ..Default::default()
+            };
+            let result = abr.update_with_policy(s, |_| match x % 3 {
+                0 => AbrAdmission::Reject,
+                1 => AbrAdmission::Defer,
+                _ => AbrAdmission::Publish,
+            });
+            if x % 3 != 2 {
+                assert!(result.is_none());
+                assert_eq!(abr.current_bitrate_kbps(), before);
+            }
+            assert!((abr.min_bitrate_kbps()..=abr.max_bitrate_kbps())
+                .contains(&abr.current_bitrate_kbps()));
+            let p = EncodePressure {
+                pending_us: x % 50000,
+                queued: x as usize % 5,
+                rtt_rise_us: x % 20000,
+                recent_bytes: x as usize,
+                target_kbps: before,
+            };
+            assert!(!p.defer(true, 0));
+            if p.pending_us >= 25000 {
+                assert!(p.defer(false, 0));
+            }
+            if p.pending_us < 4000 {
+                assert!(!p.defer(false, 1));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_clock_and_window() {
+    crate::pbt::check(|c| {
+        let mut estimate = ClockOffsetEstimator::new(16);
+        let mut stats = LatencyStats::new(1 + c.at(0) as usize % 420);
+        for (i, &x) in c.0.iter().cycle().take(c.0.len() * 9).enumerate() {
+            let t = c.at(i % 5);
+            let host = x.rotate_left(32);
+            let prior = estimate.best();
+            estimate.record_pong(t, host, x);
+            if x < t {
+                assert_eq!(estimate.best(), prior);
+            }
+            stats.push_timestamps(FrameTimestamps {
+                capture_us: t,
+                encode_done_us: x,
+                send_us: x,
+                recv_us: host,
+                decode_done_us: x / 2,
+                present_us: if i % 7 == 0 { 0 } else { x },
+            });
+        }
+        assert_eq!(stats.report(), stats.sorted_report());
+        for _ in 0..c.at(1) % 8 {
+            stats.pop_front();
+        }
+        assert_eq!(stats.report(), stats.sorted_report());
+    });
+}

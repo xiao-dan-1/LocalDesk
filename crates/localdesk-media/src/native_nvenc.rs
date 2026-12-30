@@ -1212,3 +1212,22 @@ fn ce_nvenc_geometry() {
         assert!(bgra_layout(w,h).is_err());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn pbt_vbv_layout() {
+    crate::pbt::check(|c| {
+        let w = c.at(0) as u32;
+        let h = c.at(1) as u32;
+        assert_eq!(
+            bgra_layout(w, h).is_ok(),
+            w > 0 && h > 0 && u128::from(w) * u128::from(h) * 4 <= u128::from(u32::MAX)
+        );
+        let mut config = Config::new();
+        let low = 250 + (c.at(2) % 11000) as u32;
+        rates(&mut config.rc, low, 12000);
+        let (vbv, peak, avg) = (config.rc.vbv, config.rc.peak, config.rc.average);
+        rates(&mut config.rc, low + (c.at(3) % 750) as u32, 12000);
+        assert!(config.rc.vbv >= vbv && config.rc.peak >= peak && config.rc.average >= avg);
+    });
+}
