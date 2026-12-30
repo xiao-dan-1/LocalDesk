@@ -2,8 +2,8 @@ pub mod pairing_uri;
 mod auth_limit;
 pub mod lan_mdns;
 pub mod wol;
-pub use auth_limit::AuthLimitConfig;
-use auth_limit::{constant_time_eq, AuthDecision, PairingAuthLimiter};
+pub use auth_limit::{constant_time_eq, AuthLimitConfig};
+use auth_limit::{AuthDecision, PairingAuthLimiter};
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub mod bulk;
@@ -2332,12 +2332,15 @@ fn transport_config(settings: EndpointSettings) -> Arc<quinn::TransportConfig> {
     Arc::new(cfg)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+fn push_hex(out: &mut String, b: u8, alphabet: &[u8; 16]) {
+    out.push(alphabet[(b >> 4) as usize] as char);
+    out.push(alphabet[(b & 15) as usize] as char);
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+        push_hex(&mut out, b, b"0123456789abcdef");
     }
     out
 }

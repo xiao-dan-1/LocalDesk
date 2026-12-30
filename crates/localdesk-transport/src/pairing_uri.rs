@@ -2,7 +2,6 @@
 use std::{
     fmt,
     net::SocketAddr,
-    sync::atomic::{compiler_fence, Ordering},
 };
 use PairingUriError::*;
 
@@ -10,11 +9,7 @@ use PairingUriError::*;
 pub struct PairingSecret(pub String);
 impl Drop for PairingSecret {
     fn drop(&mut self) {
-        // SAFETY: exclusive access, and replacing every byte by zero leaves valid UTF-8.
-        for b in unsafe { self.0.as_bytes_mut() } {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        compiler_fence(Ordering::SeqCst);
+        localdesk_proto::zeroize_volatile_str(&mut self.0);
     }
 }
 impl fmt::Debug for PairingSecret {
@@ -92,14 +87,12 @@ fn validate(u: &PairingUri) -> Result<()> {
 }
 
 fn encode(value: &str, out: &mut String) {
-    const HEX: &[u8] = b"0123456789ABCDEF";
     for b in value.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
             out.push(b as char)
         } else {
             out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 15) as usize] as char)
+            super::push_hex(out, b, b"0123456789ABCDEF");
         }
     }
 }

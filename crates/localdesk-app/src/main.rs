@@ -12,6 +12,7 @@ mod osd;
 mod osd_font;
 use localdesk_transport::pli;
 mod sys_metrics;
+mod statistics;
 mod telemetry_analyze;
 mod telemetry_check;
 mod verify;

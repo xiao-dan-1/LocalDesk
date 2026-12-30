@@ -36,14 +36,7 @@ fn digest(value: &str) -> Hash {
     Sha256::digest(value.as_bytes()).into()
 }
 
-// Fixed-width digests, with no early return on a differing byte or matching session.
-fn matches_secret(left: &Hash, right: &Hash) -> bool {
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        diff |= std::hint::black_box(a ^ b);
-    }
-    diff == 0
-}
+use localdesk_transport::constant_time_eq;
 
 #[derive(Default)]
 struct Sessions {
@@ -70,13 +63,13 @@ impl Sessions {
         self.active.retain(|(t, _)| now.duration_since(*t) < TTL);
         let mut valid = false;
         for (_, hash) in &self.active {
-            valid |= matches_secret(hash, cookie);
+            valid |= constant_time_eq(hash, cookie);
         }
         valid
     }
 
     fn revoke(&mut self, cookie: &Hash) {
-        self.active.retain(|(_, hash)| !matches_secret(hash, cookie));
+        self.active.retain(|(_, hash)| !constant_time_eq(hash, cookie));
     }
 }
 
@@ -305,7 +298,7 @@ impl Server {
                 let authorized = match &self.policy.auth {
                     WebAuthPolicy::LoopbackMetaToken(t) => path
                         .strip_prefix("/ws?token=")
-                        .is_some_and(|s| matches_secret(&digest(s), &digest(t))),
+                        .is_some_and(|s| constant_time_eq(&digest(s), &digest(t))),
                     WebAuthPolicy::LanAccessCookie { .. } => path == "/ws" && authenticated,
                 };
                 if authorized && self.site.origin(r) && r.upgrade() {
@@ -561,7 +554,7 @@ fn valid_login(body: &[u8], expected: &str) -> bool {
     }
     body.trim_ascii_start().starts_with(b"{")
         && serde_json::from_slice::<Login>(body)
-            .is_ok_and(|login| matches_secret(&digest(&login.token), &digest(expected)))
+            .is_ok_and(|login| constant_time_eq(&digest(&login.token), &digest(expected)))
 }
 
 #[cfg(test)]

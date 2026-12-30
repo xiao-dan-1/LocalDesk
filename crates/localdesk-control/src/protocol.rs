@@ -151,12 +151,27 @@ impl std::error::Error for BadRequest {}
 
 fn check(line: &[u8]) -> Result<&[u8], BadRequest> {
     let body = line.strip_suffix(b"\n").ok_or(BadRequest)?;
-    if body.is_empty() || body.len() > MAX_IPC_LINE_BYTES || body.contains(&b'\n')
+    object_body(body)
+}
+
+pub(crate) fn object_body(body: &[u8]) -> Result<&[u8], BadRequest> {
+    if body.len() > MAX_IPC_LINE_BYTES || body.contains(&b'\n')
         || !body.trim_ascii_start().starts_with(b"{")
     {
         return Err(BadRequest);
     }
     Ok(body)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpOnly {
+    #[serde(rename = "op")]
+    _op: String,
+}
+
+fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, BadRequest> {
+    serde_json::from_slice(body).map_err(|_| BadRequest)
 }
 
 fn encode(value: &impl Serialize) -> Result<Vec<u8>, BadRequest> {
@@ -179,33 +194,31 @@ pub fn encode_response_line(resp: &ControlResponse) -> Result<Vec<u8>, BadReques
 
 pub fn decode_request_line(line: &[u8]) -> Result<ControlRequest, BadRequest> {
     let body = check(line)?;
-    let request = serde_json::from_slice(body).map_err(|_| BadRequest)?;
+    let request = parse(body)?;
     // Internally tagged unit variants silently ignore extra fields in serde.
     // Require an op-only object before dispatching side effects like shutdown.
     if matches!(request, ControlRequest::GetStatus | ControlRequest::GetPairingInfo |
         ControlRequest::Shutdown | ControlRequest::DisconnectViewer)
     {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct OpOnly {
-            #[serde(rename = "op")]
-            _op: serde::de::IgnoredAny,
-        }
-        serde_json::from_slice::<OpOnly>(body).map_err(|_| BadRequest)?;
+        parse::<OpOnly>(body)?;
     }
     Ok(request)
 }
 
 pub fn decode_response_line(line: &[u8]) -> Result<ControlResponse, BadRequest> {
+    response(line)
+}
+
+fn response<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T, BadRequest> {
     let body = check(line)?;
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| BadRequest)?;
+    let value = parse(body)?;
     // Only monitors and LAN addresses are lists. In particular, serde accepts
     // positional representations of structs even with deny_unknown_fields.
     if !valid_shape(&value) {
         return Err(BadRequest);
     }
-    // Decode from the original bytes so duplicate fields are still rejected.
-    serde_json::from_slice(body).map_err(|_| BadRequest)
+    // Deserialize from bytes again so duplicate fields are rejected.
+    parse(body)
 }
 
 fn valid_shape(value: &serde_json::Value) -> bool {
@@ -357,28 +370,12 @@ pub fn encode_viewer_response_line(
 
 pub fn decode_viewer_request_line(line: &[u8]) -> Result<ViewerControlRequest, BadRequest> {
     let body = check(line)?;
-    // Internally tagged unit variants can otherwise silently accept extra data.
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct OpOnly {
-        #[serde(rename = "op")]
-        _op: String,
-    }
-    serde_json::from_slice::<OpOnly>(body).map_err(|_| BadRequest)?;
-    serde_json::from_slice(body).map_err(|_| BadRequest)
+    parse::<OpOnly>(body)?;
+    parse(body)
 }
 
 pub fn decode_viewer_response_line(line: &[u8]) -> Result<ViewerControlResponse, BadRequest> {
-    let body = check(line)?;
-    // Struct deserializers also accept positional arrays, including nested state.
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| BadRequest)?;
-    if !value.is_object()
-        || value.get("err").is_some_and(|v| !v.is_object())
-        || value.pointer("/ok/state").is_some_and(|v| !v.is_object())
-    {
-        return Err(BadRequest);
-    }
-    serde_json::from_slice(body).map_err(|_| BadRequest)
+    response(line)
 }
 
 #[cfg(test)]

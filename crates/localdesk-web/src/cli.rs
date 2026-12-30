@@ -71,7 +71,7 @@ pub(crate) fn random_hex<const N: usize>() -> Result<String> {
     rand::rngs::OsRng
         .try_fill_bytes(&mut bytes)
         .context("session entropy")?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(localdesk_transport::hex_encode(&bytes))
 }
 
 fn parse_host(input: &str) -> Result<String, &'static str> {

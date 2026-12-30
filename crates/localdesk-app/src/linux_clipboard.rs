@@ -439,16 +439,8 @@ struct X11Atoms {
     targets: Atom,
     timestamp: Atom,
     incr: Atom,
-    utf8_string: Atom,
-    text_plain_utf8: Atom,
-    text_plain: Atom,
-    image_png: Atom,
-    image_bmp: Atom,
-    image_xbmp: Atom,
-    image_msbmp: Atom,
-    image_jpeg: Atom,
-    image_jpg: Atom,
-    image_webp: Atom,
+    text: [Atom; 4],
+    images: Vec<(Atom, &'static str)>,
     data_prop: Atom,
     ts_prop: Atom,
 }
@@ -468,53 +460,17 @@ impl X11Atoms {
             targets: intern("TARGETS")?,
             timestamp: intern("TIMESTAMP")?,
             incr: intern("INCR")?,
-            utf8_string: intern("UTF8_STRING")?,
-            text_plain_utf8: intern("text/plain;charset=utf-8")?,
-            text_plain: intern("text/plain")?,
-            image_png: intern("image/png")?,
-            image_bmp: intern("image/bmp")?,
-            image_xbmp: intern("image/x-bmp")?,
-            image_msbmp: intern("image/x-ms-bmp")?,
-            image_jpeg: intern("image/jpeg")?,
-            image_jpg: intern("image/jpg")?,
-            image_webp: intern("image/webp")?,
+            text: [intern("UTF8_STRING")?, intern("text/plain;charset=utf-8")?, intern("text/plain")?, XA_STRING],
+            images: SUPPORTED_IMAGE_MIMES.iter().map(|&mime| Ok((intern(mime)?, mime)))
+                .collect::<Result<_>>()?,
             data_prop: intern("LOCALDESK_CLIP_DATA")?,
             ts_prop: intern("LOCALDESK_CLIP_TS")?,
         })
     }
 
-    fn text_target_mime(&self, target: Atom) -> Option<&'static str> {
-        if target == self.utf8_string {
-            Some("UTF8_STRING")
-        } else if target == self.text_plain_utf8 {
-            Some("text/plain;charset=utf-8")
-        } else if target == self.text_plain {
-            Some("text/plain")
-        } else if target == XA_STRING {
-            Some("STRING")
-        } else {
-            None
-        }
-    }
-
-    fn image_target_mime(&self, target: Atom) -> Option<&'static str> {
-        if target == self.image_png {
-            Some("image/png")
-        } else if target == self.image_bmp {
-            Some("image/bmp")
-        } else if target == self.image_xbmp {
-            Some("image/x-bmp")
-        } else if target == self.image_msbmp {
-            Some("image/x-ms-bmp")
-        } else if target == self.image_jpeg {
-            Some("image/jpeg")
-        } else if target == self.image_jpg {
-            Some("image/jpg")
-        } else if target == self.image_webp {
-            Some("image/webp")
-        } else {
-            None
-        }
+    fn png(&self) -> Atom {
+        // The advertised native image format is first in SUPPORTED_IMAGE_MIMES.
+        self.images[0].0
     }
 }
 
@@ -722,18 +678,12 @@ impl X11Context {
 
         if req.target == self.atoms.targets {
             let target_atoms: Vec<Atom> = match &owned {
-                OwnedPayload::Text(_) => vec![
-                    self.atoms.targets,
-                    self.atoms.timestamp,
-                    self.atoms.utf8_string,
-                    self.atoms.text_plain_utf8,
-                    self.atoms.text_plain,
-                    XA_STRING,
-                ],
+                OwnedPayload::Text(_) => [self.atoms.targets, self.atoms.timestamp]
+                    .into_iter().chain(self.atoms.text).collect(),
                 OwnedPayload::ImagePng(_) => vec![
                     self.atoms.targets,
                     self.atoms.timestamp,
-                    self.atoms.image_png,
+                    self.atoms.png(),
                 ],
             };
             unsafe {
@@ -771,11 +721,11 @@ impl X11Context {
         }
 
         let payload: Option<(Atom, Arc<Vec<u8>>)> = match &owned {
-            OwnedPayload::Text(bytes) if self.atoms.text_target_mime(req.target).is_some() => {
+            OwnedPayload::Text(bytes) if self.atoms.text.contains(&req.target) => {
                 Some((req.target, Arc::clone(bytes)))
             }
-            OwnedPayload::ImagePng(bytes) if req.target == self.atoms.image_png => {
-                Some((self.atoms.image_png, Arc::clone(bytes)))
+            OwnedPayload::ImagePng(bytes) if req.target == self.atoms.png() => {
+                Some((self.atoms.png(), Arc::clone(bytes)))
             }
             _ => None,
         };
@@ -1264,30 +1214,20 @@ impl X11Context {
             }
         });
 
-        if let Some((img_atom, img_mime)) = image_target {
-            if should_prefer_clipboard_image_over_text(text_opt.as_deref()) {
-                if let Some((_, fmt, bytes)) =
-                    self.convert_and_read(img_atom, MAX_CLIPBOARD_IMAGE_BYTES)
-                {
-                    if fmt == 8 && !bytes.is_empty() {
-                        match decode_image_to_png(img_mime, &bytes) {
-                            Ok(png) => return Some(LinuxClipboardEvent::ImagePng(png)),
-                            Err(err) => {
-                                warn!(
-                                    mime = img_mime,
-                                    bytes = bytes.len(),
-                                    error = %err,
-                                    "failed to decode X11 clipboard image to PNG"
-                                );
-                            }
-                        }
+        if let Some((atom, mime)) = image_target {
+            let png = preferred_image(text_opt.as_deref(), mime, || {
+                match self.convert_and_read(atom, MAX_CLIPBOARD_IMAGE_BYTES) {
+                    Some((_, 8, bytes)) if !bytes.is_empty() => Some(bytes),
+                    Some(_) => None,
+                    None => {
+                        let name = self.atom_name(atom).unwrap_or_else(|| mime.to_owned());
+                        warn!(mime = %name, "failed to read X11 clipboard image target");
+                        None
                     }
-                } else {
-                    let atom_desc = self
-                        .atom_name(img_atom)
-                        .unwrap_or_else(|| img_mime.to_string());
-                    warn!(mime = %atom_desc, "failed to read X11 clipboard image target");
                 }
+            });
+            if let Some(png) = png {
+                return Some(LinuxClipboardEvent::ImagePng(png));
             }
         }
 
@@ -1298,30 +1238,8 @@ impl X11Context {
 }
 
 fn select_x11_targets(atoms: &X11Atoms, targets: &[Atom]) -> (Option<Atom>, Option<(Atom, &'static str)>) {
-    let text_priority = [
-        atoms.utf8_string,
-        atoms.text_plain_utf8,
-        atoms.text_plain,
-        XA_STRING,
-    ];
-    let text_target = text_priority
-        .into_iter()
-        .find(|cand| targets.contains(cand));
-
-    let image_priority = [
-        atoms.image_png,
-        atoms.image_bmp,
-        atoms.image_xbmp,
-        atoms.image_msbmp,
-        atoms.image_jpeg,
-        atoms.image_jpg,
-        atoms.image_webp,
-    ];
-    let image_target = image_priority
-        .into_iter()
-        .find(|cand| targets.contains(cand))
-        .and_then(|atom| atoms.image_target_mime(atom).map(|mime| (atom, mime)));
-
+    let text_target = atoms.text.into_iter().find(|t| targets.contains(t));
+    let image_target = atoms.images.iter().copied().find(|(t, _)| targets.contains(t));
     (text_target, image_target)
 }
 
@@ -1542,35 +1460,27 @@ fn poll_wl_paste_image_png() -> Option<Vec<u8>> {
                 .find(|m| m.to_ascii_lowercase().starts_with("text/plain"))
         });
 
-    let text_opt = text_mime.and_then(|tm| {
+    let read = |mime: &str, limit| {
         let child = Command::new("wl-paste")
-            .args(["--no-newline", "--type", tm])
+            .args(["--no-newline", "--type", mime])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let bytes = read_cmd_stdout_limited(child, MAX_CLIPBOARD_TEXT_BYTES)?;
-        String::from_utf8(bytes).ok()
-    });
+        read_cmd_stdout_limited(child, limit)
+    };
+    let text = text_mime.and_then(|m| String::from_utf8(read(m, MAX_CLIPBOARD_TEXT_BYTES)?).ok());
+    preferred_image(text.as_deref(), img_mime, || read(img_mime, MAX_CLIPBOARD_IMAGE_BYTES))
+}
 
-    if !should_prefer_clipboard_image_over_text(text_opt.as_deref()) {
+fn preferred_image(text: Option<&str>, mime: &str, read: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if !should_prefer_clipboard_image_over_text(text) {
         return None;
     }
-
-    let child = Command::new("wl-paste")
-        .args(["--no-newline", "--type", img_mime])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let bytes = read_cmd_stdout_limited(child, MAX_CLIPBOARD_IMAGE_BYTES)?;
-    match decode_image_to_png(img_mime, &bytes) {
-        Ok(png) => Some(png),
-        Err(err) => {
-            warn!(mime = img_mime, error = %err, "wl-paste clipboard image decode failed");
-            None
-        }
-    }
+    let bytes = read()?;
+    decode_image_to_png(mime, &bytes)
+        .inspect_err(|err| warn!(mime, bytes = bytes.len(), error = %err, "clipboard image decode failed"))
+        .ok()
 }
 
 enum Backend {
@@ -1900,16 +1810,8 @@ fn pbt_mime_order() {
             targets: 2,
             timestamp: 3,
             incr: 4,
-            utf8_string: 5,
-            text_plain_utf8: 6,
-            text_plain: 7,
-            image_png: 8,
-            image_bmp: 9,
-            image_xbmp: 10,
-            image_msbmp: 11,
-            image_jpeg: 12,
-            image_jpg: 13,
-            image_webp: 14,
+            text: [5, 6, 7, XA_STRING],
+            images: (8..=14).zip(SUPPORTED_IMAGE_MIMES.iter().copied()).collect(),
             data_prop: 15,
             ts_prop: 16,
         };

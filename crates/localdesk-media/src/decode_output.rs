@@ -1,6 +1,6 @@
 //! CUDA surface lifetime and conversion of decoded frames to CPU pixels.
 
-use super::csc::{plane_len, copy_plane_from_avframe, yuv444p_to_bgra_bt601, YuvPlane};
+use super::csc::{plane_len, copy_rows, yuv444p_to_bgra_bt601, YuvPlane};
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{take_frame_buffer, RawFrame};
 use localdesk_proto::{PixelFormat, VideoFrameHeader};
@@ -535,11 +535,13 @@ fn av_plane(src: &AVFrame, plane: usize, width: usize, height: usize) -> Result<
     Ok(YuvPlane { data: unsafe { slice::from_raw_parts(ptr, len) }, stride })
 }
 
-fn copy_av_plane(src: &AVFrame, i: usize, w: usize, h: usize, dst: &mut [u8]) -> Result<()> {
+pub(super) fn copy_av_plane(src: &AVFrame, i: usize, w: usize, h: usize, dst: &mut [u8]) -> Result<()> {
     let plane = av_plane(src, i, w, h)?;
-    // SAFETY: av_plane validated every row and dst is exclusively borrowed.
-    unsafe { copy_plane_from_avframe(plane.data.as_ptr(), plane.stride, w, h, dst) };
-    Ok(())
+    if dst.len() < plane_len(w, h, w)? {
+        bail!("short output plane");
+    }
+    // SAFETY: checked tight output, distinct from the decoded frame.
+    unsafe { copy_rows(plane, dst.as_mut_ptr(), w, w, h) }
 }
 
 fn copy_i420_from_avframe(src: &AVFrame, w: usize, h: usize, out: &mut [u8]) -> Result<()> {

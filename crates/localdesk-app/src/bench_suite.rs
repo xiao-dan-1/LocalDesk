@@ -180,14 +180,9 @@ impl MetricDistribution {
         if samples.is_empty() {
             return None;
         }
-        let mut sorted = samples.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
+        let sorted = crate::statistics::sorted(&samples);
         let n = sorted.len();
-        let median = if n % 2 == 1 {
-            sorted[n / 2]
-        } else {
-            (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5
-        };
+        let median = crate::statistics::sorted_median(&sorted)?;
         let sum: f64 = sorted.iter().sum();
         Some(Self {
             unit: unit.to_string(),
@@ -481,69 +476,23 @@ fn insert_resource_metrics(
     prefix: &str,
     samples: &[&ResourceSampleSummary],
 ) {
-    let collect_opt = |f: fn(&ResourceSampleSummary) -> Option<f64>| -> Vec<f64> {
-        samples.iter().filter_map(|s| f(s)).collect()
+    let mut add = |key: &str, unit, get: fn(&ResourceSampleSummary) -> Option<f64>| {
+        let values: Vec<_> = samples.iter().filter_map(|s| get(s)).collect();
+        insert_metric(map, &format!("{prefix}.{key}"), unit, MetricDirection::LowerIsBetter, &values);
     };
-    insert_metric(
-        map,
-        &format!("{prefix}.cpu_avg_pct"),
-        "%",
-        MetricDirection::LowerIsBetter,
-        &collect_opt(|s| s.cpu_avg_pct),
-    );
-    insert_metric(
-        map,
-        &format!("{prefix}.cpu_peak_pct"),
-        "%",
-        MetricDirection::LowerIsBetter,
-        &collect_opt(|s| s.cpu_peak_pct),
-    );
-    insert_metric(
-        map,
-        &format!("{prefix}.rss_peak_mib"),
-        "MiB",
-        MetricDirection::LowerIsBetter,
-        &collect_opt(|s| s.rss_peak_mib),
-    );
-    insert_metric(
-        map,
-        &format!("{prefix}.gpu_util_avg_pct"),
-        "%",
-        MetricDirection::LowerIsBetter,
-        &collect_opt(|s| s.gpu_util_avg_pct),
-    );
-    insert_metric(
-        map,
-        &format!("{prefix}.gpu_enc_avg_pct"),
-        "%",
-        MetricDirection::LowerIsBetter,
-        &collect_opt(|s| s.gpu_enc_avg_pct),
-    );
-    insert_metric(
-        map,
-        &format!("{prefix}.gpu_dec_avg_pct"),
-        "%",
-        MetricDirection::LowerIsBetter,
-        &collect_opt(|s| s.gpu_dec_avg_pct),
-    );
-    insert_metric(
-        map,
-        &format!("{prefix}.vram_peak_mib"),
-        "MiB",
-        MetricDirection::LowerIsBetter,
-        &collect_opt(|s| s.vram_peak_mib),
-    );
-    insert_metric(
-        map,
-        &format!("{prefix}.gpu_vram_total_used_peak_mib"),
-        "MiB",
-        MetricDirection::LowerIsBetter,
-        &collect_opt(|s| s.gpu_vram_total_used_peak_mib),
-    );
+    add("cpu_avg_pct", "%", |s| s.cpu_avg_pct);
+    add("cpu_peak_pct", "%", |s| s.cpu_peak_pct);
+    add("rss_peak_mib", "MiB", |s| s.rss_peak_mib);
+    add("gpu_util_avg_pct", "%", |s| s.gpu_util_avg_pct);
+    add("gpu_enc_avg_pct", "%", |s| s.gpu_enc_avg_pct);
+    add("gpu_dec_avg_pct", "%", |s| s.gpu_dec_avg_pct);
+    add("vram_peak_mib", "MiB", |s| s.vram_peak_mib);
+    add("gpu_vram_total_used_peak_mib", "MiB", |s| s.gpu_vram_total_used_peak_mib);
 }
 
-fn median_opt(vals: Vec<f64>) -> Option<f64> {
-    MetricDistribution::from_samples("", MetricDirection::Info, &vals).map(|d| d.median)
+fn median_opt(mut vals: Vec<f64>) -> Option<f64> {
+    vals.retain(|x| x.is_finite());
+    crate::statistics::median(&vals)
 }
 
 fn max_opt(vals: Vec<f64>) -> Option<f64> {
@@ -584,58 +533,32 @@ fn collect_local_metrics(rounds: &[VerifySuiteReport]) -> BTreeMap<String, Metri
         rounds.iter().filter_map(f).collect()
     };
 
-    insert_metric(
-        &mut m,
-        "quality.ssim_luma",
-        "",
-        MetricDirection::HigherIsBetter,
-        &v(|r| r.quality.ssim_luma),
-    );
-    insert_metric(
-        &mut m,
-        "quality.psnr_rgb_db",
-        "dB",
-        MetricDirection::HigherIsBetter,
-        &v(|r| r.quality.psnr_rgb_db),
-    );
-    insert_metric(
-        &mut m,
-        "quality.stroke_retention_pct",
-        "%",
-        MetricDirection::HigherIsBetter,
-        &v(|r| r.quality.stroke_retention_pct),
-    );
-    insert_metric(
-        &mut m,
-        "quality.chroma_gain_444_vs_420_db",
-        "dB",
-        MetricDirection::HigherIsBetter,
-        &v(|r| r.quality.chroma_gain_db),
-    );
+    let mut quality = |key: &str, unit, get| {
+        insert_metric(&mut m, &format!("quality.{key}"), unit, MetricDirection::HigherIsBetter, &v(get));
+    };
+    quality("ssim_luma", "", |r| r.quality.ssim_luma);
+    quality("psnr_rgb_db", "dB", |r| r.quality.psnr_rgb_db);
+    quality("stroke_retention_pct", "%", |r| r.quality.stroke_retention_pct);
+    quality("chroma_gain_444_vs_420_db", "dB", |r| r.quality.chroma_gain_db);
 
     for (prefix, pick_lat) in [
         ("steady_420", (|r: &VerifySuiteReport| &r.latency_420) as fn(&VerifySuiteReport) -> &verify::VerifyLatencySnapshot),
         ("steady_444", (|r: &VerifySuiteReport| &r.latency_444) as fn(&VerifySuiteReport) -> &verify::VerifyLatencySnapshot),
     ] {
-        let fps: Vec<f64> = rounds.iter().map(|r| pick_lat(r).fps).collect();
-        let enc_p50: Vec<f64> = rounds.iter().map(|r| pick_lat(r).encode_p50_ms).collect();
-        let enc_p95: Vec<f64> = rounds.iter().map(|r| pick_lat(r).encode_p95_ms).collect();
-        let dec_p50: Vec<f64> = rounds.iter().map(|r| pick_lat(r).decode_p50_ms).collect();
-        let dec_p95: Vec<f64> = rounds.iter().map(|r| pick_lat(r).decode_p95_ms).collect();
-        let tot_p50: Vec<f64> = rounds.iter().map(|r| pick_lat(r).total_p50_ms).collect();
-        let tot_p95: Vec<f64> = rounds.iter().map(|r| pick_lat(r).total_p95_ms).collect();
-        let jit_p95: Vec<f64> = rounds.iter().map(|r| pick_lat(r).jitter_p95_ms).collect();
-        let kbps: Vec<f64> = rounds.iter().map(|r| pick_lat(r).bitrate_kbps).collect();
-
-        insert_metric(&mut m, &format!("{prefix}.fps"), "fps", MetricDirection::HigherIsBetter, &fps);
-        insert_metric(&mut m, &format!("{prefix}.encode_p50_ms"), "ms", MetricDirection::LowerIsBetter, &enc_p50);
-        insert_metric(&mut m, &format!("{prefix}.encode_p95_ms"), "ms", MetricDirection::LowerIsBetter, &enc_p95);
-        insert_metric(&mut m, &format!("{prefix}.decode_p50_ms"), "ms", MetricDirection::LowerIsBetter, &dec_p50);
-        insert_metric(&mut m, &format!("{prefix}.decode_p95_ms"), "ms", MetricDirection::LowerIsBetter, &dec_p95);
-        insert_metric(&mut m, &format!("{prefix}.total_p50_ms"), "ms", MetricDirection::LowerIsBetter, &tot_p50);
-        insert_metric(&mut m, &format!("{prefix}.total_p95_ms"), "ms", MetricDirection::LowerIsBetter, &tot_p95);
-        insert_metric(&mut m, &format!("{prefix}.jitter_p95_ms"), "ms", MetricDirection::LowerIsBetter, &jit_p95);
-        insert_metric(&mut m, &format!("{prefix}.bitrate_kbps"), "kbps", MetricDirection::Info, &kbps);
+        use MetricDirection::*;
+        let mut add = |key: &str, unit, direction, get: fn(&verify::VerifyLatencySnapshot) -> f64| {
+            let samples: Vec<_> = rounds.iter().map(|r| get(pick_lat(r))).collect();
+            insert_metric(&mut m, &format!("{prefix}.{key}"), unit, direction, &samples);
+        };
+        add("fps", "fps", HigherIsBetter, |r| r.fps);
+        add("encode_p50_ms", "ms", LowerIsBetter, |r| r.encode_p50_ms);
+        add("encode_p95_ms", "ms", LowerIsBetter, |r| r.encode_p95_ms);
+        add("decode_p50_ms", "ms", LowerIsBetter, |r| r.decode_p50_ms);
+        add("decode_p95_ms", "ms", LowerIsBetter, |r| r.decode_p95_ms);
+        add("total_p50_ms", "ms", LowerIsBetter, |r| r.total_p50_ms);
+        add("total_p95_ms", "ms", LowerIsBetter, |r| r.total_p95_ms);
+        add("jitter_p95_ms", "ms", LowerIsBetter, |r| r.jitter_p95_ms);
+        add("bitrate_kbps", "kbps", Info, |r| r.bitrate_kbps);
     }
 
     insert_metric(&mut m, "recovery.pli_420_ms", "ms", MetricDirection::LowerIsBetter, &v(|r| r.recovery.pli_420_ms));
@@ -660,33 +583,13 @@ fn collect_remote_metrics(rounds: &[RemoteRound]) -> BTreeMap<String, MetricDist
 
     for probe in Probe::ALL {
         let [p50, p95, p99] = probe.metrics();
-        let values = |stat: fn(&LatencyPercentiles) -> f64| {
-            reports()
-                .filter_map(|r| probe.samples(r))
-                .map(stat)
-                .collect::<Vec<_>>()
+        let mut add = |key: &str, stat: fn(&LatencyPercentiles) -> f64| {
+            let values: Vec<_> = reports().filter_map(|r| probe.samples(r)).map(stat).collect();
+            insert_metric(&mut m, key, "ms", MetricDirection::LowerIsBetter, &values);
         };
-        insert_metric(
-            &mut m,
-            &p50,
-            "ms",
-            MetricDirection::LowerIsBetter,
-            &values(|p| p.p50_ms),
-        );
-        insert_metric(
-            &mut m,
-            &p95,
-            "ms",
-            MetricDirection::LowerIsBetter,
-            &values(|p| p.p95_ms),
-        );
-        insert_metric(
-            &mut m,
-            &p99,
-            "ms",
-            MetricDirection::LowerIsBetter,
-            &values(|p| p.p99_ms),
-        );
+        add(&p50, |p| p.p50_ms);
+        add(&p95, |p| p.p95_ms);
+        add(&p99, |p| p.p99_ms);
     }
     insert_metric(&mut m, "mtp.input_to_cap_p50_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.mtp_breakdown.as_ref().and_then(|b| b.input_to_cap.as_ref()).map(|p| p.p50_ms)));
     insert_metric(&mut m, "mtp.cap_to_enc_p50_ms", "ms", MetricDirection::LowerIsBetter, &v_opt(|r| r.mtp_breakdown.as_ref().and_then(|b| b.cap_to_enc.as_ref()).map(|p| p.p50_ms)));

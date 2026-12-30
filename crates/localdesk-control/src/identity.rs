@@ -27,13 +27,7 @@ impl fmt::Debug for SecretToken {
 
 impl Drop for SecretToken {
     fn drop(&mut self) {
-        // SAFETY: exclusive access, all zero bytes form valid UTF-8.
-        unsafe {
-            for b in self.0.as_bytes_mut() {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        localdesk_proto::zeroize_volatile_str(&mut self.0);
     }
 }
 

@@ -61,37 +61,14 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8
     rgba_frame.set_pts(0);
     rgba_frame.get_buffer(32).context("allocate PNG RGBA AVFrame")?;
 
-    let mut sws = SwsContext::get_context(
-        w_i32,
-        h_i32,
-        ffi::AV_PIX_FMT_BGRA,
-        w_i32,
-        h_i32,
-        ffi::AV_PIX_FMT_RGBA,
-        ffi::SWS_POINT as _,
-        None,
-        None,
-        None,
-    )
-    .ok_or_else(|| anyhow!("failed to create BGRA->RGBA SwsContext for PNG"))?;
-    let src_slices = [
-        bgra.as_ptr(),
-        std::ptr::null(),
-        std::ptr::null(),
-        std::ptr::null(),
-    ];
-    let src_strides = [row_bytes as i32, 0, 0, 0];
-    // SAFETY: `src_slices` points to `expected` BGRA bytes and `rgba_frame` owns valid allocated buffers.
-    unsafe {
-        sws.scale(
-            src_slices.as_ptr(),
-            src_strides.as_ptr(),
-            0,
-            h_i32,
-            rgba_frame.data.as_ptr(),
-            rgba_frame.linesize.as_ptr(),
-        )
-        .context("convert BGRA to RGBA for PNG")?;
+    super::ffmpeg_input::write_plane(&mut rgba_frame, 0, bgra, row_bytes, row_bytes, h)?;
+    let pitch = usize::try_from(rgba_frame.linesize[0])?;
+    for y in 0..h {
+        // SAFETY: write_plane initialized this exact row, excluding padding.
+        let row = unsafe { slice::from_raw_parts_mut(rgba_frame.data[0].add(y * pitch), row_bytes) };
+        for pixel in row.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
     }
 
     ctx.send_frame(Some(&rgba_frame))
@@ -160,18 +137,7 @@ fn decode_codec_image_to_bgra(codec_id: ffi::AVCodecID, bytes: &[u8]) -> Result<
     let mut out = vec![0u8; row_bytes * h];
 
     if frame.format == ffi::AV_PIX_FMT_BGRA {
-        let src_stride = usize::try_from(frame.linesize[0])
-            .map_err(|_| anyhow!("invalid image BGRA linesize"))?;
-        if frame.data[0].is_null() || src_stride < row_bytes {
-            bail!("invalid image BGRA frame plane");
-        }
-        for y in 0..h {
-            // SAFETY: `frame.data[0]` holds `h` rows of stride `src_stride`.
-            let row = unsafe {
-                slice::from_raw_parts(frame.data[0].add(y * src_stride), row_bytes)
-            };
-            out[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(row);
-        }
+        super::decode_output::copy_av_plane(&frame, 0, row_bytes, h, &mut out)?;
         return Ok((width, height, out));
     }
 
@@ -250,4 +216,13 @@ pub fn decode_image_to_png(mime: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     };
     let (w, h, bgra) = decode_codec_image_to_bgra(codec_id, bytes)?;
     encode_bgra_to_png(w, h, &bgra)
+}
+
+#[test]
+fn png_channel_swap_preserves_odd_rows_and_alpha() {
+    for width in [1, 7, 8, 9, 31, 65] {
+        let pixels: Vec<u8> = (0..width * 4 * 3).map(|i| (i * 71) as u8).collect();
+        let png = encode_bgra_to_png(width, 3, &pixels).unwrap();
+        assert_eq!(decode_png_to_bgra(&png).unwrap(), (width, 3, pixels));
+    }
 }

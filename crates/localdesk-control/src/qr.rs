@@ -1,8 +1,5 @@
 //! ISO/IEC 18004 byte mode, error correction M, versions 1 through 12.
-use std::{
-    fmt,
-    sync::atomic::{compiler_fence, Ordering},
-};
+use std::fmt;
 pub const QUIET_ZONE: usize = 4;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,11 +27,7 @@ const BLOCKS: [(usize, usize, usize, usize); 12] = [
 struct Buffer(Vec<u8>);
 impl Drop for Buffer {
     fn drop(&mut self) {
-        for b in &mut self.0 {
-            // SAFETY: each byte is exclusively borrowed and valid for writes.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        compiler_fence(Ordering::SeqCst);
+        localdesk_proto::zeroize_volatile_bytes(&mut self.0);
     }
 }
 pub struct QrCode {

@@ -6,6 +6,21 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Clear the current buffer, including when the caller is about to drop it.
+/// Does not erase copies or memory released by earlier reallocations.
+pub fn zeroize_volatile_bytes(bytes: &mut [u8]) {
+    for b in bytes {
+        // SAFETY: the byte is exclusively borrowed for this store.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn zeroize_volatile_str(text: &mut str) {
+    // SAFETY: all bytes are zeroed before returning, leaving valid UTF-8.
+    zeroize_volatile_bytes(unsafe { text.as_bytes_mut() });
+}
+
 pub mod bitstream;
 pub mod keymap;
 mod pointer;
@@ -2237,4 +2252,15 @@ fn pbt_keys_clipboard() {
         png[i] ^= 1;
         assert!(image.should_send_local(&png) && !image.accept_remote(&png));
     });
+}
+
+#[test]
+fn volatile_cleanup_preserves_length_and_utf8() {
+    let mut text = String::from("test测试");
+    let len = text.len();
+    zeroize_volatile_str(&mut text);
+    assert_eq!(text.as_bytes(), vec![0; len]);
+    let mut bytes = [255, 254, 0];
+    zeroize_volatile_bytes(&mut bytes);
+    assert_eq!(bytes, [0; 3]);
 }

@@ -257,8 +257,8 @@ fn aggregate_stage(values: &[f64]) -> Option<StageAggregate> {
     if values.is_empty() {
         return None;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
+    let sorted = crate::statistics::sorted(values);
+    // The gate historically reports the lower median.
     let worst = *sorted.last()?;
     let median = sorted[(sorted.len() - 1) / 2];
     Some(StageAggregate { worst, median })
@@ -391,20 +391,11 @@ fn evaluate_session_group(
         let coverage = WindowCoverage::from_active_windows(intervals.iter().copied().chain([end]))?;
         let active_intervals: Vec<&TelemetryRecord> =
             intervals.iter().copied().filter(|r| r.frames > 0).collect();
-        let interval_worst_total = aggregate_stage(
-            &active_intervals
-                .iter()
-                .filter_map(|r| r.total.and_then(|t| t.p95))
-                .collect::<Vec<_>>(),
-        )
-        .map(|a| a.worst);
-        let interval_worst_encode = aggregate_stage(
-            &active_intervals
-                .iter()
-                .filter_map(|r| r.encode.p95)
-                .collect::<Vec<_>>(),
-        )
-        .map(|a| a.worst);
+        let worst = |get: fn(&TelemetryRecord) -> Option<f64>| {
+            active_intervals.iter().filter_map(|r| get(r)).max_by(f64::total_cmp)
+        };
+        let interval_worst_total = worst(|r| r.total?.p95);
+        let interval_worst_encode = worst(|r| r.encode.p95);
 
         let truncated = end.stats_truncated == Some(true)
             || (end.stats_samples.is_none() && end.frames > 4096);
@@ -487,39 +478,9 @@ fn evaluate_session_group(
         0.0
     };
 
-    let encode_p95 = aggregate_stage(
-        &active.iter().filter_map(|r| r.encode.p95).collect::<Vec<_>>(),
-    );
-    let decode_queue_p95 = aggregate_stage(
-        &active
-            .iter()
-            .filter_map(|r| r.decode_queue.and_then(|d| d.p95))
-            .collect::<Vec<_>>(),
-    );
-    let decode_exec_p95 = aggregate_stage(
-        &active
-            .iter()
-            .filter_map(|r| r.decode_exec.and_then(|d| d.p95))
-            .collect::<Vec<_>>(),
-    );
-    let total_p95 = aggregate_stage(
-        &active
-            .iter()
-            .filter_map(|r| r.total.and_then(|t| t.p95))
-            .collect::<Vec<_>>(),
-    );
-    let total_p99 = aggregate_stage(
-        &active
-            .iter()
-            .filter_map(|r| r.total.and_then(|t| t.p99))
-            .collect::<Vec<_>>(),
-    );
-    let present_p95 = aggregate_stage(
-        &active
-            .iter()
-            .filter_map(|r| r.present.and_then(|p| p.p95))
-            .collect::<Vec<_>>(),
-    );
+    let stage = |get: fn(&TelemetryRecord) -> Option<f64>| {
+        aggregate_stage(&active.iter().filter_map(|r| get(r)).collect::<Vec<_>>())
+    };
 
     let mut notes = vec![format!(
         "NOTE: aggregated from {}/{} active 5s interval windows (latency/jitter show worst active window; session elapsed={}ms)",
@@ -550,12 +511,12 @@ fn evaluate_session_group(
         coverage,
         frames: total_frames,
         duration_ms,
-        encode_p95,
-        decode_queue_p95,
-        decode_exec_p95,
-        total_p95,
-        total_p99,
-        present_p95,
+        encode_p95: stage(|r| r.encode.p95),
+        decode_queue_p95: stage(|r| r.decode_queue?.p95),
+        decode_exec_p95: stage(|r| r.decode_exec?.p95),
+        total_p95: stage(|r| r.total?.p95),
+        total_p99: stage(|r| r.total?.p99),
+        present_p95: stage(|r| r.present?.p95),
         jitter: JitterStats::from_windows(&active),
         frames_dropped,
         codec_errors,
@@ -577,232 +538,86 @@ fn format_stage_measured(agg: Option<&StageAggregate>, source: WindowKind) -> St
     }
 }
 
+impl GateRow {
+    fn check(metric: &'static str, measured: String, threshold: String, passed: bool) -> Self {
+        Self { metric, measured, threshold, passed, status: if passed { "PASS" } else { "FAIL" } }
+    }
+
+    fn note(metric: &'static str, measured: String, threshold: String, status: &'static str) -> Self {
+        Self { metric, measured, threshold, status, passed: true }
+    }
+}
+
 fn evaluate_gates(eval: &EvaluatedSession, opts: &CheckTelemetryOptions) -> Vec<GateRow> {
-    let mut rows = Vec::new();
-    let is_viewer = eval.role == "viewer";
-
-    rows.push(GateRow {
-        metric: "Active Frames",
-        measured: format!("{}", eval.frames),
-        threshold: format!(">= {}", opts.min_frames),
-        status: if eval.frames >= opts.min_frames {
-            "PASS"
-        } else {
-            "FAIL"
-        },
-        passed: eval.frames >= opts.min_frames,
-    });
-
-    let duration_secs = eval.duration_ms as f64 / 1000.0;
-    let min_dur_ms = opts.min_duration_secs.saturating_mul(1000);
-    rows.push(GateRow {
-        metric: "Session Duration",
-        measured: format!("{duration_secs:.1} s"),
-        threshold: format!(">= {} s", opts.min_duration_secs),
-        status: if eval.duration_ms >= min_dur_ms {
-            "PASS"
-        } else {
-            "FAIL"
-        },
-        passed: eval.duration_ms >= min_dur_ms,
-    });
-
+    let viewer = eval.role == "viewer";
+    let mut rows = vec![
+        GateRow::check("Active Frames", eval.frames.to_string(),
+            format!(">= {}", opts.min_frames), eval.frames >= opts.min_frames),
+        GateRow::check("Session Duration", format!("{:.1} s", eval.duration_ms as f64 / 1000.0),
+            format!(">= {} s", opts.min_duration_secs),
+            eval.duration_ms >= opts.min_duration_secs.saturating_mul(1000)),
+    ];
     if eval.frames > 0 && !opts.allow_sw {
-        let encoders = &eval.coverage.encoders;
-        let enc_hw = !encoders.is_empty() && encoders.iter().all(|s| is_hardware_encoder(s));
-        rows.push(GateRow {
-            metric: "Encoder HW Accel",
-            measured: encoders.join(", "),
-            threshold: "HW encoder".to_string(),
-            status: if enc_hw { "PASS" } else { "FAIL" },
-            passed: enc_hw,
-        });
-
-        if is_viewer {
-            let decoders = &eval.coverage.decoders;
-            let dec_hw = !decoders.is_empty() && decoders.iter().all(|s| is_hardware_decoder(s));
-            rows.push(GateRow {
-                metric: "Decoder HW Accel",
-                measured: decoders.join(", "),
-                threshold: "HW decoder".to_string(),
-                status: if dec_hw { "PASS" } else { "FAIL" },
-                passed: dec_hw,
-            });
+        let hw = |metric, names: &[String], threshold: &str, test: fn(&str) -> bool| {
+            GateRow::check(metric, names.join(", "), threshold.into(),
+                !names.is_empty() && names.iter().all(|s| test(s)))
+        };
+        rows.push(hw("Encoder HW Accel", &eval.coverage.encoders, "HW encoder", is_hardware_encoder));
+        if viewer {
+            rows.push(hw("Decoder HW Accel", &eval.coverage.decoders, "HW decoder", is_hardware_decoder));
         }
     }
 
-    let enc_ok = eval
-        .encode_p95
-        .as_ref()
-        .is_some_and(|a| a.worst <= opts.max_encode_p95_ms);
-    rows.push(GateRow {
-        metric: "Encode Latency P95",
-        measured: format_stage_measured(eval.encode_p95.as_ref(), eval.source),
-        threshold: format!("<= {:.2} ms", opts.max_encode_p95_ms),
-        status: if enc_ok { "PASS" } else { "FAIL" },
-        passed: enc_ok,
-    });
-
-    if is_viewer {
-        let tot95_ok = eval
-            .total_p95
-            .as_ref()
-            .is_some_and(|a| a.worst <= opts.max_total_p95_ms);
-        rows.push(GateRow {
-            metric: "Total Latency P95",
-            measured: format_stage_measured(eval.total_p95.as_ref(), eval.source),
-            threshold: format!("<= {:.2} ms", opts.max_total_p95_ms),
-            status: if tot95_ok { "PASS" } else { "FAIL" },
-            passed: tot95_ok,
-        });
-
-        let tot99_ok = eval
-            .total_p99
-            .as_ref()
-            .is_some_and(|a| a.worst <= opts.max_total_p99_ms);
-        rows.push(GateRow {
-            metric: "Total Latency P99",
-            measured: format_stage_measured(eval.total_p99.as_ref(), eval.source),
-            threshold: format!("<= {:.2} ms", opts.max_total_p99_ms),
-            status: if tot99_ok { "PASS" } else { "FAIL" },
-            passed: tot99_ok,
-        });
-
-        if eval.mode == "sdl" {
-            let pres_ok = eval
-                .present_p95
-                .as_ref()
-                .is_some_and(|a| a.worst <= opts.max_present_p95_ms);
-            rows.push(GateRow {
-                metric: "Present Latency P95",
-                measured: format_stage_measured(eval.present_p95.as_ref(), eval.source),
-                threshold: format!("<= {:.2} ms", opts.max_present_p95_ms),
-                status: if pres_ok { "PASS" } else { "FAIL" },
-                passed: pres_ok,
-            });
+    let measured = |value| format_stage_measured(value, eval.source);
+    let latency = |metric, sample: &Option<StageAggregate>, limit: f64| {
+        GateRow::check(metric, format_stage_measured(sample.as_ref(), eval.source),
+            format!("<= {limit:.2} ms"), sample.as_ref().is_some_and(|s| s.worst <= limit))
+    };
+    rows.push(latency("Encode Latency P95", &eval.encode_p95, opts.max_encode_p95_ms));
+    if viewer {
+        rows.push(latency("Total Latency P95", &eval.total_p95, opts.max_total_p95_ms));
+        rows.push(latency("Total Latency P99", &eval.total_p99, opts.max_total_p99_ms));
+        let present = "Present Latency P95";
+        rows.push(if eval.mode == "sdl" {
+            latency(present, &eval.present_p95, opts.max_present_p95_ms)
         } else {
-            rows.push(GateRow {
-                metric: "Present Latency P95",
-                measured: format!(
-                    "{} (mode={})",
-                    format_stage_measured(eval.present_p95.as_ref(), eval.source),
-                    eval.mode
-                ),
-                threshold: "sdl only".to_string(),
-                status: "SKIP",
-                passed: true,
-            });
-        }
-
-        if let Some(ref dq) = eval.decode_queue_p95 {
-            rows.push(GateRow {
-                metric: "Decode Queue P95",
-                measured: format_stage_measured(Some(dq), eval.source),
-                threshold: "diagnostic".to_string(),
-                status: "INFO",
-                passed: true,
-            });
-        }
-        if let Some(ref dx) = eval.decode_exec_p95 {
-            rows.push(GateRow {
-                metric: "Decode Exec P95",
-                measured: format_stage_measured(Some(dx), eval.source),
-                threshold: "diagnostic".to_string(),
-                status: "INFO",
-                passed: true,
-            });
+            let value = measured(eval.present_p95.as_ref());
+            GateRow::note(present, format!("{value} (mode={})", eval.mode), "sdl only".into(), "SKIP")
+        });
+        for (label, stage) in [
+            ("Decode Queue P95", &eval.decode_queue_p95),
+            ("Decode Exec P95", &eval.decode_exec_p95),
+        ] {
+            if stage.is_some() {
+                rows.push(GateRow::note(label, measured(stage.as_ref()), "diagnostic".into(), "INFO"));
+            }
         }
     }
 
+    let limit = opts.max_jitter_p95_ms;
     if let Some(motion) = &eval.jitter.motion {
-        if let Some(aj) = &motion.active_p95 {
-            let jitter_ok = aj.worst <= opts.max_jitter_p95_ms;
-            rows.push(GateRow {
-                metric: "Active Jitter P95",
-                measured: format_stage_measured(Some(aj), eval.source),
-                threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
-                status: if jitter_ok { "PASS" } else { "FAIL" },
-                passed: jitter_ok,
-            });
+        let label = "Active Jitter P95";
+        rows.push(if motion.active_p95.is_some() {
+            latency(label, &motion.active_p95, limit)
         } else {
-            rows.push(GateRow {
-                metric: "Active Jitter P95",
-                measured: "N/A (static/idle)".to_string(),
-                threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
-                status: "SKIP",
-                passed: true,
-            });
-        }
+            GateRow::note(label, "N/A (static/idle)".into(), format!("<= {limit:.2} ms"), "SKIP")
+        });
         if let Some(raw) = &motion.raw_p95 {
-            rows.push(GateRow {
-                metric: "Raw Frame Jitter P95",
-                measured: format_stage_measured(Some(raw), eval.source),
-                threshold: "raw (incl idle)".to_string(),
-                status: "INFO",
-                passed: true,
-            });
+            rows.push(GateRow::note("Raw Frame Jitter P95", measured(Some(raw)), "raw (incl idle)".into(), "INFO"));
         }
     }
     if eval.frames > 0 && (eval.jitter.motion.is_none() || eval.jitter.legacy_p95.is_some()) {
-        let legacy = eval.jitter.legacy_p95.as_ref();
-        let jitter_ok = legacy.is_some_and(|a| a.worst <= opts.max_jitter_p95_ms);
-        rows.push(GateRow {
-            metric: "Inter-Frame Jitter P95",
-            measured: format_stage_measured(legacy, eval.source),
-            threshold: format!("<= {:.2} ms", opts.max_jitter_p95_ms),
-            status: if jitter_ok { "PASS" } else { "FAIL" },
-            passed: jitter_ok,
-        });
+        rows.push(latency("Inter-Frame Jitter P95", &eval.jitter.legacy_p95, limit));
     }
 
-    rows.push(GateRow {
-        metric: "Dropped Frames",
-        measured: format!("{}", eval.frames_dropped),
-        threshold: format!("<= {}", opts.max_dropped_frames),
-        status: if eval.frames_dropped <= opts.max_dropped_frames {
-            "PASS"
-        } else {
-            "FAIL"
-        },
-        passed: eval.frames_dropped <= opts.max_dropped_frames,
-    });
-
-    rows.push(GateRow {
-        metric: "Codec Errors",
-        measured: format!("{}", eval.codec_errors),
-        threshold: "== 0".to_string(),
-        status: if eval.codec_errors == 0 {
-            "PASS"
-        } else {
-            "FAIL"
-        },
-        passed: eval.codec_errors == 0,
-    });
-
-    let loss_ok = eval.quic_loss_rate_pct <= opts.max_loss_rate_pct;
-    rows.push(GateRow {
-        metric: "QUIC Loss Rate",
-        measured: format!(
-            "{:.2}% ({}/{})",
-            eval.quic_loss_rate_pct, eval.quic_lost_packets, eval.quic_sent_packets
-        ),
-        threshold: format!("<= {:.2}%", opts.max_loss_rate_pct),
-        status: if loss_ok { "PASS" } else { "FAIL" },
-        passed: loss_ok,
-    });
-
-    rows.push(GateRow {
-        metric: "Log Dropped Events",
-        measured: format!("{}", eval.log_dropped_events),
-        threshold: "== 0".to_string(),
-        status: if eval.log_dropped_events == 0 {
-            "PASS"
-        } else {
-            "FAIL"
-        },
-        passed: eval.log_dropped_events == 0,
-    });
-
+    rows.push(GateRow::check("Dropped Frames", eval.frames_dropped.to_string(),
+        format!("<= {}", opts.max_dropped_frames), eval.frames_dropped <= opts.max_dropped_frames));
+    let zero = |metric, count: u64| GateRow::check(metric, count.to_string(), "== 0".into(), count == 0);
+    rows.push(zero("Codec Errors", eval.codec_errors));
+    rows.push(GateRow::check("QUIC Loss Rate",
+        format!("{:.2}% ({}/{})", eval.quic_loss_rate_pct, eval.quic_lost_packets, eval.quic_sent_packets),
+        format!("<= {:.2}%", opts.max_loss_rate_pct), eval.quic_loss_rate_pct <= opts.max_loss_rate_pct));
+    rows.push(zero("Log Dropped Events", eval.log_dropped_events));
     rows
 }
 
@@ -861,50 +676,39 @@ pub(crate) fn load_telemetry_records(path: &Path) -> Result<(Vec<TelemetryRecord
     Ok((records, malformed))
 }
 
+pub(crate) fn telemetry_path(file: Option<PathBuf>, log_dir: Option<&Path>) -> Result<PathBuf> {
+    file.map_or_else(|| discover_telemetry_file(log_dir), Ok)
+}
+
+pub(crate) fn load_sessions(path: &Path) -> Result<(Vec<SessionGroup>, usize)> {
+    let (records, malformed) = load_telemetry_records(path)?;
+    if records.is_empty() {
+        bail!("no valid telemetry records in {} ({} malformed lines)", path.display(), malformed);
+    }
+    Ok((group_sessions(records), malformed))
+}
+
+pub(crate) fn latest_group<'a>(
+    groups: &'a [SessionGroup], role: Option<&str>, session_id: Option<u64>, peer: Option<&str>,
+) -> Option<&'a SessionGroup> {
+    groups.iter().filter(|group| group.records.first().is_some_and(|first| {
+        role.is_none_or(|r| first.role == r)
+            && session_id.is_none_or(|id| first.session_id == id)
+            && peer.is_none_or(|p| first.peer.contains(p))
+    })).max_by_key(|g| g.last_seq)
+}
+
 fn select_session<'a>(
     sessions: &'a [SessionGroup],
     opts: &CheckTelemetryOptions,
 ) -> Result<&'a SessionGroup> {
-    sessions
-        .iter()
-        .filter(|group| {
-            let Some(first) = group.records.first() else {
-                return false;
-            };
-            if let Some(ref role) = opts.role {
-                if first.role != *role {
-                    return false;
-                }
-            }
-            if let Some(sid) = opts.session_id {
-                if first.session_id != sid {
-                    return false;
-                }
-            }
-            if let Some(ref peer_sub) = opts.peer {
-                if !first.peer.contains(peer_sub) {
-                    return false;
-                }
-            }
-            true
-        })
-        .max_by_key(|group| group.last_seq)
-        .ok_or_else(|| anyhow!("no matching session found in telemetry log"))
+    latest_group(sessions, opts.role.as_deref(), opts.session_id, opts.peer.as_deref())
+        .context("no matching session found in telemetry log")
 }
 
 pub fn run_check_telemetry(opts: CheckTelemetryOptions) -> Result<()> {
-    let path = match opts.file {
-        Some(ref p) => p.clone(),
-        None => discover_telemetry_file(opts.log_dir.as_deref())?,
-    };
-    let (records, malformed) = load_telemetry_records(&path)?;
-    if records.is_empty() {
-        bail!(
-            "no valid telemetry records parsed from {} (malformed={malformed})",
-            path.display()
-        );
-    }
-    let sessions = group_sessions(records);
+    let path = telemetry_path(opts.file.clone(), opts.log_dir.as_deref())?;
+    let (sessions, malformed) = load_sessions(&path)?;
     let selected = select_session(&sessions, &opts)?;
     let eval = evaluate_session_group(selected, opts.last_intervals)?;
     let rows = evaluate_gates(&eval, &opts);
@@ -1052,41 +856,43 @@ mod tests {
 
     #[test]
     fn serde_json_handles_escapes_unicode_and_schema_roundtrip() -> Result<()> {
-        use crate::observability::{BackpressureSummary, TelemetrySummary, TransportSummary};
+        use crate::observability::{BackpressureSummary, TransportSummary};
         use localdesk_core::StageSummary;
 
-        let summary = TelemetrySummary {
+        let summary = TelemetryJsonRecord {
             schema_version: 1,
             ts_utc: "2026-12-13T00:00:00.000Z".into(),
-            event: "interval",
+            event: "interval".into(),
             session_id: 9,
-            version: "1.3.0",
-            role: "host",
-            mode: "persistent",
+            version: "1.3.0".into(),
+            role: "host".into(),
+            mode: "persistent".into(),
             peer: "a\"b\\c\n\u{4e2d}".into(),
             width: 1920,
             height: 1080,
-            chroma: "4:4:4",
-            encoder: "hevc_nvenc".into(),
+            chroma: "4:4:4".into(),
+            encoder: Some("hevc_nvenc".into()),
             decoder: None,
             elapsed_ms: 5000,
             window_ms: 5000,
-            encode_ms: StageSummary { p50_ms: 6.1, p95_ms: 8.25, p99_ms: 9.0 },
-            net_ms: None,
-            decode_ms: None,
-            decode_queue_ms: None,
-            decode_exec_ms: None,
-            present_ms: None,
-            total_ms: None,
+            latency_ms: Some(crate::observability::LatencyBreakdownJson {
+                encode: Some(StageSummary { p50_ms: 6.1, p95_ms: 8.25, p99_ms: 9.0 }.into()),
+                net: None,
+                decode: None,
+                decode_queue: None,
+                decode_exec: None,
+                present: None,
+                total: None,
+            }),
             clock_offset_us: 0,
             ping_min_rtt_ms: None,
             frames: 300,
-            stats_samples: 300,
-            stats_truncated: false,
+            stats_samples: Some(300),
+            stats_truncated: Some(false),
             fps: 60.0,
-            inter_frame_jitter_ms: StageSummary { p50_ms: 0.5, p95_ms: 1.5, p99_ms: 2.0 },
-            active_jitter_ms: Some(StageSummary { p50_ms: 0.4, p95_ms: 1.2, p99_ms: 1.8 }),
-            active_jitter_samples: 298,
+            inter_frame_jitter_ms: Some(StageSummary { p50_ms: 0.5, p95_ms: 1.5, p99_ms: 2.0 }.into()),
+            active_jitter_ms: Some(StageSummary { p50_ms: 0.4, p95_ms: 1.2, p99_ms: 1.8 }.into()),
+            active_jitter_samples: Some(298),
             transit_jitter_ms: None,
             backpressure: BackpressureSummary::default(),
             transport: TransportSummary::default(),
@@ -1437,41 +1243,43 @@ mod tests {
 
     #[test]
     fn active_jitter_preferred_over_polluted_raw_jitter_on_static_pause_sessions() -> Result<()> {
-        use crate::observability::{BackpressureSummary, TelemetrySummary, TransportSummary};
+        use crate::observability::{BackpressureSummary, TransportSummary};
         use localdesk_core::StageSummary;
 
-        let summary = TelemetrySummary {
+        let summary = TelemetryJsonRecord {
             schema_version: 1,
             ts_utc: "2026-12-15T10:00:00.000Z".into(),
-            event: "interval",
+            event: "interval".into(),
             session_id: 1,
-            version: "1.8.0",
-            role: "viewer",
-            mode: "sdl",
+            version: "1.8.0".into(),
+            role: "viewer".into(),
+            mode: "sdl".into(),
             peer: "10.100.50.102:9443".into(),
             width: 2560,
             height: 1440,
-            chroma: "4:4:4",
-            encoder: "hevc_nvenc".into(),
+            chroma: "4:4:4".into(),
+            encoder: Some("hevc_nvenc".into()),
             decoder: Some("hevc-cuda".into()),
             elapsed_ms: 5000,
             window_ms: 5000,
-            encode_ms: StageSummary { p50_ms: 5.0, p95_ms: 6.0, p99_ms: 7.0 },
-            net_ms: Some(StageSummary { p50_ms: 6.0, p95_ms: 10.0, p99_ms: 12.0 }),
-            decode_ms: Some(StageSummary { p50_ms: 3.0, p95_ms: 4.0, p99_ms: 5.0 }),
-            decode_queue_ms: Some(StageSummary { p50_ms: 0.1, p95_ms: 0.3, p99_ms: 0.5 }),
-            decode_exec_ms: Some(StageSummary { p50_ms: 2.9, p95_ms: 3.7, p99_ms: 4.5 }),
-            present_ms: Some(StageSummary { p50_ms: 0.9, p95_ms: 1.2, p99_ms: 1.5 }),
-            total_ms: Some(StageSummary { p50_ms: 15.0, p95_ms: 21.0, p99_ms: 25.0 }),
+            latency_ms: Some(crate::observability::LatencyBreakdownJson {
+                encode: Some(StageSummary { p50_ms: 5.0, p95_ms: 6.0, p99_ms: 7.0 }.into()),
+                net: Some(StageSummary { p50_ms: 6.0, p95_ms: 10.0, p99_ms: 12.0 }.into()),
+                decode: Some(StageSummary { p50_ms: 3.0, p95_ms: 4.0, p99_ms: 5.0 }.into()),
+                decode_queue: Some(StageSummary { p50_ms: 0.1, p95_ms: 0.3, p99_ms: 0.5 }.into()),
+                decode_exec: Some(StageSummary { p50_ms: 2.9, p95_ms: 3.7, p99_ms: 4.5 }.into()),
+                present: Some(StageSummary { p50_ms: 0.9, p95_ms: 1.2, p99_ms: 1.5 }.into()),
+                total: Some(StageSummary { p50_ms: 15.0, p95_ms: 21.0, p99_ms: 25.0 }.into()),
+            }),
             clock_offset_us: 0,
             ping_min_rtt_ms: Some(4.0),
             frames: 90,
-            stats_samples: 90,
-            stats_truncated: false,
+            stats_samples: Some(90),
+            stats_truncated: Some(false),
             fps: 18.0,
-            inter_frame_jitter_ms: StageSummary { p50_ms: 12.0, p95_ms: 850.0, p99_ms: 1200.0 },
-            active_jitter_ms: Some(StageSummary { p50_ms: 1.1, p95_ms: 3.2, p99_ms: 4.8 }),
-            active_jitter_samples: 80,
+            inter_frame_jitter_ms: Some(StageSummary { p50_ms: 12.0, p95_ms: 850.0, p99_ms: 1200.0 }.into()),
+            active_jitter_ms: Some(StageSummary { p50_ms: 1.1, p95_ms: 3.2, p99_ms: 4.8 }.into()),
+            active_jitter_samples: Some(80),
             transit_jitter_ms: None,
             backpressure: BackpressureSummary::default(),
             transport: TransportSummary::default(),

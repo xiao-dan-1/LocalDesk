@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -267,6 +267,15 @@ struct VerifyHost {
 }
 
 impl VerifyHost {
+    fn prepare(capture: Box<dyn ScreenCapturer>, encoder: EncoderPreference, chroma: ChromaFormat) -> Result<PreparedHost> {
+        prepare_host_with_capturer((Ipv4Addr::LOCALHOST, 0).into(), capture, encoder, chroma, 12_000, 60, true)
+    }
+
+    async fn finish(self, client: &ClientSession, reason: &str, label: &str) -> Result<()> {
+        client.close(reason);
+        self.shutdown_checked(label).await
+    }
+
     fn spawn(prepared: PreparedHost, persistent: bool) -> Result<Self> {
         let addr = prepared.local_addr()?;
         let fp = prepared.fingerprint().to_string();
@@ -333,7 +342,17 @@ impl Drop for VerifyHost {
     }
 }
 
+async fn video_frame(
+    video: &localdesk_transport::VideoReceiver, seconds: u64, label: &'static str,
+) -> Result<EncodedPacket> {
+    tokio::time::timeout(Duration::from_secs(seconds), video.recv_video_frame()).await.context(label)?
+}
+
 async fn ping_barrier(client: &mut ClientSession, label: &str) -> Result<f64> {
+    observe_ping(client, label, |_| {}).await
+}
+
+async fn observe_ping(client: &mut ClientSession, label: &str, mut observe: impl FnMut(ControlMsg)) -> Result<f64> {
     let t0 = Instant::now();
     client
         .control_tx
@@ -348,6 +367,7 @@ async fn ping_barrier(client: &mut ClientSession, label: &str) -> Result<f64> {
         if matches!(msg, ControlMsg::Pong { .. }) {
             return Ok(t0.elapsed().as_secs_f64() * 1000.0);
         }
+        observe(msg);
     }
 }
 
@@ -479,6 +499,15 @@ impl From<CheckRow> for VerifyCheckItem {
 }
 
 type RecordedFrames = Arc<Mutex<HashMap<u64, Vec<u8>>>>;
+
+fn recorded_quality(recorded: &RecordedFrames, seq: u64, decoded: &RawFrame) -> Result<QualityMetrics> {
+    let candidate = raw_frame_to_bgra(decoded)?;
+    let reference = recorded.lock()
+        .map_err(|_| anyhow!("recorded mutex poisoned"))?
+        .get(&seq).cloned()
+        .ok_or_else(|| anyhow!("missing recorded reference frame seq={seq}"))?;
+    Ok(evaluate_bgra_quality(&reference, &candidate, decoded.width, decoded.height))
+}
 
 struct RecordingCapturer {
     inner: FineTextCapturer,
@@ -805,15 +834,7 @@ async fn measure_text_quality(
     height: u32,
 ) -> Result<QualityMetrics> {
     let (capturer, recorded) = RecordingCapturer::new(width, height);
-    let prepared = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(capturer),
-        encoder,
-        chroma,
-        12000,
-        60,
-        true,
-    )?;
+    let prepared = VerifyHost::prepare(Box::new(capturer), encoder, chroma)?;
     let vhost = VerifyHost::spawn(prepared, false)?;
 
     let (client, welcome) = vhost.connect("verify-quality").await?;
@@ -821,32 +842,17 @@ async fn measure_text_quality(
 
     let mut target_metrics: Option<QualityMetrics> = None;
     for _ in 0..10 {
-        let pkt = tokio::time::timeout(Duration::from_secs(5), client.video.recv_video_frame())
-            .await
-            .context("timed out waiting for video frame in Suite 1")??;
+        let pkt = video_frame(&client.video, 5, "timed out waiting for video frame in Suite 1").await?;
         let seq = pkt.header.seq;
         tracing::debug!(seq, is_keyframe = pkt.header.is_keyframe, size = pkt.payload.len(), "suite3 rx");
         let decoded = decoder.decode(&pkt)?;
         if seq == 4 {
-            let cand_bgra = raw_frame_to_bgra(&decoded)?;
-            let ref_bgra = recorded
-                .lock()
-                .map_err(|_| anyhow!("recorded mutex poisoned"))?
-                .get(&seq)
-                .cloned()
-                .ok_or_else(|| anyhow!("missing recorded reference frame seq={seq}"))?;
-            target_metrics = Some(evaluate_bgra_quality(
-                &ref_bgra,
-                &cand_bgra,
-                decoded.width,
-                decoded.height,
-            ));
+            target_metrics = Some(recorded_quality(&recorded, seq, &decoded)?);
             break;
         }
     }
 
-    client.close("verify done");
-    vhost.shutdown_checked("Suite 1").await?;
+    vhost.finish(&client, "verify done", "Suite 1").await?;
 
     target_metrics.ok_or_else(|| anyhow!("never decoded target frame seq 4"))
 }
@@ -859,15 +865,7 @@ async fn measure_latency_60fps(
 ) -> Result<(localdesk_core::LatencyReport, CodecTrace, f64)> {
     let profile = crate::decode_profile::Profile::from_env()?;
     let capturer = Box::new(SyntheticCapturer::new(width, height));
-    let mut prepared = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        capturer,
-        encoder,
-        chroma,
-        12000,
-        60,
-        true,
-    )?;
+    let mut prepared = VerifyHost::prepare(capturer, encoder, chroma)?;
     let enc_trace = watch_encoder(&mut prepared);
     let vhost = VerifyHost::spawn(prepared, false)?;
 
@@ -950,15 +948,7 @@ async fn measure_pli_recovery(
     height: u32,
 ) -> Result<(f64, f64)> {
     let (capturer, recorded) = RecordingCapturer::new(width, height);
-    let prepared = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(capturer),
-        encoder,
-        chroma,
-        12000,
-        60,
-        true,
-    )?;
+    let prepared = VerifyHost::prepare(Box::new(capturer), encoder, chroma)?;
     let vhost = VerifyHost::spawn(prepared, false)?;
 
     let (mut client, welcome) = vhost.connect("verify-pli").await?;
@@ -968,9 +958,7 @@ async fn measure_pli_recovery(
     let mut recovery_result: Option<(f64, f64)> = None;
 
     for _ in 0..45 {
-        let pkt = tokio::time::timeout(Duration::from_secs(5), client.video.recv_video_frame())
-            .await
-            .context("timed out waiting for frame in Suite 3")??;
+        let pkt = video_frame(&client.video, 5, "timed out waiting for frame in Suite 3").await?;
         let seq = pkt.header.seq;
 
         // Simulate 3-frame Wi-Fi burst loss (seq 10..=12); detect the gap when
@@ -992,14 +980,7 @@ async fn measure_pli_recovery(
             if seq > 13 && pkt.header.is_keyframe {
                 let decoded = decoder.decode(&pkt)?;
                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                let cand_bgra = raw_frame_to_bgra(&decoded)?;
-                let ref_bgra = recorded
-                    .lock()
-                    .map_err(|_| anyhow!("recorded mutex poisoned"))?
-                    .get(&seq)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("missing recorded reference frame seq={seq}"))?;
-                let q = evaluate_bgra_quality(&ref_bgra, &cand_bgra, decoded.width, decoded.height);
+                let q = recorded_quality(&recorded, seq, &decoded)?;
                 recovery_result = Some((elapsed_ms, q.ssim_luma));
                 break;
             }
@@ -1010,8 +991,7 @@ async fn measure_pli_recovery(
         let _ = decoder.decode(&pkt)?;
     }
 
-    client.close("verify done");
-    vhost.shutdown_checked("Suite 3").await?;
+    vhost.finish(&client, "verify done", "Suite 3").await?;
 
     recovery_result.ok_or_else(|| anyhow!("did not receive recovery keyframe after PLI"))
 }
@@ -1125,24 +1105,14 @@ async fn measure_static_idle_frames(
 ) -> Result<(usize, usize, usize, bool)> {
     let capturer = IdleCapturer::new(width, height);
     let scene = Arc::clone(&capturer.scene);
-    let prepared = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(capturer),
-        encoder,
-        ChromaFormat::Yuv420,
-        12000,
-        60,
-        true,
-    )?;
+    let prepared = VerifyHost::prepare(Box::new(capturer), encoder, ChromaFormat::Yuv420)?;
     let vhost = VerifyHost::spawn(prepared, false)?;
 
     let (mut client, _) = vhost.connect("verify-idle").await?;
 
     let mut received = Vec::new();
     for _ in 0..3 {
-        let packet = tokio::time::timeout(Duration::from_secs(5), client.video.recv_video_frame())
-            .await
-            .context("timed out waiting for initial frames in Suite 4")??;
+        let packet = video_frame(&client.video, 5, "timed out waiting for initial frames in Suite 4").await?;
         received.push(packet.header.seq);
     }
 
@@ -1225,8 +1195,7 @@ async fn measure_static_idle_frames(
         Ok(positions)
     };
     let result = tokio::try_join!(video, controls, datagrams);
-    client.close("verify done");
-    vhost.shutdown_checked("Suite 4").await?;
+    vhost.finish(&client, "verify done", "Suite 4").await?;
     let (idle_count, (shapes, positions, hash_ok), datagram_positions) = result?;
     if datagram_positions == 0 {
         bail!("Suite 4 expected out-of-band cursor datagrams");
@@ -1338,15 +1307,7 @@ async fn measure_input_and_safety(
     height: u32,
 ) -> Result<(Vec<CheckRow>, f64)> {
     let (recorder_a, state_a) = RecordingInjector::new();
-    let prepared_a = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(SyntheticCapturer::new(width, height)),
-        encoder,
-        ChromaFormat::Yuv420,
-        12000,
-        60,
-        true,
-    )?
+    let prepared_a = VerifyHost::prepare(Box::new(SyntheticCapturer::new(width, height)), encoder, ChromaFormat::Yuv420)?
     .with_injector(Some(Box::new(recorder_a)));
     let vhost_a = VerifyHost::spawn(prepared_a, false)?;
 
@@ -1365,8 +1326,7 @@ async fn measure_input_and_safety(
         rtts_ms.push(ping_barrier(&mut client_a, "Suite 5 Phase A").await?);
     }
 
-    client_a.close("verify input phase A done");
-    vhost_a.shutdown_checked("Suite 5 Phase A").await?;
+    vhost_a.finish(&client_a, "verify input phase A done", "Suite 5 Phase A").await?;
     let input_check = {
         let guard = state_a
             .lock()
@@ -1380,15 +1340,7 @@ async fn measure_input_and_safety(
 
     // Phase B: Hard disconnect while Ctrl + A + MouseLeft are held; verify InputGuard releases all.
     let (recorder_b, state_b) = RecordingInjector::new();
-    let prepared_b = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(SyntheticCapturer::new(width, height)),
-        encoder,
-        ChromaFormat::Yuv420,
-        12000,
-        60,
-        true,
-    )?
+    let prepared_b = VerifyHost::prepare(Box::new(SyntheticCapturer::new(width, height)), encoder, ChromaFormat::Yuv420)?
     .with_injector(Some(Box::new(recorder_b)));
     let vhost_b = VerifyHost::spawn(prepared_b, false)?;
 
@@ -1460,7 +1412,7 @@ async fn measure_input_and_safety(
 async fn late_mouse_datagram_cannot_retarget_reliable_pointer_actions() -> Result<()> {
     let (recorder, state) = RecordingInjector::new();
     let prepared = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        (Ipv4Addr::LOCALHOST, 0).into(),
         Box::new(SyntheticCapturer::new(320, 192)),
         EncoderPreference::X264,
         ChromaFormat::Yuv420,
@@ -1547,8 +1499,7 @@ async fn late_mouse_datagram_cannot_retarget_reliable_pointer_actions() -> Resul
     send(3, 1, 0.25)?;
     send(5, 0, 1.0)?;
     wait_for(1.0).await?;
-    client.close("done");
-    host.shutdown_checked("pointer-order").await?;
+    host.finish(&client, "done", "pointer-order").await?;
 
     assert_eq!(
         state.lock().map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?.events,
@@ -1580,15 +1531,7 @@ async fn measure_session_lifecycle(
     let (recorder, rec_state) = RecordingInjector::new();
     let (mem_clip, clip_state) = MemoryClipboard::new();
 
-    let prepared = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(capturer),
-        encoder,
-        ChromaFormat::Yuv420,
-        12000,
-        60,
-        true,
-    )?
+    let prepared = VerifyHost::prepare(Box::new(capturer), encoder, ChromaFormat::Yuv420)?
     .with_injector(Some(Box::new(recorder)))
     .with_clipboard(Some(Box::new(mem_clip)));
 
@@ -1623,9 +1566,7 @@ async fn measure_session_lifecycle(
 
     // Takeover while LCtrl + A + MouseLeft are held on Viewer A.
     let (mut client_a, _) = vhost.connect("verify-takeover-a").await?;
-    let _ = tokio::time::timeout(Duration::from_secs(5), client_a.video.recv_video_frame())
-        .await
-        .context("Suite 6 Viewer A first frame timeout")??;
+    let _ = video_frame(&client_a.video, 5, "Suite 6 Viewer A first frame timeout").await?;
     for held in [
         InputEvent::Key {
             scancode: HID_KEY_LEFT_CTRL,
@@ -1657,9 +1598,7 @@ async fn measure_session_lifecycle(
     let mut takeover_idr = false;
     for _ in 0..2usize {
         let pkt_b =
-            tokio::time::timeout(Duration::from_secs(5), client_b.video.recv_video_frame())
-                .await
-                .context("Suite 6 Viewer B takeover frame timeout")??;
+            video_frame(&client_b.video, 5, "Suite 6 Viewer B takeover frame timeout").await?;
         if pkt_b.header.is_keyframe {
             takeover_idr = true;
         }
@@ -1686,9 +1625,7 @@ async fn measure_session_lifecycle(
     let t0 = Instant::now();
     let (mut client_c, welcome_c) = vhost.connect("verify-static-c").await?;
     let mut dec_c = decoder_for_welcome(&welcome_c)?;
-    let pkt_c = tokio::time::timeout(Duration::from_secs(5), client_c.video.recv_video_frame())
-        .await
-        .context("Suite 6 Viewer C static-desktop first frame timeout")??;
+    let pkt_c = video_frame(&client_c.video, 5, "Suite 6 Viewer C static-desktop first frame timeout").await?;
     let _ = dec_c.decode(&pkt_c)?;
     let static_ttff_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let static_idr = pkt_c.header.is_keyframe;
@@ -1702,25 +1639,11 @@ async fn measure_session_lifecycle(
             .control_tx
             .send_control(&ControlMsg::ClipboardText(v2h.clone()))
             .await?;
-        client_c
-            .control_tx
-            .send_control(&ControlMsg::Ping {
-                client_us: unix_now_us(),
-            })
-            .await?;
-        loop {
-            let msg = tokio::time::timeout(Duration::from_secs(2), client_c.control_rx.recv_control())
-                .await
-                .context("Suite 6 clipboard Ping barrier timeout")??;
-            match msg {
-                ControlMsg::Pong { .. } => break,
-                ControlMsg::ClipboardText(_) => {
-                    // Viewer->Host must never echo back to Viewer.
-                    clip_ok = false;
-                }
-                _ => {}
+        observe_ping(&mut client_c, "Suite 6 clipboard", |msg| {
+            if matches!(msg, ControlMsg::ClipboardText(_)) {
+                clip_ok = false;
             }
-        }
+        }).await?;
         {
             let guard = clip_state
                 .lock()
@@ -1780,8 +1703,7 @@ async fn measure_session_lifecycle(
         .len();
     let oversize_dropped = applied_after_oversize == applied_before_oversize && ping_ok;
 
-    client_c.close("verify suite 6 done");
-    vhost.shutdown_checked("Suite 6 persistent host").await?;
+    vhost.finish(&client_c, "verify suite 6 done", "Suite 6 persistent host").await?;
 
     Ok(vec![
         CheckRow {
@@ -1883,54 +1805,14 @@ impl ScreenCapturer for DynamicResolutionCapturer {
     }
 }
 
-async fn measure_dynamic_resolution(
-    encoder: EncoderPreference,
-    width: u32,
-    height: u32,
-) -> Result<(Vec<CheckRow>, f64)> {
-    let (alt_w, alt_h) = if width > 1920 {
-        (1920u32, 1080u32)
-    } else {
-        (1280u32, 720u32)
-    };
-    let (capturer, use_alt, recorded) = DynamicResolutionCapturer::new(width, height, alt_w, alt_h);
-    let (inj, inj_state) = RecordingInjector::new();
+fn alternate_size(width: u32) -> (u32, u32) {
+    if width > 1920 { (1920, 1080) } else { (1280, 720) }
+}
 
-    let prepared = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(capturer),
-        encoder,
-        ChromaFormat::Yuv444,
-        12000,
-        60,
-        true,
-    )?
-    .with_injector(Some(Box::new(inj)));
-    let vhost = VerifyHost::spawn(prepared, true)?;
-
-    let (mut client, welcome) = vhost.connect("verify-dynres-1").await?;
-    let mut decoder = decoder_for_welcome(&welcome)?;
-
-    // Warm up at initial resolution before switching.
-    let mut init_ok = false;
-    for _ in 0..10 {
-        let pkt = tokio::time::timeout(Duration::from_secs(3), client.video.recv_video_frame())
-            .await
-            .context("Suite 7 initial frame timeout")??;
-        let decoded = decoder.decode(&pkt)?;
-        decoder.recycle_buffer(decoded.data);
-        if decoded.width == width && decoded.height == height {
-            init_ok = true;
-            break;
-        }
-    }
-    if !init_ok {
-        bail!("Suite 7 never received initial {width}x{height} frame");
-    }
-
-    // Hold a modifier key across the resize to verify anti-stuck-key ReleaseAll runs on resize.
-    client
-        .control_tx
+async fn hold_modifier(
+    control: &mut localdesk_transport::ClientControlSender, inj_state: &Mutex<RecordingInputState>,
+) -> Result<usize> {
+    control
         .send_control(&ControlMsg::Input(InputEvent::Key {
             scancode: HID_KEY_LEFT_CTRL,
             pressed: true,
@@ -1949,23 +1831,24 @@ async fn measure_dynamic_resolution(
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    Ok(held_before)
+}
 
-    let down_started = Instant::now();
-    use_alt.store(true, Ordering::Release);
-    let mut down_ms = 0.0;
-    let mut down_idr = false;
-    let mut down_ssim = 0.0;
-    let deadline_down = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline_down {
-        let pkt = tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame())
-            .await
-            .context("Suite 7 downscale frame timeout")??;
+async fn measure_resize(
+    video: &localdesk_transport::VideoReceiver, decoder: &mut FfmpegH264Decoder,
+    recorded: &RecordedResolutionMap, use_alt: &AtomicBool, alternate: bool,
+    (width, height): (u32, u32), label: &'static str,
+) -> Result<(f64, bool, f64)> {
+    let started = Instant::now();
+    use_alt.store(alternate, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let pkt = video_frame(video, 2, label).await?;
         let seq = pkt.header.seq;
         let is_key = pkt.header.is_keyframe;
         let decoded = decoder.decode(&pkt)?;
-        if decoded.width == alt_w && decoded.height == alt_h {
-            down_ms = down_started.elapsed().as_secs_f64() * 1000.0;
-            down_idr = is_key;
+        if decoded.width == width && decoded.height == height {
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
             let cand_bgra = raw_frame_to_bgra(&decoded)?;
             decoder.recycle_buffer(decoded.data);
             let ref_entry = recorded
@@ -1974,13 +1857,56 @@ async fn measure_dynamic_resolution(
                 .get(&seq)
                 .cloned()
                 .ok_or_else(|| anyhow!("Suite 7 missing reference frame seq={seq}"))?;
-            if ref_entry.0 == alt_w && ref_entry.1 == alt_h {
-                down_ssim = evaluate_bgra_quality(&ref_entry.2, &cand_bgra, alt_w, alt_h).ssim_luma;
-            }
-            break;
+            let ssim = if ref_entry.0 == width && ref_entry.1 == height {
+                evaluate_bgra_quality(&ref_entry.2, &cand_bgra, width, height).ssim_luma
+            } else {
+                0.0
+            };
+            return Ok((elapsed, is_key, ssim));
         }
         decoder.recycle_buffer(decoded.data);
     }
+    Ok((0.0, false, 0.0))
+}
+
+async fn measure_dynamic_resolution(
+    encoder: EncoderPreference,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<CheckRow>, f64)> {
+    let (alt_w, alt_h) = alternate_size(width);
+    let (capturer, use_alt, recorded) = DynamicResolutionCapturer::new(width, height, alt_w, alt_h);
+    let (inj, inj_state) = RecordingInjector::new();
+
+    let prepared = VerifyHost::prepare(Box::new(capturer), encoder, ChromaFormat::Yuv444)?
+    .with_injector(Some(Box::new(inj)));
+    let vhost = VerifyHost::spawn(prepared, true)?;
+
+    let (mut client, welcome) = vhost.connect("verify-dynres-1").await?;
+    let mut decoder = decoder_for_welcome(&welcome)?;
+
+    // Warm up at initial resolution before switching.
+    let mut init_ok = false;
+    for _ in 0..10 {
+        let pkt = video_frame(&client.video, 3, "Suite 7 initial frame timeout").await?;
+        let decoded = decoder.decode(&pkt)?;
+        decoder.recycle_buffer(decoded.data);
+        if decoded.width == width && decoded.height == height {
+            init_ok = true;
+            break;
+        }
+    }
+    if !init_ok {
+        bail!("Suite 7 never received initial {width}x{height} frame");
+    }
+
+    // Hold a modifier key across the resize to verify anti-stuck-key ReleaseAll runs on resize.
+    let held_before = hold_modifier(&mut client.control_tx, &inj_state).await?;
+
+    let (down_ms, down_idr, down_ssim) = measure_resize(
+        &client.video, &mut decoder, &recorded, &use_alt, true, (alt_w, alt_h),
+        "Suite 7 downscale frame timeout",
+    ).await?;
 
     let (held_after_resize, release_calls) = {
         let guard = inj_state
@@ -1989,45 +1915,16 @@ async fn measure_dynamic_resolution(
         (guard.tracker.active_count(), guard.release_all_calls)
     };
 
-    let up_started = Instant::now();
-    use_alt.store(false, Ordering::Release);
-    let mut up_ms = 0.0;
-    let mut up_idr = false;
-    let mut up_ssim = 0.0;
-    let deadline_up = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline_up {
-        let pkt = tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame())
-            .await
-            .context("Suite 7 restore-res frame timeout")??;
-        let seq = pkt.header.seq;
-        let is_key = pkt.header.is_keyframe;
-        let decoded = decoder.decode(&pkt)?;
-        if decoded.width == width && decoded.height == height {
-            up_ms = up_started.elapsed().as_secs_f64() * 1000.0;
-            up_idr = is_key;
-            let cand_bgra = raw_frame_to_bgra(&decoded)?;
-            decoder.recycle_buffer(decoded.data);
-            let ref_entry = recorded
-                .lock()
-                .map_err(|_| anyhow!("Suite 7 recorded mutex poisoned"))?
-                .get(&seq)
-                .cloned()
-                .ok_or_else(|| anyhow!("Suite 7 missing reference frame seq={seq}"))?;
-            if ref_entry.0 == width && ref_entry.1 == height {
-                up_ssim = evaluate_bgra_quality(&ref_entry.2, &cand_bgra, width, height).ssim_luma;
-            }
-            break;
-        }
-        decoder.recycle_buffer(decoded.data);
-    }
+    let (up_ms, up_idr, up_ssim) = measure_resize(
+        &client.video, &mut decoder, &recorded, &use_alt, false, (width, height),
+        "Suite 7 restore-res frame timeout",
+    ).await?;
 
     // Flip once more to alternate resolution and confirm a fresh connection's `Welcome` reflects it.
     use_alt.store(true, Ordering::Release);
     let deadline_sync = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline_sync {
-        let pkt = tokio::time::timeout(Duration::from_secs(2), client.video.recv_video_frame())
-            .await
-            .context("Suite 7 welcome-sync pre-frame timeout")??;
+        let pkt = video_frame(&client.video, 2, "Suite 7 welcome-sync pre-frame timeout").await?;
         let w = pkt.header.width;
         let h = pkt.header.height;
         let decoded = decoder.decode(&pkt)?;
@@ -2043,9 +1940,7 @@ async fn measure_dynamic_resolution(
         welcome2,
         ControlMsg::Welcome { width: w2, height: h2, .. } if w2 == alt_w && h2 == alt_h
     );
-    client2.close("verify suite 7 done");
-
-    vhost.shutdown_checked("Suite 7 persistent host").await?;
+    vhost.finish(&client2, "verify suite 7 done", "Suite 7 persistent host").await?;
 
     let max_ms = down_ms.max(up_ms);
     let idr_ok = down_idr && up_idr;
@@ -2112,15 +2007,7 @@ async fn measure_congestion_and_abr(
     require_hw: bool,
 ) -> Result<Vec<CheckRow>> {
     // 1. PLI Storm Throttling over a live serve_sessions host.
-    let mut prepared = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(SyntheticCapturer::new(width, height)),
-        encoder,
-        ChromaFormat::Yuv444,
-        12_000,
-        60,
-        true,
-    )?;
+    let mut prepared = VerifyHost::prepare(Box::new(SyntheticCapturer::new(width, height)), encoder, ChromaFormat::Yuv444)?;
     let pli_trace = watch_encoder(&mut prepared);
     let vhost = VerifyHost::spawn(prepared, true)?;
     let (mut client, _) = vhost.connect("verify-pli-throttle").await?;
@@ -2172,8 +2059,7 @@ async fn measure_congestion_and_abr(
         }
     }
 
-    client.close("verify suite 8 done");
-    vhost.shutdown_checked("Suite 8").await?;
+    vhost.finish(&client, "verify suite 8 done", "Suite 8").await?;
     let pli_trace = finish_encoder_trace(pli_trace, 1 + burst_frames)?;
 
     // 2. In-place dynamic bitrate reconfiguration + post-recovery SSIM check.
@@ -2510,23 +2396,11 @@ async fn measure_multi_monitor_switch(
     width: u32,
     height: u32,
 ) -> Result<(Vec<CheckRow>, f64)> {
-    let (alt_w, alt_h) = if width > 1920 {
-        (1920u32, 1080u32)
-    } else {
-        (1280u32, 720u32)
-    };
+    let (alt_w, alt_h) = alternate_size(width);
     let (capturer, recorded) = MultiMonitorCapturer::new(width, height, alt_w, alt_h);
     let (inj, inj_state) = RecordingInjector::new();
 
-    let prepared = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(capturer),
-        encoder,
-        ChromaFormat::Yuv444,
-        12_000,
-        60,
-        true,
-    )?
+    let prepared = VerifyHost::prepare(Box::new(capturer), encoder, ChromaFormat::Yuv444)?
     .with_injector(Some(Box::new(inj)));
     let vhost = VerifyHost::spawn(prepared, true)?;
 
@@ -2560,9 +2434,7 @@ async fn measure_multi_monitor_switch(
     let mut init_frame_ok = false;
     let mut last_seq: Option<u64> = None;
     for _ in 0..8 {
-        let pkt = tokio::time::timeout(Duration::from_secs(3), client.video.recv_video_frame())
-            .await
-            .context("Suite 9 initial frame timeout")??;
+        let pkt = video_frame(&client.video, 3, "Suite 9 initial frame timeout").await?;
         if let Some(prev) = last_seq {
             if pkt.header.seq <= prev {
                 bail!("Suite 9 initial non-monotonic seq: got {} after {prev}", pkt.header.seq);
@@ -2581,26 +2453,7 @@ async fn measure_multi_monitor_switch(
     }
 
     // Hold a modifier key before switching to confirm anti-stuck-key ReleaseAll fires.
-    client
-        .control_tx
-        .send_control(&ControlMsg::Input(InputEvent::Key {
-            scancode: HID_KEY_LEFT_CTRL,
-            pressed: true,
-        }))
-        .await?;
-    let held_deadline = Instant::now() + Duration::from_secs(1);
-    let mut held_before = 0usize;
-    while Instant::now() < held_deadline {
-        held_before = inj_state
-            .lock()
-            .map_err(|_| anyhow!("RecordingInjector mutex poisoned"))?
-            .tracker
-            .active_count();
-        if held_before == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let held_before = hold_modifier(&mut client.control_tx, &inj_state).await?;
 
     client
         .control_tx
@@ -2738,24 +2591,14 @@ async fn measure_idle_suspend_and_image_clipboard(
         paused: Arc::clone(&paused_flag),
         emitted: 0,
     };
-    let prepared_a = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(capturer),
-        encoder,
-        ChromaFormat::Yuv444,
-        12_000,
-        60,
-        true,
-    )?;
+    let prepared_a = VerifyHost::prepare(Box::new(capturer), encoder, ChromaFormat::Yuv444)?;
     let vhost_a = VerifyHost::spawn(prepared_a, true)?;
 
     tokio::time::sleep(Duration::from_millis(80)).await;
     let idle_suspended = transitions.lock().ok().is_some_and(|g| g.as_slice() == [false]);
 
     let (mut client_a, _) = vhost_a.connect("verify-suspend").await?;
-    let init_pkt = tokio::time::timeout(Duration::from_secs(3), client_a.video.recv_video_frame())
-        .await
-        .context("Suite 10 initial frame timeout")??;
+    let init_pkt = video_frame(&client_a.video, 3, "Suite 10 initial frame timeout").await?;
     let init_seq = init_pkt.header.seq;
     let connect_resumed = transitions
         .lock()
@@ -2785,9 +2628,7 @@ async fn measure_idle_suspend_and_image_clipboard(
         .control_tx
         .send_control(&ControlMsg::SetStreaming { paused: false })
         .await?;
-    let resume_pkt = tokio::time::timeout(Duration::from_secs(2), client_a.video.recv_video_frame())
-        .await
-        .context("Suite 10 resume IDR timeout")??;
+    let resume_pkt = video_frame(&client_a.video, 2, "Suite 10 resume IDR timeout").await?;
     let resume_ttff_ms = resume_started.elapsed().as_secs_f64() * 1000.0;
     let resume_idr_ok = resume_pkt.header.is_keyframe && resume_pkt.header.seq > init_seq;
 
@@ -2830,22 +2671,12 @@ async fn measure_idle_suspend_and_image_clipboard(
     let png_h2v = encode_bgra_to_png(1920, 1080, &ref_b)?;
 
     let (mem_clip, clip_state) = MemoryClipboard::new();
-    let prepared_b = prepare_host_with_capturer(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        Box::new(SyntheticCapturer::new(width, height)),
-        encoder,
-        ChromaFormat::Yuv444,
-        12_000,
-        60,
-        true,
-    )?
+    let prepared_b = VerifyHost::prepare(Box::new(SyntheticCapturer::new(width, height)), encoder, ChromaFormat::Yuv444)?
     .with_clipboard(Some(Box::new(mem_clip)));
     let vhost_b = VerifyHost::spawn(prepared_b, true)?;
 
     let (mut client_b, _) = vhost_b.connect("verify-img-clip").await?;
-    let _ = tokio::time::timeout(Duration::from_secs(3), client_b.video.recv_video_frame())
-        .await
-        .context("Suite 10 Part B warmup frame timeout")??;
+    let _ = video_frame(&client_b.video, 3, "Suite 10 Part B warmup frame timeout").await?;
     let bulk_tx = client_b.bulk_sender();
     let bulk_rx = client_b.bulk_receiver();
 

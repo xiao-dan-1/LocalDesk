@@ -315,11 +315,8 @@ impl Activation {
     }
 
     fn parse(line: &[u8]) -> Result<Self, IpcError> {
-        // Struct deserialization also accepts positional arrays. Require the protocol object.
-        if !line.trim_ascii_start().starts_with(b"{") {
-            return Err(IpcError::BadRequest);
-        }
-        let request: Self = serde_json::from_slice(line).map_err(|_| IpcError::BadRequest)?;
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        let request: Self = serde_json::from_slice(object_body(body)?).map_err(|_| IpcError::BadRequest)?;
         request.validate()?;
         Ok(request)
     }

@@ -2,7 +2,7 @@
 
 use crate::observability::{
     chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
-    BackpressureSummary, TelemetrySummary, TransportSummary, SESSION_STATS_CAPACITY,
+    BackpressureSummary, TelemetryJsonRecord, TransportSummary, SESSION_STATS_CAPACITY,
 };
 use localdesk_core::{LatencyStats, StageSummary};
 use localdesk_proto::{ChromaFormat, VideoFrameHeader};
@@ -117,7 +117,7 @@ impl HostTelemetryRecorder {
         sent: SentVideoStats<'_>,
         counters: HostCounterSnapshot,
         quic_delta: QuicStatsSnapshot,
-    ) -> TelemetrySummary {
+    ) -> TelemetryJsonRecord {
         let SentVideoStats { frames, bytes, idr, stats } = sent;
         let rep = stats.report();
         let encode_ms: StageSummary = rep.as_ref().map(|r| r.encode).unwrap_or_default();
@@ -131,41 +131,43 @@ impl HostTelemetryRecorder {
         let stats_samples = stats.len() as u64;
         let stats_truncated = frames > stats_samples;
 
-        TelemetrySummary {
+        TelemetryJsonRecord {
             schema_version: 1,
             ts_utc: format_utc_rfc3339_ms(unix_now_ms()),
-            event,
+            event: event.into(),
             session_id: self.session_id,
-            version: env!("CARGO_PKG_VERSION"),
-            role: "host",
-            mode: self.mode,
+            version: env!("CARGO_PKG_VERSION").into(),
+            role: "host".into(),
+            mode: self.mode.into(),
             peer: self.peer.clone(),
             width: self.meta.width,
             height: self.meta.height,
-            chroma: chroma_tag(self.meta.chroma),
-            encoder: self
+            chroma: chroma_tag(self.meta.chroma).into(),
+            encoder: Some(self
                 .counters
                 .current_encoder_name()
-                .map_or_else(|| self.meta.encoder.clone(), Into::into),
+                .map_or_else(|| self.meta.encoder.clone(), Into::into)),
             decoder: None,
             elapsed_ms,
             window_ms,
-            encode_ms,
-            net_ms: None,
-            decode_ms: None,
-            decode_queue_ms: None,
-            decode_exec_ms: None,
-            present_ms: None,
-            total_ms: None,
+            latency_ms: Some(crate::observability::LatencyBreakdownJson {
+                encode: Some(encode_ms.into()),
+                net: None,
+                decode: None,
+                decode_queue: None,
+                decode_exec: None,
+                present: None,
+                total: None,
+            }),
             clock_offset_us: 0,
             ping_min_rtt_ms: None,
             frames,
-            stats_samples,
-            stats_truncated,
+            stats_samples: Some(stats_samples),
+            stats_truncated: Some(stats_truncated),
             fps,
-            inter_frame_jitter_ms: jitter_ms,
-            active_jitter_ms,
-            active_jitter_samples,
+            inter_frame_jitter_ms: Some(jitter_ms.into()),
+            active_jitter_ms: active_jitter_ms.map(Into::into),
+            active_jitter_samples: Some(active_jitter_samples),
             // Host present_us is send completion, not a Viewer presentation.
             transit_jitter_ms: None,
             backpressure: BackpressureSummary {

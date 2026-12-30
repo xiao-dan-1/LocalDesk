@@ -201,7 +201,7 @@ pub(crate) fn classify_center_patch(frame: &RawFrame) -> Result<PatchColor> {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LatencyPercentiles {
     pub count: usize,
     pub p50_ms: f64,
@@ -215,8 +215,7 @@ impl LatencyPercentiles {
         if samples.is_empty() {
             return None;
         }
-        let mut sorted = samples.to_vec();
-        sorted.sort_by(|a, b| a.total_cmp(b));
+        let sorted = crate::statistics::sorted(samples);
         Some(Self {
             count: sorted.len(),
             p50_ms: percentile_f64(&sorted, 0.50),
@@ -250,60 +249,30 @@ pub(crate) fn summarize_smoothness(dt_ms: &[f64], duration_secs: f64) -> Smoothn
     let frames = dt_ms.len().saturating_add(1);
     let dur = duration_secs.max(0.001);
     let avg_fps = frames as f64 / dur;
-    if dt_ms.is_empty() {
-        return SmoothnessSummary {
-            frames,
-            duration_secs: dur,
-            avg_fps,
-            fps_5pct_low: 0.0,
-            fps_1pct_low: 0.0,
-            dt_p50_ms: 0.0,
-            dt_p95_ms: 0.0,
-            dt_p99_ms: 0.0,
-            dt_max_ms: 0.0,
-            jitter_p50_ms: 0.0,
-            jitter_p95_ms: 0.0,
-            jitter_max_ms: 0.0,
-            stutter_gt25_pct: 0.0,
-            stutter_gt33_pct: 0.0,
-            stutter_gt50_pct: 0.0,
-        };
-    }
-
-    let mut sorted_dt = dt_ms.to_vec();
-    sorted_dt.sort_by(|a, b| a.total_cmp(b));
-    let dt_p50 = percentile_f64(&sorted_dt, 0.50);
-    let dt_p95 = percentile_f64(&sorted_dt, 0.95);
-    let dt_p99 = percentile_f64(&sorted_dt, 0.99);
-    let dt_max = *sorted_dt.last().unwrap_or(&0.0);
-
-    let mut jitters: Vec<f64> = dt_ms.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
-    jitters.sort_by(|a, b| a.total_cmp(b));
-    let jit_p50 = percentile_f64(&jitters, 0.50);
-    let jit_p95 = percentile_f64(&jitters, 0.95);
-    let jit_max = *jitters.last().unwrap_or(&0.0);
-
-    let n = dt_ms.len() as f64;
-    let gt25 = dt_ms.iter().filter(|&&d| d > 25.0).count() as f64 * 100.0 / n;
-    let gt33 = dt_ms.iter().filter(|&&d| d > 33.33).count() as f64 * 100.0 / n;
-    let gt50 = dt_ms.iter().filter(|&&d| d > 50.0).count() as f64 * 100.0 / n;
+    let dt = LatencyPercentiles::from_samples(dt_ms).unwrap_or_default();
+    let jitters: Vec<_> = dt_ms.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+    let jitter = LatencyPercentiles::from_samples(&jitters).unwrap_or_default();
+    let share = |limit| {
+        dt_ms.iter().filter(|&&d| d > limit).count() as f64 * 100.0 / dt_ms.len().max(1) as f64
+    };
+    let fps = |ms| if ms > 0.0 { 1000.0 / ms } else { 0.0 };
 
     SmoothnessSummary {
         frames,
         duration_secs: dur,
         avg_fps,
-        fps_5pct_low: if dt_p95 > 0.0 { 1000.0 / dt_p95 } else { 0.0 },
-        fps_1pct_low: if dt_p99 > 0.0 { 1000.0 / dt_p99 } else { 0.0 },
-        dt_p50_ms: dt_p50,
-        dt_p95_ms: dt_p95,
-        dt_p99_ms: dt_p99,
-        dt_max_ms: dt_max,
-        jitter_p50_ms: jit_p50,
-        jitter_p95_ms: jit_p95,
-        jitter_max_ms: jit_max,
-        stutter_gt25_pct: gt25,
-        stutter_gt33_pct: gt33,
-        stutter_gt50_pct: gt50,
+        fps_5pct_low: fps(dt.p95_ms),
+        fps_1pct_low: fps(dt.p99_ms),
+        dt_p50_ms: dt.p50_ms,
+        dt_p95_ms: dt.p95_ms,
+        dt_p99_ms: dt.p99_ms,
+        dt_max_ms: dt.max_ms,
+        jitter_p50_ms: jitter.p50_ms,
+        jitter_p95_ms: jitter.p95_ms,
+        jitter_max_ms: jitter.max_ms,
+        stutter_gt25_pct: share(25.0),
+        stutter_gt33_pct: share(33.33),
+        stutter_gt50_pct: share(50.0),
     }
 }
 
@@ -956,19 +925,17 @@ fn print_bench_remote_report(r: &BenchRemoteReport) {
         r.datagrams_enabled
     );
     println!("--------------------------------------------------------------------------------------");
+    let print_probe = |name: &str, p: &LatencyPercentiles, timeouts, pad: &str| {
+        println!("{name} (n={}, timeouts={timeouts}){pad}: P50={:.2}ms  P95={:.2}ms  P99={:.2}ms  max={:.2}ms",
+            p.count, p.p50_ms, p.p95_ms, p.p99_ms, p.max_ms);
+    };
     if let Some(ref c) = r.cursor_rtt {
-        println!(
-            "Phase A | Cursor-RTT (n={}, timeouts={})       : P50={:.2}ms  P95={:.2}ms  P99={:.2}ms  max={:.2}ms",
-            c.count, r.cursor_timeouts, c.p50_ms, c.p95_ms, c.p99_ms, c.max_ms
-        );
+        print_probe("Phase A | Cursor-RTT", c, r.cursor_timeouts, "       ");
     } else {
         println!("Phase A | Cursor-RTT (timeouts={})            : NO_SAMPLES", r.cursor_timeouts);
     }
     if let Some(ref m) = r.motion_to_photon {
-        println!(
-            "Phase B | Motion-to-Photon (n={}, timeouts={}) : P50={:.2}ms  P95={:.2}ms  P99={:.2}ms  max={:.2}ms",
-            m.count, r.mtp_timeouts, m.p50_ms, m.p95_ms, m.p99_ms, m.max_ms
-        );
+        print_probe("Phase B | Motion-to-Photon", m, r.mtp_timeouts, " ");
         if let Some(ref b) = r.mtp_breakdown {
             let fmt = |opt: &Option<LatencyPercentiles>| -> String {
                 opt.as_ref()

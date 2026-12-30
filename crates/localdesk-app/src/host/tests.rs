@@ -1390,8 +1390,8 @@ fn bug21_stats_truncated_tracks_overflow_accurately() {
         HostCounterSnapshot::default(),
         QuicStatsSnapshot::default(),
     );
-    assert_eq!(win_sum.stats_samples, 600);
-    assert!(win_sum.stats_truncated);
+    assert_eq!(win_sum.stats_samples, Some(600));
+    assert_eq!(win_sum.stats_truncated, Some(true));
 
     let ses_sum = rec.build_summary(
         "session_end",
@@ -1406,8 +1406,8 @@ fn bug21_stats_truncated_tracks_overflow_accurately() {
         HostCounterSnapshot::default(),
         QuicStatsSnapshot::default(),
     );
-    assert_eq!(ses_sum.stats_samples, 650);
-    assert!(!ses_sum.stats_truncated);
+    assert_eq!(ses_sum.stats_samples, Some(650));
+    assert_eq!(ses_sum.stats_truncated, Some(false));
 }
 
 #[test]

@@ -7,7 +7,7 @@ use rsmpeg::avutil::AVFrame;
 use rsmpeg::ffi;
 use rsmpeg::UnsafeDerefMut;
 use std::ffi::c_void;
-use std::slice;
+use super::csc::{copy_rows, YuvPlane};
 use std::sync::Arc;
 
 fn checked_bgra_row_bytes(width: u32, height: u32, stride: u32, len: usize) -> Result<usize> {
@@ -88,30 +88,20 @@ pub(super) fn shared_bgra_frame(frame: &Arc<CapturedFrame>) -> Result<Option<AVF
 pub(super) fn copy_bgra_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
     let row_bytes =
         checked_bgra_row_bytes(frame.width, frame.height, frame.stride, frame.data.len())?;
-    let src_stride = frame.stride as usize;
-    let rows = frame.height as usize;
-    let dst_ptr = dst.data[0];
-    let dst_stride = usize::try_from(dst.linesize[0])
-        .map_err(|_| anyhow!("negative AVFrame linesize {}", dst.linesize[0]))?;
-    if dst_ptr.is_null() || dst_stride < row_bytes {
-        bail!("invalid destination AVFrame BGRA plane");
+    write_plane(dst, 0, &frame.data, frame.stride as usize, row_bytes, frame.height as usize)
+}
+
+/// The caller supplies a writable FFmpeg frame allocated for this format.
+pub(super) fn write_plane(
+    dst: &mut AVFrame, i: usize, data: &[u8], stride: usize, width: usize, height: usize,
+) -> Result<()> {
+    let pitch = usize::try_from(dst.linesize[i])?;
+    if height > usize::try_from(dst.height)? {
+        bail!("short destination frame");
     }
-    if src_stride == row_bytes && dst_stride == row_bytes {
-        // SAFETY: `dst_ptr` is valid for `rows * row_bytes` bytes.
-        unsafe {
-            slice::from_raw_parts_mut(dst_ptr, rows * row_bytes)
-                .copy_from_slice(&frame.data[..rows * row_bytes]);
-        }
-    } else {
-        for y in 0..rows {
-            let src_row = &frame.data[y * src_stride..y * src_stride + row_bytes];
-            // SAFETY: `dst_ptr` has `dst_stride` bytes per row for `rows` rows.
-            let dst_row =
-                unsafe { slice::from_raw_parts_mut(dst_ptr.add(y * dst_stride), row_bytes) };
-            dst_row.copy_from_slice(src_row);
-        }
-    }
-    Ok(())
+    // SAFETY: FFmpeg allocated the target plane; copy_rows checks the pointer,
+    // pitch and source span before copying from independent CPU storage.
+    unsafe { copy_rows(YuvPlane { data, stride }, dst.data[i], pitch, width, height) }
 }
 
 pub(super) fn copy_i420_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Result<()> {
@@ -129,41 +119,14 @@ pub(super) fn copy_i420_into_avframe(frame: &RawFrame, dst: &mut AVFrame) -> Res
     let y_len = w
         .checked_mul(h)
         .ok_or_else(|| anyhow!("I420 dimension overflow"))?;
-    let expected = y_len + 2 * uv_w * uv_h;
+    let uv_len = y_len / 4;
+    let expected = y_len.checked_add(2 * uv_len).ok_or_else(|| anyhow!("I420 size overflow"))?;
     if frame.data.len() < expected {
         bail!("I420 frame smaller than expected");
     }
-
-    let src_y = &frame.data[..y_len];
-    let src_u = &frame.data[y_len..y_len + uv_w * uv_h];
-    let src_v = &frame.data[y_len + uv_w * uv_h..expected];
-
-    for (plane, req_row) in [(0usize, w), (1, uv_w), (2, uv_w)] {
-        let ls = usize::try_from(dst.linesize[plane])
-            .map_err(|_| anyhow!("negative AVFrame linesize on plane {plane}"))?;
-        if dst.data[plane].is_null() || ls < req_row {
-            bail!("invalid destination AVFrame I420 plane {plane}");
-        }
-    }
-
-    unsafe {
-        copy_plane_to_avframe(src_y, w, h, dst.data[0], dst.linesize[0] as usize);
-        copy_plane_to_avframe(src_u, uv_w, uv_h, dst.data[1], dst.linesize[1] as usize);
-        copy_plane_to_avframe(src_v, uv_w, uv_h, dst.data[2], dst.linesize[2] as usize);
-    }
-    Ok(())
-}
-
-unsafe fn copy_plane_to_avframe(
-    src: &[u8],
-    row_bytes: usize,
-    rows: usize,
-    dst_ptr: *mut u8,
-    dst_stride: usize,
-) {
-    for y in 0..rows {
-        let src_row = &src[y * row_bytes..(y + 1) * row_bytes];
-        let dst_row = unsafe { slice::from_raw_parts_mut(dst_ptr.add(y * dst_stride), row_bytes) };
-        dst_row.copy_from_slice(src_row);
-    }
+    let (y, uv) = frame.data[..expected].split_at(y_len);
+    let (u, v) = uv.split_at(uv_len);
+    write_plane(dst, 0, y, w, w, h)?;
+    write_plane(dst, 1, u, uv_w, uv_w, uv_h)?;
+    write_plane(dst, 2, v, uv_w, uv_w, uv_h)
 }

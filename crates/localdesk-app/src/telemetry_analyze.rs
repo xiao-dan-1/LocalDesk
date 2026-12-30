@@ -10,6 +10,7 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::observability::StageSummaryJson;
+use crate::statistics::{median, percentile_nearest};
 use crate::telemetry_check::{SessionGroup, TelemetryRecord, WindowKind};
 
 #[derive(Debug, Clone, Default)]
@@ -238,25 +239,7 @@ fn select_group<'a>(
     role: Option<&str>,
     session_id: Option<u64>,
 ) -> Result<&'a SessionGroup> {
-    groups
-        .iter()
-        .filter(|group| {
-            let Some(first) = group.records.first() else {
-                return false;
-            };
-            if let Some(role) = role {
-                if first.role != role {
-                    return false;
-                }
-            }
-            if let Some(sid) = session_id {
-                if first.session_id != sid {
-                    return false;
-                }
-            }
-            true
-        })
-        .max_by_key(|group| group.last_seq)
+    crate::telemetry_check::latest_group(groups, role, session_id, None)
         .ok_or_else(|| {
             anyhow!(
                 "no matching session found (role={}, session_id={})",
@@ -273,15 +256,7 @@ fn load_report(
     role: Option<&str>,
     session_id: Option<u64>,
 ) -> Result<AnalysisReport> {
-    let (records, malformed) = crate::telemetry_check::load_telemetry_records(path)?;
-    if records.is_empty() {
-        anyhow::bail!(
-            "no valid telemetry records in {} ({} malformed lines)",
-            path.display(),
-            malformed
-        );
-    }
-    let groups = crate::telemetry_check::group_sessions(records);
+    let (groups, _) = crate::telemetry_check::load_sessions(path)?;
     let group = select_group(&groups, role, session_id)
         .map_err(|err| anyhow::anyhow!("{err} in {}", path.display()))?;
     let report = analyze_windows(&path.display().to_string(), group);
@@ -295,10 +270,7 @@ fn load_report(
 }
 
 pub fn run_analyze_telemetry(opts: AnalyzeOptions) -> Result<()> {
-    let path = match opts.file {
-        Some(ref p) => p.clone(),
-        None => crate::telemetry_check::discover_telemetry_file(opts.log_dir.as_deref())?,
-    };
+    let path = crate::telemetry_check::telemetry_path(opts.file, opts.log_dir.as_deref())?;
     let report = load_report(&path, opts.role.as_deref(), opts.session_id)?;
 
     if let Some(compare_path) = opts.compare.as_ref() {
@@ -632,44 +604,13 @@ fn stage_median(
     median(&values)
 }
 
-fn median(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len();
-    if n % 2 == 1 {
-        Some(sorted[n / 2])
-    } else {
-        Some((sorted[n / 2 - 1] + sorted[n / 2]) / 2.0)
-    }
-}
-
-fn percentile_nearest(values: &[f64], pct: f64) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let rank = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
-    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
-    Some(sorted[idx])
-}
-
 fn stage_summary(
     stage: &str,
     active: &[&TelemetryRecord],
     get: impl Fn(&TelemetryRecord) -> Option<StageSummaryJson>,
 ) -> StageSummary {
-    let p50: Vec<f64> = active
-        .iter()
-        .filter_map(|r| get(r).and_then(|s| s.p50))
-        .collect();
-    let p95: Vec<f64> = active
-        .iter()
-        .filter_map(|r| get(r).and_then(|s| s.p95))
-        .collect();
+    let p50 = stage_values(active, &get, |s| s.p50);
+    let p95 = stage_values(active, get, |s| s.p95);
     StageSummary {
         stage: stage.to_string(),
         p50_median: median(&p50),
@@ -703,33 +644,6 @@ fn analyze_windows(source_file: &str, group: &SessionGroup) -> AnalysisReport {
         .first()
         .copied()
         .or_else(|| group.records.first());
-    let (role, mode, session_id, version, peer, width, height, chroma, encoder, decoder) = match meta {
-        Some(r) => (
-            r.role.clone(),
-            r.mode.clone(),
-            r.session_id,
-            r.version.clone(),
-            r.peer.clone(),
-            r.width,
-            r.height,
-            r.chroma.clone(),
-            r.encoder.clone(),
-            r.decoder.clone(),
-        ),
-        None => (
-            String::new(),
-            String::new(),
-            0,
-            String::new(),
-            String::new(),
-            0,
-            0,
-            String::new(),
-            None,
-            None,
-        ),
-    };
-
     let stages = vec![
         stage_summary("encode", &active, |r| Some(r.encode)),
         stage_summary("net", &active, |r| r.net),
@@ -772,17 +686,17 @@ fn analyze_windows(source_file: &str, group: &SessionGroup) -> AnalysisReport {
 
     let mut report = AnalysisReport {
         file: source_file.to_string(),
-        role,
-        mode,
-        session_id,
-        version,
-        peer,
-        width,
-        height,
-        chroma,
-        encoder,
-        decoder,
-        total_windows: total_windows_refs(&intervals),
+        role: meta.map(|r| r.role.clone()).unwrap_or_default(),
+        mode: meta.map(|r| r.mode.clone()).unwrap_or_default(),
+        session_id: meta.map_or(0, |r| r.session_id),
+        version: meta.map(|r| r.version.clone()).unwrap_or_default(),
+        peer: meta.map(|r| r.peer.clone()).unwrap_or_default(),
+        width: meta.map_or(0, |r| r.width),
+        height: meta.map_or(0, |r| r.height),
+        chroma: meta.map(|r| r.chroma.clone()).unwrap_or_default(),
+        encoder: meta.and_then(|r| r.encoder.clone()),
+        decoder: meta.and_then(|r| r.decoder.clone()),
+        total_windows: intervals.len(),
         active_windows: active.len(),
         frames,
         stages,
@@ -812,10 +726,6 @@ fn analyze_windows(source_file: &str, group: &SessionGroup) -> AnalysisReport {
     report.bottleneck = bottleneck;
     report.bottleneck_evidence = evidence;
     report
-}
-
-fn total_windows_refs(records: &[&TelemetryRecord]) -> usize {
-    records.len()
 }
 
 #[cfg(test)]

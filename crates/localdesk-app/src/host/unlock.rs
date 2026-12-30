@@ -5,27 +5,15 @@ use localdesk_capture_linux::{can_unlock_via_gdm, is_gnome_screen_locked, unlock
 use localdesk_core::CaptureAvailabilityState;
 use localdesk_proto::{unix_now_us, ControlMsg};
 use localdesk_transport::HostSession;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 pub(crate) struct PasswordScrub<'a>(pub(crate) &'a mut str);
 
-fn scrub_utf8_bytes(secret: &mut str) {
-    // SAFETY: the exclusive slice stays valid throughout the writes. All zero
-    // bytes are valid UTF-8, and volatile stores survive dead-store elimination.
-    unsafe {
-        for byte in secret.as_bytes_mut() {
-            std::ptr::write_volatile(byte, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
-}
-
 impl Drop for PasswordScrub<'_> {
     fn drop(&mut self) {
-        scrub_utf8_bytes(self.0);
+        localdesk_proto::zeroize_volatile_str(self.0);
     }
 }
 

@@ -7,23 +7,29 @@ use std::slice;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-pub(super) unsafe fn copy_plane_from_avframe(
-    src_ptr: *const u8,
-    src_stride: usize,
-    row_bytes: usize,
-    rows: usize,
-    dst: &mut [u8],
-) {
-    if src_stride == row_bytes {
-        let len = row_bytes * rows;
-        let src = unsafe { slice::from_raw_parts(src_ptr, len) };
-        dst[..len].copy_from_slice(src);
-        return;
+/// Copy active pixels only. Both spans must come from disjoint allocations.
+/// SAFETY: dst must be writable for the supplied rows and positive stride.
+pub(super) unsafe fn copy_rows(
+    src: YuvPlane<'_>, dst: *mut u8, pitch: usize, width: usize, height: usize,
+) -> Result<()> {
+    let needed = plane_len(width, height, src.stride)?;
+    plane_len(width, height, pitch)?;
+    if dst.is_null() || src.data.len() < needed {
+        bail!("missing or truncated plane");
     }
-    for y in 0..rows {
-        let src_row = unsafe { slice::from_raw_parts(src_ptr.add(y * src_stride), row_bytes) };
-        dst[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+    let (rows, bytes) = if src.stride == width && pitch == width {
+        (1, needed)
+    } else {
+        (height, width)
+    };
+    for row in 0..rows {
+        // SAFETY: checked spans above, no references to uninitialized FFmpeg padding.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.data.as_ptr().add(row * src.stride),
+                dst.add(row * pitch), bytes);
+        }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

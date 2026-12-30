@@ -2,7 +2,7 @@
 
 use crate::observability::{
     chroma_tag, emit_telemetry, format_utc_rfc3339_ms, log_dropped_events, unix_now_ms,
-    BackpressureSummary, TelemetrySummary, TransportSummary, SESSION_STATS_CAPACITY,
+    BackpressureSummary, TelemetryJsonRecord, TransportSummary, SESSION_STATS_CAPACITY,
     TELEMETRY_INTERVAL,
 };
 use crate::osd::OsdSourceSnapshot;
@@ -233,7 +233,7 @@ impl ViewerTelemetryRecorder {
         emit_telemetry(&summary);
     }
 
-    fn build_summary(&self, input: ViewerSummaryInput<'_>) -> TelemetrySummary {
+    fn build_summary(&self, input: ViewerSummaryInput<'_>) -> TelemetryJsonRecord {
         let ViewerSummaryInput {
             event,
             elapsed_ms,
@@ -264,39 +264,41 @@ impl ViewerTelemetryRecorder {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "unknown".to_string());
-        TelemetrySummary {
+        TelemetryJsonRecord {
             schema_version: 1,
             ts_utc: format_utc_rfc3339_ms(unix_now_ms()),
-            event,
+            event: event.into(),
             session_id: self.session_id,
-            version: env!("CARGO_PKG_VERSION"),
-            role: "viewer",
-            mode: self.mode,
+            version: env!("CARGO_PKG_VERSION").into(),
+            role: "viewer".into(),
+            mode: self.mode.into(),
             peer: self.meta.peer.clone(),
             width: self.meta.width,
             height: self.meta.height,
-            chroma: chroma_tag(self.meta.chroma),
-            encoder: self.meta.encoder.clone(),
+            chroma: chroma_tag(self.meta.chroma).into(),
+            encoder: Some(self.meta.encoder.clone()),
             decoder: Some(decoder_name),
             elapsed_ms,
             window_ms,
-            encode_ms,
-            net_ms,
-            decode_ms,
-            decode_queue_ms,
-            decode_exec_ms,
-            present_ms,
-            total_ms,
+            latency_ms: Some(crate::observability::LatencyBreakdownJson {
+                encode: Some(encode_ms.into()),
+                net: net_ms.map(Into::into),
+                decode: decode_ms.map(Into::into),
+                decode_queue: decode_queue_ms.map(Into::into),
+                decode_exec: decode_exec_ms.map(Into::into),
+                present: present_ms.map(Into::into),
+                total: total_ms.map(Into::into),
+            }),
             clock_offset_us: self.clock_offset_us.load(Ordering::Acquire),
             ping_min_rtt_ms,
             frames,
-            stats_samples,
-            stats_truncated,
+            stats_samples: Some(stats_samples),
+            stats_truncated: Some(stats_truncated),
             fps,
-            inter_frame_jitter_ms,
-            active_jitter_ms,
-            active_jitter_samples,
-            transit_jitter_ms: rep.and_then(|r| r.transit_jitter),
+            inter_frame_jitter_ms: Some(inter_frame_jitter_ms.into()),
+            active_jitter_ms: active_jitter_ms.map(Into::into),
+            active_jitter_samples: Some(active_jitter_samples),
+            transit_jitter_ms: rep.and_then(|r| r.transit_jitter).map(Into::into),
             backpressure,
             transport,
             log_dropped_events: log_dropped_events(),

@@ -512,7 +512,7 @@ pub fn log_dropped_events() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn emit_telemetry(summary: &TelemetrySummary) {
+pub fn emit_telemetry(summary: &TelemetryJsonRecord) {
     let Some(lock) = TELEMETRY_WRITER.get() else {
         return;
     };
@@ -607,45 +607,6 @@ impl TransportSummary {
             quic_udp_rx_bytes: quic.udp_rx_bytes,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct TelemetrySummary {
-    pub schema_version: u32,
-    pub ts_utc: String,
-    pub event: &'static str,
-    pub session_id: u64,
-    pub version: &'static str,
-    pub role: &'static str,
-    pub mode: &'static str,
-    pub peer: String,
-    pub width: u32,
-    pub height: u32,
-    pub chroma: &'static str,
-    pub encoder: String,
-    pub decoder: Option<String>,
-    pub elapsed_ms: u64,
-    pub window_ms: u64,
-    pub encode_ms: StageSummary,
-    pub net_ms: Option<StageSummary>,
-    pub decode_ms: Option<StageSummary>,
-    pub decode_queue_ms: Option<StageSummary>,
-    pub decode_exec_ms: Option<StageSummary>,
-    pub present_ms: Option<StageSummary>,
-    pub total_ms: Option<StageSummary>,
-    pub clock_offset_us: i64,
-    pub ping_min_rtt_ms: Option<f64>,
-    pub frames: u64,
-    pub stats_samples: u64,
-    pub stats_truncated: bool,
-    pub fps: f64,
-    pub inter_frame_jitter_ms: StageSummary,
-    pub active_jitter_ms: Option<StageSummary>,
-    pub active_jitter_samples: u64,
-    pub transit_jitter_ms: Option<StageSummary>,
-    pub backpressure: BackpressureSummary,
-    pub transport: TransportSummary,
-    pub log_dropped_events: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -775,53 +736,11 @@ impl serde_json::ser::Formatter for TwoDecimalFormatter {
     }
 }
 
-impl TelemetrySummary {
-    fn to_wire_record(&self) -> TelemetryJsonRecord {
-        TelemetryJsonRecord {
-            schema_version: self.schema_version,
-            ts_utc: self.ts_utc.clone(),
-            event: self.event.to_string(),
-            session_id: self.session_id,
-            version: self.version.to_string(),
-            role: self.role.to_string(),
-            mode: self.mode.to_string(),
-            peer: self.peer.clone(),
-            width: self.width,
-            height: self.height,
-            chroma: self.chroma.to_string(),
-            encoder: Some(self.encoder.clone()),
-            decoder: self.decoder.clone(),
-            elapsed_ms: self.elapsed_ms,
-            window_ms: self.window_ms,
-            latency_ms: Some(LatencyBreakdownJson {
-                encode: Some(self.encode_ms.into()),
-                net: self.net_ms.map(Into::into),
-                decode: self.decode_ms.map(Into::into),
-                decode_queue: self.decode_queue_ms.map(Into::into),
-                decode_exec: self.decode_exec_ms.map(Into::into),
-                present: self.present_ms.map(Into::into),
-                total: self.total_ms.map(Into::into),
-            }),
-            clock_offset_us: self.clock_offset_us,
-            ping_min_rtt_ms: self.ping_min_rtt_ms,
-            frames: self.frames,
-            stats_samples: Some(self.stats_samples),
-            stats_truncated: Some(self.stats_truncated),
-            fps: self.fps,
-            inter_frame_jitter_ms: Some(self.inter_frame_jitter_ms.into()),
-            active_jitter_ms: self.active_jitter_ms.map(Into::into),
-            active_jitter_samples: Some(self.active_jitter_samples),
-            transit_jitter_ms: self.transit_jitter_ms.map(Into::into),
-            backpressure: self.backpressure.clone(),
-            transport: self.transport.clone(),
-            log_dropped_events: self.log_dropped_events,
-        }
-    }
-
+impl TelemetryJsonRecord {
     pub fn to_json_line(&self) -> Result<String> {
         let mut buf = Vec::with_capacity(768);
         let mut ser = serde_json::Serializer::with_formatter(&mut buf, TwoDecimalFormatter);
-        self.to_wire_record().serialize(&mut ser)?;
+        self.serialize(&mut ser)?;
         String::from_utf8(buf).context("invalid UTF-8 in telemetry JSON")
     }
 }
@@ -970,75 +889,77 @@ mod tests {
 
     #[test]
     fn telemetry_json_line_escapes_strings_and_clamps_non_finite_floats() -> Result<()> {
-        let summary = TelemetrySummary {
+        let summary = TelemetryJsonRecord {
             schema_version: 1,
             ts_utc: "2026-12-12T13:15:00.042Z".to_string(),
-            event: "interval",
+            event: "interval".into(),
             session_id: 7,
-            version: "1.0.0",
-            role: "viewer",
-            mode: "sdl",
+            version: "1.0.0".into(),
+            role: "viewer".into(),
+            mode: "sdl".into(),
             peer: "host\"win\\1\nctrl\x07".to_string(),
             width: 1920,
             height: 1080,
-            chroma: "4:4:4",
-            encoder: "h264_nvenc".to_string(),
+            chroma: "4:4:4".into(),
+            encoder: Some("h264_nvenc".to_string()),
             decoder: Some("ffmpeg-h264".to_string()),
             elapsed_ms: 5000,
             window_ms: 5000,
-            encode_ms: StageSummary {
-                p50_ms: 4.1,
-                p95_ms: 6.2,
-                p99_ms: 7.3,
-            },
-            net_ms: Some(StageSummary {
-                p50_ms: 1.2,
-                p95_ms: 2.3,
-                p99_ms: 3.4,
-            }),
-            decode_ms: Some(StageSummary {
-                p50_ms: 5.0,
-                p95_ms: 8.0,
-                p99_ms: 9.0,
-            }),
-            decode_queue_ms: Some(StageSummary {
-                p50_ms: 1.0,
-                p95_ms: 2.0,
-                p99_ms: 2.5,
-            }),
-            decode_exec_ms: Some(StageSummary {
-                p50_ms: 4.0,
-                p95_ms: 6.0,
-                p99_ms: 6.5,
-            }),
-            present_ms: Some(StageSummary {
-                p50_ms: 0.4,
-                p95_ms: 0.9,
-                p99_ms: 1.1,
-            }),
-            total_ms: Some(StageSummary {
-                p50_ms: 10.7,
-                p95_ms: 17.4,
-                p99_ms: 20.8,
+            latency_ms: Some(crate::observability::LatencyBreakdownJson {
+                encode: Some(StageSummary {
+                    p50_ms: 4.1,
+                    p95_ms: 6.2,
+                    p99_ms: 7.3,
+                }.into()),
+                net: Some(StageSummary {
+                    p50_ms: 1.2,
+                    p95_ms: 2.3,
+                    p99_ms: 3.4,
+                }.into()),
+                decode: Some(StageSummary {
+                    p50_ms: 5.0,
+                    p95_ms: 8.0,
+                    p99_ms: 9.0,
+                }.into()),
+                decode_queue: Some(StageSummary {
+                    p50_ms: 1.0,
+                    p95_ms: 2.0,
+                    p99_ms: 2.5,
+                }.into()),
+                decode_exec: Some(StageSummary {
+                    p50_ms: 4.0,
+                    p95_ms: 6.0,
+                    p99_ms: 6.5,
+                }.into()),
+                present: Some(StageSummary {
+                    p50_ms: 0.4,
+                    p95_ms: 0.9,
+                    p99_ms: 1.1,
+                }.into()),
+                total: Some(StageSummary {
+                    p50_ms: 10.7,
+                    p95_ms: 17.4,
+                    p99_ms: 20.8,
+                }.into()),
             }),
             clock_offset_us: -770_000,
             ping_min_rtt_ms: Some(f64::NAN),
             frames: 300,
-            stats_samples: 300,
-            stats_truncated: false,
+            stats_samples: Some(300),
+            stats_truncated: Some(false),
             fps: 60.0,
-            inter_frame_jitter_ms: StageSummary {
+            inter_frame_jitter_ms: Some(StageSummary {
                 p50_ms: 0.5,
                 p95_ms: 1.2,
                 p99_ms: 1.8,
-            },
+            }.into()),
             active_jitter_ms: Some(StageSummary {
                 p50_ms: 0.4,
                 p95_ms: 0.9,
                 p99_ms: 1.3,
-            }),
-            active_jitter_samples: 298,
-            transit_jitter_ms: Some(StageSummary { p50_ms: 0.0, p95_ms: 1.25, p99_ms: 9.8 }),
+            }.into()),
+            active_jitter_samples: Some(298),
+            transit_jitter_ms: Some(StageSummary { p50_ms: 0.0, p95_ms: 1.25, p99_ms: 9.8 }.into()),
             backpressure: BackpressureSummary::default(),
             transport: TransportSummary {
                 video_bytes: 7_500_000,
@@ -1071,10 +992,22 @@ mod tests {
         assert!(!line.contains("NaN"));
         assert!(!line.contains("inf"));
 
+        let value: serde_json::Value = serde_json::from_str(&line)?;
+        let keys = |obj: &serde_json::Value| {
+            obj.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>()
+        };
+        let expected = |names: &str| names.split_whitespace().map(str::to_owned).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(keys(&value), expected(
+            "schema_version ts_utc event session_id version role mode peer width height chroma
+             encoder decoder elapsed_ms window_ms latency_ms clock_offset_us ping_min_rtt_ms frames
+             stats_samples stats_truncated fps inter_frame_jitter_ms active_jitter_ms active_jitter_samples
+             transit_jitter_ms backpressure transport log_dropped_events"
+        ));
+        assert_eq!(keys(&value["latency_ms"]), expected("encode net decode decode_queue decode_exec present total"));
         let parsed: TelemetryJsonRecord =
-            serde_json::from_str(&line).expect("serde_json round-trip parses TelemetrySummary");
+            serde_json::from_str(&line).expect("serde_json round-trip parses TelemetryJsonRecord");
         assert_eq!(parsed.transit_jitter_ms.unwrap().p95, Some(1.25));
-        let legacy = TelemetrySummary { transit_jitter_ms: None, ..summary }.to_json_line()?;
+        let legacy = TelemetryJsonRecord { transit_jitter_ms: None, ..summary }.to_json_line()?;
         assert!(!legacy.contains("transit_jitter_ms"));
         assert!(serde_json::from_str::<TelemetryJsonRecord>(&legacy).unwrap().transit_jitter_ms.is_none());
         assert_eq!(parsed.session_id, 7);

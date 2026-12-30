@@ -29,13 +29,7 @@ impl fmt::Debug for Sensitive {
 
 impl Drop for Sensitive {
     fn drop(&mut self) {
-        // SAFETY: exclusive access; replacing all bytes by zero leaves valid UTF-8.
-        unsafe {
-            for byte in self.0.as_bytes_mut() {
-                std::ptr::write_volatile(byte, 0)
-            }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        localdesk_proto::zeroize_volatile_str(&mut self.0);
     }
 }
 
