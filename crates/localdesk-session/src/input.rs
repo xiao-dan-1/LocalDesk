@@ -281,11 +281,13 @@ pub fn window_pos_to_normalized(mx: i32, my: i32, vp: (i32, i32, u32, u32)) -> O
     if vw == 0 || vh == 0 {
         return None;
     }
-    if mx < vx || my < vy || mx >= vx + vw as i32 || my >= vy + vh as i32 {
+    let dx = i64::from(mx) - i64::from(vx);
+    let dy = i64::from(my) - i64::from(vy);
+    if dx < 0 || dy < 0 || dx >= i64::from(vw) || dy >= i64::from(vh) {
         return None;
     }
-    let nx = ((mx - vx) as f32 / vw as f32).clamp(0.0, 1.0);
-    let ny = ((my - vy) as f32 / vh as f32).clamp(0.0, 1.0);
+    let nx = (dx as f32 / vw as f32).clamp(0.0, 1.0);
+    let ny = (dy as f32 / vh as f32).clamp(0.0, 1.0);
     Some((nx, ny))
 }
 
@@ -962,4 +964,10 @@ async fn recovery_signal_is_bounded_and_pause_orders_controls() {
         );
     }
     assert!(rx.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn ce_viewport_overflow() {
+    assert!(window_pos_to_normalized(i32::MAX, 1, (i32::MAX - 1, 0, 99, 2)).is_some());
 }

@@ -658,14 +658,14 @@ fn yuv444p_to_bgra_bt601_preserves_primary_colors() {
     let u = [128u8, 128, 90, 54, 240];
     let v = [128u8, 128, 240, 34, 110];
     let mut bgra = vec![0u8; 5 * 4];
-    yuv444p_to_bgra_bt601(
+    assert!(yuv444p_to_bgra_bt601(
         YuvPlane { data: &y, stride: 5 },
         YuvPlane { data: &u, stride: 5 },
         YuvPlane { data: &v, stride: 5 },
         (5, 1),
         false,
         &mut bgra,
-    );
+    ).is_ok());
 
     // White: (255, 255, 255)
     assert_eq!(&bgra[0..4], &[255, 255, 255, 255]);
@@ -730,14 +730,14 @@ fn yuv444p_to_bgra_avx2_matches_scalar_exact() {
                 );
             }
             let mut actual = vec![0u8; w * h * 4];
-            yuv444p_to_bgra_bt601(
+            assert!(yuv444p_to_bgra_bt601(
                 YuvPlane { data: &y, stride: y_stride },
                 YuvPlane { data: &u, stride: u_stride },
                 YuvPlane { data: &v, stride: v_stride },
                 (w, h),
                 is_full_range,
                 &mut actual,
-            );
+            ).is_ok());
             assert_eq!(actual, expected, "mismatch for {w}x{h} full_range={is_full_range}");
         }
     }
@@ -1137,14 +1137,14 @@ fn bench_nvenc_idr_and_csc_honest() {
     for tr in 0..23usize {
         let t0 = Instant::now();
         for _ in 0..10 {
-            yuv444p_to_bgra_bt601(
+            assert!(yuv444p_to_bgra_bt601(
                 YuvPlane { data: std::hint::black_box(&y), stride: cw },
                 YuvPlane { data: std::hint::black_box(&u), stride: cw },
                 YuvPlane { data: std::hint::black_box(&v), stride: cw },
                 (cw, ch),
                 false,
                 std::hint::black_box(&mut out_test),
-            );
+            ).is_ok());
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
         std::hint::black_box(out_test[0]);
@@ -1507,14 +1507,14 @@ fn prop_yuv444p_to_bgra_avx2_matches_scalar_200_random_dims() {
             );
         }
         let mut actual = vec![0u8; w * h * 4];
-        yuv444p_to_bgra_bt601(
+        assert!(yuv444p_to_bgra_bt601(
             YuvPlane { data: &y, stride: ys },
             YuvPlane { data: &u, stride: us },
             YuvPlane { data: &v, stride: vs },
             (w, h),
             full,
             &mut actual,
-        );
+        ).is_ok());
         assert_eq!(actual, expected, "mismatch w={w} h={h} full={full}");
     }
 }

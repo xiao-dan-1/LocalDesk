@@ -2,17 +2,30 @@
 use iced::window::Screenshot;
 use std::{io::Write, path::Path};
 pub fn save(dir: &Path, n: u8, s: &Screenshot) -> std::io::Result<()> {
+    let bytes = encode_rgba_png(s.size.width, s.size.height, &s.rgba)?;
     std::fs::create_dir_all(dir)?;
-    let mut file = std::io::BufWriter::new(
-        std::fs::File::create(dir.join(format!("shot{n}.png")))?,
-    );
+    std::fs::write(dir.join(format!("shot{n}.png")), bytes)
+}
+
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> std::io::Result<Vec<u8>> {
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let row_bytes = (width as usize).checked_mul(4).ok_or_else(invalid)?;
+    if width == 0 || height == 0 || row_bytes.checked_mul(height as usize) != Some(rgba.len()) {
+        return Err(invalid());
+    }
+    let raw_len = rgba.len().checked_add(height as usize).ok_or_else(invalid)?;
+    let compressed_len = raw_len.checked_add(raw_len.div_ceil(65535) * 5 + 6).ok_or_else(invalid)?;
+    if compressed_len > i32::MAX as usize {
+        return Err(invalid());
+    }
+    let mut file = Vec::new();
     file.write_all(b"\x89PNG\r\n\x1a\n")?;
-    let mut head = s.size.width.to_be_bytes().to_vec();
-    head.extend(s.size.height.to_be_bytes());
+    let mut head = width.to_be_bytes().to_vec();
+    head.extend(height.to_be_bytes());
     head.extend([8, 6, 0, 0, 0]);
     chunk(&mut file, b"IHDR", &head)?;
-    let mut raw = Vec::with_capacity(s.rgba.len() + s.size.height as usize);
-    for row in s.rgba.chunks_exact(s.size.width as usize * 4) {
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in rgba.chunks_exact(row_bytes) {
         raw.push(0);
         raw.extend(row);
     }
@@ -33,7 +46,7 @@ pub fn save(dir: &Path, n: u8, s: &Screenshot) -> std::io::Result<()> {
     data.extend(((b << 16) | a).to_be_bytes());
     chunk(&mut file, b"IDAT", &data)?;
     chunk(&mut file, b"IEND", &[])?;
-    file.flush()
+    Ok(file)
 }
 
 fn chunk(out: &mut impl Write, key: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
@@ -48,4 +61,12 @@ fn chunk(out: &mut impl Write, key: &[u8; 4], data: &[u8]) -> std::io::Result<()
         }
     }
     out.write_all(&(!crc).to_be_bytes())
+}
+
+#[cfg(test)]
+#[test]
+fn ce_png_dimensions() {
+    for (w,h) in [(0,1),(1,0),(u32::MAX,u32::MAX),(1,1)] {
+        assert!(encode_rgba_png(w,h,&[]).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
+    }
 }

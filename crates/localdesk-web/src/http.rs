@@ -323,11 +323,6 @@ impl Server {
     }
 
     async fn login(&self, r: &Request, stream: &mut Stream, expected: &str) -> Result<Response> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Login {
-            token: String,
-        }
         let length = r.header("content-length");
         let forbidden = || Response::error(403, "Forbidden");
         let Ok(size @ 1..=1024) = length.parse::<usize>() else {
@@ -345,8 +340,7 @@ impl Server {
         if sessions.limited(now) {
             return Ok(Response::error(429, "Too Many Requests").with_header("Retry-After: 60".into()));
         }
-        if !serde_json::from_slice::<Login>(&body)
-            .is_ok_and(|login| matches_secret(&digest(&login.token), &digest(expected)))
+        if !valid_login(&body, expected)
         {
             sessions.failures.push_back(now);
             return Ok(forbidden());
@@ -557,4 +551,22 @@ mod tests {
         assert!(!sessions.limited(now + WINDOW));
         assert_eq!(sessions.failures.len(), 4);
     }
+}
+
+fn valid_login(body: &[u8], expected: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Login {
+        token: String,
+    }
+    body.trim_ascii_start().starts_with(b"{")
+        && serde_json::from_slice::<Login>(body)
+            .is_ok_and(|login| matches_secret(&digest(&login.token), &digest(expected)))
+}
+
+#[cfg(test)]
+#[test]
+fn ce_object_login() {
+    assert!(!valid_login(br#"["test"]"#, "test"));
+    assert!(valid_login(br#"{"token":"test"}"#, "test"));
 }

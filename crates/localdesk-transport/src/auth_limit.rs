@@ -72,12 +72,15 @@ impl Failures {
     }
 
     fn record(&mut self, now: Instant, limit: usize, cfg: &AuthLimitConfig) {
-        // After tripping, keep escalating until a whole quiet window has elapsed.
+        // A retry exactly at release is immediate even when the cooldown spans the window.
         let escalating = !self.cooldown.is_zero()
             && self
                 .recent
                 .back()
-                .is_some_and(|&last| now.saturating_duration_since(last) <= cfg.failure_window);
+                .is_some_and(|&last| {
+                    let elapsed = now.saturating_duration_since(last);
+                    elapsed < cfg.failure_window || elapsed <= self.cooldown
+                });
         expire(&mut self.recent, now, cfg.failure_window);
         if self.recent.len() >= limit {
             self.recent.pop_front();
@@ -423,4 +426,37 @@ mod tests {
         assert!(l.lock().sources.contains_key(&ip(1)));
         assert!(!l.lock().sources.contains_key(&ip(2)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ce_quiet_boundary() {
+    let cfg = AuthLimitConfig::default();
+    let mut f = Failures::default();
+    let now = Instant::now();
+    f.record(now, 2, &cfg);
+    f.record(now, 2, &cfg);
+    f.record(now + cfg.failure_window, 2, &cfg);
+    assert_eq!(f.cooldown, Duration::ZERO);
+}
+
+#[cfg(test)]
+#[test]
+fn ce_cooldown_longer_than_window() {
+    let cfg = AuthLimitConfig {
+        failure_window: Duration::from_secs(45),
+        base_cooldown: Duration::from_secs(30),
+        max_cooldown: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut f = Failures::default();
+    let mut now = Instant::now();
+    f.record(now, 2, &cfg);
+    for expected in [30, 60, 60] {
+        f.record(now, 2, &cfg);
+        assert_eq!(f.cooldown, Duration::from_secs(expected));
+        now += f.cooldown;
+    }
+    f.record(now + Duration::from_nanos(1), 2, &cfg);
+    assert_eq!(f.cooldown, Duration::ZERO);
 }

@@ -91,9 +91,20 @@ impl<R: AsyncRead + Unpin> Messages<R> {
             if len > MAX_FRAME_BYTES-offset { bail!("message too large") }
             let mut mask = [0;4];
             self.reader.read_exact(&mut mask).await?;
-            data.resize(offset+len,0);
-            self.reader.read_exact(&mut data[offset..]).await?;
-            for (i,b) in data[offset..].iter_mut().enumerate() { *b ^= mask[i%4]; }
+            // Never reserve more than one bounded chunk ahead of the peer.
+            // Full chunks are multiples of four, so the mask phase resets.
+            let mut remaining = len;
+            while remaining > 0 {
+                let chunk = remaining.min(256 * 1024);
+                let start = data.len();
+                data.try_reserve_exact(chunk)?;
+                data.resize(start + chunk, 0);
+                self.reader.read_exact(&mut data[start..]).await?;
+                for (i, b) in data[start..].iter_mut().enumerate() {
+                    *b ^= mask[i % 4];
+                }
+                remaining -= chunk;
+            }
             if !fin {
                 self.partial = Some((kind,data));
                 continue;
@@ -157,4 +168,30 @@ mod tests {
         let mut input = &b"\x81\x01x"[..];
         assert!(Messages::new(&mut input).next().await.is_err());
     }
+}
+
+#[cfg(test)]
+async fn check_bounded_read(len: usize) -> usize {
+    use std::{pin::Pin, task::{Context, Poll}};
+    struct Header(std::io::Cursor<Vec<u8>>, usize);
+    impl AsyncRead for Header {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            if self.0.position() == 14 && self.1 == 0 {
+                self.1 = b.remaining();
+            }
+            Pin::new(&mut self.0).poll_read(cx, b)
+        }
+    }
+    let mut buf = vec![0x82,0xff];
+    buf.extend((len as u64).to_be_bytes());
+    buf.extend([0;4]);
+    let mut reader = Header(std::io::Cursor::new(buf), 0);
+    assert!(Messages::new(&mut reader).next().await.is_err());
+    reader.1
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ce_bounded_read() {
+    assert_eq!(check_bounded_read(MAX_FRAME_BYTES).await, 256 * 1024);
 }

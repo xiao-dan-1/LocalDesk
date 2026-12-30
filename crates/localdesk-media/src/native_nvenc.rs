@@ -326,6 +326,13 @@ enum InputResource {
     Direct(Ptr),
 }
 
+fn bgra_layout(width: u32, height: u32) -> Result<(u32, usize)> {
+    ensure!(width != 0 && height != 0, "empty NVENC input");
+    let pitch = u32::try_from(u64::from(width) * 4).context("NVENC pitch overflow")?;
+    let bytes = pitch.checked_mul(height).context("NVENC surface overflow")?;
+    Ok((pitch, usize::try_from(bytes)?))
+}
+
 impl<D: Operations> InitializedSession<D> {
     fn output(&self) -> Result<OutputBuffer<D>> {
         Ok(OutputBuffer {
@@ -335,11 +342,12 @@ impl<D: Operations> InitializedSession<D> {
     }
 
     fn register(&self, spec: EncoderConfig, resource: InputResource) -> Result<Registration<D>> {
+        let (pitch, _) = bgra_layout(spec.width, spec.height)?;
         let mut r = Register::new();
         match resource {
             InputResource::Cuda(address) => {
                 r.kind = 1;
-                r.pitch = spec.width * 4;
+                r.pitch = pitch;
                 r.resource = address.get() as Ptr;
             }
             #[cfg(any(windows, test))]
@@ -391,9 +399,9 @@ impl<D: Operations> InitializedSession<D> {
     }
 
     fn cuda<C: CudaMemory>(self, spec: EncoderConfig, cu: C) -> Result<CudaSession<D, C>> {
+        let (_, bytes) = bgra_layout(spec.width, spec.height)?;
         self.prepare(
             || {
-                let bytes = (spec.width * spec.height * 4) as usize;
                 let address = std::num::NonZeroU64::new(cu.allocate(bytes)?)
                     .context("missing CUDA input allocation")?;
                 Ok(CudaInputBuffer { cu, address })
@@ -817,7 +825,7 @@ impl Native {
     }
 
     fn upload(&mut self, x: BgraInput<'_>, key: bool, k: u32) -> Result<EncodedPacket> {
-        let stride = self.stream.spec.width * 4;
+        let (stride, bytes) = bgra_layout(x.width, x.height)?;
         ensure!(
             x.format == PixelFormat::Bgra
                 && x.width == self.stream.spec.width
@@ -825,7 +833,7 @@ impl Native {
                 && x.stride >= stride,
             "native input requires matching BGRA"
         );
-        let need = (x.height - 1) as usize * x.stride as usize + stride as usize;
+        let need = super::csc::plane_len(stride as usize, x.height as usize, x.stride as usize)?;
         ensure!(x.data.len() >= need, "short BGRA input");
         #[cfg(windows)]
         if matches!(&*self.ready, Resources::Direct(_)) {
@@ -861,7 +869,7 @@ impl Native {
         if x.stride == stride && !reuse {
             cu.copy(buffer.address.get(), &x.data[..need])?
         } else if x.stride != stride {
-            let mut packed = Vec::with_capacity((stride * x.height) as usize);
+            let mut packed = Vec::with_capacity(bytes);
             for row in x.data[..need].chunks(x.stride as usize) {
                 packed.extend_from_slice(&row[..stride as usize]);
             }
@@ -1196,3 +1204,11 @@ fn capped_cq_round_trip_preserves_policy_across_frame_sizes() {
 
 #[cfg(all(test, target_os = "linux"))]
 mod pinned_hardware;
+
+#[cfg(test)]
+#[test]
+fn ce_nvenc_geometry() {
+    for (w,h) in [(0,1),(1,0),(65536,16385),(1 << 30,1)] {
+        assert!(bgra_layout(w,h).is_err());
+    }
+}

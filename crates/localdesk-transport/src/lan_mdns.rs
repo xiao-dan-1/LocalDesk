@@ -380,6 +380,13 @@ impl MdnsResponder {
 pub struct MdnsBrowser {
     udp: UdpSocket,
 }
+fn update_services(found: &mut Vec<MdnsServiceInfo>, info: MdnsServiceInfo, bye: bool) {
+    found.retain(|v| v.short_fingerprint != info.short_fingerprint);
+    if !bye && found.len() < 128 {
+        found.push(info);
+    }
+}
+
 impl MdnsBrowser {
     pub fn bind(bind: SocketAddr, target: SocketAddr) -> Result<Self> {
         Ok(Self {
@@ -402,10 +409,7 @@ impl MdnsBrowser {
             };
             let (n, _) = result?;
             if let Ok(Message::Response(info, bye)) = decode(&buf[..n]) {
-                found.retain(|v| v != &info);
-                if !bye && found.len() < 128 {
-                    found.push(info);
-                }
+                update_services(&mut found, info, bye);
             }
         }
         Ok(found)
@@ -425,6 +429,17 @@ mod tests {
             ShortFingerprint::new("012345abcdef")?,
             vec![Ipv4Addr::new(192, 0, 2, 1)],
         )
+    }
+    #[test]
+    fn ce_goodbye() -> Result<()> {
+        let mut list = vec![sample()?];
+        let mut changed = sample()?;
+        changed.ipv4_addrs.push(Ipv4Addr::new(192,0,2,2));
+        update_services(&mut list, changed.clone(), false);
+        assert_eq!(list, [changed]);
+        update_services(&mut list, sample()?, true);
+        assert!(list.is_empty());
+        Ok(())
     }
     #[test]
     fn mdns_packet_has_only_public_fields() -> Result<()> {

@@ -616,7 +616,7 @@ impl KnownHosts {
             !self.path.as_os_str().is_empty(),
             "missing known_hosts path"
         );
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_private_dir(parent)?;
         }
         let mut buf = String::from("# LocalDesk TOFU known_hosts v2\n");
@@ -678,7 +678,7 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 
 pub fn write_private_file(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
     use std::io::Write;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -3747,4 +3747,24 @@ mod address_tests {
         fs::remove_dir_all(dir)?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ce_relative_hosts() -> Result<()> {
+    if std::env::var_os("LOCALDESK_TEST_RELATIVE_HOSTS").is_some() {
+        KnownHosts::load("known_hosts")?.save()?;
+        assert!(Path::new("known_hosts").is_file());
+        return Ok(());
+    }
+    // Do not change the process-wide working directory of parallel tests.
+    let dir = std::env::temp_dir().join(format!("ld-relative-{}-{}", std::process::id(), localdesk_proto::unix_now_us()));
+    std::fs::create_dir(&dir)?;
+    let result = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "ce_relative_hosts"])
+        .current_dir(&dir).env("LOCALDESK_TEST_RELATIVE_HOSTS", "1").output()?;
+    assert!(result.status.success(), "{result:?}");
+    std::fs::remove_file(dir.join("known_hosts"))?;
+    std::fs::remove_dir(dir)?;
+    Ok(())
 }

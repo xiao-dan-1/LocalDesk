@@ -19,6 +19,7 @@ pub enum ControlRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostMonitorSnapshot {
     pub index: u32,
     pub name: String,
@@ -28,6 +29,7 @@ pub struct HostMonitorSnapshot {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActiveViewerSnapshot {
     pub client_name: String,
     pub peer_addr: SocketAddr,
@@ -46,6 +48,7 @@ pub enum HostRunMode {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostStatusSnapshot {
     pub version: u32,
     pub pid: u32,
@@ -61,6 +64,7 @@ pub struct HostStatusSnapshot {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PairingInfoSnapshot {
     pub addr: SocketAddr,
     pub fingerprint: String,
@@ -78,6 +82,7 @@ impl fmt::Debug for PairingInfoSnapshot {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SwitchMonitorResult {
     pub switched: bool,
     pub active_monitor: u32,
@@ -85,17 +90,19 @@ pub struct SwitchMonitorResult {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DisconnectViewerResult {
     pub disconnected: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShutdownResult {
     pub stopping: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlPayload {
     Status(HostStatusSnapshot),
     Pairing(PairingInfoSnapshot),
@@ -106,7 +113,7 @@ pub enum ControlPayload {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlResponse {
     Ok(ControlPayload),
     Err { code: String, message: String },
@@ -145,7 +152,7 @@ impl std::error::Error for BadRequest {}
 fn check(line: &[u8]) -> Result<&[u8], BadRequest> {
     let body = line.strip_suffix(b"\n").ok_or(BadRequest)?;
     if body.is_empty() || body.len() > MAX_IPC_LINE_BYTES || body.contains(&b'\n')
-        || body.iter().all(u8::is_ascii_whitespace)
+        || !body.trim_ascii_start().starts_with(b"{")
     {
         return Err(BadRequest);
     }
@@ -190,7 +197,28 @@ pub fn decode_request_line(line: &[u8]) -> Result<ControlRequest, BadRequest> {
 }
 
 pub fn decode_response_line(line: &[u8]) -> Result<ControlResponse, BadRequest> {
-    serde_json::from_slice(check(line)?).map_err(|_| BadRequest)
+    let body = check(line)?;
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| BadRequest)?;
+    // Only monitors and LAN addresses are lists. In particular, serde accepts
+    // positional representations of structs even with deny_unknown_fields.
+    if !valid_shape(&value) {
+        return Err(BadRequest);
+    }
+    // Decode from the original bytes so duplicate fields are still rejected.
+    serde_json::from_slice(body).map_err(|_| BadRequest)
+}
+
+fn valid_shape(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => map.iter().all(|(key, child)| match (key.as_str(), child) {
+            ("monitors", Value::Array(items)) => items.iter().all(|v| v.is_object() && valid_shape(v)),
+            ("lan_ips", Value::Array(items)) => items.iter().all(Value::is_string),
+            _ => valid_shape(child),
+        }),
+        Value::Array(_) => false,
+        _ => true,
+    }
 }
 
 pub async fn read_bounded_line(
@@ -336,9 +364,6 @@ pub fn decode_viewer_request_line(line: &[u8]) -> Result<ViewerControlRequest, B
         #[serde(rename = "op")]
         _op: String,
     }
-    if body.trim_ascii_start().first() != Some(&b'{') {
-        return Err(BadRequest);
-    }
     serde_json::from_slice::<OpOnly>(body).map_err(|_| BadRequest)?;
     serde_json::from_slice(body).map_err(|_| BadRequest)
 }
@@ -354,4 +379,13 @@ pub fn decode_viewer_response_line(line: &[u8]) -> Result<ViewerControlResponse,
         return Err(BadRequest);
     }
     serde_json::from_slice(body).map_err(|_| BadRequest)
+}
+
+#[cfg(test)]
+#[test]
+fn ce_object_only() {
+    for line in ["{\"ok\":{\"shutdown\":[true]}}\n", "{\"err\":[\"a\",\"b\"]}\n", "[]\n"] {
+        assert!(decode_response_line(line.as_bytes()).is_err());
+        assert!(decode_viewer_response_line(line.as_bytes()).is_err());
+    }
 }

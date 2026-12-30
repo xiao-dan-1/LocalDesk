@@ -69,14 +69,14 @@ impl<'a> AnnexBFrame<'a> {
             }
             if byte == 1 && zeros >= 2 {
                 if let Some(begin) = start {
-                    frame.push(&payload[begin..i - zeros.min(3)]);
+                    frame.push(&payload[begin..i - zeros]);
                 }
                 start = Some(i + 1);
             }
             zeros = 0;
         }
         if let Some(begin) = start {
-            frame.push(&payload[begin..]);
+            frame.push(&payload[begin..payload.len() - zeros]);
         }
         frame
     }
@@ -211,7 +211,7 @@ pub fn build_avcc_description(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(pps);
     // ISO/IEC 14496-15 §5.3.3.1.2: High profiles carry the optional chroma/bit-depth
     // extension. ffmpeg writes 4:2:0 + 8-bit + no SPS-ext bytes (fd f8 f8 00).
-    if matches!(sps[1], 100 | 110 | 122 | 144) {
+    if matches!(sps[1], 100 | 110 | 122 | 144 | 244) {
         let extension = match avc_extension(&sps[4..]) {
             Ok(fields) => fields,
             // Minimal synthetic SPS fixtures only supply profile and level.
@@ -283,6 +283,10 @@ pub struct HevcSpsInfo {
     pub constraint_flags: [u8; 6],
     pub level_idc: u8,
     pub chroma_format_idc: u8,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+    pub temporal_layers: u8,
+    pub temporal_id_nested: bool,
 }
 
 pub fn parse_hevc_sps(sps: &[u8]) -> Result<HevcSpsInfo> {
@@ -298,11 +302,43 @@ pub fn parse_hevc_sps(sps: &[u8]) -> Result<HevcSpsInfo> {
     let mut constraint_flags = [0u8; 6];
     constraint_flags.copy_from_slice(&rbsp[8..14]);
     let level_idc = rbsp[14];
-    let mut reader = BitReader::new(&rbsp[15..]);
+    let layers = (rbsp[2] >> 1) & 7;
+    if layers > 6 {
+        return Err(BitstreamError::Invalid("invalid HEVC layer count"));
+    }
+    // profile_tier_level: the flags and reserved bits occupy two whole bytes
+    // when sub-layers are present. Each optional profile is 88 bits.
+    let mut offset = 15;
+    if layers > 0 {
+        let flags = u16::from_be_bytes([rbsp[15], *rbsp.get(16)
+            .ok_or(BitstreamError::Invalid("truncated sub-layer flags"))?]);
+        offset += 2;
+        for layer in 0..layers {
+            let pair = flags >> (14 - 2 * layer);
+            offset += 11 * usize::from(pair & 2 != 0) + usize::from(pair & 1 != 0);
+        }
+    }
+    let tail = rbsp.get(offset..).ok_or(BitstreamError::Invalid("truncated HEVC sub-layer"))?;
+    let mut reader = BitReader::new(tail);
     let _sps_seq_parameter_set_id = reader.read_ue()?;
     let chroma = reader.read_ue()?;
     if chroma > 3 {
         return Err(BitstreamError::Invalid("invalid HEVC chroma format"));
+    }
+    if chroma == 3 {
+        reader.read_bit()?;
+    }
+    let _width = reader.read_ue()?;
+    let _height = reader.read_ue()?;
+    if reader.read_bit()? != 0 {
+        for _ in 0..4 {
+            reader.read_ue()?;
+        }
+    }
+    let luma = reader.read_ue()?;
+    let color = reader.read_ue()?;
+    if luma > 6 || color > 6 {
+        return Err(BitstreamError::Invalid("invalid HEVC bit depth"));
     }
     let chroma_format_idc = chroma as u8;
     Ok(HevcSpsInfo {
@@ -313,6 +349,10 @@ pub fn parse_hevc_sps(sps: &[u8]) -> Result<HevcSpsInfo> {
         constraint_flags,
         level_idc,
         chroma_format_idc,
+        bit_depth_luma_minus8: luma as u8,
+        bit_depth_chroma_minus8: color as u8,
+        temporal_layers: layers + 1,
+        temporal_id_nested: rbsp[2] & 1 != 0,
     })
 }
 
@@ -335,11 +375,10 @@ pub fn build_hvcc_description(vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<
     out.extend_from_slice(&0xF000u16.to_be_bytes()); // min_spatial_segmentation_idc = 0
     out.push(0xFC); // parallelismType = 0
     out.push(0xFC | (info.chroma_format_idc & 0x03));
-    out.push(0xF8); // bitDepthLumaMinus8 = 0
-    out.push(0xF8); // bitDepthChromaMinus8 = 0
+    out.push(0xf8 | info.bit_depth_luma_minus8);
+    out.push(0xf8 | info.bit_depth_chroma_minus8);
     out.extend_from_slice(&0u16.to_be_bytes()); // avgFrameRate
-                                                // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3
-    out.push(0x0F);
+    out.push((info.temporal_layers << 3) | (u8::from(info.temporal_id_nested) << 2) | 3);
     out.push(3); // numOfArrays: VPS, SPS, PPS
     for (nal_type, nal) in [(32u8, vps), (33, sps), (34, pps)] {
         if nal.len() > u16::MAX as usize {
@@ -548,4 +587,34 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ce_annex_padding() {
+    let input = [0,0,1,103,0,0,3,2,0,0,0,0,1,101,0,0];
+    let nals = scan_annex_b(&input, VideoCodec::H264);
+    assert_eq!(nals[0].data, [103,0,0,3,2]);
+    assert_eq!(nals[1].data, [101]);
+}
+
+#[cfg(test)]
+#[test]
+fn ce_profile_244() {
+    assert!(build_avcc_description(&[103,244,0,42,0x90,0xd8], &[104,1])
+        .is_ok_and(|d| d.ends_with(&[255,250,250,0])));
+}
+
+#[cfg(test)]
+#[test]
+fn ce_temporal_layers() {
+    let mut sps = vec![66,1,2];
+    sps.extend([1;12]);
+    sps.extend([0xc0,0]);
+    sps.extend([1;12]);
+    // id 0, chroma 1, width/height 1, no crop, depth offsets 2/2.
+    sps.extend([0b10100100,0b10001101,0b10000000]);
+    assert!(build_hvcc_description(&[64,1], &sps, &[68,1])
+        .is_ok_and(|d| d[16..22] == [253,250,250,0,0,19]));
+    assert!(parse_hevc_sps(&sps[..20]).is_err());
 }

@@ -72,6 +72,22 @@ impl Drop for CscWorkerDoneGuard<'_> {
     }
 }
 
+// Allocate worker IDs on success only. A failed attempt must never leave a hole.
+fn spawn_workers(requested: usize, mut spawn: impl FnMut(usize) -> bool) -> usize {
+    let mut total = 1;
+    for _ in 1..requested {
+        if spawn(total) {
+            total += 1;
+        }
+    }
+    total
+}
+
+fn stripe(height: usize, id: usize, count: usize) -> std::ops::Range<usize> {
+    let boundary = |n| (height / count) * n + (height % count) * n / count;
+    boundary(id)..boundary(id + 1)
+}
+
 fn csc_pool() -> &'static CscPool {
     static POOL: OnceLock<CscPool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -88,12 +104,11 @@ fn csc_pool() -> &'static CscPool {
             Condvar::new(),
             Condvar::new(),
         ));
-        let mut spawned = 0usize;
         let total_workers_cell = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        for worker_id in 1..requested {
+        let total_workers = spawn_workers(requested, |worker_id| {
             let shared_w = Arc::clone(&shared);
             let total_cell = Arc::clone(&total_workers_cell);
-            if std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name(format!("localdesk-csc-{worker_id}"))
                 .spawn(move || {
                     let mut last_gen = 0u64;
@@ -124,11 +139,7 @@ fn csc_pool() -> &'static CscPool {
                     }
                 })
                 .is_ok()
-            {
-                spawned += 1;
-            }
-        }
-        let total_workers = 1 + spawned;
+        });
         total_workers_cell.store(total_workers, Ordering::Release);
         CscPool {
             total_workers,
@@ -141,14 +152,12 @@ fn csc_pool() -> &'static CscPool {
 /// SAFETY: caller must guarantee `y/u/v/dst` pointers remain valid and non-aliasing for all rows
 /// up to `job.height`, and `total_workers >= 1` with disjoint `worker_id in 0..total_workers`.
 unsafe fn run_csc_stripe(job: CscJob, worker_id: usize, total_workers: usize) {
-    let start_row = (worker_id * job.height) / total_workers;
-    let end_row = ((worker_id + 1) * job.height) / total_workers;
     let y_base = job.y_ptr as *const u8;
     let u_base = job.u_ptr as *const u8;
     let v_base = job.v_ptr as *const u8;
     let dst_base = job.dst_ptr as *mut u8;
 
-    for row in start_row..end_row {
+    for row in stripe(job.height, worker_id, total_workers) {
         let y_row = unsafe { slice::from_raw_parts(y_base.add(row * job.y_stride), job.width) };
         let u_row = unsafe { slice::from_raw_parts(u_base.add(row * job.u_stride), job.width) };
         let v_row = unsafe { slice::from_raw_parts(v_base.add(row * job.v_stride), job.width) };
@@ -172,6 +181,14 @@ pub(super) struct YuvPlane<'a> {
     pub(super) stride: usize,
 }
 
+pub(super) fn plane_len(width: usize, height: usize, stride: usize) -> Result<usize> {
+    if width == 0 || height == 0 || stride < width {
+        bail!("invalid plane geometry");
+    }
+    (height - 1).checked_mul(stride).and_then(|n| n.checked_add(width))
+        .filter(|&n| n <= isize::MAX as usize).ok_or_else(|| anyhow!("plane overflow"))
+}
+
 pub(super) fn yuv444p_to_bgra_bt601(
     y: YuvPlane<'_>,
     u: YuvPlane<'_>,
@@ -179,15 +196,19 @@ pub(super) fn yuv444p_to_bgra_bt601(
     (width, height): (usize, usize),
     is_full_range: bool,
     out_bgra: &mut [u8],
-) -> &'static str {
+) -> Result<&'static str> {
     if width == 0 || height == 0 {
-        return "empty";
+        return Ok("empty");
     }
-    let dst_stride = width * 4;
-    assert!(y.data.len() >= (height - 1) * y.stride + width);
-    assert!(u.data.len() >= (height - 1) * u.stride + width);
-    assert!(v.data.len() >= (height - 1) * v.stride + width);
-    assert!(out_bgra.len() >= height * dst_stride);
+    let dst_stride = width.checked_mul(4).ok_or_else(|| anyhow!("BGRA stride overflow"))?;
+    if out_bgra.len() < plane_len(dst_stride, height, dst_stride)? {
+        bail!("truncated BGRA plane");
+    }
+    for plane in [y, u, v] {
+        if plane.data.len() < plane_len(width, height, plane.stride)? {
+            bail!("truncated YUV plane");
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
@@ -216,7 +237,7 @@ pub(super) fn yuv444p_to_bgra_bt601(
         unsafe {
             run_csc_stripe(job, 0, 1);
         }
-        return branch;
+        return Ok(branch);
     }
 
     let _call_guard = match pool.call_lock.lock() {
@@ -251,7 +272,7 @@ pub(super) fn yuv444p_to_bgra_bt601(
         };
     }
     guard.job = None;
-    branch
+    Ok(branch)
 }
 
 pub(super) fn yuv444p_row_to_bgra_scalar(
@@ -393,6 +414,9 @@ pub fn raw_frame_to_bgra(frame: &RawFrame) -> Result<Vec<u8>> {
     let row_bytes = w
         .checked_mul(4)
         .ok_or_else(|| anyhow!("BGRA row_bytes overflow"))?;
+    plane_len(row_bytes, h, row_bytes)?;
+    i32::try_from(row_bytes)?;
+    i32::try_from(h)?;
     match frame.format {
         PixelFormat::Bgra => {
             let src_stride = frame.stride as usize;
@@ -435,9 +459,9 @@ pub fn raw_frame_to_bgra(frame: &RawFrame) -> Result<Vec<u8>> {
             src_frame.set_format(ffi::AV_PIX_FMT_YUV420P);
             src_frame.get_buffer(32)?;
             unsafe {
-                copy_raw_plane_to_avframe(&frame.data[..y_len], w, h, src_frame.data[0], src_frame.linesize[0] as usize);
-                copy_raw_plane_to_avframe(&frame.data[y_len..y_len + uv_len], uv_w, uv_h, src_frame.data[1], src_frame.linesize[1] as usize);
-                copy_raw_plane_to_avframe(&frame.data[y_len + uv_len..y_len + 2 * uv_len], uv_w, uv_h, src_frame.data[2], src_frame.linesize[2] as usize);
+                copy_raw_plane_to_avframe(&frame.data[..y_len], w, h, src_frame.data[0], usize::try_from(src_frame.linesize[0])?)?;
+                copy_raw_plane_to_avframe(&frame.data[y_len..y_len + uv_len], uv_w, uv_h, src_frame.data[1], usize::try_from(src_frame.linesize[1])?)?;
+                copy_raw_plane_to_avframe(&frame.data[y_len + uv_len..y_len + 2 * uv_len], uv_w, uv_h, src_frame.data[2], usize::try_from(src_frame.linesize[2])?)?;
             }
             scale_avframe_to_tight_bgra(&src_frame, w, h, row_bytes, ffi::AV_PIX_FMT_YUV420P, "I420->BGRA")
         }
@@ -465,8 +489,8 @@ pub fn raw_frame_to_bgra(frame: &RawFrame) -> Result<Vec<u8>> {
             src_frame.set_format(ffi::AV_PIX_FMT_NV12);
             src_frame.get_buffer(32)?;
             unsafe {
-                copy_raw_plane_to_avframe(&frame.data[..y_len], w, h, src_frame.data[0], src_frame.linesize[0] as usize);
-                copy_raw_plane_to_avframe(&frame.data[y_len..y_len + uv_len], w, uv_h, src_frame.data[1], src_frame.linesize[1] as usize);
+                copy_raw_plane_to_avframe(&frame.data[..y_len], w, h, src_frame.data[0], usize::try_from(src_frame.linesize[0])?)?;
+                copy_raw_plane_to_avframe(&frame.data[y_len..y_len + uv_len], w, uv_h, src_frame.data[1], usize::try_from(src_frame.linesize[1])?)?;
             }
             scale_avframe_to_tight_bgra(&src_frame, w, h, row_bytes, ffi::AV_PIX_FMT_NV12, "NV12->BGRA")
         }
@@ -480,12 +504,14 @@ unsafe fn copy_raw_plane_to_avframe(
     rows: usize,
     dst_ptr: *mut u8,
     dst_stride: usize,
-) {
+) -> Result<()> {
+    plane_len(row_bytes, rows, dst_stride)?;
     for y in 0..rows {
         let src_row = &src[y * row_bytes..(y + 1) * row_bytes];
         let dst_row = unsafe { slice::from_raw_parts_mut(dst_ptr.add(y * dst_stride), row_bytes) };
         dst_row.copy_from_slice(src_row);
     }
+    Ok(())
 }
 
 fn scale_avframe_to_tight_bgra(
@@ -522,11 +548,36 @@ fn scale_avframe_to_tight_bgra(
     unsafe {
         copy_plane_from_avframe(
             dst_frame.data[0],
-            dst_frame.linesize[0] as usize,
+            usize::try_from(dst_frame.linesize[0])?,
             row_bytes,
             h,
             &mut out,
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn ce_compact_stripes() {
+    for mask in 0..8 {
+        let mut ids = vec![0];
+        let mut attempt = 0;
+        let count = spawn_workers(4, |id| {
+            let ok = mask & (1 << attempt) != 0;
+            attempt += 1;
+            if ok { ids.push(id); }
+            ok
+        });
+        assert_eq!(ids.iter().flat_map(|&id| stripe(13, id, count)).collect::<Vec<_>>(), (0..13).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ce_plane_spans() {
+    let p = YuvPlane { data: &[], stride: usize::MAX };
+    assert!(matches!(yuv444p_to_bgra_bt601(p,p,p,(0,0),false,&mut []), Ok("empty")));
+    assert!(yuv444p_to_bgra_bt601(p,p,p,(1,2),false,&mut [0;8]).is_err());
+    assert!(yuv444p_to_bgra_bt601(p,p,p,(usize::MAX,1),false,&mut []).is_err());
 }

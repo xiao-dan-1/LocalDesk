@@ -762,18 +762,19 @@ impl OsdRasterCache {
     /// Updates cached RGBA bitmap ONLY if `rows` or `scale` changed.
     /// Returns `true` when the texture payload actually changed and needs GPU re-upload.
     pub fn update(&mut self, rows: Vec<OsdRow>, scale: u32) -> bool {
-        let scale = scale.max(1);
+        let scale = scale.clamp(1, 4);
         if self.version > 0 && self.last_scale == scale && self.last_rows == rows {
             return false;
         }
-        self.rasterize(&rows, scale);
+        if self.rasterize(&rows, scale).is_none() { return false; }
         self.last_rows = rows;
         self.last_scale = scale;
         self.version = self.version.saturating_add(1).max(1);
         true
     }
 
-    fn rasterize(&mut self, rows: &[OsdRow], scale: u32) {
+    fn rasterize(&mut self, rows: &[OsdRow], scale: u32) -> Option<()> {
+        let scale = scale.clamp(1, 4);
         const LINE_GAP_Y: u32 = 3;
         const DIVIDER_H: u32 = 9;
         const PAD_X: u32 = 12;
@@ -785,20 +786,21 @@ impl OsdRasterCache {
         for (i, r) in rows.iter().enumerate() {
             match r {
                 OsdRow::Text(_) => {
-                    base_h += GLYPH_H;
+                    base_h = base_h.checked_add(GLYPH_H)?;
                     if i + 1 < rows.len() && matches!(rows[i + 1], OsdRow::Text(_)) {
-                        base_h += LINE_GAP_Y;
+                        base_h = base_h.checked_add(LINE_GAP_Y)?;
                     }
                 }
-                OsdRow::Divider => base_h += DIVIDER_H,
+                OsdRow::Divider => base_h = base_h.checked_add(DIVIDER_H)?,
             }
         }
 
-        let w = base_w * scale;
-        let h = base_h * scale;
+        let w = base_w.checked_mul(scale)?;
+        let h = base_h.checked_mul(scale)?;
+        let needed = usize::try_from(w.checked_mul(h)?.checked_mul(4)?).ok()?;
+        self.rgba.try_reserve(needed.saturating_sub(self.rgba.len())).ok()?;
         self.width = w;
         self.height = h;
-        let needed = (w as usize) * (h as usize) * 4;
         self.rgba.resize(needed, 0);
 
         const BG: [u8; 4] = [12, 16, 24, 234];
@@ -891,6 +893,7 @@ impl OsdRasterCache {
                 }
             }
         }
+        Some(())
     }
 }
 
@@ -1630,4 +1633,13 @@ mod tests {
         assert!(w > 0 && h > 0);
         assert_eq!(cache.rgba().len(), (w as usize) * (h as usize) * 4);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ce_scale_clamped() {
+    let mut cache = OsdRasterCache::new();
+    assert!(cache.update(vec![OsdRow::Divider], u32::MAX));
+    assert_eq!(cache.rgba.len(), (cache.width * cache.height * 4) as usize);
+    assert!(!cache.update(vec![OsdRow::Divider], 4));
 }

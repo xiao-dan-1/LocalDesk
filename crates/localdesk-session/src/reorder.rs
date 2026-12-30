@@ -60,13 +60,30 @@ struct Demand {
     consumer: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextExpected {
+    Unset,
+    At(u64),
+    Exhausted,
+}
+
+impl NextExpected {
+    fn stale(self, index: u64) -> bool {
+        match self {
+            Self::Unset => false,
+            Self::At(n) => index < n,
+            Self::Exhausted => true,
+        }
+    }
+}
+
 /// Short-window sequence reorder buffer for concurrent QUIC unidirectional frame streams.
 ///
 /// Recovers brief out-of-order P-frame completions without requesting an IDR, triggers
 /// a PLI on timeout or reference eviction, and lets a newer IDR supersede older streams.
 #[derive(Debug)]
 pub struct VideoReorderBuffer {
-    next_expected: Option<u64>,
+    next_expected: NextExpected,
     // Once a request is due, only a newer accepted IDR can retire it.
     demand: Option<Demand>,
     pending: BTreeMap<u64, EncodedPacket>,
@@ -82,7 +99,7 @@ pub struct VideoReorderBuffer {
 impl VideoReorderBuffer {
     pub fn new(stall_timeout: Duration) -> Self {
         Self {
-            next_expected: None,
+            next_expected: NextExpected::Unset,
             demand: None,
             pending: BTreeMap::new(),
             evicted_in_gap: 0,
@@ -153,7 +170,7 @@ impl VideoReorderBuffer {
     }
 
     pub(super) fn read_failed(&mut self, stream_idx: u64, now: Instant) {
-        if self.next_expected.is_some_and(|next| stream_idx < next) {
+        if self.next_expected.stale(stream_idx) {
             return;
         }
         self.require(stream_idx, false, now);
@@ -227,7 +244,7 @@ impl VideoReorderBuffer {
         self.recovery = match self.recovery {
             RecoveryPhase::Idle { .. } => {
                 let demand = self.demand.get_or_insert(Demand {
-                    through: self.next_expected.unwrap_or(0),
+                    through: match self.next_expected { NextExpected::Unset => 0, NextExpected::At(n) => n, NextExpected::Exhausted => u64::MAX },
                     consumer: false,
                 });
                 action.failed_stream = Some(demand.through);
@@ -281,12 +298,15 @@ impl VideoReorderBuffer {
         }
     }
 
-    fn drain_contiguous_from(&mut self, mut start_idx: u64, out: &mut Vec<EncodedPacket>) -> u64 {
-        while let Some(pkt) = self.pending.remove(&start_idx) {
+    fn drain_after(&mut self, mut last: u64, out: &mut Vec<EncodedPacket>) -> NextExpected {
+        while let Some(next) = last.checked_add(1) {
+            let Some(pkt) = self.pending.remove(&next) else {
+                return NextExpected::At(next);
+            };
             out.push(pkt);
-            start_idx = start_idx.saturating_add(1);
+            last = next;
         }
-        start_idx
+        NextExpected::Exhausted
     }
 
     pub fn push(
@@ -300,7 +320,7 @@ impl VideoReorderBuffer {
             *read_deadline = None;
         }
         self.full_deadline = None;
-        if self.next_expected.is_some_and(|expected| stream_idx < expected) {
+        if self.next_expected.stale(stream_idx) {
             return ReorderOutput {
                 ready: Vec::new(),
                 dropped: 1,
@@ -309,7 +329,7 @@ impl VideoReorderBuffer {
         }
 
         let is_keyframe = pkt.header.is_keyframe;
-        let contiguous = self.evicted_in_gap == 0 && self.next_expected == Some(stream_idx);
+        let contiguous = self.evicted_in_gap == 0 && self.next_expected == NextExpected::At(stream_idx);
         if is_keyframe || contiguous {
             let pending_was_empty = self.pending.is_empty();
             if !is_keyframe && contiguous && pending_was_empty {
@@ -323,15 +343,15 @@ impl VideoReorderBuffer {
                 self.pending.retain(|&k, _| k > stream_idx);
                 // Evictions are reported immediately, not again when the IDR skips this gap.
                 dropped = match self.next_expected {
-                    Some(n) => (stream_idx - n).saturating_sub(self.evicted_in_gap),
-                    None if self.demand.is_some() => stream_idx.saturating_sub(self.evicted_in_gap),
-                    None => (before - self.pending.len()) as u64,
+                    NextExpected::At(n) => (stream_idx - n).saturating_sub(self.evicted_in_gap),
+                    NextExpected::Unset if self.demand.is_some() => stream_idx.saturating_sub(self.evicted_in_gap),
+                    NextExpected::Unset => (before - self.pending.len()) as u64,
+                    NextExpected::Exhausted => 0,
                 };
                 self.evicted_in_gap = 0;
             }
             let mut ready = vec![pkt];
-            let next = self.drain_contiguous_from(stream_idx.saturating_add(1), &mut ready);
-            self.next_expected = Some(next);
+            self.next_expected = self.drain_after(stream_idx, &mut ready);
             self.lookahead_at = None;
             if self.demand.is_none() {
                 self.recovery = RecoveryPhase::Idle {
@@ -382,6 +402,15 @@ impl VideoReorderBuffer {
 mod tests {
     use super::*;
     use localdesk_proto::{ChromaFormat, FrameTimestamps, VideoCodec};
+
+    #[test]
+    fn ce_last_frame() {
+        let now = Instant::now();
+        let mut buf = VideoReorderBuffer::new(VIDEO_STALL_TIMEOUT);
+        for count in [1, 0, 0] {
+            assert_eq!(buf.push(mk_pkt(0, true), u64::MAX, 0, now).ready.len(), count);
+        }
+    }
 
     fn mk_pkt(seq: u64, is_keyframe: bool) -> EncodedPacket {
         EncodedPacket {

@@ -74,6 +74,7 @@ impl OverlayPosition {
         // Cursor reports use pixel / (extent - 1), input uses pixel / extent.
         // Recover the source pixel before scaling into the output viewport.
         let reported = |n: f32, extent: u32| {
+            let n = if n.is_finite() { n.clamp(0.0, 1.0) } else { 0.0 };
             (n * extent.saturating_sub(1) as f32).round() / extent.max(1) as f32
         };
         let (x, y) = match self {
@@ -81,10 +82,11 @@ impl OverlayPosition {
             Self::Reported(x, y) => (reported(x, frame.0), reported(y, frame.1)),
         };
         let (vx, vy, vw, vh) = viewport;
-        (
-            vx + localdesk_core::input_pixel(x, vw) as i32,
-            vy + localdesk_core::input_pixel(y, vh) as i32,
-        )
+        let project = |origin: i32, n: f32, size| {
+            (i64::from(origin) + i64::from(localdesk_core::input_pixel(n, size)))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        (project(vx, x, vw), project(vy, y, vh))
     }
 
     pub(crate) fn cursor_rect(
@@ -166,4 +168,11 @@ fn toolbar_logical_pixels_map_to_drawable() {
         window_pos_to_drawable(i32::MAX, 0, (1, 1), (u32::MAX, 1)),
         (i32::MAX, 0)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn ce_overlay_saturation() {
+    let p = OverlayPosition::Reported(1e30, 1e30);
+    assert_eq!(p.in_viewport((u32::MAX,u32::MAX), (0,i32::MAX,1920,100)), (1919,i32::MAX));
 }

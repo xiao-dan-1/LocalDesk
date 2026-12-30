@@ -1,6 +1,6 @@
 //! CUDA surface lifetime and conversion of decoded frames to CPU pixels.
 
-use super::csc::{copy_plane_from_avframe, yuv444p_to_bgra_bt601, YuvPlane};
+use super::csc::{plane_len, copy_plane_from_avframe, yuv444p_to_bgra_bt601, YuvPlane};
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{take_frame_buffer, RawFrame};
 use localdesk_proto::{PixelFormat, VideoFrameHeader};
@@ -238,6 +238,9 @@ impl CpuFrameConverter {
         seq: u64,
         capture_us: u64,
     ) -> Result<(RawFrame, &'static str)> {
+        if decoded_ref.linesize.iter().any(|&stride| stride < 0) {
+            bail!("negative decoded plane stride");
+        }
         let width = u32::try_from(decoded_ref.width).context("invalid decoded width")?;
         let height = u32::try_from(decoded_ref.height).context("invalid decoded height")?;
         if width == 0 || height == 0 {
@@ -270,7 +273,7 @@ impl CpuFrameConverter {
                 width,
                 height,
             )?;
-            (PixelFormat::Bgra, width * 4, bgra, branch)
+            (PixelFormat::Bgra, width.checked_mul(4).context("BGRA stride overflow")?, bgra, branch)
         };
 
         let raw = RawFrame {
@@ -389,38 +392,19 @@ impl CpuFrameConverter {
             src.format
         };
 
-        let row_bytes = w * 4;
-        let out_len = h * row_bytes;
+        let row_bytes = w.checked_mul(4).context("BGRA stride overflow")?;
+        i32::try_from(row_bytes)?;
+        let out_len = plane_len(row_bytes, h, row_bytes)?;
         let mut out = take_frame_buffer(recycled_bufs, out_len);
 
-        if norm_fmt == ffi::AV_PIX_FMT_YUV444P
-            && src.linesize[0] >= src.width
-            && src.linesize[1] >= src.width
-            && src.linesize[2] >= src.width
-            && !src.data[0].is_null()
-            && !src.data[1].is_null()
-            && !src.data[2].is_null()
-        {
-            let y_stride = src.linesize[0] as usize;
-            let u_stride = src.linesize[1] as usize;
-            let v_stride = src.linesize[2] as usize;
-            let plane_len = |stride: usize| if h == 0 { 0 } else { (h - 1) * stride + w };
-            // SAFETY: FFmpeg guarantees valid planar Y/U/V buffers of `(h - 1) * stride + w` bytes.
-            let (y_plane, u_plane, v_plane) = unsafe {
-                (
-                    slice::from_raw_parts(src.data[0], plane_len(y_stride)),
-                    slice::from_raw_parts(src.data[1], plane_len(u_stride)),
-                    slice::from_raw_parts(src.data[2], plane_len(v_stride)),
-                )
-            };
+        if norm_fmt == ffi::AV_PIX_FMT_YUV444P {
+            let [y, u, v] = [av_plane(src, 0, w, h)?, av_plane(src, 1, w, h)?, av_plane(src, 2, w, h)?];
             let branch = yuv444p_to_bgra_bt601(
-                YuvPlane { data: y_plane, stride: y_stride },
-                YuvPlane { data: u_plane, stride: u_stride },
-                YuvPlane { data: v_plane, stride: v_stride },
+                y, u, v,
                 (w, h),
                 is_full_range,
                 &mut out,
-            );
+            )?;
             return Ok((out, branch));
         }
 
@@ -462,15 +446,7 @@ impl CpuFrameConverter {
             tmp_dst.set_format(ffi::AV_PIX_FMT_BGRA);
             tmp_dst.get_buffer(32)?;
             sws.scale_frame(src, 0, src.height, &mut tmp_dst)?;
-            unsafe {
-                copy_plane_from_avframe(
-                    tmp_dst.data[0],
-                    tmp_dst.linesize[0] as usize,
-                    row_bytes,
-                    h,
-                    &mut out,
-                );
-            }
+            copy_av_plane(&tmp_dst, 0, row_bytes, h, &mut out)?;
         }
         Ok((out, "swscale_bgra"))
     }
@@ -487,22 +463,12 @@ impl CpuFrameConverter {
         let w = width as usize;
         let h = height as usize;
         let uv_h = h / 2;
-        if src.data[0].is_null()
-            || src.data[1].is_null()
-            || (src.linesize[0] as usize) < w
-            || (src.linesize[1] as usize) < w
-        {
-            bail!("invalid NV12 AVFrame planes for {w}x{h}");
-        }
-        let y_len = w * h;
-        let total = y_len + w * uv_h;
+        let y_len = plane_len(w, h, w)?;
+        let total = y_len.checked_add(y_len / 2).context("NV12 length overflow")?;
         let mut out = take_frame_buffer(recycled_bufs, total);
         let (y_slice, uv_slice) = out.split_at_mut(y_len);
-        // SAFETY: plane pointers and strides validated above.
-        unsafe {
-            copy_plane_from_avframe(src.data[0], src.linesize[0] as usize, w, h, y_slice);
-            copy_plane_from_avframe(src.data[1], src.linesize[1] as usize, w, uv_h, uv_slice);
-        }
+        copy_av_plane(src, 0, w, h, y_slice)?;
+        copy_av_plane(src, 1, w, uv_h, uv_slice)?;
         Ok(out)
     }
 
@@ -519,13 +485,12 @@ impl CpuFrameConverter {
         }
         let w = width as usize;
         let h = height as usize;
-        let uv_w = w / 2;
-        let uv_h = h / 2;
-        let total = w * h + 2 * uv_w * uv_h;
+        let y_len = plane_len(w, h, w)?;
+        let total = y_len.checked_add(y_len / 2).context("I420 length overflow")?;
         let mut out = take_frame_buffer(recycled_bufs, total);
 
         if src.format == ffi::AV_PIX_FMT_YUV420P || src.format == ffi::AV_PIX_FMT_YUVJ420P {
-            copy_i420_from_avframe(src, w, h, &mut out);
+            copy_i420_from_avframe(src, w, h, &mut out)?;
             return Ok((out, "i420_copy"));
         }
 
@@ -553,19 +518,43 @@ impl CpuFrameConverter {
         i420_frame.make_writable()?;
         sws.scale_frame(src, 0, src.height, i420_frame)?;
 
-        copy_i420_from_avframe(i420_frame, w, h, &mut out);
+        copy_i420_from_avframe(i420_frame, w, h, &mut out)?;
         Ok((out, "swscale_i420"))
     }
 }
 
-fn copy_i420_from_avframe(src: &AVFrame, w: usize, h: usize, out: &mut [u8]) {
-    let uv_w = w / 2;
-    let uv_h = h / 2;
-    let (y_slice, rest) = out.split_at_mut(w * h);
-    let (u_slice, v_slice) = rest.split_at_mut(uv_w * uv_h);
-    unsafe {
-        copy_plane_from_avframe(src.data[0], src.linesize[0] as usize, w, h, y_slice);
-        copy_plane_from_avframe(src.data[1], src.linesize[1] as usize, uv_w, uv_h, u_slice);
-        copy_plane_from_avframe(src.data[2], src.linesize[2] as usize, uv_w, uv_h, v_slice);
+fn av_plane(src: &AVFrame, plane: usize, width: usize, height: usize) -> Result<YuvPlane<'_>> {
+    let stride = usize::try_from(src.linesize[plane]).context("negative AVFrame stride")?;
+    let len = plane_len(width, height, stride)?;
+    let ptr = src.data[plane];
+    if ptr.is_null() {
+        bail!("missing AVFrame plane {plane}");
     }
+    // SAFETY: FFmpeg owns the decoded frame, and the positive stride and row span
+    // above cover exactly the active pixels up to and including the last row.
+    Ok(YuvPlane { data: unsafe { slice::from_raw_parts(ptr, len) }, stride })
+}
+
+fn copy_av_plane(src: &AVFrame, i: usize, w: usize, h: usize, dst: &mut [u8]) -> Result<()> {
+    let plane = av_plane(src, i, w, h)?;
+    // SAFETY: av_plane validated every row and dst is exclusively borrowed.
+    unsafe { copy_plane_from_avframe(plane.data.as_ptr(), plane.stride, w, h, dst) };
+    Ok(())
+}
+
+fn copy_i420_from_avframe(src: &AVFrame, w: usize, h: usize, out: &mut [u8]) -> Result<()> {
+    let (y, rest) = out.split_at_mut(w * h);
+    let (u, v) = rest.split_at_mut(w / 2 * (h / 2));
+    copy_av_plane(src, 0, w, h, y)?;
+    copy_av_plane(src, 1, w / 2, h / 2, u)?;
+    copy_av_plane(src, 2, w / 2, h / 2, v)
+}
+
+#[cfg(test)]
+#[test]
+fn ce_negative_stride() {
+    let mut src = AVFrame::new();
+    // SAFETY: this is a fresh, uniquely owned frame with no backing buffers.
+    unsafe { src.deref_mut().linesize[0] = -1; }
+    assert!(av_plane(&src, 0, 1, 1).is_err());
 }

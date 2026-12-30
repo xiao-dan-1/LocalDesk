@@ -280,6 +280,36 @@ enum GlSurfaceMode {
     Bgra,
 }
 
+fn validate_upload_cpu_frame(frame: &RawFrame, mode: GlSurfaceMode) -> Result<(i32, i32, usize)> {
+    let w = i32::try_from(frame.width)?;
+    let h = i32::try_from(frame.height)?;
+    if w == 0 || h == 0 {
+        bail!("empty GL input");
+    }
+    let pixels = (w as usize).checked_mul(h as usize).context("GL area overflow")?;
+    let need = match (mode, frame.format) {
+        (GlSurfaceMode::Bgra, PixelFormat::Bgra) => {
+            let row = frame.width.checked_mul(4).context("BGRA row overflow")?;
+            if frame.stride < row || !frame.stride.is_multiple_of(4) {
+                bail!("invalid BGRA stride");
+            }
+            (h as usize - 1).checked_mul(frame.stride as usize)
+                .and_then(|n| n.checked_add(row as usize))
+        }
+        (GlSurfaceMode::Nv12, PixelFormat::Nv12) | (GlSurfaceMode::I420, PixelFormat::I420) => {
+            if w % 2 != 0 || h % 2 != 0 {
+                bail!("odd 4:2:0 dimensions");
+            }
+            pixels.checked_add(pixels / 2)
+        }
+        _ => bail!("incompatible CPU texture format"),
+    }.context("GL frame size overflow")?;
+    if frame.data.len() < need {
+        bail!("truncated CPU texture");
+    }
+    Ok((w, h, pixels))
+}
+
 pub struct GlCursorOverlay<'a> {
     pub shape_version: u64,
     pub width: u32,
@@ -1260,8 +1290,7 @@ impl CudaGlPresenter {
     }
 
     fn upload_cpu(&self, frame: &RawFrame, mode: GlSurfaceMode) -> Result<()> {
-        let w = frame.width as i32;
-        let h = frame.height as i32;
+        let (w, h, y_len) = validate_upload_cpu_frame(frame, mode)?;
         unsafe {
             (self.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
             match mode {
@@ -1283,11 +1312,6 @@ impl CudaGlPresenter {
                     (self.gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
                 }
                 GlSurfaceMode::Nv12 => {
-                    let y_len = (frame.width as usize) * (frame.height as usize);
-                    let uv_len = (frame.width as usize) * (frame.height as usize / 2);
-                    if frame.data.len() < y_len + uv_len {
-                        bail!("truncated NV12 frame");
-                    }
                     (self.gl.bind_texture)(GL_TEXTURE_2D, self.ring.slots[self.ring.current].planes[0]);
                     (self.gl.tex_sub_image_2d)(
                         GL_TEXTURE_2D,
@@ -1314,11 +1338,7 @@ impl CudaGlPresenter {
                     );
                 }
                 GlSurfaceMode::I420 => {
-                    let y_len = (frame.width as usize) * (frame.height as usize);
-                    let uv_len = (frame.width as usize / 2) * (frame.height as usize / 2);
-                    if frame.data.len() < y_len + 2 * uv_len {
-                        bail!("truncated I420 frame");
-                    }
+                    let uv_len = y_len / 4;
                     let base = frame.data.as_ptr();
                     (self.gl.bind_texture)(GL_TEXTURE_2D, self.ring.slots[self.ring.current].planes[0]);
                     (self.gl.tex_sub_image_2d)(
@@ -2110,4 +2130,16 @@ mod tests {
         assert!(!gl_vendor_supports_cuda_interop("NVIDIA Corporation", ""));
         assert!(!gl_vendor_supports_cuda_interop("NVIDIA Corporation", "llvmpipe"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ce_cpu_texture() {
+    let mut frame = RawFrame { seq:0, width:2, height:2, stride:12, format:PixelFormat::Bgra,
+        data: vec![0;19], dirty_rects: vec![], capture_us:0 };
+    assert!(validate_upload_cpu_frame(&frame, GlSurfaceMode::Bgra).is_err());
+    frame.data.push(0);
+    assert!(validate_upload_cpu_frame(&frame, GlSurfaceMode::Bgra).is_ok());
+    frame.stride = 9;
+    assert!(validate_upload_cpu_frame(&frame, GlSurfaceMode::Bgra).is_err());
 }
