@@ -700,11 +700,47 @@ impl ClipboardGuard {
 
 /// Loop-safe, size-bounded PNG clipboard image filter using a compact 128-bit fingerprint.
 ///
-/// Stores `(forward_fnv1a, reverse_fnv1a, len)` rather than retaining multi-megabyte image
+/// Stores a non-cryptographic 128-bit fingerprint and length rather than retaining multi-megabyte image
 /// buffers in memory so echo suppression remains O(1) RAM.
 #[derive(Debug, Default)]
 pub struct ClipboardImageGuard {
     last_synced: Option<(u64, u64, usize)>,
+}
+
+/// XOR starting at the first byte of a WebSocket frame or a multiple-of-four offset.
+pub fn xor_mask(data: &mut [u8], mask: [u8; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: feature detected, both operations stay in a complete 32-byte block.
+        return unsafe { unmask_avx2(data, mask) };
+    }
+    unmask_words(data, mask);
+}
+
+fn unmask_words(data: &mut [u8], mask: [u8; 4]) {
+    let (words, tail) = data.as_chunks_mut::<8>();
+    let key = u64::from(u32::from_ne_bytes(mask)) * 0x1_0000_0001;
+    for word in words {
+        *word = (u64::from_ne_bytes(*word) ^ key).to_ne_bytes();
+    }
+    for (i, b) in tail.iter_mut().enumerate() {
+        *b ^= mask[i % 4];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unmask_avx2(data: &mut [u8], mask: [u8; 4]) {
+    use std::arch::x86_64::*;
+    let (blocks, tail) = data.as_chunks_mut::<32>();
+    let key = _mm256_set1_epi32(i32::from_ne_bytes(mask));
+    for b in blocks {
+        let p = b.as_mut_ptr().cast();
+        unsafe {
+            _mm256_storeu_si256(p, _mm256_xor_si256(_mm256_loadu_si256(p), key));
+        }
+    }
+    unmask_words(tail, mask);
 }
 
 impl ClipboardImageGuard {
@@ -713,17 +749,59 @@ impl ClipboardImageGuard {
     }
 
     fn fingerprint(bytes: &[u8]) -> (u64, u64, usize) {
-        let mut fwd: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            fwd ^= u64::from(b);
-            fwd = fwd.wrapping_mul(0x0100_0000_01b3);
+        const M: [u64; 8] = [
+            0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9,
+            0x94d0_49bb_1331_11eb,
+            0xd6e8_feb8_6659_fd93,
+            0xa076_1d64_78bd_642f,
+            0xe703_7ed1_a0b4_28db,
+            0x8ebc_6af0_9c88_c6e3,
+            0x5899_65cc_7537_4c7b,
+        ];
+        const S: [u64; 8] = [
+            0x243f_6a88_85a3_08d3,
+            0x1319_8a2e_0370_7344,
+            0xa409_3822_299f_31d0,
+            0x082e_fa98_ec4e_6c89,
+            0x4528_21e6_38d0_1377,
+            0xbe54_66cf_34e9_0c6c,
+            0xc0ac_29b7_c97c_50dd,
+            0x3f84_d5b5_b547_0917,
+        ];
+
+        #[inline]
+        fn fold64(mut z: u64) -> u64 {
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
         }
-        let mut rev: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes.iter().rev() {
-            rev ^= u64::from(b);
-            rev = rev.wrapping_mul(0x0100_0000_01b3);
+
+        let mut lanes = S;
+        let (chunks, rem) = bytes.as_chunks::<64>();
+        for c in chunks {
+            for (i, &word) in c.as_chunks::<8>().0.iter().enumerate() {
+                let w = u64::from_le_bytes(word);
+                lanes[i] = (lanes[i] ^ w).wrapping_mul(M[i]);
+                lanes[i] = lanes[i].rotate_left(17);
+            }
         }
-        (fwd, rev, bytes.len())
+        for (j, &b) in rem.iter().enumerate() {
+            let i = j & 7;
+            lanes[i] = (lanes[i] ^ u64::from(b)).wrapping_mul(M[i]);
+        }
+        let len = bytes.len();
+        let mut a = 0x243f_6a88_85a3_08d3u64 ^ (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut b = 0x1319_8a2e_0370_7344u64 ^ (len as u64).rotate_left(32);
+        for i in (0..8).step_by(2) {
+            a ^= fold64(lanes[i] ^ lanes[i + 1].rotate_left(29) ^ (i as u64 + 1));
+            b = b.wrapping_add(fold64(
+                lanes[i + 1] ^ lanes[i].rotate_left(41) ^ (i as u64 + 9),
+            ));
+        }
+        a = fold64(a ^ b.rotate_left(13));
+        b = fold64(b ^ a.rotate_left(29));
+        (a, b, len)
     }
 
     fn filter_and_record(&mut self, png: &[u8]) -> bool {

@@ -50,6 +50,8 @@ fn sha1(input: &[u8]) -> [u8; 20] {
     out
 }
 
+pub use localdesk_proto::xor_mask as unmask;
+
 // The reader owns the partial message across interleaved control frames.
 pub struct Messages<R> {
     reader: R,
@@ -100,9 +102,7 @@ impl<R: AsyncRead + Unpin> Messages<R> {
                 data.try_reserve_exact(chunk)?;
                 data.resize(start + chunk, 0);
                 self.reader.read_exact(&mut data[start..]).await?;
-                for (i, b) in data[start..].iter_mut().enumerate() {
-                    *b ^= mask[i % 4];
-                }
+                unmask(&mut data[start..], mask);
                 remaining -= chunk;
             }
             if !fin {

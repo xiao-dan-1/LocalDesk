@@ -3,9 +3,6 @@
 use anyhow::{anyhow, bail, Result};
 use localdesk_core::RawFrame;
 use localdesk_proto::PixelFormat;
-use rsmpeg::avutil::AVFrame;
-use rsmpeg::ffi;
-use rsmpeg::swscale::SwsContext;
 use std::slice;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -406,7 +403,7 @@ unsafe fn yuv444p_row_to_bgra_avx2(
     }
 }
 
-/// Converts a decoded `RawFrame` (`Bgra` or `I420`) into a tightly packed
+/// Converts a decoded `RawFrame` (BGRA or tightly packed NV12/I420) into a tightly packed
 /// `PixelFormat::Bgra` buffer (`width * height * 4` bytes).
 pub fn raw_frame_to_bgra(frame: &RawFrame) -> Result<Vec<u8>> {
     let w = frame.width as usize;
@@ -440,121 +437,366 @@ pub fn raw_frame_to_bgra(frame: &RawFrame) -> Result<Vec<u8>> {
                 Ok(out)
             }
         }
-        PixelFormat::I420 => {
-            if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2) {
-                bail!("I420 frame dimensions {}x{} must be even", frame.width, frame.height);
+        PixelFormat::I420 | PixelFormat::Nv12 => {
+            if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+                bail!("4:2:0 requires even dimensions");
             }
-            let uv_w = w / 2;
-            let uv_h = h / 2;
-            let y_len = w
-                .checked_mul(h)
-                .ok_or_else(|| anyhow!("I420 dimension overflow"))?;
-            let uv_len = uv_w * uv_h;
-            if frame.data.len() < y_len + 2 * uv_len {
-                bail!("I420 buffer truncated");
+            // The checked four-byte output span above also bounds the 1.5-byte input.
+            let y_len = w * h;
+            if frame.data.len() < y_len + y_len / 2 {
+                bail!("truncated 4:2:0 frame");
             }
-            let mut src_frame = AVFrame::new();
-            src_frame.set_width(frame.width as i32);
-            src_frame.set_height(frame.height as i32);
-            src_frame.set_format(ffi::AV_PIX_FMT_YUV420P);
-            src_frame.get_buffer(32)?;
-            unsafe {
-                copy_raw_plane_to_avframe(&frame.data[..y_len], w, h, src_frame.data[0], usize::try_from(src_frame.linesize[0])?)?;
-                copy_raw_plane_to_avframe(&frame.data[y_len..y_len + uv_len], uv_w, uv_h, src_frame.data[1], usize::try_from(src_frame.linesize[1])?)?;
-                copy_raw_plane_to_avframe(&frame.data[y_len + uv_len..y_len + 2 * uv_len], uv_w, uv_h, src_frame.data[2], usize::try_from(src_frame.linesize[2])?)?;
-            }
-            scale_avframe_to_tight_bgra(&src_frame, w, h, row_bytes, ffi::AV_PIX_FMT_YUV420P, "I420->BGRA")
-        }
-        PixelFormat::Nv12 => {
-            if !frame.width.is_multiple_of(2) || !frame.height.is_multiple_of(2) {
-                bail!(
-                    "NV12 frame dimensions {}x{} must be even",
-                    frame.width,
-                    frame.height
-                );
-            }
-            let uv_h = h / 2;
-            let y_len = w
-                .checked_mul(h)
-                .ok_or_else(|| anyhow!("NV12 dimension overflow"))?;
-            let uv_len = w
-                .checked_mul(uv_h)
-                .ok_or_else(|| anyhow!("NV12 UV dimension overflow"))?;
-            if frame.data.len() < y_len + uv_len {
-                bail!("NV12 buffer truncated");
-            }
-            let mut src_frame = AVFrame::new();
-            src_frame.set_width(frame.width as i32);
-            src_frame.set_height(frame.height as i32);
-            src_frame.set_format(ffi::AV_PIX_FMT_NV12);
-            src_frame.get_buffer(32)?;
-            unsafe {
-                copy_raw_plane_to_avframe(&frame.data[..y_len], w, h, src_frame.data[0], usize::try_from(src_frame.linesize[0])?)?;
-                copy_raw_plane_to_avframe(&frame.data[y_len..y_len + uv_len], w, uv_h, src_frame.data[1], usize::try_from(src_frame.linesize[1])?)?;
-            }
-            scale_avframe_to_tight_bgra(&src_frame, w, h, row_bytes, ffi::AV_PIX_FMT_NV12, "NV12->BGRA")
+            Ok(convert_420(&frame.data, w, h, frame.format == PixelFormat::Nv12))
         }
         other => bail!("raw_frame_to_bgra does not support pixel format {other:?}"),
     }
 }
 
-unsafe fn copy_raw_plane_to_avframe(
-    src: &[u8],
-    row_bytes: usize,
-    rows: usize,
-    dst_ptr: *mut u8,
-    dst_stride: usize,
-) -> Result<()> {
-    plane_len(row_bytes, rows, dst_stride)?;
-    for y in 0..rows {
-        let src_row = &src[y * row_bytes..(y + 1) * row_bytes];
-        let dst_row = unsafe { slice::from_raw_parts_mut(dst_ptr.add(y * dst_stride), row_bytes) };
-        dst_row.copy_from_slice(src_row);
-    }
-    Ok(())
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_channel<const SHIFT: i32>(
+    lo: std::arch::x86_64::__m256i,
+    hi: std::arch::x86_64::__m256i,
+    round: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let lo = _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(lo, round));
+    let hi = _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(hi, round));
+    let v32 = _mm256_packus_epi32(lo, hi);
+    let v16 = _mm256_packus_epi16(v32, v32);
+    let l = _mm256_castsi256_si128(v16);
+    let h = _mm256_extracti128_si256::<1>(v16);
+    _mm_unpacklo_epi64(l, h)
 }
 
-fn scale_avframe_to_tight_bgra(
-    src_frame: &AVFrame,
-    w: usize,
-    h: usize,
-    row_bytes: usize,
-    src_fmt: ffi::AVPixelFormat,
-    label: &str,
-) -> Result<Vec<u8>> {
-    let mut sws = SwsContext::get_context(
-        w as i32,
-        h as i32,
-        src_fmt,
-        w as i32,
-        h as i32,
-        ffi::AV_PIX_FMT_BGRA,
-        // Use full horizontal chroma interpolation for RGB output. The
-        // reduced precision path truncates dark limited-range BT.601 values
-        // even on uniform patches (e.g. YUV 36/131/126 turns into BGR 29/22/19).
-        (ffi::SWS_BILINEAR | ffi::SWS_ACCURATE_RND | ffi::SWS_FULL_CHR_H_INT) as _,
-        None,
-        None,
-        None,
-    )
-    .ok_or_else(|| anyhow!("failed to create {label} SwsContext"))?;
-    let mut dst_frame = AVFrame::new();
-    dst_frame.set_width(w as i32);
-    dst_frame.set_height(h as i32);
-    dst_frame.set_format(ffi::AV_PIX_FMT_BGRA);
-    dst_frame.get_buffer(32)?;
-    sws.scale_frame(src_frame, 0, h as i32, &mut dst_frame)?;
-    let mut out = vec![0u8; h * row_bytes];
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store16_bgra(
+    b: std::arch::x86_64::__m128i,
+    g: std::arch::x86_64::__m128i,
+    r: std::arch::x86_64::__m128i,
+    dst: *mut u8,
+) {
+    use std::arch::x86_64::*;
     unsafe {
-        copy_plane_from_avframe(
-            dst_frame.data[0],
-            usize::try_from(dst_frame.linesize[0])?,
-            row_bytes,
-            h,
-            &mut out,
-        );
+        let alpha = _mm_set1_epi8(-1);
+        let bg_lo = _mm_unpacklo_epi8(b, g);
+        let bg_hi = _mm_unpackhi_epi8(b, g);
+        let ra_lo = _mm_unpacklo_epi8(r, alpha);
+        let ra_hi = _mm_unpackhi_epi8(r, alpha);
+        let p0 = _mm_unpacklo_epi16(bg_lo, ra_lo);
+        let p1 = _mm_unpackhi_epi16(bg_lo, ra_lo);
+        let p2 = _mm_unpacklo_epi16(bg_hi, ra_hi);
+        let p3 = _mm_unpackhi_epi16(bg_hi, ra_hi);
+        _mm_storeu_si128(dst as *mut __m128i, p0);
+        _mm_storeu_si128(dst.add(16) as *mut __m128i, p1);
+        _mm_storeu_si128(dst.add(32) as *mut __m128i, p2);
+        _mm_storeu_si128(dst.add(48) as *mut __m128i, p3);
     }
-    Ok(out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn convert16_store_bgra<const SHIFT: i32>(
+    c: std::arch::x86_64::__m256i,
+    d: std::arch::x86_64::__m256i,
+    e: std::arch::x86_64::__m256i,
+    dst: *mut u8,
+) {
+    let (cy, ce, cgd, cge, cbd, round_val) = (1192, 1634, -401, -832, 2066, 2048);
+    use std::arch::x86_64::*;
+    unsafe {
+        let pair_ce_lo = _mm256_unpacklo_epi16(c, e);
+        let pair_ce_hi = _mm256_unpackhi_epi16(c, e);
+        let pair_cd_lo = _mm256_unpacklo_epi16(c, d);
+        let pair_cd_hi = _mm256_unpackhi_epi16(c, d);
+        let pair_de_lo = _mm256_unpacklo_epi16(d, e);
+        let pair_de_hi = _mm256_unpackhi_epi16(d, e);
+        let pack =
+            |a: i16, b: i16| -> i32 { ((a as u16 as u32) | ((b as u16 as u32) << 16)) as i32 };
+        let coeff_r = _mm256_set1_epi32(pack(cy, ce));
+        let coeff_b = _mm256_set1_epi32(pack(cy, cbd));
+        let coeff_gy = _mm256_set1_epi32(pack(cy, 0));
+        let coeff_gde = _mm256_set1_epi32(pack(cgd, cge));
+        let r_lo = _mm256_madd_epi16(pair_ce_lo, coeff_r);
+        let r_hi = _mm256_madd_epi16(pair_ce_hi, coeff_r);
+        let b_lo = _mm256_madd_epi16(pair_cd_lo, coeff_b);
+        let b_hi = _mm256_madd_epi16(pair_cd_hi, coeff_b);
+        let g_lo = _mm256_add_epi32(
+            _mm256_madd_epi16(pair_ce_lo, coeff_gy),
+            _mm256_madd_epi16(pair_de_lo, coeff_gde),
+        );
+        let g_hi = _mm256_add_epi32(
+            _mm256_madd_epi16(pair_ce_hi, coeff_gy),
+            _mm256_madd_epi16(pair_de_hi, coeff_gde),
+        );
+        let round = _mm256_set1_epi32(round_val);
+        let r = pack_channel::<SHIFT>(r_lo, r_hi, round);
+        let g = pack_channel::<SHIFT>(g_lo, g_hi, round);
+        let b = pack_channel::<SHIFT>(b_lo, b_hi, round);
+        store16_bgra(b, g, r, dst);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn horiz_h4_avx2(ext: *const u8, m: usize, out: *mut u16) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut k = 0usize;
+        while k + 8 <= m {
+            let prev = _mm_cvtepu8_epi16(_mm_loadl_epi64(ext.add(8 + k - 1) as *const __m128i));
+            let cur = _mm_cvtepu8_epi16(_mm_loadl_epi64(ext.add(8 + k) as *const __m128i));
+            let next = _mm_cvtepu8_epi16(_mm_loadl_epi64(ext.add(8 + k + 1) as *const __m128i));
+            let cur3 = _mm_add_epi16(_mm_add_epi16(cur, cur), cur);
+            let even = _mm_add_epi16(cur3, prev);
+            let odd = _mm_add_epi16(cur3, next);
+            let lo = _mm_unpacklo_epi16(even, odd);
+            let hi = _mm_unpackhi_epi16(even, odd);
+            _mm_storeu_si128(out.add(2 * k) as *mut __m128i, lo);
+            _mm_storeu_si128(out.add(2 * k + 8) as *mut __m128i, hi);
+            k += 8;
+        }
+        while k < m {
+            let cur = *ext.add(8 + k) as u16;
+            let prev = *ext.add(8 + k - 1) as u16;
+            let next = *ext.add(8 + k + 1) as u16;
+            *out.add(2 * k) = 3 * cur + prev;
+            *out.add(2 * k + 1) = 3 * cur + next;
+            k += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_row_h4<const SHIFT: i32>(
+    y_ptr: *const u8,
+    [ua, ub, va, vb]: [*const u16; 4],
+    (wa, wb): (i16, i16),
+    w: usize,
+    dst: *mut u8,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut x = 0usize;
+        let two = _mm256_set1_epi16(2);
+        let c16 = _mm256_set1_epi16(16);
+        let c512 = _mm256_set1_epi16(512);
+        while x + 16 <= w {
+            let ya = _mm_loadu_si128(y_ptr.add(x) as *const __m128i);
+            let y16 = _mm256_cvtepu8_epi16(ya);
+            // swscale permits negative limited-range luma (Y < 16) before final clip;
+            // empirically verified with uniform/row probes. Do not clamp to zero here.
+            let c = _mm256_sub_epi16(y16, c16);
+            let c4 = _mm256_slli_epi16::<2>(c);
+            let ublend = _mm256_srai_epi16::<2>(_mm256_add_epi16(
+                _mm256_add_epi16(
+                    _mm256_mullo_epi16(
+                        _mm256_set1_epi16(wa),
+                        _mm256_loadu_si256(ua.add(x) as *const __m256i),
+                    ),
+                    _mm256_mullo_epi16(
+                        _mm256_set1_epi16(wb),
+                        _mm256_loadu_si256(ub.add(x) as *const __m256i),
+                    ),
+                ),
+                two,
+            ));
+            let vblend = _mm256_srai_epi16::<2>(_mm256_add_epi16(
+                _mm256_add_epi16(
+                    _mm256_mullo_epi16(
+                        _mm256_set1_epi16(wa),
+                        _mm256_loadu_si256(va.add(x) as *const __m256i),
+                    ),
+                    _mm256_mullo_epi16(
+                        _mm256_set1_epi16(wb),
+                        _mm256_loadu_si256(vb.add(x) as *const __m256i),
+                    ),
+                ),
+                two,
+            ));
+            let d4 = _mm256_sub_epi16(ublend, c512);
+            let e4 = _mm256_sub_epi16(vblend, c512);
+            convert16_store_bgra::<SHIFT>(c4, d4, e4, dst.add(x * 4));
+            x += 16;
+        }
+        // tail scalar uses bilinear weights on h4 with >>2
+        while x < w {
+            let u_a = *ua.add(x) as i32;
+            let u_b = *ub.add(x) as i32;
+            let v_a = *va.add(x) as i32;
+            let v_b = *vb.add(x) as i32;
+            let u4 = (wa as i32 * u_a + wb as i32 * u_b + 2) >> 2;
+            let v4 = (wa as i32 * v_a + wb as i32 * v_b + 2) >> 2;
+            let yv = *y_ptr.add(x);
+            // scalar limited BT.601 with bilinear chroma (no lower luma clamp, matching swscale)
+            let c = (yv as i32 - 16) * 4;
+            let d = u4 - 512;
+            let e = v4 - 512;
+            let r = ((1192 * c + 1634 * e + 2048) >> 12).clamp(0, 255) as u8;
+            let g = ((1192 * c - 401 * d - 832 * e + 2048) >> 12).clamp(0, 255) as u8;
+            let b = ((1192 * c + 2066 * d + 2048) >> 12).clamp(0, 255) as u8;
+            *dst.add(x * 4) = b;
+            *dst.add(x * 4 + 1) = g;
+            *dst.add(x * 4 + 2) = r;
+            *dst.add(x * 4 + 3) = 255;
+            x += 1;
+        }
+    }
+}
+
+fn fill_ext_nv12(row: &[u8], plane: usize, m: usize, ext: &mut [u8]) {
+    let first = row[plane];
+    let last = row[(m - 1) * 2 + plane];
+    for v in ext[..8].iter_mut() {
+        *v = first;
+    }
+    for k in 0..m {
+        ext[8 + k] = row[k * 2 + plane];
+    }
+    for v in ext[8 + m..8 + m + 8].iter_mut() {
+        *v = last;
+    }
+}
+
+fn fill_ext_i420(row: &[u8], m: usize, ext: &mut [u8]) {
+    let first = row[0];
+    let last = row[m - 1];
+    for v in ext[..8].iter_mut() {
+        *v = first;
+    }
+    ext[8..8 + m].copy_from_slice(&row[..m]);
+    for v in ext[8 + m..8 + m + 8].iter_mut() {
+        *v = last;
+    }
+}
+
+// Centered 4:2:0 reconstruction with 3:1 bilinear weights in both axes.
+// Carry two fractional bits into the limited-range BT.601 conversion so
+// high U values saturate only after signed 32-bit color accumulation.
+fn convert_420(data: &[u8], w: usize, h: usize, is_nv12: bool) -> Vec<u8> {
+    let mut out = vec![0u8; w * h * 4];
+    let y_len = w * h;
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    let (u_plane, v_plane): (&[u8], &[u8]);
+
+    if is_nv12 {
+        u_plane = &[];
+        v_plane = &[];
+    } else {
+        u_plane = &data[y_len..y_len + uv_w * uv_h];
+        v_plane = &data[y_len + uv_w * uv_h..y_len + 2 * uv_w * uv_h];
+    }
+    let uv_interleaved = &data[y_len..];
+    let mut ext_u = vec![0u8; uv_w + 16];
+    let mut ext_v = vec![0u8; uv_w + 16];
+    let mut ring_u: [Vec<u16>; 3] = [vec![0u16; w], vec![0u16; w], vec![0u16; w]];
+    let mut ring_v: [Vec<u16>; 3] = [vec![0u16; w], vec![0u16; w], vec![0u16; w]];
+    let mut next_row = 0;
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+    for y in 0..h {
+        let j = y / 2;
+        let (ra, rb, wa, wb) = if y % 2 == 0 {
+            (j.saturating_sub(1), j, 1i16, 3i16)
+        } else {
+            (j, (j + 1).min(uv_h - 1), 3i16, 1i16)
+        };
+        let need_hi = rb.max(ra);
+        // Compute chroma rows up to need_hi lazily.
+        for row in next_row..=need_hi {
+            if is_nv12 {
+                let uv_row = &uv_interleaved[row * w..(row + 1) * w];
+                fill_ext_nv12(uv_row, 0, uv_w, &mut ext_u);
+                fill_ext_nv12(uv_row, 1, uv_w, &mut ext_v);
+            } else {
+                fill_ext_i420(&u_plane[row * uv_w..(row + 1) * uv_w], uv_w, &mut ext_u);
+                fill_ext_i420(&v_plane[row * uv_w..(row + 1) * uv_w], uv_w, &mut ext_v);
+            }
+            let slot = row % 3;
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: padded rows have eight replicated samples on either side.
+                // Each chroma sample expands to two entries of the w-wide ring.
+                unsafe {
+                    horiz_h4_avx2(ext_u.as_ptr(), uv_w, ring_u[slot].as_mut_ptr());
+                    horiz_h4_avx2(ext_v.as_ptr(), uv_w, ring_v[slot].as_mut_ptr());
+                }
+            } else {
+                horiz_h4_scalar(&ext_u[8..8 + uv_w], uv_w, &mut ring_u[slot]);
+                horiz_h4_scalar(&ext_v[8..8 + uv_w], uv_w, &mut ring_v[slot]);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                horiz_h4_scalar(&ext_u[8..8 + uv_w], uv_w, &mut ring_u[slot]);
+                horiz_h4_scalar(&ext_v[8..8 + uv_w], uv_w, &mut ring_v[slot]);
+            }
+        }
+        next_row = need_hi + 1;
+        let sa = ra % 3;
+        let sb = rb % 3;
+        let y_row = &data[y * w..(y + 1) * w];
+        let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: the validated planes and all ring rows contain w samples.
+            // Each full 16-pixel group writes 64 bytes. The tail is scalar.
+            unsafe {
+                blend_row_h4::<12>(
+                    y_row.as_ptr(),
+                    [
+                        ring_u[sa].as_ptr(),
+                        ring_u[sb].as_ptr(),
+                        ring_v[sa].as_ptr(),
+                        ring_v[sb].as_ptr(),
+                    ],
+                    (wa, wb),
+                    w,
+                    dst_row.as_mut_ptr(),
+                );
+            }
+            continue;
+        }
+        // scalar fallback
+        for x in 0..w {
+            let u4 = (wa as i32 * ring_u[sa][x] as i32 + wb as i32 * ring_u[sb][x] as i32 + 2) >> 2;
+            let v4 = (wa as i32 * ring_v[sa][x] as i32 + wb as i32 * ring_v[sb][x] as i32 + 2) >> 2;
+            let yv = y_row[x];
+            let c = (yv as i32 - 16) * 4;
+            let d = u4 - 512;
+            let e = v4 - 512;
+            let r = ((1192 * c + 1634 * e + 2048) >> 12).clamp(0, 255) as u8;
+            let g = ((1192 * c - 401 * d - 832 * e + 2048) >> 12).clamp(0, 255) as u8;
+            let b = ((1192 * c + 2066 * d + 2048) >> 12).clamp(0, 255) as u8;
+            let p = x * 4;
+            dst_row[p] = b;
+            dst_row[p + 1] = g;
+            dst_row[p + 2] = r;
+            dst_row[p + 3] = 255;
+        }
+    }
+    out
+}
+
+fn horiz_h4_scalar(samples: &[u8], m: usize, out: &mut [u16]) {
+    for k in 0..m {
+        let cur = samples[k] as u16;
+        let prev = if k > 0 { samples[k - 1] as u16 } else { cur };
+        let next = if k + 1 < m {
+            samples[k + 1] as u16
+        } else {
+            cur
+        };
+        out[2 * k] = 3 * cur + prev;
+        out[2 * k + 1] = 3 * cur + next;
+    }
 }
 
 #[cfg(test)]

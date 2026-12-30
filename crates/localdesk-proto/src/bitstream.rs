@@ -61,22 +61,17 @@ impl<'a> AnnexBFrame<'a> {
             len: payload.len(),
         };
         let mut start = None;
-        let mut zeros = 0usize;
-        for (i, &byte) in payload.iter().enumerate() {
-            if byte == 0 {
-                zeros += 1;
-                continue;
-            }
-            if byte == 1 && zeros >= 2 {
+        let mut candidate = |pos: usize| {
+            if pos >= 2 && payload[pos-2..pos] == [0, 0] {
                 if let Some(begin) = start {
-                    frame.push(&payload[begin..i - zeros]);
+                    frame.push(trim_padding(&payload[begin..pos]));
                 }
-                start = Some(i + 1);
+                start = Some(pos + 1);
             }
-            zeros = 0;
-        }
+        };
+        for_each_one(payload, &mut candidate);
         if let Some(begin) = start {
-            frame.push(&payload[begin..payload.len() - zeros]);
+            frame.push(trim_padding(&payload[begin..]));
         }
         frame
     }
@@ -223,21 +218,80 @@ pub fn build_avcc_description(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn trim_padding(mut bytes: &[u8]) -> &[u8] {
+    while let Some(rest) = bytes.strip_suffix(&[0]) {
+        bytes = rest;
+    }
+    bytes
+}
+
+// SWAR zero-byte test on eight independent XORs. Borrow carries can mark
+// additional bytes, so verify candidates before passing them to the parser.
+fn scan_words(bytes: &[u8], needle: u8, mut hit: impl FnMut(usize)) {
+    let (words, tail) = bytes.as_chunks::<8>();
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let pattern = u64::from(needle) * ONES;
+    for (i, word) in words.iter().enumerate() {
+        let x = u64::from_le_bytes(*word) ^ pattern;
+        let mut mask = x.wrapping_sub(ONES) & !x & (ONES << 7);
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize / 8;
+            if word[j] == needle {
+                hit(i * 8 + j);
+            }
+            mask &= mask - 1;
+        }
+    }
+    for (j, &b) in tail.iter().enumerate() {
+        if b == needle {
+            hit(words.len() * 8 + j);
+        }
+    }
+}
+
+fn for_each_one(bytes: &[u8], hit: &mut impl FnMut(usize)) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: checked CPU feature, loads only from complete arrays.
+        return unsafe { scan_avx2(bytes, hit) };
+    }
+    scan_words(bytes, 1, hit);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_avx2(bytes: &[u8], hit: &mut impl FnMut(usize)) {
+    use std::arch::x86_64::*;
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    let ones = _mm256_set1_epi8(1);
+    let mut carry = 0u64;
+    for (i, block) in blocks.iter().enumerate() {
+        let v = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+        // Carry two leading zero bits across vector boundaries. Filter
+        // 00 00 01 in parallel before visiting individual delimiter positions.
+        let zero = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_setzero_si256())) as u32;
+        let zeros = (u64::from(zero) << 2) | carry;
+        carry = zeros >> 32;
+        let mut mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, ones)) as u32
+            & (zeros & (zeros >> 1)) as u32;
+        while mask != 0 {
+            hit(i * 32 + mask.trailing_zeros() as usize);
+            mask &= mask - 1;
+        }
+    }
+    scan_words(tail, 1, |p| hit(blocks.len() * 32 + p));
+}
+
 fn rbsp_from_nal(nal: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(nal.len());
-    let mut zeros = 0u8;
-    for &byte in nal {
-        if zeros >= 2 && byte == 0x03 {
-            zeros = 0;
-            continue;
+    let mut start = 0;
+    scan_words(nal, 3, |i| {
+        if i >= start + 2 && nal[i - 2..i] == [0, 0] {
+            out.extend_from_slice(&nal[start..i]);
+            start = i + 1;
         }
-        out.push(byte);
-        zeros = if byte == 0 {
-            zeros.saturating_add(1)
-        } else {
-            0
-        };
-    }
+    });
+    out.extend_from_slice(&nal[start..]);
     out
 }
 

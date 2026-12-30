@@ -1194,6 +1194,11 @@ impl LatencyStats {
 
     /// Computes P50/P95/P99 latencies (in ms) for each stage, inter-frame jitter, and effective FPS across the window.
     pub fn report(&self) -> Option<LatencyReport> {
+        report_window(&self.samples)
+    }
+
+    #[cfg(test)]
+    fn sorted_report(&self) -> Option<LatencyReport> {
         if self.samples.is_empty() {
             return None;
         }
@@ -1242,6 +1247,7 @@ impl LatencyStats {
         })
     }
 
+#[cfg(test)]
     fn transit_jitter(&self) -> Option<StageSummary> {
         let mut previous: Option<(u64, u64)> = None;
         let mut deltas = Vec::with_capacity(self.samples.len().saturating_sub(1));
@@ -1267,6 +1273,7 @@ impl LatencyStats {
         (!deltas.is_empty()).then(|| summarize_stage(deltas.into_iter()))
     }
 
+#[cfg(test)]
     fn exact_summaries(&self) -> ExactLatencySummaries {
         let encode = summarize_stage(self.samples.iter().map(|s| s.encode_us));
         let net = summarize_stage(self.samples.iter().map(|s| s.net_us));
@@ -1348,6 +1355,7 @@ impl LatencyStats {
     }
 }
 
+#[cfg(test)]
 struct ExactLatencySummaries {
     encode: StageSummary,
     net: StageSummary,
@@ -1359,6 +1367,178 @@ struct ExactLatencySummaries {
     jitter: StageSummary,
     active_jitter: Option<StageSummary>,
     active_jitter_samples: usize,
+}
+
+fn report_window(samples: &std::collections::VecDeque<LatencySample>) -> Option<LatencyReport> {
+    if samples.is_empty() {
+        return None;
+    }
+    let n = samples.len();
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < n * 10 {
+            buf.resize(n * 10, 0);
+        }
+        // Columns 0..7: per-sample metrics. Columns 7..10: jitter/active/transit.
+        let (stage_cols, tail_cols) = buf.split_at_mut(n * 7);
+        let (first_two, transit_rest) = tail_cols.split_at_mut(2 * n);
+        let (jitter_col, active_col) = first_two.split_at_mut(n);
+        let transit_col = &mut transit_rest[..n];
+        let mut nj = 0usize;
+        let mut na = 0usize;
+        let mut nt = 0usize;
+
+        let mut prev_dt: Option<u64> = None;
+        let mut prev_active_present_dt: Option<u64> = None;
+        let mut transit_prev: Option<(u64, u64)> = None;
+
+        let mut sum_dt = 0u64;
+        let mut valid_steps = 0usize;
+
+        for (i, s) in samples.iter().enumerate() {
+            stage_cols[i] = s.encode_us;
+            stage_cols[n + i] = s.net_us;
+            stage_cols[2 * n + i] = s.decode_us;
+            stage_cols[3 * n + i] = s.decode_queue_us;
+            stage_cols[4 * n + i] = s.decode_exec_us;
+            stage_cols[5 * n + i] = s.present_stage_us;
+            stage_cols[6 * n + i] = s.total_us;
+
+            if i > 0 {
+                let prev = &samples[i - 1];
+                // fps
+                if s.present_us > prev.present_us {
+                    let dt = s.present_us - prev.present_us;
+                    if dt < 5_000_000 {
+                        sum_dt = sum_dt.saturating_add(dt);
+                        valid_steps += 1;
+                    }
+                }
+
+                // jitter
+                if s.present_us > prev.present_us {
+                    let dt = s.present_us - prev.present_us;
+                    if let Some(pdt) = prev_dt {
+                        jitter_col[nj] = dt.abs_diff(pdt);
+                        nj += 1;
+                    }
+                    prev_dt = Some(dt);
+                } else {
+                    prev_dt = None;
+                }
+                // active jitter
+                let prev_present_us = prev.present_us;
+                let prev_capture_us = prev.capture_us;
+                if s.present_us <= prev_present_us {
+                    prev_active_present_dt = None;
+                } else {
+                    let present_dt = s.present_us - prev_present_us;
+                    let is_active_step = if s.capture_us > 0 && prev_capture_us > 0 {
+                        if s.capture_us <= prev_capture_us {
+                            false
+                        } else {
+                            (s.capture_us - prev_capture_us) <= ACTIVE_FRAME_GAP_THRESHOLD_US
+                        }
+                    } else {
+                        present_dt <= ACTIVE_FRAME_GAP_THRESHOLD_US
+                    };
+                    if is_active_step {
+                        if let Some(pdt) = prev_active_present_dt {
+                            active_col[na] = present_dt.abs_diff(pdt);
+                            na += 1;
+                        }
+                        prev_active_present_dt = Some(present_dt);
+                    } else {
+                        prev_active_present_dt = None;
+                    }
+                }
+            }
+            // transit jitter
+            let (capture, present) = (s.capture_us, s.present_us);
+            if capture == 0 || present == 0 {
+                transit_prev = None;
+            } else {
+                // Replayed captures do not advance either anchor.
+                if let Some((c, p)) = transit_prev {
+                    if capture == c && present >= p {
+                        continue;
+                    }
+                    if capture > c && present > p {
+                        transit_col[nt] = (present - p).abs_diff(capture - c);
+                        nt += 1;
+                    }
+                }
+                transit_prev = Some((capture, present));
+            }
+        }
+        let fps = if n >= 2 && valid_steps > 0 && sum_dt > 0 {
+            (valid_steps as f64) * 1_000_000.0 / (sum_dt as f64)
+        } else {
+            0.0
+        };
+        let mk = window_summary;
+        let encode = mk(&mut stage_cols[0..n]);
+        let net = mk(&mut stage_cols[n..2 * n]);
+        let decode = mk(&mut stage_cols[2 * n..3 * n]);
+        let decode_queue = mk(&mut stage_cols[3 * n..4 * n]);
+        let decode_exec = mk(&mut stage_cols[4 * n..5 * n]);
+        let present = mk(&mut stage_cols[5 * n..6 * n]);
+        let total = mk(&mut stage_cols[6 * n..7 * n]);
+        let jitter = mk(&mut jitter_col[..nj]);
+        let active_jitter = if na > 0 {
+            Some(mk(&mut active_col[..na]))
+        } else {
+            None
+        };
+        let transit_jitter = if nt > 0 {
+            Some(mk(&mut transit_col[..nt]))
+        } else {
+            None
+        };
+        Some(LatencyReport {
+            sample_count: n,
+            fps,
+            encode,
+            net,
+            decode,
+            decode_queue,
+            decode_exec,
+            present,
+            total,
+            jitter,
+            active_jitter,
+            active_jitter_samples: na,
+            transit_jitter,
+        })
+    })
+}
+
+fn window_summary(v: &mut [u64]) -> StageSummary {
+    let n = v.len();
+    if n == 0 {
+        return StageSummary::default();
+    }
+    let [a, b, c] = [0.50, 0.95, 0.99].map(|q| percentile_index(n, q));
+    if n <= 32 {
+        v.sort_unstable();
+    } else {
+        // Partition the unexamined right suffix only. Equal ranks share the pivot.
+        v.select_nth_unstable(a);
+        if b > a {
+            v[a + 1..].select_nth_unstable(b - a - 1);
+        }
+        if c > b {
+            v[b + 1..].select_nth_unstable(c - b - 1);
+        }
+    }
+    StageSummary {
+        p50_ms: v[a] as f64 / 1000.0,
+        p95_ms: v[b] as f64 / 1000.0,
+        p99_ms: v[c] as f64 / 1000.0,
+    }
 }
 
 /// Computes the nearest-rank array index for quantile `q ∈ [0.0, 1.0]` on a slice of `len` items.
@@ -1385,6 +1565,7 @@ pub fn percentile_f64(sorted: &[f64], q: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+#[cfg(test)]
 fn summarize_stage(values: impl Iterator<Item = u64>) -> StageSummary {
     let mut sorted: Vec<u64> = values.collect();
     sorted.sort_unstable();
@@ -1395,6 +1576,7 @@ fn summarize_stage(values: impl Iterator<Item = u64>) -> StageSummary {
     }
 }
 
+#[cfg(test)]
 fn percentile_ms(sorted: &[u64], q: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -2510,6 +2692,7 @@ mod tests {
         }
         assert_eq!(stats.len(), 600);
         let rep = stats.report().unwrap();
+        assert_eq!(Some(rep.clone()), stats.sorted_report());
         let ex = stats.exact_summaries();
         assert_eq!(rep.encode, ex.encode);
         assert_eq!(rep.net, ex.net);
