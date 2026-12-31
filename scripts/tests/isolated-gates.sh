@@ -213,13 +213,100 @@ for name, required in (
     if script.index('if ($DryRun)') > script.index(write):
         sys.exit(f'{name}: unguarded write')
 PY
+(
+  cd "$ROOT"
+  shopt -s globstar nullglob
+  for script in scripts/**/*.sh android/*.sh; do bash -n "$script"; done
+  PYTHONPYCACHEPREFIX="$work/pycache" python3 -m py_compile scripts/**/*.py android/*.py
+)
+pass_case 'Bash and Python syntax'
+ps_files=("$ROOT"/scripts/{,lib/}*.ps1)
+(( ${#ps_files[@]} >= 4 ))
+if grep -Ei 'C:\\Users\\' "${ps_files[@]}"; then exit 1; fi
 if command -v pwsh >/dev/null; then
-  for ps in "$ROOT/scripts/"install-win11-{logon-task,shortcuts}.ps1; do
+  for ps in "${ps_files[@]}"; do
     PS_FILE="$ps" pwsh -NoProfile -NonInteractive -Command \
       '$errors=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:PS_FILE,[ref]$null,[ref]$errors); if ($errors.Count) { throw $errors[0] }'
   done
+elif [[ -x /usr/share/code/code ]]; then
+  ELECTRON_RUN_AS_NODE=1 /usr/share/code/code - "${ps_files[@]}" <<'JS'
+const root="/usr/share/code/resources/app/node_modules.asar/@vscode/tree-sitter-wasm";
+const fs=require("fs"),{Parser,Language}=require(root);
+(async()=>{
+ await Parser.init({wasmBinary:fs.readFileSync(root+"/wasm/tree-sitter.wasm")});
+ const parser=new Parser();
+ parser.setLanguage(await Language.load(fs.readFileSync(root+"/wasm/tree-sitter-powershell.wasm")));
+ for(const file of process.argv.slice(2)){
+   const node=parser.parse(fs.readFileSync(file,"utf8")).rootNode;
+   if(node.hasError){
+     function report(n){
+       if(n.isMissing || n.isError)console.error(file,n.startPosition,n.type,n.text.substring(0,80));
+       else for(const child of n.children)if(child.hasError)report(child);
+     }
+     report(node);process.exitCode=1;
+   }
+ }
+})().catch(e=>{console.error(e);process.exitCode=1});
+JS
+else
+  echo 'PowerShell syntax check requires pwsh or VS Code with tree-sitter-powershell' >&2
+  exit 1
 fi
 pass_case 'Windows shortcut and logon task parameters, syntax and write boundaries'
+
+(
+  export XDG_CONFIG_HOME="$work/units"
+  service="$ROOT/scripts/install-linux-user-service.sh"
+  binary="$work/bin & | space"
+  cp /bin/true "$binary"
+  "$service" --install --bin "$binary" --args '--name "a & b|c%$"' --with-autolock
+  unit="$XDG_CONFIG_HOME/systemd/user/localdesk-host.service"
+  grep -Fxq "ExecStart=\"$binary\" host --unattended \"--name\" \"a & b|c%%\$\$\"" "$unit"
+  if "$service" --install --bin "$work/nonexistent"; then exit 1; fi
+  if "$service" --bin $'unsafe\nExecStart=other'; then exit 1; fi
+  if "$service" --args $'unsafe\rmore'; then exit 1; fi
+) > "$work/service.log" 2>&1
+pass_case 'systemd installer quotes special paths and rejects invalid inputs'
+
+mkdir "$work/native"
+cat > "$work/native/readelf" <<'SH'
+#!/usr/bin/env bash
+case $1 in
+  -h) echo AArch64 ;;
+  -lW) echo "LOAD 0 ${ALIGN:-0x4000}" ;;
+  -dW) echo "NEEDED [libdl.so] NEEDED [${LIB:-libc.so}]" ;;
+esac
+SH
+printf '#!/bin/sh\necho uniffi_export\n' > "$work/native/nm"
+chmod +x "$work/native/"*
+so="$work/liblocaldesk_ffi.so"
+touch "$so"
+native() { PATH="$work/native:$PATH" python3 "$ROOT/android/check-native.py" "$1"; }
+native "$so" > "$work/native-ok"
+if ALIGN=0x1000 native "$so" > "$work/align" 2>&1; then exit 1; fi
+grep -q 'LOAD alignment' "$work/align"
+pass_case 'native rejects unaligned LOAD'
+if LIB=bad.so native "$so" > "$work/needed" 2>&1; then exit 1; fi
+grep -q 'unexpected NEEDED' "$work/needed"
+pass_case 'native rejects unexpected NEEDED'
+python3 - "$work/bad.apk" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as apk:
+    apk.writestr("lib/arm64-v8a/liblocaldesk_ffi.so", b"data")
+PY
+if native "$work/bad.apk" > "$work/zip" 2>&1; then exit 1; fi
+grep -q 'ZIP offset' "$work/zip"
+pass_case 'native rejects unaligned STORED offset'
+
+for suite in localdesk-app architecture display_watchdog viewer_control localdesk-capture-linux localdesk-capture-windows localdesk-cli observe localdesk-control localdesk-core localdesk-desktop localdesk-ffi ffi_lifecycle localdesk-media localdesk-proto localdesk-session localdesk-transport loopback localdesk-web gateway tls_lan web_js; do
+  case "$suite" in
+    localdesk-app) echo 'Running unittests src/main.rs (target/debug/localdesk-abc)' ;;
+    localdesk-cli) echo 'Running unittests src/main.rs (target/debug/localdesk_ctl-abc)' ;;
+    localdesk-*) echo "Running unittests src/lib.rs (target/debug/${suite//-/_}-abc)" ;;
+    *) echo "Running tests/$suite.rs (target/debug/$suite-abc)" ;;
+  esac
+  echo 'test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
+done > "$MOCK/workspace"
 
 run_bench_case() {
   local script=$1 scenario=$2 expected=$3 order=$4 rc=0
@@ -445,7 +532,7 @@ printf 'cargo %s CARGO_INCREMENTAL=%s RUSTFLAGS=%s CARGO_TARGET_DIR=%s RUSTC_WRA
   "${CARGO_INCREMENTAL-}" "${RUSTFLAGS-}" "${CARGO_TARGET_DIR-}" "${RUSTC_WRAPPER-}" >> "$MOCK/cargo.log"
 case "$*" in
   'clippy --version') exit 0 ;;
-  'test '*) echo 'test result: ok. 1 passed; 0 failed;' ;;
+  'test '*) cat "$MOCK/workspace" ;;
   *) exit 23 ;;
 esac
 CARGO
@@ -604,6 +691,8 @@ set -eu
 printf '%s\n' called > isolated-called
 GATES
 chmod +x "$dev_repo/scripts/dev-check.sh" "$dev_repo/scripts/tests/isolated-gates.sh"
+# Keep mock outputs out of subsequent --changed inputs.
+printf '%s\n' /markdown-called /isolated-called > "$dev_repo/.gitignore"
 git -C "$dev_repo" init -q
 git -C "$dev_repo" add .
 git -C "$dev_repo" -c user.name=test -c user.email=test@example.invalid commit -qm init
@@ -631,7 +720,8 @@ case ${DEV_CARGO_MODE:-ok}:$1 in
   *)
     case $1 in
       clippy) ;;
-      test) echo 'test result: ok. 1 passed; 0 failed;' ;;
+      metadata) echo '{"packages":[{"name":"localdesk-app","dependencies":[{"name":"localdesk-mid"}]},{"name":"localdesk-mid","dependencies":[{"name":"localdesk-base"}]},{"name":"localdesk-base","dependencies":[]},{"name":"localdesk-desktop","dependencies":[]}]}' ;;
+      test) cat "$MOCK/workspace" ;;
       *) exit 23 ;;
     esac
     ;;
@@ -714,6 +804,48 @@ git -C "$changed_repo" -c user.name=test -c user.email=test@example.invalid comm
 "$changed_repo/scripts/dev-check.sh" --changed > "$work/changed-untracked.log" 2>&1
 grep -q '^cargo test .* -p localdesk-app ' "$MOCK/dev-cargo.log"
 pass_case 'dev-check detects untracked non-ASCII Rust paths'
+
+route_case() {
+  local path=$1 expected=$2 rc=0
+  local repo="$work/route-${path//\//-}"
+  cp -a "$dev_repo" "$repo"
+  mkdir -p "$repo/$(dirname "$path")"
+  echo changed > "$repo/$path"
+  : > "$MOCK/dev-cargo.log"
+  echo "Testing dev-check route $path"
+  "$repo/scripts/dev-check.sh" --changed > "$work/route.log" 2>&1 || rc=$?
+  if [[ $rc != "$expected" ]]; then cat "$work/route.log" >&2; return 1; fi
+  case $path in
+    crates/*/*)
+      for pkg in localdesk-base localdesk-mid localdesk-app; do
+        grep -q "^cargo test .* -p $pkg " "$MOCK/dev-cargo.log"
+      done
+      grep -q -- '--test architecture' "$MOCK/dev-cargo.log" ;;
+    crates/*.rs|clippy.toml) grep -q '^cargo test .* --workspace ' "$MOCK/dev-cargo.log" ;;
+    assets/*) [[ -e $repo/isolated-called ]]; grep -q ' -p localdesk-desktop ' "$MOCK/dev-cargo.log" ;;
+    *) grep -Fq "$path" "$work/route.log" ;;
+  esac
+  pass_case "dev-check route $path rc=$rc"
+}
+route_case crates/pbt.rs 0
+route_case clippy.toml 0
+route_case crates/localdesk-base/src/lib.rs 0
+route_case assets/icon.png 0
+route_case android/change.kt 1
+route_case unknown.bin 1
+
+mixed_repo="$work/route-mixed"
+cp -a "$dev_repo" "$mixed_repo"
+echo changed >> "$mixed_repo/README.md"
+echo changed > "$mixed_repo/unknown.bin"
+rc=0
+"$mixed_repo/scripts/dev-check.sh" --changed > "$work/mixed.log" 2>&1 || rc=$?
+if [[ $rc != 1 ]] || ! grep -Fxq 'ERROR: no gate mapped to unknown.bin' "$work/mixed.log"; then
+  echo "ERROR: mixed README.md and unknown.bin must fail closed (rc=$rc)" >&2
+  cat "$work/mixed.log" >&2
+  exit 1
+fi
+pass_case 'dev-check rejects unknown.bin alongside README.md'
 
 # Run the real CLI, verification and result parser. Stub only build tools, the
 # release binary and the recursive script-test step in a throwaway repository.
@@ -822,8 +954,17 @@ VERIFY
     ;;
   test)
     if [[ $* == *' --workspace' ]]; then
+      cat "$MOCK/workspace"
+      exit 0
+    fi
+    if [[ $* == 'test --locked --offline -p localdesk-app --bin localdesk viewer::display::toolbar_sdl_software_readback -- --exact --ignored --nocapture' ]]; then
+      [[ $SDL_VIDEODRIVER == dummy ]]
       echo 'test result: ok. 1 passed; 0 failed;'
       exit 0
+    fi
+    if [[ $* == *toolbar_sdl_software_readback* ]]; then
+      echo "ERROR: unexpected SDL readback command: $*" >&2
+      exit 1
     fi
     [[ $* == 'test --release --locked --offline -p '*" -- --exact --ignored --nocapture" ]]
     shift 5
@@ -933,7 +1074,7 @@ touch "$dirty"/{tmp/readonly/stale,target/stale.rlib,win64/fake-poison.dll}
 chmod 0444 "$dirty"/{tmp/readonly/stale,target/stale.rlib,win64/fake-poison.dll}
 chmod 0555 "$dirty"/{tmp/readonly,target,win64}
 : > "$MOCK/targets"
-run_check_in_pty "$dirty" "$work/dirty.log"
+run_check_in_pty "$dirty" "$work/dirty.log" || { cat "$work/dirty.log" >&2; exit 1; }
 grep -Fq '8/8 bundled DLLs' "$work/dirty.log"
 grep -Fq "$dirty/target|" "$MOCK/targets"
 [[ ! -e $dirty && -f $dirty.lock && ! -s $dirty.lock ]]
@@ -1038,12 +1179,27 @@ cat > "$hw_repo/android/gradlew" <<'GRADLE'
 set -eu
 [[ $* == *--offline* && $* == *:app:testDebugUnitTest* && $* == *:app:lintDebug* ]]
 [[ $* == *-Dlocaldesk.e2e.required=true* && $* == *"-Dlocaldesk.e2e.hostBin=$CARGO_TARGET_DIR/release/localdesk"* ]]
-mkdir -p app/build/test-results/testDebugUnitTest
-printf '<testsuite name="mock.LiveHostJnaE2eTest" tests="%s" failures="0" errors="0" skipped="%s"/>\n' \
-  "${MOCK_COUNT:-94}" "${MOCK_SKIP:-0}" > app/build/test-results/testDebugUnitTest/TEST-mock.xml
+[[ $* == *:app:assembleDebug* && $* == *-Dlocaldesk.e2e.requireHw=false* ]]
+[[ $LOCALDESK_ANDROID_TARGET_DIR == */android-target ]]
+mkdir -p app/build/test-results/testDebugUnitTest app/build/outputs/apk/debug
+echo apk > app/build/outputs/apk/debug/app-debug.apk
+count=${MOCK_COUNT:-112}
+{
+  printf '<testsuite name="mock.LiveHostJnaE2eTest" tests="%s" failures="0" errors="0" skipped="%s">\n' "$count" "${MOCK_SKIP:-0}"
+  for ((i=0; i<count; i++)); do
+    if ((i == 0)); then echo '<testcase name="liveNvenc"/>'; else echo "<testcase name=\"test$i\"/>"; fi
+  done
+  echo '</testsuite>'
+} > app/build/test-results/testDebugUnitTest/TEST-mock.xml
 exit "${MOCK_GRADLE_EXIT:-0}"
 GRADLE
-chmod +x "$hw_repo/android/gradlew"
+cat > "$hw_repo/android/verify-apk-16kb.sh" <<'APK'
+#!/usr/bin/env bash
+set -eu
+[[ $1 == android/app/build/outputs/apk/debug/app-debug.apk && -s $1 ]]
+exit "${MOCK_APK_EXIT:-0}"
+APK
+chmod +x "$hw_repo/android/gradlew" "$hw_repo/android/verify-apk-16kb.sh"
 printf '%s\n' 'android/app/build/' > "$hw_repo/.gitignore"
 rc=0
 MOCK_GRADLE_EXIT=17 JAVA_HOME="$work/fake-jdk" ANDROID_HOME="$work/fake-sdk" \
@@ -1060,12 +1216,18 @@ rc=0
 MOCK_SKIP=1 JAVA_HOME="$work/fake-jdk" ANDROID_HOME="$work/fake-sdk" \
   "$hw_repo/scripts/check.sh" --no-hw > "$work/android-skipped.log" 2>&1 || rc=$?
 [[ $rc != 0 ]]
-grep -Fq 'ERROR: Android JUnit tests=94 failures=0 errors=0 skipped=1' "$work/android-skipped.log"
+grep -Fq 'ERROR: Android JUnit tests=112 failures=0 errors=0 skipped=1' "$work/android-skipped.log"
 pass_case 'skipped Android JUnit is rejected'
 JAVA_HOME="$work/fake-jdk" ANDROID_HOME="$work/fake-sdk" \
   "$hw_repo/scripts/check.sh" --no-hw > "$work/android-good.log" 2>&1
-grep -Fq 'PASS: android passed=94 skipped=0' "$work/android-good.log"
+grep -Fq 'PASS: android passed=112 skipped=0' "$work/android-good.log"
 pass_case 'Android JUnit success is counted and visible'
+
+rc=0
+MOCK_APK_EXIT=33 JAVA_HOME="$work/fake-jdk" ANDROID_HOME="$work/fake-sdk" \
+  "$hw_repo/scripts/check.sh" --no-hw > "$work/android-apk.log" 2>&1 || rc=$?
+[[ $rc == 33 ]]
+pass_case 'Android APK failure is propagated'
 
 # A new repository keeps the link tests independent of local files and build outputs.
 md_repo="$work/markdown"
@@ -1101,6 +1263,10 @@ markdown_case() {
   pass_case "Markdown $name rc=$rc"
 }
 
+markdown_case 'unclosed fence' 1 'unclosed Markdown fence' <<'MD'
+~~~md
+[broken](missing.md)
+MD
 markdown_case 'missing file' 1 'missing.md: missing or untracked target' <<'MD'
 [broken](missing.md)
 MD
@@ -1133,9 +1299,24 @@ for scope in workspace native_hardware; do
   assert_tests_ran "$scope" <<< 'test result: ok. 0 passed; 0 failed;' 2> "$work/zero.log" || rc=$?
   [[ $rc == 1 ]]
   grep -Fq "ERROR: $scope passed=0" "$work/zero.log"
-  assert_tests_ran "$scope" <<< 'test result: ok. 1 passed; 0 failed;' > "$work/positive.log"
-  grep -Fxq "PASS: $scope passed=1" "$work/positive.log"
+  if [[ $scope == workspace ]]; then
+    assert_tests_ran workspace < "$MOCK/workspace" > "$work/positive.log"
+    grep -Fxq 'PASS: workspace passed=924' "$work/positive.log"
+  else
+    assert_tests_ran "$scope" <<< 'test result: ok. 1 passed; 0 failed;' > "$work/positive.log"
+    grep -Fxq "PASS: $scope passed=1" "$work/positive.log"
+  fi
   pass_case "$scope zero rc=$rc positive rc=0"
+done
+for fault in missing zero; do
+  if [[ $fault == missing ]]; then
+    head -n -2 "$MOCK/workspace" > "$work/incomplete"
+  else
+    sed '$s/42 passed/0 passed/' "$MOCK/workspace" > "$work/incomplete"
+  fi
+  if assert_tests_ran workspace < "$work/incomplete" 2> "$work/incomplete.log"; then exit 1; fi
+  grep -q 'web_js passed=0' "$work/incomplete.log"
+  pass_case "workspace rejects $fault web_js"
 done
 filtered='test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out;'
 assert_tests_ran native_hardware <<< "$filtered" > /dev/null

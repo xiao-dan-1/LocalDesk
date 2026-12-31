@@ -5,13 +5,47 @@
 assert_tests_ran() {
   local scope=$1
   awk -v scope="$scope" '
-    /^test result: ok\. [0-9]+ passed;/ {
-      if (scope == "workspace" && /; [1-9][0-9]* filtered out;/) next
-      passed += $4
+    BEGIN {
+      split("localdesk-app architecture display_watchdog viewer_control localdesk-capture-linux localdesk-capture-windows localdesk-cli observe localdesk-control localdesk-core localdesk-desktop localdesk-ffi ffi_lifecycle localdesk-media localdesk-proto localdesk-session localdesk-transport loopback localdesk-web gateway tls_lan web_js", bins)
+      for (i in bins) required[bins[i]] = 1
+    }
+    $1 == "Doc-tests" { suite = ""; next }
+    $1 == "Running" {
+      suite = $2
+      if (suite == "unittests") {
+        suite = $0
+        sub(/^.*\//, "", suite)
+        sub(/-[[:xdigit:]]+\)$/, "", suite)
+        gsub(/_/, "-", suite)
+        if (suite == "localdesk") suite = "localdesk-app"
+        if (suite == "localdesk-ctl") suite = "localdesk-cli"
+        if (suite == "localdesk-web" && $3 == "src/main.rs") suite = ""
+      } else {
+        sub(/^tests\//, "", suite)
+        sub(/\.rs$/, "", suite)
+      }
+      next
+    }
+    /^test result: ok\. [0-9]+ passed; 0 failed;/ {
+      if (scope == "workspace") {
+        if (/; [1-9][0-9]* filtered out;/ || !(suite in required)) next
+        counts[suite] = $4
+        suite = ""
+      } else passed += $4
     }
     END {
-      if (passed < 1) {
-        printf "ERROR: %s passed=0 (missing or empty test run)\n", scope > "/dev/stderr"
+      if (scope == "workspace") {
+        for (name in required) {
+          if (!counts[name]) {
+            printf "ERROR: %s passed=0 (missing or empty suite)\n", name > "/dev/stderr"
+            bad = 1
+          }
+          passed += counts[name]
+        }
+      }
+      minimum = scope == "workspace" ? 860 : 1
+      if (bad || passed < minimum) {
+        printf "ERROR: %s passed=%d (required >= %d)\n", scope, passed, minimum > "/dev/stderr"
         exit 1
       }
       printf "PASS: %s passed=%d\n", scope, passed
@@ -22,7 +56,7 @@ assert_tests_ran() {
 run_checked_tests() {
   local scope=$1
   shift
-  cargo test "$@" | tee "$work/$scope.log" || return $?
+  cargo test "$@" 2>&1 | tee "$work/$scope.log" || return $?
   assert_tests_ran "$scope" < "$work/$scope.log"
 }
 

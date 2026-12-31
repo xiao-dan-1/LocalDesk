@@ -112,21 +112,27 @@ pub(crate) fn minimize(mut c: Case, fails: impl Fn(&Case) -> bool) -> Case {
 }
 
 pub fn check(property: impl Fn(&Case)) {
-    let seed = std::env::var("LOCALDESK_PBT_SEED")
-        .map(|s| {
+    let seed = match std::env::var_os("LOCALDESK_PBT_SEED") {
+        None => 0x1ce5_ba5e_51ab_2026,
+        Some(raw) => {
+            let s = raw
+                .to_str()
+                .unwrap_or_else(|| panic!("LOCALDESK_PBT_SEED must be valid UTF-8"));
             u64::from_str_radix(
                 s.trim_start_matches("0x"),
                 if s.starts_with("0x") { 16 } else { 10 },
             )
             .unwrap_or_else(|_| panic!("invalid LOCALDESK_PBT_SEED"))
-        })
-        .unwrap_or(0x1ce5_ba5e_51ab_2026);
-    let cases = std::env::var("LOCALDESK_PBT_CASES")
-        .map(|s| {
-            s.parse::<usize>()
-                .unwrap_or_else(|_| panic!("invalid LOCALDESK_PBT_CASES"))
-        })
-        .unwrap_or(256);
+        }
+    };
+    let cases = match std::env::var_os("LOCALDESK_PBT_CASES") {
+        None => 256,
+        Some(raw) => raw
+            .to_str()
+            .unwrap_or_else(|| panic!("LOCALDESK_PBT_CASES must be valid UTF-8"))
+            .parse::<usize>()
+            .unwrap_or_else(|_| panic!("invalid LOCALDESK_PBT_CASES")),
+    };
     assert!(cases > 0);
     let mut rng = SplitMix64(seed);
     for index in 0..cases {
@@ -141,12 +147,21 @@ pub fn check(property: impl Fn(&Case)) {
         if let Err(err) = run(&case) {
             let original = case.0.len();
             let smallest = minimize(case, |c| run(c).is_err());
-            let reason = err
+            let original_error = err
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| err.downcast_ref::<&str>().copied())
                 .unwrap_or("property panicked");
-            panic!("seed={seed} case={index} original_len={original} minimal={:?} original_error={reason}",smallest.0);
+            let minimal_error = run(&smallest)
+                .err()
+                .and_then(|err| {
+                    err.downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| err.downcast_ref::<&str>().copied())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "property panicked".to_owned());
+            panic!("seed={seed} case={index} original_len={original} minimal={:?} original_error={original_error} minimal_error={minimal_error}",smallest.0);
         }
     }
 }

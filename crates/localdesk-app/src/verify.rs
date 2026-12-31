@@ -469,6 +469,7 @@ impl ClipboardBackend for MemoryClipboard {
             .lock()
             .map_err(|_| anyhow!("MemoryClipboard mutex poisoned"))?;
         guard.remote_applied_images.push(png.to_vec());
+        guard.pending_local_images.push_back(png.to_vec());
         Ok(())
     }
 
@@ -554,7 +555,7 @@ pub async fn run_verify(
     require_hw: bool,
 ) -> Result<()> {
     let report = run_verify_report(encoder, width, height, require_hw).await?;
-    print_summary_table(width, height, &report.checks, &report.codec_notes);
+    print_summary_table(width, height, &report.checks, &report.codec_notes, require_hw);
 
     let failed = report.total_checks.saturating_sub(report.passed_checks);
     if failed > 0 {
@@ -777,7 +778,7 @@ pub(crate) async fn run_verify_report(
         .context("Suite 6 (session lifecycle)")?;
     rows.append(&mut lifecycle_rows);
 
-    let (mut dynamic_res_rows, resize_max_ms) = measure_dynamic_resolution(encoder, width, height)
+    let (mut dynamic_res_rows, resize_max_ms) = measure_dynamic_resolution(encoder, width, height, require_hw)
         .await
         .context("Suite 7 (dynamic resolution)")?;
     rows.append(&mut dynamic_res_rows);
@@ -787,7 +788,7 @@ pub(crate) async fn run_verify_report(
         .context("Suite 8 (congestion & ABR)")?;
     rows.append(&mut abr_rows);
 
-    let (mut mon_rows, switch_max_ms) = measure_multi_monitor_switch(encoder, width, height)
+    let (mut mon_rows, switch_max_ms) = measure_multi_monitor_switch(encoder, width, height, require_hw)
         .await
         .context("Suite 9 (multi-monitor switch)")?;
     rows.append(&mut mon_rows);
@@ -1834,8 +1835,18 @@ async fn hold_modifier(
     Ok(held_before)
 }
 
+fn switch_codec_row(suite: &'static str, require_hw: bool, trace: &CodecTrace) -> CheckRow {
+    CheckRow {
+        suite,
+        metric: "Switch codec trace",
+        measured: trace.describe(),
+        threshold: if require_hw { "HW, no fallback" } else { "trace only" },
+        passed: !require_hw || trace.passes_hw(),
+    }
+}
+
 async fn measure_resize(
-    video: &localdesk_transport::VideoReceiver, decoder: &mut FfmpegH264Decoder,
+    video: &localdesk_transport::VideoReceiver, (decoder, trace): (&mut FfmpegH264Decoder, &mut BackendTrace),
     recorded: &RecordedResolutionMap, use_alt: &AtomicBool, alternate: bool,
     (width, height): (u32, u32), label: &'static str,
 ) -> Result<(f64, bool, f64)> {
@@ -1847,6 +1858,7 @@ async fn measure_resize(
         let seq = pkt.header.seq;
         let is_key = pkt.header.is_keyframe;
         let decoded = decoder.decode(&pkt)?;
+        trace.observe(BackendSample::decoder(decoder));
         if decoded.width == width && decoded.height == height {
             let elapsed = started.elapsed().as_secs_f64() * 1000.0;
             let cand_bgra = raw_frame_to_bgra(&decoded)?;
@@ -1873,23 +1885,27 @@ async fn measure_dynamic_resolution(
     encoder: EncoderPreference,
     width: u32,
     height: u32,
+    require_hw: bool,
 ) -> Result<(Vec<CheckRow>, f64)> {
     let (alt_w, alt_h) = alternate_size(width);
     let (capturer, use_alt, recorded) = DynamicResolutionCapturer::new(width, height, alt_w, alt_h);
     let (inj, inj_state) = RecordingInjector::new();
 
-    let prepared = VerifyHost::prepare(Box::new(capturer), encoder, ChromaFormat::Yuv444)?
-    .with_injector(Some(Box::new(inj)));
+    let mut prepared = VerifyHost::prepare(Box::new(capturer), encoder, ChromaFormat::Yuv444)?
+        .with_injector(Some(Box::new(inj)));
+    let enc_trace = watch_encoder(&mut prepared);
     let vhost = VerifyHost::spawn(prepared, true)?;
 
     let (mut client, welcome) = vhost.connect("verify-dynres-1").await?;
     let mut decoder = decoder_for_welcome(&welcome)?;
+    let mut dec_trace = BackendTrace::new(BackendSample::decoder(&decoder));
 
     // Warm up at initial resolution before switching.
     let mut init_ok = false;
     for _ in 0..10 {
         let pkt = video_frame(&client.video, 3, "Suite 7 initial frame timeout").await?;
         let decoded = decoder.decode(&pkt)?;
+        dec_trace.observe(BackendSample::decoder(&decoder));
         decoder.recycle_buffer(decoded.data);
         if decoded.width == width && decoded.height == height {
             init_ok = true;
@@ -1904,7 +1920,7 @@ async fn measure_dynamic_resolution(
     let held_before = hold_modifier(&mut client.control_tx, &inj_state).await?;
 
     let (down_ms, down_idr, down_ssim) = measure_resize(
-        &client.video, &mut decoder, &recorded, &use_alt, true, (alt_w, alt_h),
+        &client.video, (&mut decoder, &mut dec_trace), &recorded, &use_alt, true, (alt_w, alt_h),
         "Suite 7 downscale frame timeout",
     ).await?;
 
@@ -1916,7 +1932,7 @@ async fn measure_dynamic_resolution(
     };
 
     let (up_ms, up_idr, up_ssim) = measure_resize(
-        &client.video, &mut decoder, &recorded, &use_alt, false, (width, height),
+        &client.video, (&mut decoder, &mut dec_trace), &recorded, &use_alt, false, (width, height),
         "Suite 7 restore-res frame timeout",
     ).await?;
 
@@ -1928,6 +1944,7 @@ async fn measure_dynamic_resolution(
         let w = pkt.header.width;
         let h = pkt.header.height;
         let decoded = decoder.decode(&pkt)?;
+        dec_trace.observe(BackendSample::decoder(&decoder));
         decoder.recycle_buffer(decoded.data);
         if w == alt_w && h == alt_h {
             break;
@@ -1946,7 +1963,12 @@ async fn measure_dynamic_resolution(
     let idr_ok = down_idr && up_idr;
     let min_ssim = down_ssim.min(up_ssim);
 
+    let trace = CodecTrace {
+        encoder: finish_encoder_trace(enc_trace, dec_trace.observations)?,
+        decoder: dec_trace,
+    };
     Ok((vec![
+        switch_codec_row("7. Dynamic Resolution", require_hw, &trace),
         CheckRow {
             suite: "7. Dynamic Resolution",
             metric: "Resize Recovery Time",
@@ -2318,7 +2340,7 @@ impl ScreenCapturer for MultiMonitorCapturer {
 async fn await_monitor_switch_result(
     video: &localdesk_transport::VideoReceiver,
     ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ControlMsg>,
-    decoder: &mut FfmpegH264Decoder,
+    (decoder, trace): (&mut FfmpegH264Decoder, &mut BackendTrace),
     recorded: &RecordedMonitorMap,
     last_seq: &mut Option<u64>,
     (target_idx, expected_w, expected_h): (usize, u32, u32),
@@ -2354,6 +2376,7 @@ async fn await_monitor_switch_result(
         *last_seq = Some(seq);
         let is_key = pkt.header.is_keyframe;
         let decoded = decoder.decode(&pkt)?;
+        trace.observe(BackendSample::decoder(decoder));
         let rec_entry = recorded
             .lock()
             .map_err(|_| anyhow!("Suite 9 recorded mutex poisoned"))?
@@ -2395,17 +2418,20 @@ async fn measure_multi_monitor_switch(
     encoder: EncoderPreference,
     width: u32,
     height: u32,
+    require_hw: bool,
 ) -> Result<(Vec<CheckRow>, f64)> {
     let (alt_w, alt_h) = alternate_size(width);
     let (capturer, recorded) = MultiMonitorCapturer::new(width, height, alt_w, alt_h);
     let (inj, inj_state) = RecordingInjector::new();
 
-    let prepared = VerifyHost::prepare(Box::new(capturer), encoder, ChromaFormat::Yuv444)?
-    .with_injector(Some(Box::new(inj)));
+    let mut prepared = VerifyHost::prepare(Box::new(capturer), encoder, ChromaFormat::Yuv444)?
+        .with_injector(Some(Box::new(inj)));
+    let enc_trace = watch_encoder(&mut prepared);
     let vhost = VerifyHost::spawn(prepared, true)?;
 
     let (mut client, welcome) = vhost.connect("verify-multimon").await?;
     let mut decoder = decoder_for_welcome(&welcome)?;
+    let mut dec_trace = BackendTrace::new(BackendSample::decoder(&decoder));
     let session_handle = client.handle();
 
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2442,6 +2468,7 @@ async fn measure_multi_monitor_switch(
         }
         last_seq = Some(pkt.header.seq);
         let decoded = decoder.decode(&pkt)?;
+        dec_trace.observe(BackendSample::decoder(&decoder));
         decoder.recycle_buffer(decoded.data);
         if decoded.width == width && decoded.height == height {
             init_frame_ok = true;
@@ -2462,7 +2489,7 @@ async fn measure_multi_monitor_switch(
     let (s1_ms, s1_ssim, s1_ok) = await_monitor_switch_result(
         &client.video,
         &mut ctrl_rx,
-        &mut decoder,
+        (&mut decoder, &mut dec_trace),
         &recorded,
         &mut last_seq,
         (1, width, height),
@@ -2484,7 +2511,7 @@ async fn measure_multi_monitor_switch(
     let (s2_ms, s2_ssim, s2_ok) = await_monitor_switch_result(
         &client.video,
         &mut ctrl_rx,
-        &mut decoder,
+        (&mut decoder, &mut dec_trace),
         &recorded,
         &mut last_seq,
         (2, alt_w, alt_h),
@@ -2499,7 +2526,7 @@ async fn measure_multi_monitor_switch(
     let (s0_ms, s0_ssim, s0_ok) = await_monitor_switch_result(
         &client.video,
         &mut ctrl_rx,
-        &mut decoder,
+        (&mut decoder, &mut dec_trace),
         &recorded,
         &mut last_seq,
         (0, width, height),
@@ -2518,7 +2545,12 @@ async fn measure_multi_monitor_switch(
     let min_ssim = s1_ssim.min(s2_ssim).min(s0_ssim);
     let all_synced = s1_ok && s2_ok && s0_ok;
 
+    let trace = CodecTrace {
+        encoder: finish_encoder_trace(enc_trace, dec_trace.observations)?,
+        decoder: dec_trace,
+    };
     Ok((vec![
+        switch_codec_row("9. Multi-Monitor Switch", require_hw, &trace),
         CheckRow {
             suite: "9. Multi-Monitor Switch",
             metric: "Same/Cross-Res Switch",
@@ -2733,7 +2765,14 @@ async fn measure_idle_suspend_and_image_clipboard(
     // 5 alternating exchanges through ClipboardImageGuard -> 0 echo loops.
     let mut host_guard = ClipboardImageGuard::new();
     let mut viewer_guard = ClipboardImageGuard::new();
-    let mut echo_loops = 0usize;
+    // The explicit Host->Viewer payload follows the OS notification in the
+    // same queue. Also reject a delayed echo or an unexpectedly closed stream.
+    let echo_loops = match tokio::time::timeout(Duration::from_millis(500), bulk_rx.recv_bulk()).await {
+        Err(_) => 0,
+        Ok(Ok(BulkMessage::ClipboardImagePng(_))) => 1,
+        Ok(Err(error)) => return Err(error).context("Suite 10 echo receive"),
+    };
+    let mut guard_echoes = 0usize;
     let mut alt_ok = true;
     for step in 0..5u8 {
         let mut png = PNG_SIGNATURE.to_vec();
@@ -2743,14 +2782,14 @@ async fn measure_idle_suspend_and_image_clipboard(
                 alt_ok = false;
             }
             if host_guard.should_send_local(&png) || viewer_guard.should_send_local(&png) {
-                echo_loops += 1;
+                guard_echoes += 1;
             }
         } else {
             if !host_guard.should_send_local(&png) || !viewer_guard.accept_remote(&png) {
                 alt_ok = false;
             }
             if viewer_guard.should_send_local(&png) || host_guard.should_send_local(&png) {
-                echo_loops += 1;
+                guard_echoes += 1;
             }
         }
     }
@@ -2789,7 +2828,7 @@ async fn measure_idle_suspend_and_image_clipboard(
             suite: "10. Idle & ImgClip",
             metric: "1080p PNG Sync & Ping RTT",
             measured: format!(
-                "px={}/{}, echo={echo_loops}, rej={invalid_rejected}, rtt={max_ping_rtt_ms:.2}ms",
+                "px={}/{}, echo={echo_loops}, guard_echoes={guard_echoes}, rej={invalid_rejected}, rtt={max_ping_rtt_ms:.2}ms",
                 v2h_exact && h2v_exact,
                 alt_ok
             ),
@@ -2797,14 +2836,14 @@ async fn measure_idle_suspend_and_image_clipboard(
             passed: v2h_exact
                 && h2v_exact
                 && alt_ok
-                && echo_loops == 0
+                && echo_loops == 0 && guard_echoes == 0
                 && invalid_rejected
                 && max_ping_rtt_ms <= 25.0,
         },
     ], resume_ttff_ms))
 }
 
-fn print_summary_table(width: u32, height: u32, rows: &[VerifyCheckItem], codec_notes: &[String]) {
+fn print_summary_table(width: u32, height: u32, rows: &[VerifyCheckItem], codec_notes: &[String], require_hw: bool) {
     println!();
     println!("=== LocalDesk Automated Verification ({width}x{height} over 127.0.0.1 QUIC) ===");
     for note in codec_notes {
@@ -2829,6 +2868,9 @@ fn print_summary_table(width: u32, height: u32, rows: &[VerifyCheckItem], codec_
     let total = rows.len();
     let passed = rows.iter().filter(|r| r.passed).count();
     println!("SUMMARY: {passed}/{total} checks PASSED");
+    println!("Verification Boundaries (Verified vs Unverified) --require-hw={require_hw}");
+    println!("Verified path: loopback QUIC with synthetic capture, injected input and memory clipboard");
+    println!("Unverified: physical display switching, OS clipboard, input devices and external networks");
 }
 
 #[cfg(test)]
@@ -2910,6 +2952,28 @@ mod gate_tests {
         trace.decoder.observe(CUDA);
         assert!(trace.passes_hw());
         trace
+    }
+
+    #[test]
+    fn clipboard_write_triggers_one_local_notification() -> Result<()> {
+        let (mut clip, _) = MemoryClipboard::new();
+        clip.set_image_png(&PNG_SIGNATURE)?;
+        assert_eq!(clip.poll_local_image_png().as_deref(), Some(PNG_SIGNATURE.as_slice()));
+        assert!(clip.poll_local_image_png().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn switching_requires_hardware_only_when_requested() {
+        let mut trace = hardware_trace();
+        assert!(switch_codec_row("switch", true, &trace).passed);
+        trace.decoder.observe(BackendSample {
+            name: "hevc-sw", backend: CodecBackend::Software, idr_free: None,
+        });
+        trace.decoder.observe(CUDA);
+        assert!(!switch_codec_row("switch", true, &trace).passed);
+        let row = switch_codec_row("switch", false, &trace);
+        assert!(row.passed && row.measured.contains("hevc-sw"));
     }
 
     #[test]

@@ -172,24 +172,34 @@ run_changed_check() {
     return 0
   fi
 
-  local need_markdown=0 need_scripts=0 need_all=0
+  local need_markdown=0 need_scripts=0 need_all=0 need_android=0
+  local -a unmapped=()
   declare -A packages=()
   local path pkg
   for path in "${changed_files[@]}"; do
     if [[ $path == *.md ]]; then need_markdown=1; fi
     case $path in
       scripts/*) need_scripts=1 ;;
-      Cargo.toml|Cargo.lock) need_all=1 ;;
+      android/*)
+        echo "ERROR: $path requires Android gates. Run ./scripts/check.sh" >&2
+        need_android=1 ;;
+      assets/*) packages[localdesk-desktop]=1; packages[localdesk-app]=1; need_scripts=1 ;;
+      Cargo.toml|Cargo.lock|clippy.toml|.cargo/config.toml) need_all=1 ;;
       crates/*/*)
         pkg=${path#crates/}
         pkg=${pkg%%/*}
         packages["$pkg"]=1
-        if [[ $pkg == localdesk-core || $pkg == localdesk-proto ]]; then
-          packages[localdesk-app]=1
-        fi
         ;;
+      crates/*.rs) need_all=1 ;;
+      *.md) ;; # Handled above, including Markdown inside other routes.
+      *) unmapped+=("$path") ;;
     esac
   done
+  if (( ${#unmapped[@]} )); then
+    printf 'ERROR: no gate mapped to %s\n' "${unmapped[@]}" >&2
+    return 1
+  fi
+  if (( need_android )); then return 1; fi
   if (( need_all )); then
     run_markdown_check
     run_workspace_check
@@ -200,9 +210,24 @@ run_changed_check() {
     "$ROOT/scripts/tests/isolated-gates.sh"
   fi
   if (( ! need_all && ${#packages[@]} )); then
-    for pkg in "${!packages[@]}"; do
+    cargo metadata --no-deps --offline --format-version=1 > "$work/metadata.json"
+    python3 - "$work/metadata.json" "${!packages[@]}" > "$work/affected" <<'PYDEPS'
+import json, sys
+from pathlib import Path
+
+packages = json.loads(Path(sys.argv[1]).read_text())["packages"]
+deps = {p["name"]: {d["name"] for d in p["dependencies"]} for p in packages}
+affected = set(sys.argv[2:])
+if unknown := affected - deps.keys():
+    raise SystemExit(f"unmapped crate paths: {sorted(unknown)}")
+while extra := {name for name, uses in deps.items() if uses & affected} - affected:
+    affected.update(extra)
+print(*sorted(affected), sep="\n")
+PYDEPS
+    run_checked_tests architecture --locked --offline -p localdesk-app --test architecture
+    while read -r pkg; do
       run_package_check "$pkg" "$pkg"
-    done
+    done < "$work/affected"
   fi
   echo "PASS: changed-file checks completed"
 }

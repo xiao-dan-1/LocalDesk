@@ -19,6 +19,7 @@ pub struct CheckTelemetryOptions {
     pub session_id: Option<u64>,
     pub peer: Option<String>,
     pub last_intervals: Option<usize>,
+    pub allow_malformed: bool,
     pub allow_sw: bool,
     pub min_frames: u64,
     pub min_duration_secs: u64,
@@ -119,6 +120,9 @@ impl TelemetryRecord {
     pub(crate) fn validate_active_samples(&self) -> Result<()> {
         // A Viewer with no presentations may report received frames and zero samples.
         // Older logs do not include the sample count.
+        if self.active_jitter_samples == Some(0) && self.frames > self.window_ms / 100 + 1 {
+            bail!("zero active jitter samples impossible for {} frames over {}ms", self.frames, self.window_ms);
+        }
         if self.stats_samples == Some(0) {
             bail!("{} frames but no latency samples", self.frames);
         }
@@ -415,8 +419,15 @@ fn evaluate_session_group(
             ));
         }
 
-        let stage = |value: Option<f64>| {
-            value.filter(|_| end.frames > 0).map(|ms| StageAggregate { worst: ms, median: ms })
+        let mut windows = active_intervals;
+        if !windows.is_empty() {
+            notes.push("Latency and jitter gates include the worst active 5s interval".into());
+        }
+        if end.frames > 0 {
+            windows.push(end);
+        }
+        let stage = |get: fn(&TelemetryRecord) -> Option<f64>| {
+            aggregate_stage(&windows.iter().filter_map(|r| get(r)).collect::<Vec<_>>())
         };
         if end.role == "viewer" {
             notes.push("NOTE: viewer QUIC loss reflects viewer->host control packets; check host telemetry for host->viewer video packet loss".to_string());
@@ -435,13 +446,13 @@ fn evaluate_session_group(
             coverage,
             frames: end.frames,
             duration_ms: end.elapsed_ms,
-            encode_p95: stage(end.encode.p95),
-            decode_queue_p95: stage(end.decode_queue.and_then(|d| d.p95)),
-            decode_exec_p95: stage(end.decode_exec.and_then(|d| d.p95)),
-            total_p95: stage(end.total.and_then(|t| t.p95)),
-            total_p99: stage(end.total.and_then(|t| t.p99)),
-            present_p95: stage(end.present.and_then(|p| p.p95)),
-            jitter: JitterStats::from_windows(&[end]),
+            encode_p95: stage(|r| r.encode.p95),
+            decode_queue_p95: stage(|r| r.decode_queue.and_then(|d| d.p95)),
+            decode_exec_p95: stage(|r| r.decode_exec.and_then(|d| d.p95)),
+            total_p95: stage(|r| r.total.and_then(|t| t.p95)),
+            total_p99: stage(|r| r.total.and_then(|t| t.p99)),
+            present_p95: stage(|r| r.present.and_then(|p| p.p95)),
+            jitter: JitterStats::from_windows(&windows),
             frames_dropped: end.frames_dropped,
             codec_errors: end.codec_errors,
             quic_lost_packets: end.quic_lost_packets,
@@ -706,12 +717,21 @@ fn select_session<'a>(
         .context("no matching session found in telemetry log")
 }
 
+fn malformed_gate(count: usize, allow: bool) -> GateRow {
+    GateRow::check(
+        "Malformed JSONL Lines", count.to_string(),
+        if allow { "allowed by --allow-malformed" } else { "== 0" }.into(),
+        allow || count == 0,
+    )
+}
+
 pub fn run_check_telemetry(opts: CheckTelemetryOptions) -> Result<()> {
     let path = telemetry_path(opts.file.clone(), opts.log_dir.as_deref())?;
     let (sessions, malformed) = load_sessions(&path)?;
     let selected = select_session(&sessions, &opts)?;
     let eval = evaluate_session_group(selected, opts.last_intervals)?;
-    let rows = evaluate_gates(&eval, &opts);
+    let mut rows = evaluate_gates(&eval, &opts);
+    rows.push(malformed_gate(malformed, opts.allow_malformed));
     let backend_names = |names: &[String]| {
         if names.is_empty() { "n/a".into() } else { names.join(", ") }
     };
@@ -779,6 +799,7 @@ mod tests {
             session_id: None,
             peer: None,
             last_intervals: None,
+            allow_malformed: false,
             allow_sw: false,
             min_frames: 30,
             min_duration_secs: 0,
@@ -957,6 +978,62 @@ mod tests {
     }
 
     #[test]
+    fn malformed_jsonl_requires_explicit_opt_in() {
+        assert!(!malformed_gate(1, false).passed);
+        assert!(malformed_gate(1, true).passed);
+        assert!(malformed_gate(0, false).passed);
+    }
+
+    #[test]
+    fn dense_frames_require_active_jitter_samples() {
+        let mut r = viewer_window(5000);
+        r.active_jitter_samples = Some(0);
+        r.frames = 52;
+        assert!(r.validate_active_samples().is_err());
+        r.frames = 51;
+        assert!(r.validate_active_samples().is_ok());
+        r.window_ms = 4999;
+        assert!(r.validate_active_samples().is_err());
+    }
+
+    fn session_with_spike(edit: impl FnOnce(&mut TelemetryRecord)) -> EvaluatedSession {
+        let mut spike = viewer_window(5000);
+        edit(&mut spike);
+        let mut end = viewer_window(10000);
+        end.event = WindowKind::SessionEnd;
+        let groups = group_sessions(vec![spike, viewer_window(10000), end]);
+        let recent = evaluate_session_group(&groups[0], Some(1)).unwrap();
+        assert!(evaluate_gates(&recent, &default_opts()).iter().all(|r| r.passed));
+        let all = evaluate_session_group(&groups[0], None).unwrap();
+        assert!(evaluate_gates(&all, &default_opts()).iter().any(|r| !r.passed));
+        all
+    }
+
+    #[test]
+    fn session_end_cannot_hide_jitter_spikes() {
+        let eval = session_with_spike(|r| r.jitter.p95 = Some(999.0));
+        assert_eq!(eval.jitter.legacy_p95.unwrap().worst, 999.0);
+    }
+
+    #[test]
+    fn session_end_cannot_hide_encode_spikes() {
+        let eval = session_with_spike(|r| r.encode.p95 = Some(999.0));
+        assert_eq!(eval.encode_p95.unwrap().worst, 999.0);
+    }
+
+    #[test]
+    fn session_end_cannot_hide_present_spikes() {
+        let eval = session_with_spike(|r| r.present.as_mut().unwrap().p95 = Some(999.0));
+        assert_eq!(eval.present_p95.unwrap().worst, 999.0);
+    }
+
+    #[test]
+    fn session_end_cannot_hide_tail_latency() {
+        let eval = session_with_spike(|r| r.total.as_mut().unwrap().p99 = Some(999.0));
+        assert_eq!(eval.total_p99.unwrap().worst, 999.0);
+    }
+
+    #[test]
     fn legacy_and_transit_jsonl_keep_original_jitter_gates() {
         let mut line = serde_json::json!({
             "event":"interval", "role":"host", "version":"1.9.0", "frames":60,
@@ -1023,7 +1100,7 @@ mod tests {
     #[test]
     fn null_encoder_is_an_unknown_backend_not_a_malformed_record() {
         let line = serde_json::json!({
-            "event": "interval", "role": "host", "frames": 40, "encoder": null,
+            "event": "interval", "role": "host", "window_ms": 5000, "frames": 40, "encoder": null,
             "latency_ms": {"encode": {"p95": 3.0}}, "active_jitter_samples": 0,
             "backpressure": {}, "transport": {}
         });
@@ -1058,6 +1135,7 @@ mod tests {
         assert!(check(no_stats).is_err());
 
         let mut stationary = viewer_window(5000);
+        stationary.frames = 51;
         stationary.active_jitter_samples = Some(0);
         assert!(check(stationary.clone()).is_ok());
         stationary.active_jitter_samples = Some(38);
@@ -1067,7 +1145,7 @@ mod tests {
     #[test]
     fn absent_percentiles_are_not_zero_measurements() {
         let line = serde_json::json!({
-            "event":"interval", "role":"viewer", "mode":"sdl", "frames":40,
+            "event":"interval", "role":"viewer", "mode":"sdl", "window_ms":5000, "frames":40,
             "latency_ms":{"encode":{}, "present":{}, "total":{}},
             "backpressure":{}, "transport":{}, "active_jitter_samples":0
         });
@@ -1225,7 +1303,7 @@ mod tests {
         modern.jitter.p95 = Some(850.0);
         modern.active_jitter_samples = Some(0);
 
-        for frames in [0, 300] {
+        for frames in [0, 51] {
             modern.frames = frames;
             let groups = group_sessions(vec![legacy.clone(), modern.clone()]);
             let eval = evaluate_session_group(&groups[0], None).unwrap();

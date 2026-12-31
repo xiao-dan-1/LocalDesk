@@ -75,7 +75,7 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     systemProperty("jna.library.path", host.get().asFile.absolutePath)
-    listOf("localdesk.e2e.required", "localdesk.e2e.hostBin").forEach { key ->
+    listOf("localdesk.e2e.required", "localdesk.e2e.hostBin", "localdesk.e2e.requireHw").forEach { key ->
         System.getProperty(key)?.let { systemProperty(key, it) }
     }
     inputs.file(host.map { it.file("liblocaldesk_ffi.so") })

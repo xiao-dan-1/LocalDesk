@@ -38,9 +38,10 @@ class LiveHostJnaE2eTest {
         val bin = System.getProperty("localdesk.e2e.hostBin")
         Assume.assumeTrue(bin != null || java.lang.Boolean.getBoolean("localdesk.e2e.required"))
         check(!bin.isNullOrBlank() && File(bin).canExecute()) { "Missing required hostBin" }
+        val requireHw = (System.getProperty("localdesk.e2e.requireHw") ?: "true").toBooleanStrict()
         val dir = home.root.absolutePath
         val host = ProcessBuilder(bin, "host", "--bind", "127.0.0.1:0", "--source", "synthetic",
-            "--width", "1920", "--height", "1080", "--encoder", "auto", "--chroma", "444",
+            "--width", "1920", "--height", "1080", "--encoder", if (requireHw) "auto" else "x264", "--chroma", "444",
             "--ephemeral", "--log-dir", dir, "--log-level", "info")
             .directory(home.root).redirectErrorStream(true).apply {
                 environment()["HOME"] = dir
@@ -93,14 +94,18 @@ class LiveHostJnaE2eTest {
         }
         // Welcome carries the initial encoder label. Verify the negotiated encoder at
         // the Host, excluding its smaller startup probes and its initial HEVC stream.
-        val nvenc = home.root.walkTopDown().filter { it.isFile && ".log" in it.name }.any { log ->
+        val encoder = if (requireHw) "native_h264_nvenc" else "libx264"
+        val initialized = home.root.walkTopDown().filter { it.isFile && ".log" in it.name }.any { log ->
             log.useLines { lines ->
-                lines.any { "initialized native NVENC" in it && "native_h264_nvenc" in it &&
-                    "width=1920 height=1080" in it && "ir=false" in it }
+                lines.any { line ->
+                    "width=1920 height=1080" in line && encoder in line &&
+                        if (requireHw) "initialized native NVENC" in line && "ir=false" in line
+                        else "initialized video encoder" in line
+                }
             }
         }
-        check(nvenc) { "Host did not initialize native_h264_nvenc at stream resolution" }
-        println("Host verified native_h264_nvenc 1920x1080 ir=false")
+        check(initialized) { "Host did not initialize $encoder at stream resolution" }
+        println("Host verified $encoder 1920x1080 requireHw=$requireHw")
     }
 
     // Only the ephemeral loopback host is reachable through this relay. Dropping both

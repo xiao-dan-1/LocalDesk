@@ -33,6 +33,8 @@ def prose(path):
             fence = marker[1]
         else:
             yield number, line
+    if fence is not None:
+        raise ValueError("unclosed Markdown fence")
 
 
 def heading_slug(title):
@@ -91,7 +93,7 @@ def main():
         if path.suffix == ".md":
             try:
                 docs[path] = scan(root / path)
-            except (OSError, UnicodeError) as error:
+            except (OSError, ValueError) as error:
                 print(f"ERROR: cannot read {path}: {error}", file=sys.stderr)
                 return 1
 

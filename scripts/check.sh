@@ -237,9 +237,13 @@ echo "PASS: $(sort -u "$work/imports" | wc -l) distinct imports, no static NVIDI
 
 echo "[check 7/10] cargo clippy (Linux and Windows x64)"
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo clippy --locked --offline -p localdesk-cli --no-default-features --all-targets -- -D warnings
+cargo clippy --locked --offline -p localdesk-ffi --features cli --bin uniffi-bindgen -- -D warnings
 ./scripts/build-win64.sh --clippy-only
 
 echo "[check 8/10] isolated script gates"
+SDL_VIDEODRIVER=dummy run_checked_tests toolbar_sdl_software_readback --locked --offline \
+  -p localdesk-app --bin localdesk viewer::display::toolbar_sdl_software_readback -- --exact --ignored --nocapture
 ./scripts/tests/isolated-gates.sh
 
 echo "[check 9/10] Android gates"
@@ -251,8 +255,12 @@ else
   # Both rustFfi and Test opt out of up-to-date reuse. Require fresh reports
   # even if a wrapper exits successfully without running the test task.
   touch "$work/android-start"
+  export LOCALDESK_ANDROID_TARGET_DIR="$work/android-target"
+  require_hw=true
+  if [[ $hw == skip ]]; then require_hw=false; fi
   android_start=$SECONDS
-  (cd android && ./gradlew --offline --no-daemon :app:testDebugUnitTest :app:lintDebug \
+  (cd android && ./gradlew --offline --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug \
+    -Dlocaldesk.e2e.requireHw="$require_hw" \
     -Dlocaldesk.e2e.required=true \
     -Dlocaldesk.e2e.hostBin="$CARGO_TARGET_DIR/release/localdesk")
   echo "Android elapsed=$((SECONDS - android_start))s"
@@ -270,17 +278,24 @@ for path in paths:
     if os.stat(path).st_mtime_ns < os.stat(sys.argv[2]).st_mtime_ns:
         raise SystemExit(f"ERROR: stale Android JUnit XML {path}")
     root = ET.parse(path).getroot()
-    live |= root.get("name", "").endswith(".LiveHostJnaE2eTest") and int(root.attrib["tests"]) > 0
+    cases = root.findall("testcase")
+    if not cases or len(cases) != int(root.attrib["tests"]):
+        raise SystemExit(f"ERROR: Android JUnit tests={root.attrib['tests']} invalid case count {path}")
+    if any(case.find(tag) is not None for case in cases for tag in ("skipped", "failure", "error")):
+        raise SystemExit(f"ERROR: skipped or failed Android testcase {path}")
+    live |= root.get("name", "").endswith(".LiveHostJnaE2eTest") and any(
+        case.get("name") == "liveNvenc" for case in cases)
     tests += int(root.attrib["tests"])
     failures += int(root.attrib.get("failures", 0))
     errors += int(root.attrib.get("errors", 0))
     skipped += int(root.attrib.get("skipped", 0))
-if tests < 94 or failures or errors or skipped:
+if tests < 112 or failures or errors or skipped:
     raise SystemExit(f"ERROR: Android JUnit tests={tests} failures={failures} errors={errors} skipped={skipped}")
 if not live:
     raise SystemExit("ERROR: Android live Host JNA E2E missing")
 print(f"PASS: android passed={tests} skipped={skipped} failures={failures} errors={errors}")
 PYXML
+  PATH="$JAVA_HOME/bin:$PATH" ./android/verify-apk-16kb.sh android/app/build/outputs/apk/debug/app-debug.apk
   [[ "$(git status --porcelain)" == "$status_before_android" ]] || {
     echo "ERROR: Android gates left tracked or untracked changes" >&2
     git status --short >&2

@@ -75,12 +75,23 @@ if [[ "${WITH_AUTOLOCK}" == "true" && ! -f "${AUTOLOCK_TEMPLATE_PATH}" ]]; then
   exit 1
 fi
 
-EXEC_LINE="${BIN_PATH} host --unattended"
-if [[ -n "${EXTRA_ARGS}" ]]; then
-  EXEC_LINE="${EXEC_LINE} ${EXTRA_ARGS}"
-fi
+RENDERED="$(python3 - "$TEMPLATE_PATH" "$BIN_PATH" "$EXTRA_ARGS" <<'UNIT'
+import shlex, sys, unicodedata
+from pathlib import Path
 
-RENDERED="$(sed "s|^ExecStart=.*$|ExecStart=${EXEC_LINE}|" "${TEMPLATE_PATH}")"
+template, binary, args = sys.argv[1:]
+if not binary or any(unicodedata.category(c) == "Cc" for c in binary + args):
+    raise SystemExit("error: empty --bin or control character in --bin/--args")
+
+def quote(value):
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+    return f'"{escaped}"'
+
+command = [quote(binary), "host", "--unattended", *map(quote, shlex.split(args))]
+for line in Path(template).read_text().splitlines():
+    print("ExecStart=" + " ".join(command) if line.startswith("ExecStart=") else line)
+UNIT
+)"
 
 if [[ "${MODE}" == "dry-run" ]]; then
   echo "[dry-run] Target unit path: ${TARGET_PATH}"
@@ -103,14 +114,23 @@ if [[ "${MODE}" == "dry-run" ]]; then
   exit 0
 fi
 
-mkdir -p "${TARGET_DIR}"
+[[ -f "$BIN_PATH" && -x "$BIN_PATH" ]] || { echo 'error: --bin must be executable' >&2; exit 1; }
+mkdir -p "$TARGET_DIR"
+tmp=
+trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi' EXIT
+install_unit() {
+  tmp=$(mktemp "$TARGET_DIR/.unit.XXXXXXXX")
+  cat > "$tmp"
+  mv -fT -- "$tmp" "$1"
+  tmp=
+}
 if [[ -e "${TARGET_PATH}" ]]; then
   BACKUP_PATH="${TARGET_PATH}.bak.$(date +%Y%m%d%H%M%S)"
   cp -p "${TARGET_PATH}" "${BACKUP_PATH}"
   echo "Backed up existing unit to ${BACKUP_PATH}"
 fi
 
-printf '%s\n' "${RENDERED}" > "${TARGET_PATH}"
+install_unit "$TARGET_PATH" <<< "$RENDERED"
 echo "Installed systemd user unit to ${TARGET_PATH}"
 
 if [[ "${WITH_AUTOLOCK}" == "true" ]]; then
@@ -119,7 +139,7 @@ if [[ "${WITH_AUTOLOCK}" == "true" ]]; then
     cp -p "${AUTOLOCK_TARGET_PATH}" "${AUTOLOCK_BACKUP}"
     echo "Backed up existing autolock unit to ${AUTOLOCK_BACKUP}"
   fi
-  cp "${AUTOLOCK_TEMPLATE_PATH}" "${AUTOLOCK_TARGET_PATH}"
+  install_unit "$AUTOLOCK_TARGET_PATH" < "$AUTOLOCK_TEMPLATE_PATH"
   echo "Installed systemd user autolock unit to ${AUTOLOCK_TARGET_PATH}"
 fi
 

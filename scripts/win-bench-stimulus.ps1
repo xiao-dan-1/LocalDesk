@@ -177,5 +177,5 @@ public class BenchStimulusForm : Form
 }
 '@
 
-Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms,System.Drawing
+Add-Type -TypeDefinition $code -ReferencedAssemblies @('System.Windows.Forms', 'System.Drawing')
 [BenchStimulusForm]::RunStimulus($TimeoutSecs, $ReadyFile)

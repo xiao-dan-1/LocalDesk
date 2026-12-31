@@ -1,5 +1,5 @@
 param(
-    [string]$BinaryPath = "C:\Users\xiaodan\localdesk-win64\localdesk.exe",
+    [string]$BinaryPath = (Join-Path $PSScriptRoot 'localdesk.exe'),
     [string]$HostArgs = "host",
     [string]$TaskName = "LocalDeskHost",
     [ValidateSet("Highest", "Limited")]

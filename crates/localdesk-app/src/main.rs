@@ -209,6 +209,9 @@ struct CheckTelemetryArgs {
     /// Evaluate the last N 5s interval windows instead of session_end summary.
     #[arg(long)]
     last_intervals: Option<usize>,
+    /// Permit malformed JSONL rows, still showing their count.
+    #[arg(long)]
+    allow_malformed: bool,
     /// Allow software encoder/decoder without failing HW acceleration checks.
     #[arg(long, default_value_t = false)]
     allow_sw: bool,
@@ -443,6 +446,9 @@ struct BenchRemoteArgs {
     fingerprint: Option<String>,
     #[arg(long)]
     token: Option<String>,
+    /// Read a single pairing token from stdin.
+    #[arg(long, conflicts_with = "token")]
+    token_stdin: bool,
     /// Duration of sustained 60Hz smoothness phase in seconds.
     #[arg(long, default_value_t = 10)]
     duration_secs: u64,
@@ -510,6 +516,9 @@ struct BenchRemoteSuiteArgs {
     fingerprint: Option<String>,
     #[arg(long)]
     token: Option<String>,
+    /// Read a single pairing token from stdin.
+    #[arg(long, conflicts_with = "token")]
+    token_stdin: bool,
     /// Duration of sustained 60Hz smoothness phase per round in seconds.
     #[arg(long, default_value_t = 10)]
     duration_secs: u64,
@@ -785,6 +794,7 @@ async fn run_immediate(command: ImmediateCommand, log_dir: Option<PathBuf>) -> R
                 session_id: args.session_id,
                 peer: args.peer,
                 last_intervals: args.last_intervals,
+                allow_malformed: args.allow_malformed,
                 allow_sw: args.allow_sw,
                 min_frames: args.min_frames,
                 min_duration_secs: args.min_duration_secs,
@@ -1002,7 +1012,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
             bench_suite::run_bench_remote_suite(bench_suite::BenchRemoteSuiteOptions {
                 addr,
                 fingerprint: remote_args.fingerprint,
-                token: remote_args.token,
+                token: if remote_args.token_stdin { Some(read_token_from_stdin()?) } else { remote_args.token },
                 duration_secs: remote_args.duration_secs,
                 cursor_probes: remote_args.cursor_probes,
                 mtp_probes: remote_args.mtp_probes,
@@ -1025,7 +1035,7 @@ async fn run_observed(command: ObservedCommand) -> Result<()> {
             run_bench_remote(BenchRemoteOptions {
                 addr,
                 fingerprint: args.fingerprint,
-                token: args.token,
+                token: if args.token_stdin { Some(read_token_from_stdin()?) } else { args.token },
                 duration_secs: args.duration_secs,
                 cursor_probes: args.cursor_probes,
                 mtp_probes: args.mtp_probes,
@@ -1220,7 +1230,7 @@ mod tests {
 
     #[test]
     fn token_stdin_excludes_argv_and_rejects_malformed_input() -> Result<()> {
-        for cmd in ["viewer", "unlock"] {
+        for cmd in ["viewer", "unlock", "bench-remote"] {
             Cli::try_parse_from(["localdesk", cmd, "--token-stdin"])?;
             let err = Cli::try_parse_from(["localdesk", cmd, "--token-stdin", "--token", "canary"])
                 .err().context("conflicting credentials accepted")?;
@@ -1233,6 +1243,15 @@ mod tests {
         assert!(read_token("x".repeat(4097).as_bytes()).is_err());
         assert!(read_token(b"ok\r\nnext".as_slice())? == "ok");
         assert!(read_token(b"ok".as_slice())? == "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn bench_suite_stdin_excludes_argv() -> Result<()> {
+        Cli::try_parse_from(["localdesk", "bench", "remote", "--token-stdin"])?;
+        assert!(Cli::try_parse_from([
+            "localdesk", "bench", "remote", "--token-stdin", "--token", "dummy",
+        ]).is_err());
         Ok(())
     }
 

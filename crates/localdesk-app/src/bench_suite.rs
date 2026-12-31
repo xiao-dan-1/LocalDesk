@@ -835,6 +835,28 @@ fn parse_bench_remote_json_stdout(stdout: &[u8]) -> Result<BenchRemoteReport> {
     serde_json::from_slice(stdout).context("parse bench-remote JSON report")
 }
 
+fn run_with_token(cmd: &mut std::process::Command, token: Option<&str>) -> Result<std::process::Output> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    if let Some(token) = token {
+        localdesk_transport::validate_pairing_token(token)?;
+        cmd.arg("--token-stdin").stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().context("spawn bench-remote")?;
+    let sent = if let (Some(token), Some(mut stdin)) = (token, child.stdin.take()) {
+        writeln!(stdin, "{token}")
+    } else {
+        Ok(())
+    };
+    let output = child.wait_with_output().context("wait for bench-remote")?;
+    sent.context("write pairing token to bench-remote stdin")?;
+    Ok(output)
+}
+
 async fn run_bench_remote_round_subprocess(opts: BenchRemoteSuiteOptions) -> Result<BenchRemoteReport> {
     tokio::task::spawn_blocking(move || -> Result<BenchRemoteReport> {
         let exe = std::env::current_exe().context("resolve current executable for bench-remote")?;
@@ -859,10 +881,7 @@ async fn run_bench_remote_round_subprocess(opts: BenchRemoteSuiteOptions) -> Res
         if let Some(ref fp) = opts.fingerprint {
             cmd.args(["--fingerprint", fp]);
         }
-        if let Some(ref tok) = opts.token {
-            cmd.args(["--token", tok]);
-        }
-        let out = cmd.output().context("spawn bench-remote child process")?;
+        let out = run_with_token(&mut cmd, opts.token.as_deref())?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -901,12 +920,19 @@ pub(crate) async fn run_bench_remote_suite(opts: BenchRemoteSuiteOptions) -> Res
         let host_probe_fut = async move {
             match ssh_target {
                 Some(target) => {
-                    tokio::task::spawn_blocking(move || {
+                    match tokio::task::spawn_blocking(move || {
                         sample_remote_host_resources_ssh(&target, probe_dur)
-                    })
-                    .await
-                    .ok()
-                    .flatten()
+                    }).await {
+                        Ok(Some(sample)) => Some(sample),
+                        Ok(None) => {
+                            eprintln!("host_ssh: no resource sample for round {}", idx + 1);
+                            None
+                        }
+                        Err(error) => {
+                            eprintln!("host_ssh: sampler failed in round {}: {error}", idx + 1);
+                            None
+                        }
+                    }
                 }
                 None => None,
             }
@@ -978,7 +1004,7 @@ fn remote_report(
     });
     gates.push(BenchGateRow {
         name: "network.quic_loss_max".to_string(),
-        measured: format!("{max_loss:.2}%"),
+        measured: format!("viewer->host {max_loss:.2}%"),
         threshold: "<= 1.00%".to_string(),
         passed: max_loss <= 1.0,
     });
@@ -999,6 +1025,14 @@ fn remote_report(
         .iter()
         .filter_map(|r| r.host_resources.as_ref())
         .collect();
+    if opts.host_ssh.is_some() {
+        gates.push(BenchGateRow {
+            name: "host_ssh.coverage".into(),
+            measured: format!("{}/{} rounds", host_refs.len(), config.rounds),
+            threshold: "all requested rounds".into(),
+            passed: host_refs.len() == config.rounds && host_refs.len() == rounds.len(),
+        });
+    }
     let mut metrics = collect_remote_metrics(&rounds);
     insert_resource_metrics(&mut metrics, "resource.viewer", &viewer_refs);
     if !host_refs.is_empty() {
@@ -1056,6 +1090,7 @@ fn abs_noise_floor(unit: &str) -> f64 {
 }
 
 fn classify_diff(
+    metric: &str,
     direction: MetricDirection,
     unit: &str,
     baseline: f64,
@@ -1071,7 +1106,12 @@ fn classify_diff(
     } else {
         true
     };
-    if abs_delta < abs_noise_floor(unit) || !rel_ok {
+    let significant = if metric == "quality.ssim_luma" {
+        abs_delta >= 0.002
+    } else {
+        abs_delta >= abs_noise_floor(unit) && rel_ok
+    };
+    if !significant {
         return CompareVerdict::Unchanged;
     }
     match direction {
@@ -1135,7 +1175,9 @@ pub(crate) fn compare_reports(
     }
     let bp = &baseline.path_check;
     let cp = &candidate.path_check;
+    let mut compatible = true;
     if bp.resolution != cp.resolution || bp.chroma != cp.chroma {
+        compatible = false;
         warnings.push(format!(
             "stream geometry/chroma mismatch: {} {} vs {} {}",
             bp.resolution, bp.chroma, cp.resolution, cp.chroma
@@ -1145,9 +1187,16 @@ pub(crate) fn compare_reports(
         || bp.decoder != cp.decoder
         || bp.mode != cp.mode
         || bp.renderer != cp.renderer
+        || bp.video_driver != cp.video_driver
+        || bp.hw_accel != cp.hw_accel
+        || bp.datagrams_enabled != cp.datagrams_enabled
+        || baseline.config.headless != candidate.config.headless
+        || baseline.config.cursor_probes != candidate.config.cursor_probes
+        || baseline.config.mtp_probes != candidate.config.mtp_probes
     {
+        compatible = false;
         warnings.push(format!(
-            "pipeline path mismatch: [{} -> {} {:?}/{:?}] vs [{} -> {} {:?}/{:?}]",
+            "pipeline path or probe settings mismatch: [{} -> {} {:?}/{:?}] vs [{} -> {} {:?}/{:?}]",
             bp.encoder, bp.decoder, bp.mode, bp.renderer, cp.encoder, cp.decoder, cp.mode, cp.renderer
         ));
     }
@@ -1204,7 +1253,7 @@ pub(crate) fn compare_reports(
         failed_gates.push(format!("rounds.coverage ({e})"));
         valid_rounds = false;
     }
-    let mut comparison_complete = valid_rounds && incomplete.is_empty();
+    let mut comparison_complete = compatible && valid_rounds && incomplete.is_empty();
     let mut rows = Vec::new();
     let mut improved_count = 0usize;
     let mut regressed_count = 0usize;
@@ -1230,7 +1279,7 @@ pub(crate) fn compare_reports(
         }
         let delta = cand_d.median - base_d.median;
         let delta_pct = (base_d.median.abs() > 1e-9).then(|| delta * 100.0 / base_d.median);
-        let verdict = classify_diff(cand_d.direction, &cand_d.unit, base_d.median, cand_d.median);
+        let verdict = classify_diff(name, cand_d.direction, &cand_d.unit, base_d.median, cand_d.median);
         match verdict {
             CompareVerdict::Improved => improved_count += 1,
             CompareVerdict::Regressed => regressed_count += 1,
@@ -1682,6 +1731,106 @@ mod tests {
             .find(|r| r.metric == "cursor_rtt.p50_ms")
             .unwrap();
         assert_eq!(cursor_row.verdict, CompareVerdict::Unchanged);
+    }
+
+
+    #[test]
+    fn ssim_near_perfect_regression_is_significant() {
+        let verdict = classify_diff("quality.ssim_luma", MetricDirection::HigherIsBetter, "", 0.9999, 0.9601);
+        assert_eq!(verdict, CompareVerdict::Regressed);
+    }
+
+    #[test]
+    fn ssim_noise_and_absolute_boundary_are_distinct() {
+        let verdict = |v| classify_diff("quality.ssim_luma", MetricDirection::HigherIsBetter, "", 0.98, v);
+        assert_eq!(verdict(0.9819), CompareVerdict::Unchanged);
+        assert_eq!(verdict(0.982), CompareVerdict::Improved);
+    }
+
+    #[test]
+    fn requested_ssh_needs_every_round() {
+        let (mut opts, env, mut rounds) = sample_run("aaa111", 30.0, 20.0, 3.0);
+        opts.host_ssh = Some("fixture".into());
+        rounds[0].host_resources = Some(rounds[0].report.viewer_resources.clone());
+        let report = remote_report(&opts, env, rounds).unwrap();
+        assert!(!report.all_gates_passed);
+        assert!(report.gates.iter().any(|g| g.name == "host_ssh.coverage" && !g.passed));
+    }
+
+    #[test]
+    fn loss_direction_is_explicit() {
+        let report = sample_report("aaa111", 30.0, 20.0, 3.0);
+        assert!(report.gates.iter().any(|g| g.name == "network.quic_loss_max"
+            && g.measured.contains("viewer->host")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_receives_only_stdin_flag_in_argv() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", r#"read -r value && test "$value" = fixture && test "$#" = 1 && test "$1" = --token-stdin"#, "child"]);
+        assert!(run_with_token(&mut cmd, Some("fixture")).unwrap().status.success());
+    }
+
+    #[test]
+    fn child_rejects_multiple_lines_before_spawning() {
+        let mut cmd = std::process::Command::new("unused");
+        assert!(run_with_token(&mut cmd, Some("one\ntwo")).is_err());
+        assert_eq!(cmd.get_args().count(), 0);
+    }
+
+    fn incompatible(edit: impl FnOnce(&mut UnifiedBenchReport)) {
+        let base = sample_report("aaa111", 30.0, 20.0, 3.0);
+        let mut candidate = base.clone();
+        edit(&mut candidate);
+        let summary = compare_reports(&base, &candidate).unwrap();
+        assert!(!summary.comparison_complete);
+        assert!(summary.fails_strict_check());
+    }
+
+    #[test]
+    fn incompatible_resolution_fails_strict_compare() {
+        incompatible(|r| r.path_check.resolution.push_str("-changed"));
+    }
+
+    #[test]
+    fn incompatible_chroma_fails_strict_compare() {
+        incompatible(|r| r.path_check.chroma.push_str("-changed"));
+    }
+
+    #[test]
+    fn incompatible_encoder_fails_strict_compare() {
+        incompatible(|r| r.path_check.encoder.push_str("-changed"));
+    }
+
+    #[test]
+    fn incompatible_decoder_fails_strict_compare() {
+        incompatible(|r| r.path_check.decoder.push_str("-changed"));
+    }
+
+    #[test]
+    fn incompatible_mode_fails_strict_compare() {
+        incompatible(|r| r.path_check.mode = Some("changed".into()));
+    }
+
+    #[test]
+    fn incompatible_renderer_fails_strict_compare() {
+        incompatible(|r| r.path_check.renderer = Some("changed".into()));
+    }
+
+    #[test]
+    fn incompatible_video_driver_fails_strict_compare() {
+        incompatible(|r| r.path_check.video_driver = Some("changed".into()));
+    }
+
+    #[test]
+    fn incompatible_cursor_probes_fails_strict_compare() {
+        incompatible(|r| r.config.cursor_probes = Some(777));
+    }
+
+    #[test]
+    fn incompatible_mtp_probes_fails_strict_compare() {
+        incompatible(|r| r.config.mtp_probes = Some(777));
     }
 
     fn remote_fixture() -> BenchRemoteReport {

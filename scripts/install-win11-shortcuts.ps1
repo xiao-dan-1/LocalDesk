@@ -1,5 +1,5 @@
 param(
-    [string]$DesktopExe = "C:\Users\xiaodan\localdesk-win64\localdesk-desktop.exe",
+    [string]$DesktopExe = (Join-Path $PSScriptRoot 'localdesk-desktop.exe'),
     [bool]$StartMenu = $true,
     [bool]$Desktop = $true,
     [switch]$StartMinimized,

@@ -353,15 +353,18 @@ pub fn campaign<S: Consumer>() {
             std::any::type_name::<S>(),
             tails.len()
         );
-        if single.is_none() && count == 10_000 {
+        if single.is_none() && count >= 500 {
             let limit = match case {
                 Retransmit => 41_071,
                 Combined => 71_503,
                 Rebuild => 27_771,
                 _ => u64::MAX,
             };
-            assert!(requests < limit, "{case:?} pli={requests}");
-            if case == Combined {
+            assert!(
+                u128::from(requests) * 10_000 < u128::from(limit) * count as u128,
+                "{case:?} seeds={count} pli={requests}"
+            );
+            if case == Combined && count >= 10_000 {
                 assert!(p99 <= 285_000, "p99_us={p99}");
             }
         }
