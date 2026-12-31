@@ -1,24 +1,41 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod components;
 mod host_backend;
 mod icon;
+mod icons;
 mod launcher;
 mod platform_theme;
 mod prefs;
 mod probe;
 mod qr_widget;
 mod state;
+mod tokens;
 mod tray;
+#[cfg(test)]
+mod ui_tests;
 mod view;
 use anyhow::{bail, Context, Result};
 use host_backend::{Backend, Outcome, Snapshot};
+use iced::{
+    keyboard::{key::Named, Key, Modifiers},
+    widget::operation,
+};
 use iced::{window, Element, Size, Subscription, Task, Theme};
 use localdesk_control::{
     doctor::{self, DoctorReport},
     hosts::{self, HostSummary},
     ipc::{send_desktop_activate, ControlEndpoint, DesktopActivationListener, IpcError},
 };
-use state::{Action, Effect, Model, Page};
-use std::{collections::BTreeMap, path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
+use state::{Action, Dialog, Effect, Model, NoticeKind, Page};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tray::{Event, Events, Tray};
 #[derive(Default, Clone)]
@@ -173,11 +190,7 @@ fn main() -> Result<()> {
     .title(|_: &App, _| String::from("LocalDesk"))
     .theme(|app: &App, _| app.effective_theme())
     .subscription(App::subscription)
-    .default_font(iced::Font::with_name(if cfg!(windows) {
-        "Microsoft YaHei UI"
-    } else {
-        "Noto Sans CJK SC"
-    }))
+    .default_font(tokens::font_regular())
     .run();
     server.abort();
     let _ = rt.block_on(server);
@@ -213,6 +226,7 @@ fn close_viewer(viewer: &mut Viewer) -> Task<Msg> {
 }
 
 struct App {
+    width: f32,
     system_dark: bool,
     model: Model,
     backend: Arc<Mutex<Backend>>,
@@ -232,7 +246,37 @@ struct App {
     checking: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    Escape,
+    Next,
+    Previous,
+    Page(Page),
+    Refresh,
+    Search,
+}
+
+fn shortcut(key: &Key, mods: Modifiers) -> Option<Shortcut> {
+    match key.as_ref() {
+        Key::Named(Named::Escape) => Some(Shortcut::Escape),
+        Key::Named(Named::Tab) if mods.shift() => Some(Shortcut::Previous),
+        Key::Named(Named::Tab) => Some(Shortcut::Next),
+        Key::Character(c) if mods == Modifiers::CTRL => match c {
+            "1" => Some(Shortcut::Page(Page::Viewer)),
+            "2" => Some(Shortcut::Page(Page::Host)),
+            "3" => Some(Shortcut::Page(Page::Settings)),
+            "r" | "R" => Some(Shortcut::Refresh),
+            "k" | "K" => Some(Shortcut::Search),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 enum Msg {
+    Key(window::Id, Shortcut),
+    Resized((window::Id, Size)),
+    LinkResult(u64, Result<Outcome>),
     SystemTheme(iced::theme::Mode),
     Act(Action),
     Event(Event),
@@ -290,7 +334,7 @@ impl App {
         let failed = prefs.is_err();
         let mut model = Model::new(prefs.unwrap_or_default(), tray.is_some());
         if failed {
-            model.notice = Some("偏好文件无效，已使用默认选项");
+            model.notice = Some(NoticeKind::Warn.notice("偏好文件无效，已使用默认选项"));
         }
         if tray.is_none() {
             eprintln!("no usable tray host; close exits and minimized start disabled")
@@ -303,6 +347,7 @@ impl App {
             events,
             opts,
             tray,
+            width: 920.,
             snapshot: Snapshot::default(),
             viewers: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -339,6 +384,7 @@ impl App {
             },
             ..Default::default()
         });
+        self.width = 920.;
         self.window = Some(id);
         Task::batch([task.map(Msg::Opened), self.refresh(), self.discover()])
     }
@@ -348,6 +394,21 @@ impl App {
             iced::system::theme_changes().map(Msg::SystemTheme),
         ];
         if self.window.is_some() {
+            subscriptions.push(window::resize_events().map(Msg::Resized));
+            // TextInput can capture Escape itself. Observe it once at the window boundary.
+            subscriptions.push(iced::event::listen_with(|event, _, id| {
+                if let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    repeat: false,
+                    ..
+                }) = event
+                {
+                    shortcut(&key, modifiers).map(|k| Msg::Key(id, k))
+                } else {
+                    None
+                }
+            }));
             subscriptions.push(window::close_requests().map(|_| Msg::Act(Action::Close)));
             subscriptions.push(iced::time::every(Duration::from_secs(2)).map(|_| Msg::Tick));
         }
@@ -416,8 +477,50 @@ impl App {
         }
         task
     }
+    fn handle_key(&mut self, key: Shortcut) -> Task<Msg> {
+        let a = match key {
+            Shortcut::Escape => Action::Escape,
+            Shortcut::Previous => return operation::focus_previous(),
+            Shortcut::Next => return operation::focus_next(),
+            _ if self.model.dialog.is_some() => return Task::none(),
+            Shortcut::Search => {
+                let focus = operation::focus("search");
+                if self.model.page == Page::Viewer {
+                    return focus;
+                }
+                return Task::batch([self.dispatch(Msg::Act(Action::Page(Page::Viewer))), focus]);
+            }
+            Shortcut::Page(page) => Action::Page(page),
+            Shortcut::Refresh if self.model.page == Page::Settings => Action::Doctor,
+            Shortcut::Refresh => Action::Refresh,
+        };
+        self.dispatch(Msg::Act(a))
+    }
+
     fn dispatch(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
+            Msg::Resized((id, size)) if self.window == Some(id) => self.width = size.width,
+            Msg::Key(id, key) if self.window == Some(id) => return self.handle_key(key),
+            Msg::Key(..) | Msg::Resized(..) => {}
+            Msg::LinkResult(epoch, result) => {
+                self.working = false;
+                if self.window.is_some()
+                    && self.model.page == Page::Host
+                    && epoch == self.model.reveal_epoch
+                {
+                    if let Ok(Outcome::Qr(info)) = result {
+                        if let Some(mut link) = state::QrReveal::new(info).link() {
+                            self.model.notice = Some(
+                                NoticeKind::Success
+                                    .notice("已复制含配对码的链接，请仅分享给可信设备"),
+                            );
+                            return iced::clipboard::write(std::mem::take(&mut link.0));
+                        }
+                    }
+                    self.model.notice =
+                        Some(NoticeKind::Error.notice("暂时无法生成配对链接，请检查局域网地址"));
+                }
+            }
             Msg::SystemTheme(mode) => {
                 if mode != iced::theme::Mode::None {
                     self.system_dark = mode == iced::theme::Mode::Dark
@@ -431,25 +534,63 @@ impl App {
                 if matches!(a, Action::Activate) {
                     eprintln!("Activate received")
                 }
+                let focus = match &a {
+                    Action::Open(Dialog::Edit(_) | Dialog::Unlock(_)) => Some("dialog-input"),
+                    Action::New | Action::Clear => Some("target"),
+                    Action::Target(t) | Action::Filter(t) if Model::has_uri(t) => Some("token"),
+                    Action::SubmitFilter
+                        if self
+                            .model
+                            .host_filter
+                            .trim()
+                            .parse::<std::net::SocketAddr>()
+                            .is_ok() =>
+                    {
+                        Some("token")
+                    }
+                    Action::Discovered(_, fp) if self.model.match_hint(fp).is_none() => {
+                        Some("token")
+                    }
+                    _ => None,
+                };
                 let effect = self.model.update(a);
-                return self.apply(effect);
+                let task = self.apply(effect);
+                return if let Some(id) = focus {
+                    Task::batch([
+                        task,
+                        operation::focus(if id == "token" && self.model.target.is_empty() {
+                            "target"
+                        } else {
+                            id
+                        }),
+                    ])
+                } else {
+                    task
+                };
             }
             #[cfg(target_os = "linux")]
             Msg::Event(Event::Lost) => {
                 self.model.tray_available = false;
                 self.tray = None;
-                self.model.notice = Some("托盘宿主已断开，关闭窗口将退出应用");
+                self.model.notice =
+                    Some(NoticeKind::Warn.notice("托盘宿主已断开，关闭窗口将退出应用"));
                 if self.window.is_none() {
                     return self.open();
                 }
             }
             Msg::Opened(id) => {
+                let focus = if self.model.page == Page::Viewer && self.model.selected().is_none() {
+                    operation::focus("target")
+                } else {
+                    Task::none()
+                };
                 if self.opts.probe.is_some() {
                     eprintln!("window_opened {id:?}");
                     if self.shot == 0 || self.model.page == Page::Host {
-                        return later(850, Msg::Capture(id));
+                        return Task::batch([focus, later(850, Msg::Capture(id))]);
                     }
                 }
+                return focus;
             }
             Msg::Discovered(result) => {
                 self.model.discovering = false;
@@ -457,7 +598,8 @@ impl App {
                     Ok(list) => self.model.discovered = list,
                     Err(_) => {
                         self.model.discovered.clear();
-                        self.model.notice = Some("局域网发现不可用，可手动输入地址");
+                        self.model.notice =
+                            Some(NoticeKind::Warn.notice("局域网发现不可用，可手动输入地址"));
                     }
                 }
             }
@@ -477,6 +619,9 @@ impl App {
                     self.snapshot.status.as_ref().map(|h| h.pid),
                     s.status.as_ref().map(|h| h.pid),
                 );
+                if s.status.is_some() || !(s.unreachable || s.running()) {
+                    self.model.channel_dismissed = false;
+                }
                 self.snapshot = *s;
                 match hosts {
                     Ok(h) => {
@@ -491,8 +636,11 @@ impl App {
                                 .map(|host| host.fingerprint.clone());
                         }
                         self.model.hosts = h;
+                        self.model.select_default();
                     }
-                    Err(_) => self.model.notice = Some("无法读取已保存主机"),
+                    Err(_) => {
+                        self.model.notice = Some(NoticeKind::Error.notice("无法读取已保存主机"))
+                    }
                 }
                 if std::mem::take(&mut self.refresh_queued) {
                     return self.refresh();
@@ -509,7 +657,7 @@ impl App {
                     && matches!(result, Ok(Outcome::Done(_)));
                 self.working = false;
                 match result {
-                    Ok(Outcome::Done(s)) => self.model.notice = Some(s),
+                    Ok(Outcome::Done(s)) => self.model.notice = Some(NoticeKind::Success.notice(s)),
                     #[cfg(windows)]
                     Ok(Outcome::ElevationRequired) => {
                         self.model.dialog = Some(state::Dialog::Elevation);
@@ -532,12 +680,15 @@ impl App {
                         }
                     }
                     Ok(Outcome::Copy(token)) => {
-                        self.model.notice = Some("配对码已复制，请注意剪贴板隐私");
+                        self.model.notice =
+                            Some(NoticeKind::Success.notice("配对码已复制，请注意剪贴板隐私"));
                         return iced::clipboard::write(token.as_str().into());
                     }
                     Err(_) => {
-                        self.model.notice =
-                            Some("操作失败，请查看设置与诊断，确认权限和本机 Host 版本");
+                        self.model.notice = Some(
+                            NoticeKind::Error
+                                .notice("操作失败，请查看设置与诊断，确认权限和本机 Host 版本"),
+                        );
                         if self.window.is_none() {
                             return self.open();
                         }
@@ -579,7 +730,8 @@ impl App {
                 if self.exiting {
                     return self.apply(Effect::Exit);
                 }
-                self.model.notice = Some("无法启动查看器，请检查同目录的 localdesk 程序");
+                self.model.notice =
+                    Some(NoticeKind::Error.notice("无法启动查看器，请检查同目录的 localdesk 程序"));
                 return self.open();
             }
             Msg::Ended(pid, ok) => {
@@ -588,16 +740,17 @@ impl App {
                     return self.apply(Effect::Exit);
                 }
                 if !ok {
-                    self.model.notice = Some("连接异常结束，请核对地址、指纹和配对码");
+                    self.model.notice =
+                        Some(NoticeKind::Error.notice("连接异常结束，请核对地址、指纹和配对码"));
                     return self.open();
                 }
                 return self.refresh();
             }
             Msg::Finished(result, done) => {
                 self.model.notice = Some(if result.is_ok() {
-                    done
+                    NoticeKind::Success.notice(done)
                 } else {
-                    "操作失败，请核对远端状态、密码或本地文件权限"
+                    NoticeKind::Error.notice("操作失败，请核对远端状态、密码或本地文件权限")
                 });
                 return self.refresh();
             }
@@ -650,7 +803,7 @@ impl App {
             Effect::None => Task::none(),
             Effect::Save => {
                 if self.model.prefs.save().is_err() {
-                    self.model.notice = Some("偏好设置写入失败");
+                    self.model.notice = Some(NoticeKind::Error.notice("偏好设置写入失败"));
                 }
                 Task::none()
             }
@@ -666,7 +819,8 @@ impl App {
                         })
                     }
                     Err(_) => {
-                        self.model.notice = Some("查看器参数或控制端点无效");
+                        self.model.notice =
+                            Some(NoticeKind::Error.notice("查看器参数或控制端点无效"));
                         Task::none()
                     }
                 }
@@ -704,7 +858,7 @@ impl App {
                 )
             }
             Effect::Unlock(addr, password) => {
-                self.model.notice = Some("正在请求远端解锁…");
+                self.model.notice = Some(NoticeKind::Info.notice("正在请求远端解锁…"));
                 Task::perform(
                     async move {
                         let opts = localdesk_session::UnlockOptions {
@@ -727,7 +881,7 @@ impl App {
             }
             Effect::Host(op) => {
                 if self.working {
-                    self.model.notice = Some("正在处理上一项操作");
+                    self.model.notice = Some(NoticeKind::Warn.notice("正在处理上一项操作"));
                     return Task::none();
                 }
                 self.working = true;
@@ -742,8 +896,25 @@ impl App {
                     move |result| Msg::HostResult(op, epoch, result),
                 )
             }
+            Effect::CopyLink => {
+                if self.working || self.window.is_none() || self.model.page != Page::Host {
+                    return Task::none();
+                }
+                self.working = true;
+                let epoch = self.model.reveal_epoch;
+                Task::perform(
+                    async move {
+                        backend
+                            .lock()
+                            .await
+                            .execute(state::Operation::RevealQr)
+                            .await
+                    },
+                    move |r| Msg::LinkResult(epoch, r),
+                )
+            }
             Effect::Clipboard(value) => {
-                self.model.notice = Some("已复制");
+                self.model.notice = Some(NoticeKind::Success.notice("已复制"));
                 iced::clipboard::write(value)
             }
             Effect::Doctor => {
@@ -788,7 +959,7 @@ impl App {
 mod refresh_tests {
     use super::*;
 
-    fn test_app() -> App {
+    pub(super) fn test_app() -> App {
         let (_, rx) = mpsc::unbounded_channel();
         App {
             system_dark: false,
@@ -797,6 +968,7 @@ mod refresh_tests {
                 ControlEndpoint::custom("unused"),
                 true,
             ))),
+            width: 920.,
             snapshot: Snapshot::default(),
             doctor: None,
             viewers: BTreeMap::new(),

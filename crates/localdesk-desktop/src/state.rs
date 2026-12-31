@@ -6,7 +6,7 @@ use localdesk_control::{
     protocol::ControlRequest,
 };
 use std::{fmt, net::SocketAddr};
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Viewer,
     Host,
@@ -39,6 +39,7 @@ pub enum Dialog {
     Unlock(SocketAddr),
     Forget(SocketAddr),
     Elevation,
+    RotateToken,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +71,40 @@ pub enum Flag {
     Kick,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub message: &'static str,
+}
+
+impl NoticeKind {
+    pub fn notice(self, message: &'static str) -> Notice {
+        Notice {
+            kind: self,
+            message,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Action {
+    Escape,
+    Filter(String),
+    SubmitFilter,
+    Select(SocketAddr),
+    New,
+    Back,
+    Clear,
+    TogglePassed,
+    ToggleShortcuts,
     Page(Page),
     Target(String),
     Alias(String),
@@ -122,6 +155,7 @@ pub enum Effect {
     Unlock(SocketAddr, Sensitive),
     Host(Operation),
     Clipboard(String),
+    CopyLink,
     Doctor,
     Refresh,
     Hide,
@@ -163,7 +197,7 @@ impl QrReveal {
         state.rebuild();
         state
     }
-    fn link(&self) -> Option<PairingSecret> {
+    pub fn link(&self) -> Option<PairingSecret> {
         let uri = PairingUri {
             addr: self.addr,
             fingerprint: self.fingerprint.clone(),
@@ -204,7 +238,13 @@ pub struct Model {
     pub view_only: bool,
     pub dialog: Option<Dialog>,
     pub input: Sensitive,
-    pub notice: Option<&'static str>,
+    pub notice: Option<Notice>,
+    pub selected_host: Option<SocketAddr>,
+    pub composing_new: bool,
+    pub host_filter: String,
+    pub doctor_show_passed: bool,
+    pub shortcuts_expanded: bool,
+    pub channel_dismissed: bool,
     pub kick: bool,
     pub revealed: Option<SecretToken>,
 }
@@ -231,10 +271,53 @@ impl Model {
             dialog: None,
             input: Sensitive::default(),
             notice: None,
+            selected_host: None,
+            composing_new: false,
+            host_filter: String::new(),
+            doctor_show_passed: false,
+            shortcuts_expanded: false,
+            channel_dismissed: false,
             kick: false,
             revealed: None,
         }
     }
+    pub fn select_default(&mut self) {
+        if !self
+            .hosts
+            .iter()
+            .any(|h| Some(h.addr) == self.selected_host)
+        {
+            self.selected_host = self.hosts.first().map(|h| h.addr);
+        }
+    }
+
+    pub fn selected(&self) -> Option<&HostSummary> {
+        self.hosts
+            .iter()
+            .find(|h| Some(h.addr) == self.selected_host)
+    }
+
+    pub fn matches(&self, name: &str, addr: SocketAddr) -> bool {
+        let q = self.host_filter.trim().to_lowercase();
+        q.is_empty() || name.to_lowercase().contains(&q) || addr.to_string().contains(&q)
+    }
+
+    pub fn has_uri(value: &str) -> bool {
+        value
+            .as_bytes()
+            .windows(b"localdesk://".len())
+            .any(|w| w.eq_ignore_ascii_case(b"localdesk://"))
+    }
+
+    fn reset_form(&mut self) {
+        self.target.clear();
+        self.alias.clear();
+        self.pin.clear();
+        self.advanced = false;
+        self.token = Sensitive::default();
+        self.tofu = false;
+    }
+
     pub fn effective_close_action(&self) -> CloseAction {
         if self.tray_available && self.prefs.close_to_tray {
             CloseAction::HideToTray
@@ -340,16 +423,71 @@ impl Model {
         self.invalidate_reveal();
         self.input = Sensitive::default();
         self.dialog = None;
+        self.kick = false;
         self.token = Sensitive::default();
         self.tofu = false;
     }
     pub fn update(&mut self, a: Action) -> Effect {
         use Action::*;
-        self.notice = None;
+        use NoticeKind::*;
+        let previous = self.notice.take();
         match a {
+            Escape if self.dialog.is_some() => return self.update(Cancel),
+            Escape if previous.is_some() => {}
+            Escape | Back
+                if self.page == crate::state::Page::Viewer
+                    && (self.composing_new || self.advanced) =>
+            {
+                self.reset_form();
+                self.composing_new = false;
+            }
+            Escape | Dismiss => {
+                if self.page == crate::state::Page::Host && previous.is_none() {
+                    self.channel_dismissed = true;
+                }
+            }
+            Back => {}
+            TogglePassed => self.doctor_show_passed = !self.doctor_show_passed,
+            ToggleShortcuts => self.shortcuts_expanded = !self.shortcuts_expanded,
+            Filter(value) if Self::has_uri(&value) => return self.update(Target(value)),
+            Filter(value) => self.host_filter = value,
+            SubmitFilter => {
+                let target = self.host_filter.trim();
+                if let Ok(addr) = target.parse::<SocketAddr>() {
+                    if addr.port() == 0 || addr.ip().is_unspecified() {
+                        self.notice = Some(Error.notice("请输入有效的地址与端口"));
+                    } else {
+                        self.reset_form();
+                        self.composing_new = true;
+                        self.host_filter.clear();
+                        self.target = addr.to_string();
+                    }
+                } else if let Some(h) = self.hosts.iter().find(|h| {
+                    h.alias
+                        .as_ref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(target))
+                }) {
+                    return self.update(Select(h.addr));
+                } else {
+                    self.notice = Some(Info.notice("可选择列表中的设备，或输入 IP:端口 后回车"));
+                }
+            }
+            Select(addr) => {
+                if self.hosts.iter().any(|h| h.addr == addr) {
+                    self.reset_form();
+                    self.composing_new = false;
+                    self.selected_host = Some(addr);
+                }
+            }
+            Clear | New => {
+                self.reset_form();
+                self.composing_new = true;
+                self.host_filter.clear();
+            }
             Page(p) => {
                 self.clear_private();
                 self.page = p;
+                self.channel_dismissed = false;
                 return if p == crate::state::Page::Settings {
                     Effect::Doctor
                 } else {
@@ -357,30 +495,28 @@ impl Model {
                 };
             }
             Target(t) => {
-                if t.as_bytes()
-                    .windows(b"localdesk://".len())
-                    .any(|w| w.eq_ignore_ascii_case(b"localdesk://"))
-                {
+                if Self::has_uri(&t) {
                     let raw = Sensitive(t);
-                    self.tofu = false;
-                    self.token = Sensitive::default();
-                    self.pin.clear();
-                    self.alias.clear();
-                    self.target.clear();
+                    self.reset_form();
+                    self.composing_new = true;
+                    self.host_filter.clear();
                     match parse_pairing_uri(&raw.0) {
                         Ok(info) => {
                             self.target = info.addr.to_string();
                             self.pin = info.fingerprint;
                             self.alias = info.alias.unwrap_or_default();
                             self.advanced = true;
-                            self.notice = Some(if let Some(mut token) = info.token {
-                                self.token = Sensitive(std::mem::take(&mut token.0));
-                                "已填入配对信息，请核对指纹后点击连接桌面"
-                            } else {
-                                "已填入地址和指纹，请补充配对码后连接"
-                            });
+                            self.notice =
+                                Some(Success.notice(if let Some(mut token) = info.token {
+                                    self.token = Sensitive(std::mem::take(&mut token.0));
+                                    "已解析配对链接并填入地址、指纹与配对码，请核对后连接"
+                                } else {
+                                    "已填入地址和指纹，请补充配对码后连接"
+                                }));
                         }
-                        Err(_) => self.notice = Some("配对链接无效，请检查后重新粘贴"),
+                        Err(_) => {
+                            self.notice = Some(Error.notice("配对链接无效，请检查后重新粘贴"))
+                        }
                     }
                     return Effect::None;
                 }
@@ -397,16 +533,19 @@ impl Model {
                     if self.hosts.iter().any(|other| {
                         other.addrs.contains(&addr) && other.fingerprint != h.fingerprint
                     }) {
-                        self.notice = Some("地址与已保存指纹冲突，连接已阻止");
+                        self.notice = Some(Error.notice("地址与已保存指纹冲突，连接已阻止"));
                     } else if let Ok(mut req) = self.connect(Some(h.addr)) {
                         req.addr = addr;
+                        self.selected_host = Some(h.addr);
+                        self.composing_new = false;
                         return Effect::Launch(req);
                     }
                 } else {
+                    self.composing_new = true;
                     self.target = addr.to_string();
                     self.pin.clear();
                     self.alias.clear();
-                    self.notice = Some("请核对完整指纹后连接");
+                    self.notice = Some(Warn.notice("请核对完整指纹后连接"));
                 }
             }
             Pin(s) => {
@@ -417,7 +556,12 @@ impl Model {
             Toggle(flag, on) => {
                 match flag {
                     Flag::Tofu => self.tofu = on,
-                    Flag::Advanced => self.advanced = on,
+                    Flag::Advanced => {
+                        self.advanced = on;
+                        if on {
+                            self.composing_new = true;
+                        }
+                    }
                     Flag::ViewOnly => self.view_only = on,
                     Flag::Kick => self.kick = on,
                     Flag::Fullscreen => self.prefs.fullscreen = on,
@@ -441,6 +585,7 @@ impl Model {
             }
             Open(d) => {
                 self.dialog = Some(d);
+                self.kick = false;
                 self.input = Sensitive::default();
                 if let Dialog::Edit(addr) = d {
                     self.mac = self
@@ -457,8 +602,13 @@ impl Model {
                         .unwrap_or_default();
                 }
             }
-            Input(v) => self.input = v,
+            Input(v) => {
+                if matches!(self.dialog, Some(Dialog::Unlock(_) | Dialog::Edit(_))) {
+                    self.input = v;
+                }
+            }
             Cancel => {
+                self.kick = false;
                 self.dialog = None;
                 self.input = Sensitive::default();
             }
@@ -473,7 +623,7 @@ impl Model {
                     }
                     Dialog::Unlock(_) => {
                         self.dialog = Some(d);
-                        self.notice = Some("请输入远端登录密码");
+                        self.notice = Some(Error.notice("请输入远端登录密码"));
                     }
                     Dialog::Forget(addr) => return Effect::Forget(addr),
                     Dialog::Edit(addr) => match self.validate_alias(addr, &input.0) {
@@ -486,14 +636,20 @@ impl Model {
                             }
                             self.dialog = Some(d);
                             self.input = input;
-                            self.notice = Some("MAC 地址无效");
+                            self.notice = Some(Error.notice("MAC 地址无效"));
                         }
                         Err(e) => {
                             self.dialog = Some(d);
                             self.input = input;
-                            self.notice = Some(e);
+                            self.notice = Some(Error.notice(e));
                         }
                     },
+                    Dialog::RotateToken => {
+                        self.invalidate_reveal();
+                        return Effect::Host(Operation::Request(ControlRequest::RotateToken {
+                            kick_current: std::mem::take(&mut self.kick),
+                        }));
+                    }
                     Dialog::Elevation => return Effect::Host(Operation::Elevate),
                 }
             }
@@ -502,18 +658,21 @@ impl Model {
                     self.clear_private();
                     return Effect::Launch(req);
                 }
-                Err(msg) => self.notice = Some(msg),
+                Err(msg) => self.notice = Some(Error.notice(msg)),
             },
             Theme(theme) => {
                 self.prefs.theme = theme;
                 return Effect::Save;
             }
             HideQr => self.invalidate_reveal(),
+            CopyQr if self.qr.is_none() && self.page == crate::state::Page::Host => {
+                return Effect::CopyLink
+            }
             CopyQr => {
                 if let Some(mut s) = self.qr.as_ref().and_then(QrReveal::link) {
                     return Effect::Clipboard(std::mem::take(&mut s.0));
                 }
-                self.notice = Some("没有可用的配对地址");
+                self.notice = Some(Error.notice("没有可用的配对地址"));
             }
             NextIp => {
                 if let Some(q) = self.qr.as_mut().filter(|q| q.lan_ips.len() > 1) {
@@ -554,7 +713,6 @@ impl Model {
                 self.clear_private();
                 return Effect::Exit;
             }
-            Dismiss => {}
         }
         Effect::None
     }
@@ -586,7 +744,14 @@ mod tests {
             m.update(Action::Target("localdesk://pair?token=private".into())),
             Effect::None
         ));
-        assert!(m.target.is_empty() && !m.notice.unwrap_or_default().contains("private"));
+        assert!(
+            m.target.is_empty()
+                && !m
+                    .notice
+                    .map(|n| n.message)
+                    .unwrap_or_default()
+                    .contains("private")
+        );
     }
     fn qr() -> anyhow::Result<QrReveal> {
         Ok(QrReveal::new(PairingInfoSnapshot {
@@ -848,5 +1013,97 @@ mod action_tests {
         assert!(matches!(m.update(Action::Refresh), Effect::Refresh));
         assert!(matches!(m.update(Action::Dismiss), Effect::None));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod c1_tests {
+    use super::*;
+    fn model() -> Model {
+        Model::new(Prefs::default(), true)
+    }
+
+    #[test]
+    fn directory_import_is_not_a_launch_or_a_filter_secret() -> anyhow::Result<()> {
+        let mut m = model();
+        let addr = "10.0.0.5:9443".parse()?;
+        m.hosts.push(HostSummary {
+            addr,
+            addrs: vec![addr],
+            alias: Some("Office".into()),
+            fingerprint: "ab".repeat(32),
+            fingerprint_short: String::new(),
+            mac: None,
+        });
+        m.select_default();
+        assert_eq!(m.selected_host, Some(addr));
+        m.update(Action::Filter("OfFi".into()));
+        assert!(m.matches("office", addr));
+        assert!(!m.matches("lab", addr));
+        m.update(Action::Filter("10.0.0.".into()));
+        assert!(m.matches("lab", addr));
+        m.update(Action::Filter("10.0.0.1:9443".into()));
+        assert!(matches!(m.update(Action::SubmitFilter), Effect::None));
+        assert!(m.composing_new && m.target == "10.0.0.1:9443");
+        let uri = format!(
+            "localdesk://pair?v=1&addr=10.0.0.2:9443&fp={}&token=private",
+            "aa".repeat(32)
+        );
+        assert!(matches!(m.update(Action::Filter(uri)), Effect::None));
+        assert!(m.host_filter.is_empty() && m.token.0 == "private" && !m.tofu);
+        assert_eq!(m.notice.map(|n| n.kind), Some(NoticeKind::Success));
+        m.update(Action::Escape);
+        assert!(m.composing_new && m.notice.is_none());
+        m.update(Action::Escape);
+        assert!(!m.composing_new && m.token.0.is_empty() && m.pin.is_empty());
+        m.update(Action::Filter("localdesk://bad?token=private".into()));
+        assert_eq!(m.notice.map(|n| n.kind), Some(NoticeKind::Error));
+        assert!(m.host_filter.is_empty() && m.token.0.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn rotation_requires_confirmation_and_does_not_latch_kick() {
+        let mut m = model();
+        for kick in [false, true] {
+            assert!(matches!(
+                m.update(Action::Open(Dialog::RotateToken)),
+                Effect::None
+            ));
+            m.update(Action::Toggle(Flag::Kick, true));
+            assert!(matches!(m.update(Action::Escape), Effect::None));
+            assert!(m.dialog.is_none() && !m.kick);
+            assert!(matches!(m.update(Action::Confirm), Effect::None));
+            m.update(Action::Open(Dialog::RotateToken));
+            m.update(Action::Toggle(Flag::Kick, kick));
+            let epoch = m.reveal_epoch;
+            assert!(matches!(
+                m.update(Action::Confirm),
+                Effect::Host(Operation::Request(ControlRequest::RotateToken { kick_current }))
+                    if kick_current == kick
+            ));
+            assert!(m.reveal_epoch != epoch && !m.kick && m.dialog.is_none());
+        }
+    }
+    #[test]
+    fn preference_disclosure_is_ephemeral() {
+        let mut m = model();
+        for expected in [true, false] {
+            assert!(matches!(m.update(Action::TogglePassed), Effect::None));
+            assert!(matches!(m.update(Action::ToggleShortcuts), Effect::None));
+            assert_eq!(
+                (m.doctor_show_passed, m.shortcuts_expanded),
+                (expected, expected)
+            );
+        }
+        for flag in [
+            Flag::Fullscreen,
+            Flag::Match,
+            Flag::Osd,
+            Flag::Mdns,
+            Flag::Reconnect,
+        ] {
+            assert!(matches!(m.update(Action::Toggle(flag, true)), Effect::Save));
+        }
+        assert!(m.prefs.fullscreen && m.prefs.match_resolution && m.prefs.osd);
     }
 }
