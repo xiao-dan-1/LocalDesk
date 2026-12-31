@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod pairing_uri;
 mod auth_limit;
 pub mod lan_mdns;
@@ -3794,7 +3796,7 @@ fn ce_relative_hosts() -> Result<()> {
 
 #[cfg(test)]
 #[path = "../../pbt.rs"]
-mod pbt;
+pub mod pbt;
 
 #[cfg(test)]
 #[test]

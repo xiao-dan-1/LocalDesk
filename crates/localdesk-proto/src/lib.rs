@@ -2116,8 +2116,43 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../../pbt.rs"]
-mod pbt;
+pub mod pbt;
 
+#[cfg(test)]
+#[test]
+fn shrinks_sequence_and_integer() {
+    let mut input = vec![1; 32];
+    input[20] = 243;
+    let reduced = crate::pbt::minimize(crate::pbt::Case(input), |x| x.0.iter().any(|&v| v >= 7));
+    assert_eq!(reduced.0, [7]);
+    let edges = crate::pbt::Case(vec![0, 1, 2, 3, 4, 5]);
+    assert!(edges.float(0).is_nan() && edges.float(1).is_infinite());
+    assert_eq!(edges.float(3).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(edges.bytes().len(), 48);
+    assert_eq!(edges.text().chars().count(), 6);
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_xor_mask() {
+    crate::pbt::check(|case| {
+        let mask = [case.at(0) as u8, case.at(1) as u8, case.at(2) as u8, case.at(3) as u8];
+        for offset in 0..32 {
+            let len = case.at(4) as usize % 1025;
+            let mut input = vec![0u8; offset + len];
+            for (i, byte) in input[offset..].iter_mut().enumerate() {
+                *byte = (case.at(i + 5) as u8).wrapping_add(i as u8);
+            }
+            let mut expected = input[offset..].to_vec();
+            for (i, byte) in expected.iter_mut().enumerate() {
+                *byte ^= mask[i % 4];
+            }
+            let mut actual = input;
+            crate::xor_mask(&mut actual[offset..], mask);
+            assert_eq!(&actual[offset..], expected.as_slice());
+        }
+    });
+}
 #[cfg(test)]
 #[test]
 fn pbt_framed_header_gate() {

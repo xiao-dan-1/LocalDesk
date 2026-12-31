@@ -3066,7 +3066,7 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../../pbt.rs"]
-mod pbt;
+pub mod pbt;
 
 #[cfg(test)]
 #[test]

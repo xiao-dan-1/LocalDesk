@@ -57,6 +57,10 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+panic = "deny"
+exit = "deny"
+mem_forget = "deny"
+allow_attributes = "deny"
 
 [profile.dev.package."*"]
 debug = false

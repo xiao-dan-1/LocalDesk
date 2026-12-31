@@ -41,6 +41,18 @@ android {
         useLegacyPackaging = false
         keepDebugSymbols += "**/*.so"
     }
+    lint {
+        abortOnError = true
+        warningsAsErrors = true
+        // LocalDesk delivers arm64-v8a only. ChromeOS ABI support is irrelevant.
+        disable += "ChromeOsAbiSupport"
+    }
+}
+
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
 }
 
 dependencies {

@@ -625,3 +625,22 @@ async fn n5_authenticated_wss_bridges_video_and_input() -> Result<()> {
         Ok::<_,anyhow::Error>(())
     }).await?
 }
+
+#[tokio::test]
+async fn logout_closes_active_wss() -> Result<()> {
+    let f = Fixture::new()?;
+    let g = Gateway::start(f.cmd(&[LAN, TLS].concat()))?;
+    let c = client(&f.web().join("web_cert.pem"))?;
+    let reply = g.auth(&c, ACCESS, 200).await?;
+    let cookie = session(&reply)?;
+    let request = format!("GET /ws HTTP/1.1\r\nHost: HOST\r\nOrigin: https://HOST\r\nCookie: {cookie}\r\n{WS}\r\n");
+    let (_, mut active) = g.exchange(&c, &request, 101).await?;
+    let ping = [0x89, 0x80, 0, 0, 0, 0];
+    active.write_all(&ping).await?;
+    active.flush().await?;
+    assert_eq!(timeout(Duration::from_secs(1), active.read_u16()).await??, 0x8a00);
+    let logout = format!("POST /logout HTTP/1.1\r\nHost: HOST\r\nOrigin: https://HOST\r\nCookie: {cookie}\r\n\r\n");
+    g.request(&c, &logout, 200).await?;
+    ensure!(timeout(Duration::from_secs(1), active.read_u8()).await.context("logout did not close WSS")?? == 0x88);
+    Ok(())
+}

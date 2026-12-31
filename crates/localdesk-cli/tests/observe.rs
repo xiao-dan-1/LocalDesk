@@ -207,3 +207,20 @@ async fn n3_token_rotation_and_explicit_fail_closed() -> Result<()> {
     assert!(failures.is_empty(), "failed cases: {failures:?}");
     Ok(())
 }
+
+#[test]
+fn token_stdin_rejects_invalid_fingerprint() -> Result<()> {
+    let cfg = std::env::temp_dir().join(format!("ld-invalid-pin-{}", std::process::id()));
+    std::fs::create_dir(&cfg)?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_localdesk-ctl"))
+        .env("XDG_CONFIG_HOME", &cfg).env("APPDATA", &cfg).env_remove("LOCALDESK_TOKEN")
+        .args(["--token-stdin", "--fingerprint", "not-hex", "status", "127.0.0.1:1"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    child.stdin.take().context("stdin")?.write_all(b"fixture\n")?;
+    let out = child.wait_with_output()?;
+    std::fs::remove_dir_all(cfg)?;
+    assert!(!out.status.success());
+    let reply: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(reply["code"], "ERR_CONNECT");
+    Ok(())
+}

@@ -663,3 +663,32 @@ async fn mailbox_decoder_reset_requires_config() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn monitor_list_hides_cursor() -> Result<()> {
+    let host = fixture()?;
+    let gateway = Gateway::new(&host, &[]).await?;
+    let mut tab = gateway.tab().await?;
+    let mut peer = timeout(WAIT, host.accept()).await??;
+    event(&mut tab, "welcome").await?;
+    peer.control_tx.send_control(&ControlMsg::CursorShape {
+        shape_hash: 7, width: 1, height: 1, hotspot_x: 0, hotspot_y: 0, rgba: vec![255; 4], visible: true,
+    }).await?;
+    event(&mut tab, "cursor_shape").await?;
+    peer.control_tx.send_control(&ControlMsg::CursorPos { x: 0.25, y: 0.5, visible: true }).await?;
+    assert_eq!(event(&mut tab, "cursor_pos").await?["visible"], true);
+    peer.control_tx.send_control(&ControlMsg::MonitorList { monitors: vec![], active_index: 0 }).await?;
+    assert_eq!(event(&mut tab, "cursor_pos").await?["visible"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_peer_allows_new_tab() -> Result<()> {
+    let (host, gateway, _unread, _peer, _) = stalled_gateway().await?;
+    timeout(Duration::from_secs(8), async {
+        let mut tab = gateway.tab().await?;
+        let _new_peer = host.accept().await?;
+        event(&mut tab, "welcome").await?;
+        Ok::<_, anyhow::Error>(())
+    }).await?
+}

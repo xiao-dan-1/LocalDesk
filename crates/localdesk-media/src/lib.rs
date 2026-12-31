@@ -41,4 +41,4 @@ use localdesk_core::VideoEncoder;
 
 #[cfg(test)]
 #[path = "../../pbt.rs"]
-mod pbt;
+pub mod pbt;

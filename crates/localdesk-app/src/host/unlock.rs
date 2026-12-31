@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 pub(super) enum UnlockPrecheck {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux-only unlock state is unused on other platforms"))]
     NotLocked,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "Linux-only unlock state is unused on other platforms"))]
     Unavailable,
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(target_os = "linux", expect(dead_code, reason = "unsupported unlock state is only used on other platforms"))]
     Unsupported,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code, reason = "failure is constructed by Linux and tests"))]
     Failed(String),
 }
 

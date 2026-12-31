@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![cfg(test)]
 use localdesk_core::EncodedPacket;
 use localdesk_ffi::*;
 use localdesk_proto::{
@@ -694,5 +694,43 @@ async fn automatic_and_manual_repair_on_wire() {
         };
         assert_eq!(reason, expected);
     }
+    stop(&client);
+}
+
+#[tokio::test]
+async fn monitor_list_hides_cursor() {
+    let (consumer, mut rx) = Consumer::pair();
+    let (_host, mut peer, client) = open(consumer, &mut rx).await;
+    peer.control_tx.send_control(&ControlMsg::CursorShape {
+        shape_hash: 7, width: 1, height: 1, hotspot_x: 0, hotspot_y: 0, rgba: vec![255; 4], visible: true,
+    }).await.unwrap();
+    assert!(matches!(event(&mut rx).await, FfiSessionEvent::CursorUpdated {cursor} if cursor.active));
+    peer.control_tx.send_control(&ControlMsg::CursorPos { x: 0.25, y: 0.5, visible: true }).await.unwrap();
+    assert!(matches!(event(&mut rx).await, FfiSessionEvent::CursorUpdated {cursor} if cursor.visible));
+    peer.control_tx.send_control(&ControlMsg::MonitorList { monitors: vec![], active_index: 0 }).await.unwrap();
+    let mut hidden = false;
+    let mut monitors = false;
+    for _ in 0..2 {
+        match event(&mut rx).await {
+            FfiSessionEvent::CursorUpdated {cursor} => hidden = !cursor.visible,
+            FfiSessionEvent::Monitors {..} => monitors = true,
+            _ => {}
+        }
+    }
+    assert!(hidden && monitors);
+    stop(&client);
+}
+
+#[tokio::test]
+async fn pause_invalidates_mailbox_until_resume() {
+    let (consumer, mut rx) = Consumer::pair();
+    let (_host, mut peer, client) = open(consumer, &mut rx).await;
+    assert!(client.set_streaming_paused(true));
+    assert_eq!(control(&mut peer).await, ControlMsg::SetStreaming { paused: true });
+    send(&peer, 1, true).await;
+    assert!(timeout(Duration::from_millis(200), rx.recv()).await.is_err());
+    assert!(client.set_streaming_paused(false));
+    send(&peer, 2, true).await;
+    picture(&mut rx, FfiEncapsulation::AnnexB, 2).await;
     stop(&client);
 }

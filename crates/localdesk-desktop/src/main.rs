@@ -870,4 +870,4 @@ mod refresh_tests {
 
 #[cfg(test)]
 #[path = "../../pbt.rs"]
-mod pbt;
+pub mod pbt;

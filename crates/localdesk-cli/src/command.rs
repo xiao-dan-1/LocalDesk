@@ -365,3 +365,24 @@ mod tests {
         assert!(cli.command.request(cli.control).is_err());
     }
 }
+
+#[test]
+fn explicit_control_and_stdin() {
+    let parsed = Cli::try_parse_from(["ctl", "--control", "--token-stdin", "key", "target", "--code", "KeyA"]).unwrap();
+    assert!(parsed.token_stdin);
+    assert_eq!(credential(&b"fixture\r\n"[..]).unwrap(), "fixture");
+    assert!(matches!(parsed.command.request(parsed.control), Ok(Some(Request::Write(_)))));
+    assert!(matches!(parsed.command.request(false), Err("ERR_MODE_READONLY")));
+    let agent = Cli::try_parse_from(["ctl", "agent", "target", "--mode", "control"]).unwrap();
+    assert!(matches!(agent.command, Command::Agent {mode: AgentMode::Control, ..}));
+}
+
+#[cfg(test)]
+#[test]
+fn pbt_cli_arguments() {
+    crate::pbt::check(|case| {
+        let x = case.at(0) % 4;
+        let cli = Cli::try_parse_from(["ctl", "--control", "click", "target", "--x", &x.to_string(), "--y", "0"]).unwrap();
+        assert_eq!(cli.command.request(cli.control).is_ok(), x <= 1);
+    });
+}

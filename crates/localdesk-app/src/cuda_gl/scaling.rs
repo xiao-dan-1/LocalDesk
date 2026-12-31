@@ -15,8 +15,10 @@ fn upload(p: &CudaGlPresenter, index: usize, fmt: u32, data: &[u8]) {
     let channels = match fmt {
         GL_RED => 1,
         GL_RG => 2,
-        GL_BGRA => 4,
-        _ => panic!("bad format"),
+        _ => {
+            assert_eq!(fmt, GL_BGRA);
+            4
+        }
     };
     assert_eq!(data.len(), (w * h * channels) as usize);
     let gl = &p.gl;

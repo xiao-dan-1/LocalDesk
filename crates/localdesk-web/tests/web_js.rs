@@ -6,16 +6,21 @@ use rquickjs::{
 };
 
 // A fresh browser per test. Cargo runs the binary in the package directory.
+#[cfg(test)]
 fn browser(test: &str) -> Result<(), String> {
+    run_browser("", IMPORTS, test)
+}
+
+fn run_browser(setup: &str, imports: &str, test: &str) -> Result<(), String> {
     let rt = Runtime::new().map_err(|e| format!("QuickJS runtime: {e}"))?;
     rt.set_loader(FileResolver::default(), ScriptLoader::default());
     Context::full(&rt)
         .map_err(|e| format!("QuickJS context: {e}"))?
         .with(|ctx| -> Result<(), String> {
-            ctx.eval::<(), _>(BROWSER)
+            ctx.eval::<(), _>(format!("{BROWSER}\n{setup}"))
                 .catch(&ctx)
                 .map_err(|e| format!("browser stubs: {e}"))?;
-            Module::evaluate(ctx.clone(), "assets/test.js", format!("{IMPORTS}\n{test}"))
+            Module::evaluate(ctx.clone(), "assets/test.js", format!("{imports}\n{test}"))
                 .catch(&ctx)
                 .map_err(|e| format!("module load: {e}"))?
                 .finish::<()>()
@@ -56,17 +61,26 @@ globalThis.VideoDecoder = class {
 };
 globalThis.window = globalThis;
 globalThis.isSecureContext = true;
-globalThis.addEventListener = globalThis.setInterval = () => {};
+globalThis.setInterval = () => {};
+globalThis.addEventListener = function(type, listener) { (this ?? globalThis)["on"+type] = listener; };
+globalThis.structuredClone = x => x;
+globalThis.bitmaps = 0;
+globalThis.ImageData = class {};
+globalThis.history = {replaceState(a,b,url){globalThis.replaced=url;location.hash="";}};
+globalThis.sessionStorage = {setItem(){},getItem(){},removeItem(){}};
 globalThis.location = {protocol:"http:", host:"localhost", hash:""};
 globalThis.ResizeObserver = class { observe() {} };
 globalThis.AbortController = class { abort() {} };
 globalThis.Event = class { constructor(type){ this.type=type; } };
 globalThis.nodes = {};
 globalThis.document = {
+  createElement: () => ({getContext:()=>({putImageData(){}}),toDataURL:()=>String(++bitmaps)}),
   addEventListener, querySelectorAll: () => [],
   querySelector: () => ({content:"loopback",remove(){}}),
   getElementById: id => nodes[id] ??= {
-    addEventListener, dispatchEvent(){}, classList:{toggle(){}}, removeAttribute(){},
+    addEventListener, dispatchEvent(e){this["on"+e.type]?.(e);}, classList:{toggle(){},remove(){}},
+    focus(){}, setPointerCapture(){throw Error("capture denied");}, style:{}, removeAttribute(){},
+    getBoundingClientRect(){return {width:this.rectWidth??100,height:100,top:0,left:0};},
     getContext: () => ({drawImage(){},clearRect(){}})
   }
 };
@@ -75,6 +89,7 @@ globalThis.WebSocket = class {
   static OPEN = 1;
   readyState = 1;
   constructor(){ globalThis.socket = this; }
+  close(){this.readyState=3;}
   send(message){ sent.push(JSON.parse(message)); }
 };
 "#;
@@ -106,7 +121,7 @@ configure();
 
 #[test]
 fn js_protocol() {
-    assert!(browser(
+    browser(
         r#"
     const {header:h,payload}=parseWireFrame(packet(9007199254740993n,3));
     check(h.isKeyframe && h.isAvcc && h.seq===9007199254740993n && h.captureUs===123n &&
@@ -120,12 +135,12 @@ fn js_protocol() {
     check(detectClientProfile("Safari").encapsulation==="avcc","Safari");
     check(decodeBase64("AP8=").join()==="0,255","base64");
     "#,
-    ).is_ok());
+    ).unwrap();
 }
 
 #[test]
 fn js_configure_requires_key() {
-    assert!(browser(
+    browser(
         r#"
     deliver(packet(1n,0));
     check(current().decoded.length===0,"delta before IDR");
@@ -135,12 +150,12 @@ fn js_configure_requires_key() {
     check(current().decoded.length===0,"delta after configure");
     expect();
     "#,
-    ).is_ok());
+    ).unwrap();
 }
 
 #[test]
 fn js_decoder_errors_and_explicit_refresh() {
-    assert!(browser(
+    browser(
         r#"
     const old=current();
     globalThis.__throwDecode=true;
@@ -164,12 +179,12 @@ fn js_decoder_errors_and_explicit_refresh() {
     nodes.pause.onclick(); sent.length=0; nodes.keyframe.onclick();
     check(JSON.stringify(sent)==='[{"type":"request_keyframe"}]',"explicit refresh");
     "#,
-    ).is_ok());
+    ).unwrap();
 }
 
 #[test]
 fn js_flush_and_frame_ownership() {
-    assert!(browser(
+    browser(
         r#"
     globalThis.structuredClone=x=>x;
     deliver(packet(7n));
@@ -188,5 +203,92 @@ fn js_flush_and_frame_ownership() {
     check(frames.every(f=>f.closed) && m.outstandingFrames===0 && m.framesClosed===3 &&
           m.framesOverwritten===1 && m.framesRendered===1,"frame lifetime");
     "#,
-    ).is_ok());
+    ).unwrap();
+}
+
+#[test]
+fn js_input_lost_capture_and_release() -> Result<(), String> {
+    browser(r#"
+    const e={button:0,clientX:2,clientY:8,preventDefault(){}};
+    nodes.screen.onpointerdown({...e,type:"pointerdown"});
+    nodes.screen.rectWidth=0;
+    nodes.screen.onpointerup({...e,type:"pointerup"});
+    window.onblur(); document.hidden=true; document.onvisibilitychange();
+    check(sent.length===4 && sent[0].pressed && sent[0].x===0.02,"capture failure");
+    check(sent[1].pressed===false && !("x" in sent[1]),"release without coordinates");
+    check(sent.slice(2).every(m=>m.type==="release_all"),"release all");
+    "#)
+}
+
+#[test]
+fn js_cursor_resize_and_eviction() -> Result<(), String> {
+    browser(r#"
+    const shape = id => deliver(JSON.stringify({type:"cursor_shape",visible:true,shape_hash:String(id),
+      width:1,height:1,hotspot_x:0,hotspot_y:0,rgba_b64:"AAAAAA=="}));
+    const icon=nodes["remote-cursor"];
+    nodes.screen.width=0; nodes.screen.height=2; shape(0);
+    deliver(JSON.stringify({type:"cursor_pos",visible:true,x:0.5,y:0.5}));
+    check(icon.hidden && !/NaN|Infinity/.test(icon.style.transform),"zero width");
+    current().callbacks.output(new VideoFrame()); tick();
+    check(!icon.hidden && icon.style.transform.includes("scale(50,50)"),"cursor scale");
+    for(let i=1;i<=64;i++) shape(i);
+    shape(1); check(bitmaps===65,"cache hit");
+    shape(0); check(bitmaps===66,"cache eviction");
+    "#)
+}
+
+#[test]
+fn js_resume_after_reset_and_reconnect() -> Result<(), String> {
+    browser(r#"
+    nodes.pause.onclick(); deliver("invalid");
+    nodes.pause.onclick(); deliver(packet(5n));
+    check(current().decoded.length===1,"decoder was not rebuilt");
+    nodes.pause.onclick(); nodes.reconnect.onclick();
+    check(!__localdeskDebug.snapshot().paused && nodes.pause.textContent==="Pause","reconnect");
+    globalThis.navigator={clipboard:{read:async()=>[{types:["image/png"],getType(){}}]}};
+    globalThis.FileReader=class {readAsDataURL(){this.onerror();}};
+    await nodes.read.onclick();
+    check(nodes.notice.textContent.includes("Could not read"),"read error");
+    "#)
+}
+
+#[test]
+fn js_cookie_fragment_and_retry() -> Result<(), String> {
+    run_browser(r##"
+        document.querySelector=()=>({content:"cookie_required",remove(){}});
+        location.pathname="/"; location.search=""; location.hash="#token=fixture";
+        location.replace=url=>{
+            globalThis.clean=url;
+            globalThis.openedBeforeReload=!!globalThis.socket;
+        };
+        globalThis.fetch=async()=>({status:200,ok:true});
+    "##, r#"import "./app.js";"#, r#"
+        await Promise.resolve();
+        if (clean!=="/" || replaced!=="/" || nodes["auth-submit"].disabled!==false)
+            throw Error("successful fragment unlock did not cleanly reload");
+        if (openedBeforeReload || globalThis.socket)
+            throw Error("fragment unlock opened a socket before reload");
+    "#)?;
+    for status in [403, 429, 0] {
+        run_browser(&format!(r##"
+            document.querySelector=()=>({{content:"cookie_required",remove(){{}}}});
+            location.pathname="/";location.search="";location.hash="#token=fixture";
+            location.replace=url=>globalThis.clean=url;
+            globalThis.fetch=async()=>{{if (!{status}) throw Error();return {{status:{status}}};}};
+        "##), r#"import "./app.js";"#, &format!(r#"
+            await Promise.resolve();
+            const debug=__localdeskDebug;
+            if (!debug.snapshot().authRequired || nodes["auth-submit"].disabled || replaced!=="/" || clean!=="/")
+                throw Error("locked retry or fragment cleanup");
+            if (!nodes["auth-error"].textContent.includes({status}===429?"Too many":{status}===403?"Invalid":"unavailable"))
+                throw Error("status message");
+            globalThis.fetch=async()=>({{status:200,ok:true}});
+            nodes["auth-form"].onsubmit({{preventDefault(){{}}}});
+            await Promise.resolve();
+            if (debug.snapshot().authRequired || !socket) throw Error("unlock");
+            nodes.pause.onclick(); await nodes["lock-web"].onclick();
+            if (debug.snapshot().paused || !debug.snapshot().authRequired || nodes.pause.textContent!=="Pause") throw Error("lock");
+        "#))?;
+    }
+    Ok(())
 }

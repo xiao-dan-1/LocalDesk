@@ -103,4 +103,12 @@ class CursorReconcilerTest {
             assertEquals(Point(.1f, .2f), r.localPos)
         }
     }
+
+    private fun invalidScale(x: Float, y: Float) {
+        val placement = computeCursorPlacement(Point(1f, 2f), 10, 10, 0, 0, x, y, 22f)
+        assertEquals(CursorPlacement(0f, 0f, 0f, 0f), placement)
+    }
+    @Test fun zeroScale() = invalidScale(0f, 1f)
+    @Test fun nonFiniteScale() = invalidScale(1f, Float.NaN)
+    @Test fun infiniteScale() = invalidScale(Float.POSITIVE_INFINITY, 1f)
 }

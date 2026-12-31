@@ -11,4 +11,4 @@ pub mod qr;
 
 #[cfg(test)]
 #[path = "../../pbt.rs"]
-mod pbt;
+pub mod pbt;

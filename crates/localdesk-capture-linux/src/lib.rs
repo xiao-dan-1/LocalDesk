@@ -44,4 +44,4 @@ const LOG_TARGET: &str = module_path!();
 
 #[cfg(test)]
 #[path = "../../pbt.rs"]
-mod pbt;
+pub mod pbt;

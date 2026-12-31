@@ -9,4 +9,4 @@ pub mod ws;
 
 #[cfg(test)]
 #[path = "../../pbt.rs"]
-mod pbt;
+pub mod pbt;

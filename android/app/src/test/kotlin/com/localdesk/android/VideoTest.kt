@@ -295,4 +295,57 @@ class VideoTest {
         val hevc = config.copy(codec = FfiCodec.HEVC, parameterSets = config.parameterSets.copy(vps = byteArrayOf(6)))
         assertArrayEquals(prefix + 6.toByte() + avc[0] + avc[1], codecSpecificData(hevc).single())
     }
+
+    @Test(timeout = 4000) fun closeWaitsForRecoveryCallback() {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val first = RecordingCodec().apply { outputFailure = true }
+        val test = VideoDecoderEngine({ if (first.stopped) RecordingCodec() else first }) {
+            entered.countDown()
+            resume.await()
+        }
+        test.surfaceCreated(surface)
+        test.onVideoConfig(config)
+        assertTrue(entered.await(1, TimeUnit.SECONDS))
+        val done = CountDownLatch(1)
+        val worker = kotlin.concurrent.thread { test.close(); done.countDown() }
+        try {
+            assertFalse(done.await(100, TimeUnit.MILLISECONDS))
+        } finally {
+            resume.countDown()
+            worker.join()
+        }
+        assertEquals(0L, done.count)
+    }
+
+    @Test(timeout = 3000) fun secondOutputFailureIsTerminal() {
+        val failed = CountDownLatch(1)
+        val test = VideoDecoderEngine({ RecordingCodec().apply { outputFailure = true } },
+            onFailure = { failed.countDown() }) {}
+        test.surfaceCreated(surface)
+        test.onVideoConfig(config)
+        assertTrue(failed.await(2, TimeUnit.SECONDS))
+        test.close()
+        assertEquals(2L, test.decoderResets)
+    }
+
+    @Test fun failedConfigurationReleasesCodec() {
+        val codec = RecordingCodec()
+        var failures = 0
+        val test = VideoDecoderEngine({ codec }, onFailure = { failures++ }) {}
+        test.surfaceCreated(surface)
+        test.onVideoConfig(config.copy(parameterSets = FfiParameterSets(null, null, null)))
+        assertTrue(codec.stopped)
+        assertEquals(1, failures)
+        test.close()
+    }
+
+    @Test fun closedEngineCannotRequestRecovery() {
+        engine.close()
+        engine.reportIfAwaiting()
+        engine.surfaceCreated(surface)
+        engine.onFrame(key)
+        assertEquals(1, requests)
+        assertTrue(codecs.single().stopped)
+    }
 }

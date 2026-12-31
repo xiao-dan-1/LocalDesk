@@ -109,4 +109,4 @@ impl DisplayModeApi for Gdi {
     }
 }
 
-const _: () = assert!(super::TEMPORARY_FLAGS & CDS_UPDATEREGISTRY.0 == 0);
+const _: () = assert!(super::TEMPORARY_FLAGS == 0);

@@ -1874,7 +1874,7 @@ fn nvenc_intra_refresh_suppresses_periodic_idr_and_honors_forced_idr() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "benchmark: 1440p copy and codec profile"]
 fn profile_1440p_copy_and_codec_breakdown() {
     let fixture = HardwareDecoders::acquire();
     let mut cap = SyntheticCapturer::new(2560, 1440);

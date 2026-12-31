@@ -114,7 +114,7 @@ pub struct FfmpegH264Encoder {
     pub(super) kind: FfmpegEncoderKind,
     pub(super) width: u32,
     pub(super) height: u32,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), expect(dead_code, reason = "encoder FPS is consumed by the Windows path"))]
     fps: u32,
     pub(super) chroma: ChromaFormat,
     bitrate_kbps: u32,

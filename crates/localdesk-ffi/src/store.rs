@@ -52,3 +52,20 @@ impl KnownHostStore for Store {
         Ok(())
     }
 }
+
+#[test]
+fn duplicate_and_invalid_hosts_are_rejected() {
+    struct Fixed(Vec<FfiKnownHostEntry>);
+    impl FfiKnownHostStore for Fixed {
+        fn load(&self) -> Result<Vec<FfiKnownHostEntry>, FfiError> { Ok(self.0.clone()) }
+        fn save(&self, _: Vec<FfiKnownHostEntry>) -> Result<(), FfiError> { Ok(()) }
+    }
+    let load = |entries| Store(Box::new(Fixed(entries))).load();
+    let mut entry = FfiKnownHostEntry {
+        address: "127.0.0.1:9443".into(), fingerprint: "ab".repeat(32), token: "fixture".into(), alias: None,
+    };
+    assert!(load(vec![entry.clone()]).unwrap().is_some());
+    assert!(load(vec![entry.clone(), entry.clone()]).is_err());
+    entry.token = "invalid token".into();
+    assert!(load(vec![entry]).is_err());
+}

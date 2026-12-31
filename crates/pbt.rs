@@ -73,7 +73,7 @@ impl Case {
     }
 }
 
-fn minimize(mut c: Case, fails: impl Fn(&Case) -> bool) -> Case {
+pub(crate) fn minimize(mut c: Case, fails: impl Fn(&Case) -> bool) -> Case {
     loop {
         let mut changed = false;
         let mut chunk = c.0.len();
@@ -149,17 +149,4 @@ pub fn check(property: impl Fn(&Case)) {
             panic!("seed={seed} case={index} original_len={original} minimal={:?} original_error={reason}",smallest.0);
         }
     }
-}
-
-#[test]
-fn shrinks_sequence_and_integer() {
-    let mut input = vec![1; 32];
-    input[20] = 243;
-    let reduced = minimize(Case(input), |x| x.0.iter().any(|&v| v >= 7));
-    assert_eq!(reduced.0, [7]);
-    let edges = Case(vec![0, 1, 2, 3, 4, 5]);
-    assert!(edges.float(0).is_nan() && edges.float(1).is_infinite());
-    assert_eq!(edges.float(3).to_bits(), (-0.0f32).to_bits());
-    assert_eq!(edges.bytes().len(), 48);
-    assert_eq!(edges.text().chars().count(), 6);
 }

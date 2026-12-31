@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod command;
 
 use clap::Parser;
@@ -333,7 +335,11 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(cli).await {
+    finish(run(cli).await)
+}
+
+fn finish(result: Result<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err("ERR_EVICTED") => {
             let _ = output(
@@ -346,4 +352,38 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(test)]
+#[path = "../../pbt.rs"]
+pub mod pbt;
+
+#[cfg(test)]
+#[test]
+fn pbt_cli_json_failure_contract() {
+    pbt::check(|case| {
+        let code = match case.at(0) % 4 {
+            0 => "ERR_PENDING",
+            1 => "ERR_TIMEOUT",
+            2 => "ERR_EVICTED",
+            _ => "ERR_INVALID_ARGUMENT",
+        };
+        let id = case.at(1);
+        let command = json!({"cmd":"key","code":case.text(),"action":"tap"});
+        assert!(matches!(AgentMode::Observe.authorize(&command), Err("ERR_MODE_READONLY")));
+        let response = failure(json!(id), code);
+        assert_eq!(response["id"], id);
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["code"], code);
+        assert!(response["error"].is_string());
+        assert_eq!(response["side_effect_possible"], code == "ERR_PENDING");
+    });
+}
+
+#[test]
+fn eviction_and_pending_contract() {
+    assert_eq!(finish(Err("ERR_EVICTED")), ExitCode::from(10));
+    let pending = failure(json!(123), "ERR_PENDING");
+    assert_eq!(pending["side_effect_possible"], true);
+    assert_eq!(pending["retryable"], false);
 }

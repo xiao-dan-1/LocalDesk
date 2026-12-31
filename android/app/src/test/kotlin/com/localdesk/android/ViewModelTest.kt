@@ -318,4 +318,47 @@ class ViewModelTest {
         desktop.close(FfiDisconnectKind.LOCAL_CLOSE)
         main.scheduler.advanceUntilIdle()
     }
+
+    @Test fun supersededRefreshIsCancelled() {
+        store.save(listOf(FfiKnownHostEntry(config.address, "f".repeat(64), "test-only", null)))
+        model.reset()
+        model.forget("127.0.0.1:1")
+        main.scheduler.runCurrent()
+        assertEquals(config.address, model.lobby.value.hosts.single().address)
+    }
+
+    @Test fun zeroVideoDimensionsAreClamped() {
+        model.lobby.value
+        main.scheduler.runCurrent()
+        model.connect(config)
+        consumer.onVideoConfig(FfiVideoConfig(1u, FfiCodec.H264, FfiChroma.YUV420, 0u, 0u,
+            false, FfiEncapsulation.ANNEX_B, "", byteArrayOf(), FfiParameterSets(null, null, null)))
+        val state = checkNotNull(model.desktop.value).state.value
+        assertEquals(1, state.width)
+        assertEquals(1, state.height)
+        model.disconnect()
+        main.scheduler.advanceUntilIdle()
+    }
+
+    @Test fun failedPngWriteDoesNotSuppressRetry() {
+        val filter = ClipboardEchoFilter()
+        val clip = Clip.Png(byteArrayOf(1))
+        assertFalse(filter.accept(clip) { false })
+        assertTrue(filter.accept(clip))
+    }
+
+    @Test fun providerFailureKeepsPreviousEcho() {
+        val filter = ClipboardEchoFilter()
+        val old = Clip.Text("prior")
+        assertTrue(filter.accept(old))
+        assertFalse(filter.accept(Clip.Png(byteArrayOf(2))) { throw IllegalArgumentException() })
+        assertFalse(filter.accept(old))
+    }
+
+    @Test fun deniedClipboardWriteCanRetry() {
+        val filter = ClipboardEchoFilter()
+        val text = Clip.Text("retry")
+        assertFalse(filter.accept(text) { throw SecurityException() })
+        assertTrue(filter.accept(text))
+    }
 }

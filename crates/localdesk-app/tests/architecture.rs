@@ -166,6 +166,11 @@ impl Report {
         if test_only(&file.attrs) {
             return;
         }
+        let mut root = Scan::new(module);
+        for attr in &file.attrs {
+            root.visit_attribute(attr);
+        }
+        self.bad.extend(root.bad);
         let items = &file.items;
         let head = items
             .first()
@@ -201,6 +206,12 @@ impl Report {
                 scan.visit_item(item);
                 continue;
             };
+            for attr in &m.attrs {
+                scan.visit_attribute(attr);
+            }
+            if module == "app::cuda_gl" && m.ident == "scaling" {
+                scan.fail("scaling must be test-only");
+            }
             let name = m.ident.to_string();
             let child = format!("{module}::{name}");
             let explicit = m.attrs.iter().find(|a| a.path().is_ident("path")).map(|a| {
@@ -274,7 +285,10 @@ fn parse(src: &str) -> syn::File {
 }
 fn analyze(root: &Path) -> Report {
     let mut r = Report::default();
-    for name in ["app", "session", "web", "ffi", "desktop", "transport", "control"] {
+    for name in [
+        "app", "session", "web", "ffi", "desktop", "transport", "control", "proto", "core",
+        "media", "capture-linux", "capture-windows", "cli",
+    ] {
         let dir = root.join(format!("crates/localdesk-{name}/src"));
         for path in [
             dir.join("lib.rs"),
@@ -318,6 +332,139 @@ struct Scan<'a> {
     bad: Vec<String>,
     manual: bool,
 }
+
+const IGNORE_REASON_WHITELIST: &[&str] = &[
+    "requires native CUDA NVENC and FFmpeg HEVC NVENC",
+    "requires NVIDIA GL, NVDEC and NVENC",
+    "requires HEVC NVENC 4:4:4",
+    "requires HEVC NVENC 4:4:4; run with --nocapture for recovery metrics",
+    "requires HEVC 4:4:4 NVENC/NVDEC, checks VFR 30fps and idle-to-60fps burst bounds",
+    "requires NVENC/NVDEC, measures both codecs on 1080p BGRA",
+    "requires Linux CUDA and H.264/HEVC NVENC",
+    "requires Linux CUDA and HEVC 4:4:4 NVENC",
+    "requires Linux CUDA NVENC/NVDEC, run in release mode in isolation",
+    "run separately with SDL_VIDEODRIVER=dummy",
+    "run in isolation with CUDA_VISIBLE_DEVICES=-1",
+    "requires GPU/display",
+    "isolated loopback, SDL_VIDEODRIVER=dummy and HEVC NVENC required",
+];
+
+const CORE_LINTS: &[&str] = &[
+    "unwrap_used",
+    "expect_used",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "dbg_macro",
+    "unused_must_use",
+    "unsafe_op_in_unsafe_fn",
+];
+
+fn ignore_reason(attr: &Attribute) -> Option<Option<String>> {
+    if !attr.path().is_ident("ignore") {
+        return None;
+    }
+    Some(match &attr.meta {
+        Meta::Path(_) => None,
+        Meta::NameValue(value) => match &value.value {
+            syn::Expr::Lit(expr) => match &expr.lit {
+                syn::Lit::Str(reason) if !reason.value().trim().is_empty() => {
+                    Some(reason.value())
+                }
+                _ => Some(String::new()),
+            },
+            _ => Some(String::new()),
+        },
+        Meta::List(_) => Some(String::new()),
+    })
+}
+
+fn core_lint_override(meta: &Meta) -> Option<String> {
+    let Meta::List(list) = meta else { return None };
+    let conditional = list.path.is_ident("cfg_attr");
+    if !conditional && !list.path.is_ident("allow") && !list.path.is_ident("expect") {
+        return None;
+    }
+    let args = list.parse_args_with(
+        syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated
+    ).ok()?;
+    if conditional {
+        return args.iter().skip(1).find_map(core_lint_override);
+    }
+    args.iter().filter_map(|arg| arg.path().segments.last())
+        .map(|s| s.ident.to_string())
+        .find(|s| CORE_LINTS.contains(&s.as_str()))
+}
+
+fn source_files(root: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(root).unwrap_or_else(|e| panic!("{}: {e}", root.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            source_files(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+#[derive(Default)]
+struct GlobalGateScan {
+    bad: Vec<String>,
+    pbt_bad: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for GlobalGateScan {
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if let Some(reason) = ignore_reason(attr) {
+            match reason {
+                None => self.bad.push("#[ignore] requires a reason".into()),
+                Some(reason)
+                    if reason != "benchmark" && !reason.starts_with("benchmark:")
+                        && !IGNORE_REASON_WHITELIST.contains(&reason.as_str()) =>
+                {
+                    self.bad.push(format!("#[ignore] reason is not allowlisted: {reason}"));
+                }
+                _ => {}
+            }
+        }
+        if attr.path().is_ident("cfg_attr") && matches!(&attr.meta, Meta::List(list)
+            if list.tokens.to_string().split(|c: char| !c.is_alphanumeric() && c != '_').any(|s| s=="ignore")) {
+            self.bad.push("conditional #[ignore]".into());
+        }
+        visit::visit_attribute(self, attr);
+    }
+
+    fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
+        if function.sig.ident.to_string().starts_with("pbt_") {
+            let has_test = has_test_attribute(&function.attrs);
+            let skipped = function.attrs.iter().any(|attr| attr.path().is_ident("ignore")
+                || attr.path().is_ident("cfg_attr"));
+            if !has_test || skipped {
+                self.pbt_bad.push(function.sig.ident.to_string());
+            }
+        }
+        visit::visit_item_fn(self, function);
+    }
+}
+
+fn scan_all_source_gates(root: &Path) -> GlobalGateScan {
+    let mut files = Vec::new();
+    source_files(&root.join("crates"), &mut files);
+    let mut result = GlobalGateScan::default();
+    for path in files {
+        let file = parse(&fs::read_to_string(&path).unwrap());
+        let mut scan = GlobalGateScan::default();
+        scan.visit_file(&file);
+        result.bad.extend(scan.bad.into_iter().map(|error| {
+            format!("{}: {error}", path.strip_prefix(root).unwrap().display())
+        }));
+        result.pbt_bad.extend(scan.pbt_bad.into_iter().map(|name| {
+            format!("{}: {name}", path.strip_prefix(root).unwrap().display())
+        }));
+    }
+    result
+}
 impl<'a> Scan<'a> {
     fn new(module: &'a str) -> Self {
         Self {
@@ -341,7 +488,7 @@ impl<'a> Scan<'a> {
         if self.inside("desktop") && matches!(name.trim_start_matches("r#"), "sdl2" | "localdesk_media") {
             self.fail(name)
         }
-        if self.inside("app::host") && name.trim_start_matches("r#") == "accept_incoming" {
+        if name.trim_start_matches("r#") == "accept_incoming" {
             self.fail("unbounded accept_incoming")
         }
         if (self.inside("app::host::telemetry") && TELEMETRY.contains(&name))
@@ -349,6 +496,12 @@ impl<'a> Scan<'a> {
             || (self.inside("ffi") && name == "unsafe")
         {
             self.fail(name)
+        }
+        if self.inside("capture-windows::display_mode::gdi") && name == "CDS_UPDATEREGISTRY" {
+            self.fail("persistent display mode");
+        }
+        if matches!(name.trim_start_matches("r#"), "LoadLibraryA" | "LoadLibraryW") {
+            self.fail("bare LoadLibrary call")
         }
     }
     fn record(&mut self, parts: &[String]) {
@@ -462,6 +615,18 @@ impl<'a> Scan<'a> {
     }
 }
 impl<'ast> Visit<'ast> for Scan<'_> {
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if let Some(lint) = core_lint_override(&attr.meta) {
+            self.fail(&format!("production lint override: {lint}"));
+        }
+    }
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        if self.inside("capture-windows::display_mode") && item.ident == "TEMPORARY_FLAGS"
+            && !matches!(item.expr.as_ref(), syn::Expr::Lit(v) if matches!(&v.lit, syn::Lit::Int(n) if n.base10_digits() == "0")) {
+            self.fail("TEMPORARY_FLAGS must be zero");
+        }
+        visit::visit_item_const(self, item);
+    }
     fn visit_lit_str(&mut self, lit: &syn::LitStr) {
         if self.inside("desktop") && lit.value() == "--token" {
             self.fail("forbidden desktop --token");
@@ -569,6 +734,10 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
         if test_only(&f.attrs) {
             return;
+        }
+        if self.inside("control::ipc") && f.sig.ident == "bind"
+            && matches!(f.vis, syn::Visibility::Public(_)) && f.sig.inputs.len() > 1 {
+            self.fail("public bind with explicit peer identity");
         }
         if self.module == "transport" {
             let required: &[&str] = match f.sig.ident.to_string().as_str() {
@@ -850,6 +1019,55 @@ fn workspace_contract() {
     }
     assert_eq!(seen, expected);
     assert_eq!(checked, manifests);
+
+    for package in packages {
+        let manifest = Path::new(package["manifest_path"].as_str().unwrap());
+        let table = fs::read_to_string(manifest)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
+        assert_eq!(
+            table
+                .get("lints")
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("workspace"))
+                .and_then(toml::Value::as_bool),
+            Some(true),
+            "{} must inherit workspace lints",
+            manifest.display()
+        );
+    }
+    let root_manifest = fs::read_to_string(repo().join("Cargo.toml"))
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    for lint in ["unsafe_op_in_unsafe_fn", "unused_must_use"] {
+        assert_eq!(root_manifest["workspace"]["lints"]["rust"][lint].as_str(), Some("deny"), "missing deny for {lint}");
+    }
+    let clippy = root_manifest["workspace"]["lints"]["clippy"].as_table().unwrap();
+    for lint in [
+        "unwrap_used", "expect_used", "unreachable", "todo", "unimplemented", "dbg_macro",
+        "panic", "exit", "mem_forget", "allow_attributes",
+    ] {
+        assert_eq!(clippy[lint].as_str(), Some("deny"), "missing deny for {lint}");
+    }
+    let version = root_manifest["workspace"]["package"]["version"].as_str().unwrap();
+    let gradle = fs::read_to_string(repo().join("android/app/build.gradle.kts")).unwrap();
+    let versions: Vec<_> = gradle.lines().map(str::trim)
+        .filter(|line| line.starts_with("versionName ")).collect();
+    assert_eq!(versions, [format!("versionName = \"{version}\"")], "versionName drift");
+    for (path, label) in [
+        ("crates/localdesk-transport/src/lib.rs", "transport"),
+        ("crates/localdesk-session/src/lib.rs", "session"),
+        ("crates/localdesk-web/src/lib.rs", "web"),
+        ("crates/localdesk-cli/src/main.rs", "cli"),
+    ] {
+        assert!(
+            parse(&fs::read_to_string(repo().join(path)).unwrap()).attrs.iter().any(|a|
+                a.path().is_ident("forbid") && a.parse_args::<syn::Ident>().is_ok_and(|v| v == "unsafe_code")),
+            "{label} must forbid unsafe code"
+        );
+    }
 
     assert_eq!(engine, 1);
     let lock = fs::read_to_string(repo().join("Cargo.lock"))
@@ -1154,5 +1372,166 @@ fn abr_sim_is_wired_into_host_tests() {
         "adversarial_stuck_floor_controller_fails_recovery_gate",
     ] {
         assert!(names.contains(name), "missing abr_sim test {name}");
+    }
+}
+
+fn has_cfg_test(attrs: &[Attribute]) -> bool {
+    let mut cfg = attrs.iter().filter(|a| a.path().is_ident("cfg"));
+    cfg.next().is_some_and(|a| a.parse_args::<syn::Ident>().is_ok_and(|id| id == "test"))
+        && cfg.next().is_none()
+}
+
+fn has_test_attribute(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "test")
+    })
+}
+
+fn path_attribute(attrs: &[Attribute]) -> Option<String> {
+    attrs.iter().find_map(|attr| {
+        if !attr.path().is_ident("path") {
+            return None;
+        }
+        let Meta::NameValue(value) = &attr.meta else { return None };
+        let syn::Expr::Lit(expr) = &value.value else { return None };
+        let syn::Lit::Str(path) = &expr.lit else { return None };
+        Some(path.value())
+    })
+}
+
+#[test]
+fn shared_pbt_is_wired_into_every_workspace_crate() {
+    let crates = [
+        "localdesk-app",
+        "localdesk-capture-linux",
+        "localdesk-capture-windows",
+        "localdesk-cli",
+        "localdesk-control",
+        "localdesk-core",
+        "localdesk-desktop",
+        "localdesk-ffi",
+        "localdesk-media",
+        "localdesk-proto",
+        "localdesk-session",
+        "localdesk-transport",
+        "localdesk-web",
+    ];
+    for name in crates {
+        let root = repo().join("crates").join(name).join("src");
+        let path = if root.join("lib.rs").is_file() {
+            root.join("lib.rs")
+        } else {
+            root.join("main.rs")
+        };
+        let file = parse(&fs::read_to_string(&path).unwrap());
+        let module = file.items.iter().find_map(|item| match item {
+            Item::Mod(module) if module.ident == "pbt" && module.content.is_none() => Some(module),
+            _ => None,
+        });
+        let module = module.unwrap_or_else(|| panic!("{name} is missing pbt.rs wiring"));
+        assert_eq!(path_attribute(&module.attrs).as_deref(), Some("../../pbt.rs"), "{name}");
+        assert!(has_cfg_test(&module.attrs), "{name} pbt module must be test-only");
+        assert!(
+            !module.attrs.iter().any(|attr| attr.path().is_ident("cfg_attr")),
+            "{name} pbt wiring must not be conditionally disconnected"
+        );
+    }
+    let scan = scan_all_source_gates(repo());
+    assert!(scan.pbt_bad.is_empty(), "pbt tests are conditionally skipped: {:?}", scan.pbt_bad);
+}
+
+#[test]
+fn recovery_sim_is_wired_into_both_delivery_hosts() {
+    for (relative, module_name, expected_path) in [
+        ("crates/localdesk-ffi/src/delivery.rs", "FfiVideoSink", "../../recovery_sim.rs"),
+        ("crates/localdesk-web/src/bridge/video.rs", "VideoSink", "../../../recovery_sim.rs"),
+    ] {
+        let path = repo().join(relative);
+        let file = parse(&fs::read_to_string(&path).unwrap());
+        let module = file.items.iter().find_map(|item| match item {
+            Item::Mod(module) if module.ident == "recovery_sim" && module.content.is_none() => Some(module),
+            _ => None,
+        });
+        let module = module.unwrap_or_else(|| panic!("{relative} is missing recovery_sim wiring"));
+        assert_eq!(path_attribute(&module.attrs).as_deref(), Some(expected_path), "{relative}");
+        assert!(has_cfg_test(&module.attrs), "{relative} recovery_sim must be test-only");
+        assert!(
+            !module.attrs.iter().any(|attr| attr.path().is_ident("cfg_attr")),
+            "{relative} recovery_sim wiring must not be conditionally disconnected"
+        );
+        let required = [
+            "recovery_simulation",
+            "mailbox_release_bursts",
+            "mailbox_same_config",
+            "mailbox_pending_config",
+            "mailbox_changed_config",
+            "mailbox_overflow_idr",
+        ];
+        for name in required {
+            let function = file.items.iter().find_map(|item| match item {
+                Item::Fn(function) if function.sig.ident == name => Some(function),
+                _ => None,
+            });
+            let function = function.unwrap_or_else(|| panic!("{relative} missing {name}"));
+            assert!(has_test_attribute(&function.attrs), "{relative}::{name}");
+            assert!(
+                !function.attrs.iter().any(|attr| {
+                    attr.path().is_ident("ignore")
+                        || attr.path().is_ident("cfg")
+                        || attr.path().is_ident("cfg_attr")
+                }),
+                "{relative}::{name} is conditionally skipped"
+            );
+        }
+        assert!(file.items.iter().any(|item| matches!(item, Item::Impl(i)
+            if matches!(i.self_ty.as_ref(), syn::Type::Path(p) if p.path.is_ident(module_name))
+                && i.trait_.as_ref().is_some_and(|(_, p, _)| p.segments.last().is_some_and(|s| s.ident == "Consumer"))
+        )), "{relative} no consumer implementation");
+    }
+}
+
+#[test]
+fn global_ignore_and_lint_override_gates_have_negative_fixtures() {
+    let scan = scan_all_source_gates(repo());
+    assert!(scan.bad.is_empty(), "global source gate failures: {:?}", scan.bad);
+    assert!(
+        fixture("app::fixture", "#[allow(clippy::panic)] fn f(){}").iter().any(|error| error.contains("production lint override")),
+        "allowing a core safety lint must be rejected"
+    );
+    assert!(
+        fixture("app::fixture", "#[expect(clippy::unwrap_used, reason=\"x\")] fn f(){}").iter().any(|error| error.contains("production lint override")),
+        "expecting a core safety lint must be rejected"
+    );
+    let mut no_reason = GlobalGateScan::default();
+    no_reason.visit_file(&parse("#[ignore] fn skipped(){}"));
+    assert!(no_reason.bad.iter().any(|error| error.contains("requires a reason")));
+    let mut bad_reason = GlobalGateScan::default();
+    bad_reason.visit_file(&parse("#[ignore = \"skip\"] fn skipped(){}"));
+    assert!(bad_reason.bad.iter().any(|error| error.contains("not allowlisted")));
+    let mut allowed = GlobalGateScan::default();
+    allowed.visit_file(&parse("#[ignore = \"benchmark: profile\"] fn benchmark(){}"));
+    assert!(allowed.bad.is_empty());
+}
+
+#[test]
+fn platform_and_safety_boundaries() {
+    for (scope, bad, good) in [
+        ("media::gpu_driver", "fn f(){LoadLibraryA(x);}", "fn f(){LoadLibraryExA(x, y, LOAD_LIBRARY_SEARCH_SYSTEM32);}"),
+        ("desktop", "fn f(){win::LoadLibraryW(x);}", "fn f(){LoadLibraryExW(x, y, LOAD_LIBRARY_SEARCH_SYSTEM32);}"),
+        ("transport::fixture", "impl QuicHost { fn accept_incoming(){} }", "impl QuicHost { fn accept_admitted(){} }"),
+        ("app::cuda_gl", "#[cfg(any(test, windows))] mod scaling {}", "#[cfg(all(test, windows))] mod scaling {}"),
+        ("capture-windows::display_mode::gdi", "fn f(){apply(CDS_UPDATEREGISTRY)}", "fn f(){apply(TEMPORARY_FLAGS)}"),
+        ("capture-windows::display_mode", "const TEMPORARY_FLAGS:u32=1;", "const TEMPORARY_FLAGS:u32=0;"),
+        ("control::ipc::unix", "impl H {pub fn bind(e:E,uid:u32){}}", "impl H {pub(super) fn bind(e:E,uid:u32){}}"),
+        ("app::fixture", "#[cfg_attr(windows,allow(clippy::panic))] fn f(){}", "#[cfg_attr(windows,expect(dead_code))] fn f(){}"),
+    ] {
+        assert!(!fixture(scope,bad).is_empty(), "accepted {bad}");
+        assert!(fixture(scope,good).is_empty(), "rejected {good}");
+    }
+    for bad in ["#[cfg(not(test))] mod m;", "#[cfg(all(test,windows))] mod m;", "#[cfg(test)] #[cfg(windows)] mod m;"] {
+        assert!(!has_cfg_test(parse(bad).items[0].attrs()));
     }
 }

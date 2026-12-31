@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared client engine. UI and decoding are supplied by the consumer.
 pub mod auth;
 mod engine;
@@ -18,4 +20,4 @@ const LOG_TARGET: &str = "localdesk_session";
 
 #[cfg(test)]
 #[path = "../../pbt.rs"]
-mod pbt;
+pub mod pbt;
