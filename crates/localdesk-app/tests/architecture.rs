@@ -889,6 +889,7 @@ fn workspace_contract() {
                     "localdesk-control" | "localdesk-session" | "localdesk-transport"
                     | "localdesk-proto" | "anyhow" | "serde" | "serde_json" | "tokio"
                     | "tracing" | "tracing-subscriber" => true,
+                    "iced_tiny_skia" | "iced_runtime" => desktop_renderer_dep(target, dep),
                     "iced" => dep["uses_default_features"] == false
                         && dep["features"].as_array().unwrap().iter().all(|f| desktop_iced_feature(f.as_str())),
                     "tray-icon" => dep["uses_default_features"] == false && (
@@ -1288,6 +1289,45 @@ fn structure_controls() {
     }
     for &(owner, _, _) in REQUIRED {
         assert!(!fixture(owner, "").is_empty())
+    }
+}
+
+fn desktop_renderer_dep(name: &str, dep: &serde_json::Value) -> bool {
+    match name {
+        "iced_runtime" => dep["kind"] == "dev",
+        "iced_tiny_skia" => dep["uses_default_features"] == false
+            && dep["features"] == serde_json::json!(["geometry"]),
+        _ => false,
+    }
+}
+
+#[test]
+fn desktop_iced_geometry_only() {
+    let permitted = |default: bool, features: &[&str]| {
+        desktop_renderer_dep("iced_tiny_skia", &serde_json::json!({
+            "uses_default_features": default, "features": features,
+        }))
+    };
+    assert!(permitted(false, &["geometry"]));
+    assert!(!permitted(true, &["geometry"]));
+    assert!(!permitted(false, &[]));
+    for feature in ["svg", "image", "default", "wgpu", "canvas", "qr_code"] {
+        assert!(!permitted(false, &[feature]));
+        assert!(!permitted(false, &["geometry", feature]));
+    }
+}
+
+#[test]
+fn desktop_iced_runtime_is_dev_only() {
+    let permitted = |dep: &serde_json::Value| desktop_renderer_dep("iced_runtime", dep);
+    assert!(permitted(&serde_json::json!({"kind": "dev"})));
+    for dep in [
+        serde_json::json!({"kind": null}),
+        serde_json::json!({"kind": "normal"}),
+        serde_json::json!({"kind": "build"}),
+        serde_json::json!({}),
+    ] {
+        assert!(!permitted(&dep), "{dep}");
     }
 }
 
