@@ -3,19 +3,27 @@ use crate::{
     state::Action,
     tokens::{hex, rgba},
 };
-use iced::advanced::{layout, mouse, renderer, widget::Tree, Layout, Renderer as _, Widget};
+use iced::advanced::{
+    layout, mouse, renderer,
+    widget::{tree, Tree},
+    Layout, Renderer as _, Widget,
+};
 use iced::{
     border, widget::container, Color, Element, Length, Point, Radians, Rectangle, Renderer, Size,
     Theme, Vector,
 };
-use iced_tiny_skia::graphics::geometry::{
-    self, frame::Backend as _, LineCap, LineJoin, Path, Renderer as _, Stroke,
-};
+use iced_tiny_skia::graphics::geometry::{self, LineCap, LineJoin, Path, Renderer as _, Stroke};
 type Ui<'a> = Element<'a, Action>;
-type Frame = <Renderer as geometry::Renderer>::Frame;
+type Frame = geometry::Frame<Renderer>;
 
-trait Artwork {
+trait Artwork: Clone + PartialEq + 'static {
     fn paint(&self, frame: &mut Frame, bounds: Rectangle);
+}
+// Retain geometry with the widget, so changing one control doesn't invalidate
+// every icon in the window. The geometry cache tracks the layout size.
+struct PictureState<T> {
+    art: T,
+    cache: geometry::Cache<Renderer>,
 }
 struct Picture<T> {
     art: T,
@@ -28,6 +36,22 @@ fn picture<'a>(art: impl Artwork + 'a, w: f32, h: f32) -> Ui<'a> {
     })
 }
 impl<T: Artwork> Widget<Action, Theme, Renderer> for Picture<T> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<PictureState<T>>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(PictureState {
+            art: self.art.clone(),
+            cache: geometry::Cache::new(),
+        })
+    }
+    fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<PictureState<T>>();
+        if state.art != self.art {
+            state.cache.clear();
+            state.art = self.art.clone();
+        }
+    }
     fn size(&self) -> Size<Length> {
         Size::new(self.size.width.into(), self.size.height.into())
     }
@@ -36,7 +60,7 @@ impl<T: Artwork> Widget<Action, Theme, Renderer> for Picture<T> {
     }
     fn draw(
         &self,
-        _: &Tree,
+        tree: &Tree,
         r: &mut Renderer,
         _: &Theme,
         _: &renderer::Style,
@@ -48,15 +72,14 @@ impl<T: Artwork> Widget<Action, Theme, Renderer> for Picture<T> {
         if !viewport.intersects(&b) || b.width < 1. || b.height < 1. {
             return;
         }
-        let bounds = Rectangle::with_size(b.size());
-        let mut frame = r.new_frame(bounds);
-        self.art.paint(&mut frame, bounds);
-        r.with_translation(Vector::new(b.x, b.y), |r| {
-            r.draw_geometry(frame.into_geometry())
+        let state = tree.state.downcast_ref::<PictureState<T>>();
+        let geometry = state.cache.draw(r, b.size(), |frame| {
+            self.art.paint(frame, Rectangle::with_size(b.size()));
         });
+        r.with_translation(Vector::new(b.x, b.y), |r| r.draw_geometry(geometry));
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Glyph {
     BrandMark,
     Monitor,
@@ -82,6 +105,7 @@ pub enum Glyph {
     ChevronRight,
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct VecIcon {
     glyph: Glyph,
     color: Color,
@@ -444,6 +468,7 @@ pub fn display<'a>(dark: bool, online: bool, compact: bool) -> Ui<'a> {
     picture(StudioDisplayPro { dark, online }, w, h)
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct StudioDisplayPro {
     dark: bool,
     online: bool,
@@ -644,13 +669,14 @@ impl Artwork for StudioDisplayPro {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum MiniScreenKind {
     BlueAurora,
     TealUnix,
     IndigoLab,
     RadarNew,
 }
+#[derive(Clone, Copy, PartialEq)]
 struct MiniDeviceBadge {
     kind: MiniScreenKind,
     dark: bool,

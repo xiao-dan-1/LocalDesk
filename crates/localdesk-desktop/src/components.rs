@@ -10,8 +10,7 @@ use iced::{
         button, container, row, scrollable, space, stack, text, text_input, Button, Text, TextInput,
     },
     Alignment::Center,
-    Border, Color, Element, Fill, Font, Length, Radians, Rectangle, Renderer, Shadow, Size, Theme,
-    Vector,
+    Border, Color, Element, Fill, Font, Length, Radians, Rectangle, Renderer, Size, Theme,
 };
 
 pub type Ui<'a> = Element<'a, A>;
@@ -37,13 +36,6 @@ fn outline(color: Color, radius: f32) -> Border {
         radius: radius.into(),
     }
 }
-fn shadow(color: Color, y: f32, blur_radius: f32) -> Shadow {
-    Shadow {
-        color,
-        offset: Vector::new(0., y),
-        blur_radius,
-    }
-}
 fn surface(c: Color, r: f32) -> container::Style {
     container::Style {
         background: Some(c.into()),
@@ -57,30 +49,22 @@ fn surface(c: Color, r: f32) -> container::Style {
 pub fn panel<'a>(body: impl Into<Ui<'a>>, bg: Color, r: f32) -> iced::widget::Container<'a, A> {
     container(body).style(move |_| surface(bg, r))
 }
+// iced_tiny_skia 0.14 draws quad shadows outside the damaged region.
+// Keep elevation within the surface bounds, including during partial repaints.
+fn framed(p: Palette, edge: Color, radius: f32) -> container::Style {
+    container::Style {
+        border: outline(edge, radius),
+        ..surface(p.card, radius)
+    }
+}
 pub fn card<'a>(body: impl Into<Ui<'a>>, p: Palette) -> iced::widget::Container<'a, A> {
     container(body)
         .width(Fill)
         .padding([16, 20])
-        .style(move |_| container::Style {
-            border: outline(p.edge, CARD),
-            shadow: shadow(
-                Color::BLACK.scale_alpha(if p.dark { 0.26 } else { 0.04 }),
-                2.,
-                9.,
-            ),
-            ..surface(p.card, CARD)
-        })
+        .style(move |_| framed(p, p.edge, CARD))
 }
 pub fn island<'a>(body: impl Into<Ui<'a>>, p: Palette) -> iced::widget::Container<'a, A> {
-    card(body, p).style(move |_| container::Style {
-        border: outline(p.edge, CARD),
-        shadow: shadow(
-            Color::BLACK.scale_alpha(if p.dark { 0.44 } else { 0.065 }),
-            4.,
-            16.,
-        ),
-        ..surface(p.card, CARD)
-    })
+    card(body, p).style(move |_| framed(p, p.edge_raised, CARD))
 }
 pub fn line<'a>(p: Palette) -> Ui<'a> {
     panel(space().width(Fill).height(1), p.line, 0.).into()
@@ -124,23 +108,35 @@ pub fn scroll<'a>(body: impl Into<Ui<'a>>) -> iced::widget::Scrollable<'a, A> {
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new().width(6).scroller_width(6),
         ))
-        .style(|theme, status| {
-            let p = Palette::of(theme);
-            let mut style = scrollable::default(theme, status);
-            let opacity = if matches!(status, scrollable::Status::Active { .. }) {
-                0.28
-            } else {
-                0.58
-            };
-            style.vertical_rail.background = None;
-            style.vertical_rail.border = Border::default();
-            style.vertical_rail.scroller.background = p.sub.scale_alpha(opacity).into();
-            style.vertical_rail.scroller.border = Border {
-                radius: 3.into(),
-                ..Default::default()
-            };
-            style
-        })
+        .style(|theme, status| scroll_style(Palette::of(theme), status))
+}
+
+pub(crate) fn scroll_style(p: Palette, status: scrollable::Status) -> scrollable::Style {
+    let opacity = if matches!(status, scrollable::Status::Active { .. }) {
+        0.28
+    } else {
+        0.58
+    };
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: p.sub.scale_alpha(opacity).into(),
+            border: iced::border::rounded(3),
+        },
+    };
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: p.card.into(),
+            border: outline(p.control, PILL),
+            icon: p.text,
+            shadow: Default::default(),
+        },
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,9 +185,6 @@ pub fn button_style(p: Palette, v: ButtonVariant, s: button::Status) -> button::
             );
             style.text_color = Color::WHITE;
             style.border = outline(if p.dark { g.edge } else { g.end }, CONTROL);
-            if s != Pressed {
-                style.shadow = shadow(g.end.scale_alpha(0.25), 2., 6.);
-            }
         }
         Tinted | Subtle | Ghost => {
             if v == Subtle {
@@ -439,15 +432,7 @@ pub fn top_pill<'a>(
         .spacing(XS),
     )
     .padding(4)
-    .style(move |_| container::Style {
-        border: outline(p.edge, PILL),
-        shadow: shadow(
-            Color::BLACK.scale_alpha(if p.dark { 0.48 } else { 0.09 }),
-            3.,
-            14.,
-        ),
-        ..surface(p.card, PILL)
-    });
+    .style(move |_| framed(p, p.edge_floating, PILL));
     let w = if compact { 116 } else { 136 };
     row![
         container(
@@ -537,12 +522,7 @@ pub fn sheet<'a>(body: impl Into<Ui<'a>>, width: u32, p: Palette) -> Ui<'a> {
         .width(width)
         .padding([22, 24])
         .style(move |_| container::Style {
-            border: outline(p.edge, CARD),
-            shadow: shadow(
-                Color::BLACK.scale_alpha(if p.dark { 0.52 } else { 0.28 }),
-                12.,
-                28.,
-            ),
+            border: outline(p.edge_sheet, CARD).width(1.5),
             ..surface(p.card, CARD)
         })
         .into()

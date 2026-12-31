@@ -822,6 +822,10 @@ route_case() {
       done
       grep -q -- '--test architecture' "$MOCK/dev-cargo.log" ;;
     crates/*.rs|clippy.toml) grep -q '^cargo test .* --workspace ' "$MOCK/dev-cargo.log" ;;
+    third_party/iced_tiny_skia/*)
+      grep -q '^cargo test .* -p localdesk-desktop ' "$MOCK/dev-cargo.log"
+      grep -q '^cargo test .* -p localdesk-app ' "$MOCK/dev-cargo.log"
+      grep -q -- '--test architecture' "$MOCK/dev-cargo.log" ;;
     assets/*) [[ -e $repo/isolated-called ]]; grep -q ' -p localdesk-desktop ' "$MOCK/dev-cargo.log" ;;
     *) grep -Fq "$path" "$work/route.log" ;;
   esac
@@ -831,6 +835,7 @@ route_case crates/pbt.rs 0
 route_case clippy.toml 0
 route_case crates/localdesk-base/src/lib.rs 0
 route_case assets/icon.png 0
+route_case third_party/iced_tiny_skia/src/lib.rs 0
 route_case android/change.kt 1
 route_case unknown.bin 1
 

@@ -68,3 +68,6 @@ debug = false
 [profile.dev-release]
 inherits = "release"
 incremental = true
+
+[patch.crates-io]
+iced_tiny_skia = { path = "third_party/iced_tiny_skia" }

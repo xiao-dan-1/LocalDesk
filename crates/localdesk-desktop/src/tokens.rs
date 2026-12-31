@@ -58,6 +58,9 @@ pub struct Palette {
     pub active: Color,
     pub line: Color,
     pub edge: Color,
+    pub edge_raised: Color,
+    pub edge_floating: Color,
+    pub edge_sheet: Color,
     pub control: Color,
     pub focus: Color,
     pub scrim: Color,
@@ -115,6 +118,9 @@ impl Palette {
             active: hex(0xeeeef4),
             line: hex(0xe5e5ec),
             edge: hex(0xe2e2ea),
+            edge_raised: hex(0xcfcfd9),
+            edge_floating: hex(0xbfbfcb),
+            edge_sheet: hex(0x868692),
             control: hex(0x80808a),
             focus: hex(0x0873e2),
             scrim: rgba(0x0f1116, 0.36),
@@ -154,6 +160,9 @@ impl Palette {
             active: hex(0x2f2f3a),
             line: hex(0x303039),
             edge: hex(0x35353c),
+            edge_raised: hex(0x474751),
+            edge_floating: hex(0x585864),
+            edge_sheet: hex(0x777785),
             control: hex(0x808090),
             focus: hex(0x388aff),
             scrim: rgba(0x050608, 0.56),
@@ -241,6 +250,19 @@ mod wcag {
                 check(fg, bg, 4.5)?;
             }
         }
+        // Decorative outlines increase in contrast with elevation. A sheet
+        // must also stand out against its own surface like a control.
+        let mut previous = contrast(p.edge, p.card);
+        for edge in [p.edge_raised, p.edge_floating, p.edge_sheet] {
+            let ratio = contrast(edge, p.card);
+            if ratio <= previous {
+                return Err(format!(
+                    "non-increasing outline contrast {ratio} <= {previous}"
+                ));
+            }
+            previous = ratio;
+        }
+        check(p.edge_sheet, p.card, 3.)?;
         for border in [p.control, p.focus, p.danger, p.ok, p.sub] {
             for bg in [p.card, p.bg, p.sunken] {
                 check(border, bg, 3.)?;
@@ -270,6 +292,10 @@ mod wcag {
         for bad in [
             Tokens {
                 text: hex(0xbbbbbb),
+                ..p
+            },
+            Tokens {
+                edge_raised: p.edge,
                 ..p
             },
             Tokens {

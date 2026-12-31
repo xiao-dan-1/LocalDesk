@@ -485,7 +485,7 @@ impl<'a> Scan<'a> {
         self.bad.push(format!("{}: {reason}", self.module))
     }
     fn ident(&mut self, name: &str) {
-        if self.inside("desktop") && matches!(name.trim_start_matches("r#"), "sdl2" | "localdesk_media") {
+        if self.inside("desktop") && matches!(name.trim_start_matches("r#"), "sdl2" | "localdesk_media" | "Shadow") {
             self.fail(name)
         }
         if name.trim_start_matches("r#") == "accept_incoming" {
@@ -507,6 +507,12 @@ impl<'a> Scan<'a> {
     fn record(&mut self, parts: &[String]) {
         let Some(first) = parts.first() else { return };
         for pair in parts.windows(2) {
+            if self.inside("desktop")
+                && pair[0].trim_start_matches("r#") == "scrollable"
+                && pair[1].trim_start_matches("r#") == "default"
+            {
+                self.fail("scrollable::default carries a nonzero auto-scroll shadow");
+            }
             if self.inside("app::host::telemetry") && pair[0] == "tokio" && pair[1] == "spawn" {
                 self.fail("tokio::spawn")
             }
@@ -579,6 +585,9 @@ impl<'a> Scan<'a> {
                     }
                 }
                 TokenTree::Ident(id) => {
+                    if self.inside("desktop") && id.to_string().trim_start_matches("r#") == "shadow" {
+                        self.fail("quad shadow in macro");
+                    }
                     if id == "fn"
                         && (self.inside("web") || self.inside("ffi"))
                         && matches!(it.peek(), Some(TokenTree::Ident(i)) if i=="scan_annex_b")
@@ -614,6 +623,19 @@ impl<'a> Scan<'a> {
         }
     }
 }
+
+fn is_shadow(member: &syn::Member) -> bool {
+    matches!(member, syn::Member::Named(name) if name.to_string().trim_start_matches("r#") == "shadow")
+}
+
+fn is_default_call(expr: &syn::Expr) -> bool {
+    let syn::Expr::Call(call) = expr else { return false };
+    let syn::Expr::Path(path) = &*call.func else { return false };
+    call.args.is_empty() && path.qself.is_none() && path.path.leading_colon.is_none()
+        && path.path.segments.iter().all(|s| s.arguments.is_none())
+        && path.path.segments.iter().map(|s| &s.ident).eq(["Default", "default"])
+}
+
 impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
         if let Some(lint) = core_lint_override(&attr.meta) {
@@ -760,6 +782,22 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         visit::visit_impl_item_fn(self, f);
         self.manual = before;
     }
+    // iced_tiny_skia 0.14 draws every quad shadow outside the damage mask.
+    // Access through a field can also mutate nested color/opacity or borrow it.
+    fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
+        if self.inside("desktop") && is_shadow(&field.member) && !test_only(&field.attrs) {
+            self.fail("quad shadow access");
+        }
+        visit::visit_expr_field(self, field);
+    }
+    fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
+        if self.inside("desktop") && is_shadow(&field.member) && !test_only(&field.attrs)
+            && !is_default_call(&field.expr)
+        {
+            self.fail("quad shadow must be Default::default()");
+        }
+        visit::visit_field_value(self, field);
+    }
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
         if self.inside("transport") && matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
             let mut calls = AuthCalls::default();
@@ -771,6 +809,9 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         visit::visit_expr_binary(self, expr)
     }
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if self.inside("desktop") && call.method.to_string().trim_start_matches("r#") == "shadow" {
+            self.fail("quad shadow builder");
+        }
         if call.method == "request_keyframe"
             && (self.inside("app::viewer::session")
                 || self.inside("session::receive")
@@ -820,6 +861,50 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
         self.visit_path(&m.path);
         self.tokens(m.tokens.clone())
+    }
+}
+
+const RENDERER_PATCH: &str = "third_party/iced_tiny_skia";
+
+fn renderer_patch_ok(root: &toml::Table, renderer: &toml::Table) -> bool {
+    let Some(patch) = root.get("patch").and_then(toml::Value::as_table) else { return false };
+    let Some(registry) = patch.get("crates-io").and_then(toml::Value::as_table) else { return false };
+    let Some(source) = registry.get("iced_tiny_skia").and_then(toml::Value::as_table) else { return false };
+    let Some(deps) = renderer.get("dependencies").and_then(toml::Value::as_table) else { return false };
+    patch.len() == 1 && registry.len() == 1 && source.len() == 1
+        && source.get("path").and_then(toml::Value::as_str) == Some(RENDERER_PATCH)
+        && renderer["package"]["name"].as_str() == Some("iced_tiny_skia")
+        && renderer["package"]["version"].as_str() == Some("0.14.1")
+        && renderer["lints"]["rust"]["unsafe_code"].as_str() == Some("deny")
+        && !renderer.contains_key("build-dependencies")
+        && !renderer.contains_key("target")
+        && deps.iter().all(|(key, value)| {
+            matches!(key.as_str(), "bytemuck" | "cosmic-text" | "iced_debug" | "iced_graphics"
+                | "kurbo" | "log" | "resvg" | "rustc-hash" | "softbuffer" | "tiny-skia")
+                && value.get("package").is_none() && value.get("path").is_none()
+                && value.get("git").is_none()
+        })
+}
+
+#[test]
+fn desktop_renderer_patch_is_pinned() {
+    let manifest = fs::read_to_string(repo().join(RENDERER_PATCH).join("Cargo.toml")).unwrap();
+    let renderer = manifest.parse::<toml::Table>().unwrap();
+    let root = format!("[patch.crates-io]\niced_tiny_skia = {{path = '{RENDERER_PATCH}'}}\n");
+    let valid = root.parse::<toml::Table>().unwrap();
+    assert!(renderer_patch_ok(&valid, &renderer));
+    for bad in [
+        format!("{root}extra = {{path = 'other'}}"),
+        root.replace(RENDERER_PATCH, "../outside"),
+        root.replace("crates-io", "another-registry"),
+    ] {
+        assert!(!renderer_patch_ok(&bad.parse().unwrap(), &renderer));
+    }
+    for bad in [
+        manifest.replace("unsafe_code = \"deny\"", "unsafe_code = \"allow\""),
+        format!("{manifest}\n[dependencies.wgpu]\nversion = '1'"),
+    ] {
+        assert!(!renderer_patch_ok(&valid, &bad.parse().unwrap()));
     }
 }
 
@@ -889,7 +974,7 @@ fn workspace_contract() {
                     "localdesk-control" | "localdesk-session" | "localdesk-transport"
                     | "localdesk-proto" | "anyhow" | "serde" | "serde_json" | "tokio"
                     | "tracing" | "tracing-subscriber" => true,
-                    "iced_tiny_skia" | "iced_runtime" => desktop_renderer_dep(target, dep),
+                    "iced_tiny_skia" | "iced_runtime" | "tiny-skia" => desktop_renderer_dep(target, dep),
                     "iced" => dep["uses_default_features"] == false
                         && dep["features"].as_array().unwrap().iter().all(|f| desktop_iced_feature(f.as_str())),
                     "tray-icon" => dep["uses_default_features"] == false && (
@@ -1042,6 +1127,9 @@ fn workspace_contract() {
         .unwrap()
         .parse::<toml::Table>()
         .unwrap();
+    let renderer = fs::read_to_string(repo().join(RENDERER_PATCH).join("Cargo.toml"))
+        .unwrap().parse::<toml::Table>().unwrap();
+    assert!(renderer_patch_ok(&root_manifest, &renderer), "unexpected renderer patch");
     for lint in ["unsafe_op_in_unsafe_fn", "unused_must_use"] {
         assert_eq!(root_manifest["workspace"]["lints"]["rust"][lint].as_str(), Some("deny"), "missing deny for {lint}");
     }
@@ -1295,10 +1383,52 @@ fn structure_controls() {
 fn desktop_renderer_dep(name: &str, dep: &serde_json::Value) -> bool {
     match name {
         "iced_runtime" => dep["kind"] == "dev",
+        "tiny-skia" => dep["kind"] == "dev" && dep["uses_default_features"] == false
+            && dep["features"] == serde_json::json!(["std", "simd"]),
         "iced_tiny_skia" => dep["uses_default_features"] == false
             && dep["features"] == serde_json::json!(["geometry"]),
         _ => false,
     }
+}
+
+#[test]
+fn desktop_tiny_skia_is_dev_only() {
+    let permitted = |kind: Option<&str>, defaults: bool, features: &[&str]| {
+        desktop_renderer_dep("tiny-skia", &serde_json::json!({
+            "kind": kind, "uses_default_features": defaults, "features": features,
+        }))
+    };
+    let dev = Some("dev");
+    let exact = &["std", "simd"];
+    assert!(permitted(dev, false, exact));
+    for kind in [None, Some("normal"), Some("build")] {
+        assert!(!permitted(kind, false, exact));
+    }
+    assert!(!permitted(dev, true, exact));
+    assert!(!permitted(dev, false, &["std"]));
+    assert!(!permitted(dev, false, &["std", "simd", "png-format"]));
+}
+
+#[test]
+fn desktop_quad_shadow_controls() {
+    let scan = |src: &str| fixture("desktop::components", src);
+    for bad in [
+        "use iced::Shadow;",
+        "fn f(){ let _ = iced::Shadow { color: c, offset: v, blur_radius: 4.0 }; }",
+        "fn f(){ let _ = Shadow::default(); }",
+        "fn f(mut s: container::Style){ s.shadow = x; }",
+        "fn f(s: container::Style){ let _ = s.shadow(x); }",
+        "fn f(){ let _ = container::Style { shadow: make_shadow(), ..Default::default() }; }",
+        "fn f(t: &Theme, s: scrollable::Status){ let _ = scrollable::default(t, s); }",
+        "fn f(){ s.shadow.color.a = 1.0; }",
+        "fn f(){ let _ = Style { shadow, ..other }; }",
+        "fn f(){ row![s.shadow(x)]; }",
+        "use iced::widget::scrollable::default as style;",
+    ] {
+        assert!(!scan(bad).is_empty(), "accepted {bad}");
+        assert!(scan(&format!("#[cfg(test)] mod tests {{ {bad} }}")).is_empty());
+    }
+    assert!(scan("fn f(){ let _ = AutoScroll { shadow: Default::default(), ..rest }; }").is_empty());
 }
 
 #[test]

@@ -183,6 +183,7 @@ run_changed_check() {
       android/*)
         echo "ERROR: $path requires Android gates. Run ./scripts/check.sh" >&2
         need_android=1 ;;
+      third_party/iced_tiny_skia/*) packages[localdesk-desktop]=1; packages[localdesk-app]=1 ;;
       assets/*) packages[localdesk-desktop]=1; packages[localdesk-app]=1; need_scripts=1 ;;
       Cargo.toml|Cargo.lock|clippy.toml|.cargo/config.toml) need_all=1 ;;
       crates/*/*)
