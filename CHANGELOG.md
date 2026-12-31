@@ -4,6 +4,18 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-31
+
+### Fixed
+- **17 edge-case and invariant defects across workspace crates** (`7732cbe`). The protocol parser now handles Annex-B boundaries and canonical padding. Media conversion checks NV12 and I420 plane bounds and clamps the blue channel when `U >= 248`. The decoder and NVENC validate dimensions and buffer sizes. Session code handles reorder sequence exhaustion with `NextExpected::Exhausted` and validates input. Transport fixes cover authentication rate limits, mDNS identity and frame validation. Control messages require one JSON object per line. Additional checks cover desktop probes, HTTP and WebSocket frames, CUDA-GL, the OSD and the Viewer viewport.
+
+### Changed
+- **Benchmarked hot-path optimizations** (`4042cc6`). AVX2 and word-at-a-time (SWAR) scanning sped up `AnnexBFrame::parse` by 27–38×. Eight-lane hashing sped up `ClipboardImageGuard::fingerprint` by 27–44×. A streaming AVX2 worker pool made `evaluate_bgra_quality` 5× faster. Scratch buffers made `LatencyStats::report` 1.5–4× faster with bit-exact results. WebSocket unmasking (`ws::unmask`) ran 12× faster. AVX2 also sped up NV12 and I420 conversion to BGRA by 4.5–6× while the YUV444P path retained exact `i32` arithmetic.
+- **Shared helpers across crates and the app** (`939e733`). Consolidated volatile zeroization, constant-time comparison, hex encoding, media plane copies, BGRA-to-RGBA conversion for PNGs and strict JSON object-line parsing. Sharing statistics, telemetry, verification and clipboard helpers brought the net reduction to 820 lines of production code without changing dependencies.
+
+### Added
+- **Property tests with automatic shrinking and no new dependencies** (`0697074`). The test runner in `crates/pbt.rs` uses deterministic SplitMix64 seeds and runs 256 cases by default. It minimizes failures by removing chunks and shrinking integers. The 46 property tests across 11 crates cover previously reported classes of bugs.
+
 ## [1.18.0] - 2026-12-29
 
 ### Added

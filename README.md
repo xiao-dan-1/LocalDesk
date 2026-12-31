@@ -22,7 +22,9 @@ One question guides our architecture, performance optimizations, and feature cho
 
 ## Release status
 
-The current release is [v1.18.0](CHANGELOG.md#1180---2026-12-29). Pair with a QR code or open a pairing link on Android. Find computers over mDNS, track them by fingerprint in `known_hosts` and wake them over the LAN. The Viewer adds an auto-hiding top toolbar. The desktop app can focus or gracefully close an existing Viewer and adds light and dark themes, a HiDPI tray, native shortcuts and an embedded Windows icon. The Host limits handshakes and pairing attempts, and adaptive bitrate control now accounts for encoder backpressure.
+The current release is [v1.18.1](CHANGELOG.md#1181---2026-12-31). It fixes 17 edge cases and invariant violations across crates and speeds up five hot paths with techniques including AVX2 and SWAR. A new property test suite shrinks failing cases automatically. Consolidating shared code removed a net 820 lines of production code. This release adds no external dependencies.
+
+[v1.18.0](CHANGELOG.md#1180---2026-12-29) expanded pairing, discovery and Viewer controls. Pair with a QR code or open a pairing link on Android. Find computers over mDNS, track them by fingerprint in `known_hosts` and wake them over the LAN. The Viewer adds an auto-hiding top toolbar. The desktop app can focus or gracefully close an existing Viewer and adds light and dark themes, a HiDPI tray, native shortcuts and an embedded Windows icon. The Host limits handshakes and pairing attempts, and adaptive bitrate control now accounts for encoder backpressure.
 
 [v1.17.0](CHANGELOG.md#1170---2026-12-29) introduced the Linux and Windows desktop app. Use `localdesk-desktop` to launch the native Viewer, manage the local Host and switch displays from one app. The desktop app and `localdesk host-ctl` share authenticated local controls through `localdesk-control`.
 
