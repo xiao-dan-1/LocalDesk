@@ -4,6 +4,16 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.18.2] - 2026-12-31
+
+### Changed
+- **Sequoia desktop redesign and vector rendering** (`efb49b8`, `9ac2531`). The sidebar and workspace adapt to the window size. Semantic design tokens in `tokens.rs` and reusable controls in `components.rs` give the views a consistent appearance. Rounded icons and device badges in `icons.rs` use only the `geometry` feature of `iced_tiny_skia`, keeping the renderer CPU-only and free of `wgpu`. The app discards stale copy-link results when the pairing view changes. Rotating a code requires confirmation. Dialogs guard focus and block background actions. Seventeen new interaction and offscreen rendering tests bring the desktop suite to 46. They use the native renderer and a test-only dependency on `iced_runtime`. The 15 tests in `architecture.rs` include checks on renderer dependencies.
+- **English and Simplified Chinese documentation** (`a3e1ecc`, `4381327`, `8aa2cac`). The shorter `README.md` and new `README.zh-CN.md` link to four manuals in `docs/` (`unattended-host.md`, `protocol-and-input.md`, `benchmarks-and-telemetry.md` and `development.md`). The L4 documentation now reflects the L1–L3 checks. Rust comments and library error messages are clearer.
+
+### Fixed
+- **L1 safety, authentication and session state** (`6857c2d`). BGRA conversion checks odd widths and strides. The CSC worker pool synchronizes shutdown with draining, and CUDA-GL and NVENC handles have a single owner responsible for release. Windows restricts system DLL loading to the system directory and preserves display-mode watchdog errors. Authentication now validates `SecretToken` during deserialization, checks IPC access, wipes partial passwords with volatile writes and uses a common lock. Display switches propagate cursor state, and pausing the FFI invalidates pending frames. Web fixes cover logout, write deadlines, fragment login and input release. Android recovers from decoder failures, bounds scale to finite values and checks for cancellation during clipboard and refresh operations.
+- **L2 and L3 test and CI checks** (`33a900b`, `e85f8e5`). Stricter workspace Rust and Clippy checks deny `unwrap_used`, `expect_used`, `panic`, `exit`, `mem_forget` and `allow_attributes`. Kotlin and Android lint treat warnings as errors. AST checks cover all 13 crates. New unit, property, QuickJS and Android tests extend coverage, and each required suite must run at least one test. `dev-check.sh` routes mixed changes to the appropriate checks. `install-linux-user-service.sh` quotes paths and writes files atomically. Windows installers resolve defaults from `$PSScriptRoot`. Checks in `verify`, `telemetry_check`, `bench_suite`, `recovery_sim` and `pbt.rs` now reject cases that previously passed incorrectly.
+
 ## [1.18.1] - 2026-12-31
 
 ### Fixed
