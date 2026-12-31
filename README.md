@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 Low-latency LAN remote desktop for **Linux (Wayland)** and **Windows 10/11**, written in Rust over QUIC + H.264 / HEVC.
 
-Latest release: [v1.18.2](CHANGELOG.md#1182---2026-12-31) · [Changelog](CHANGELOG.md) · [Documentation](#documentation)
+Latest release: [v1.18.3](CHANGELOG.md#1183---2026-12-31) · [Changelog](CHANGELOG.md) · [Documentation](#documentation)
 
 ## Philosophy
 

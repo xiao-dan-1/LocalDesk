@@ -7,7 +7,7 @@
 LocalDesk 是一款专注于极致局域网体验的高性能远程桌面。
 它采用 Rust 开发，支持 **Linux（Wayland）** 和 **Windows 10/11**，通过 QUIC 传输 H.264 / HEVC 视频。
 
-最新版本 [v1.18.2](CHANGELOG.md#1182---2026-12-31) · [更新日志](CHANGELOG.md) · [文档导航](#文档导航)
+最新版本 [v1.18.3](CHANGELOG.md#1183---2026-12-31) · [更新日志](CHANGELOG.md) · [文档导航](#文档导航)
 
 ## 产品哲学
 

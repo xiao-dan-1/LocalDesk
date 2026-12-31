@@ -4,6 +4,12 @@ All notable changes to LocalDesk are documented in this file.
 
 ## [Unreleased]
 
+## [1.18.3] - 2026-12-31
+
+### Fixed
+- **Desktop darkening and gaps during partial redraws** (`bcb12b1`). LocalDesk now vendors `iced_tiny_skia` in `third_party/iced_tiny_skia` via `[patch.crates-io]`. The renderer clips retained-buffer draws to damaged regions and includes shadows, strokes, glyphs and fractional pixels in the damage bounds. Desktop cards retain their contrast without shadows, and icons reuse cached geometry. L1–L3 checks cover renderer invariants, compare partial and full redraws offscreen and verify that `dev-check.sh` routes changes to the vendored renderer.
+- **Viewer taskbar grouping and repeated focus requests** (`df61d1a`). The desktop and Viewer share application and tray icon generation and `DESKTOP_APP_ID` in `localdesk-control::icon`. The native Viewer uses the same window icon and identifies itself as `localdesk-desktop` through X11 `WM_CLASS` and the Wayland app ID so desktop shells can group the windows together. The Viewer enforces a 320×240 minimum and recovers from invalid window sizes. Repeated focus requests use `X11NetActiveWindow`, `SdlRestoreThenRaise` or `SdlRaiseOnly` according to the platform and window state to keep an active window from collapsing. The workspace suite now covers 904 tests, including 57 in `localdesk-desktop` and 20 in `architecture.rs`.
+
 ## [1.18.2] - 2026-12-31
 
 ### Changed
