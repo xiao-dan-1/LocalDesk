@@ -712,7 +712,7 @@ impl VideoEncoder for FfmpegH264Encoder {
 
 fn apply_bitrate_to_ctx(ctx: &mut AVCodecContext, target_kbps: u32, max_bitrate_kbps: u32) {
     ctx.set_bit_rate(i64::from(target_kbps) * 1000);
-    // SAFETY: updating VBV `rc_max_rate` and `rc_buffer_size` in place between
+    // updating VBV `rc_max_rate` and `rc_buffer_size` in place between
     // synchronous `encode()` calls on this exclusively owned `AVCodecContext`.
     unsafe {
         if target_kbps >= max_bitrate_kbps {
@@ -887,7 +887,7 @@ fn try_open_encoder_with_hw_opts(
     ctx.set_gop_size(periodic_gop_frames(fps));
     ctx.set_max_b_frames(0);
     ctx.set_bit_rate(i64::from(bitrate_kbps) * 1000);
-    // SAFETY: configure tight capped VBR rate control (`maxrate = 1.35x target`, `bufsize = 200 ms`)
+    // configure tight capped VBR rate control (`maxrate = 1.35x target`, `bufsize = 200 ms`)
     // so crisp text and PLI frames retain headroom while eliminating multi-frame Wi-Fi bursts.
     unsafe {
         ctx.deref_mut().rc_max_rate = i64::from(bitrate_kbps) * 1350;

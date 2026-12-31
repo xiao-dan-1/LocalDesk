@@ -14,7 +14,7 @@ pub enum SessionConfigError {
 impl std::fmt::Display for SessionConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MissingToken(addr) => write!(f, "missing --token for {addr}"),
+            Self::MissingToken(addr) => write!(f, "missing pairing token for {addr}"),
             Self::UnknownHost(name) => write!(f, "unknown host {name}"),
             Self::FingerprintConflict(addr) => write!(f, "fingerprint mismatch for {addr}"),
             Self::InvalidAlias => f.write_str("invalid host alias"),
@@ -208,7 +208,7 @@ pub async fn connect_with_store(
     let pin = explicit.or_else(|| saved_entry.as_ref().map(|e| e.fingerprint.clone()));
     if pin.is_none() && !tofu {
         return Err(SessionConfigError::UnknownHost(addr.to_string())).with_context(|| format!(
-            "unknown host {addr}: pass --tofu --token <TOKEN> for first connect, or --fingerprint <SHA256> --token <TOKEN>"
+            "unknown host {addr}: provide a pairing token and either trust the first connection or pin the SHA-256 certificate fingerprint"
         ));
     }
     let token = token_opt.map(str::to_owned)

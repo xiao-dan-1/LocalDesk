@@ -356,7 +356,7 @@ impl FfmpegH264Decoder {
             .ok_or_else(|| anyhow!("FFmpeg software decoder for {codec:?} not found"))?;
         let mut ctx = AVCodecContext::new(&av_codec);
         ctx.set_flags(ctx.flags | ffi::AV_CODEC_FLAG_LOW_DELAY as i32);
-        // SAFETY: setting `thread_count = 1` before `open()` avoids multi-frame
+        // setting `thread_count = 1` before `open()` avoids multi-frame
         // reorder/threading buffering latency.
         unsafe {
             ctx.deref_mut().thread_count = 1;

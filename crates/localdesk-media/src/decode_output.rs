@@ -184,7 +184,7 @@ impl DecoderSwsCache {
             )
             .ok_or_else(|| anyhow!("failed to create {label} decoder SwsContext"))?;
             if set_bt601_details {
-                // SAFETY: configure BT.601 coefficients and exact source full/limited range.
+                // configure BT.601 coefficients and exact source full/limited range.
                 unsafe {
                     let coeffs = ffi::sws_getCoefficients(ffi::SWS_CS_ITU601 as i32);
                     ffi::sws_setColorspaceDetails(

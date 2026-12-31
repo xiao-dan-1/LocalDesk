@@ -47,9 +47,16 @@ rejects empty test runs. Choose the scope appropriate to the edit.
 
 - `--changed` is the default. It considers tracked differences from HEAD and
   non-ignored untracked paths. Diff checks run even on a clean tree. Markdown
-  changes select the [link checker](../scripts/lib/check-markdown.py), scripts
-  select isolated tests and crate changes select affected packages. Root Cargo
-  manifest or lockfile changes select workspace checks.
+  changes select the [link checker](../scripts/lib/check-markdown.py) and
+  script changes select isolated tests.
+  - Changes to `crates/*.rs` (shared sources), `Cargo.toml`, `Cargo.lock`,
+    `clippy.toml` or `.cargo/config.toml` select Markdown and workspace checks.
+  - Crate changes select the affected packages. Changes under `assets/*` select
+    `localdesk-desktop`, `localdesk-app` and the isolated script tests. For both
+    routes the script uses `cargo metadata` to include all transitive reverse
+    dependencies and runs the `architecture` test before the package checks.
+  - Changes under `android/*` require `./scripts/check.sh`. The incremental check
+    fails for Android changes or any unmapped path, even in a mixed change set.
 - Use `-p <crate> [--bin <bin> | --lib] [--no-clippy] [-- <filter>...]` to
   focus tests. The default package lint covers all targets. `--no-clippy` skips
   that lint for the focused run.
@@ -78,17 +85,21 @@ mode and add `--no-android` only when deliberately omitting Android coverage.
 | Stage | Check |
 | --- | --- |
 | 1/10 | `git diff --check` and `git diff --cached --check` for working and staged changes. |
-| 2/10 | Tracked Markdown destinations and heading anchors. |
-| 3/10 | `cargo test --locked --offline --workspace`, including [syn architecture probes](../crates/localdesk-app/tests/architecture.rs) and [QuickJS browser tests](../crates/localdesk-web/tests/web_js.rs). |
+| 2/10 | Check tracked Markdown destinations and heading anchors and reject unclosed code fences. |
+| 3/10 | `cargo test --locked --offline --workspace`, including [syn architecture probes](../crates/localdesk-app/tests/architecture.rs) and [QuickJS browser tests](../crates/localdesk-web/tests/web_js.rs). Each of 22 required suites must report `passed > 0`, with at least 860 passing tests overall. |
 | 4/10 | Linux release build, then desktop ELF linkage and missing-library checks. |
 | 5/10 | Windows x64 workspace test compilation checks and release bundle. |
 | 6/10 | PE imports, dynamic NVIDIA driver loading, desktop GUI subsystem, resources and the exact eight-DLL bundle. |
-| 7/10 | Linux and Windows x64 workspace Clippy across all targets with warnings denied. |
-| 8/10 | [Isolated script tests](../scripts/tests/isolated-gates.sh), including mocked tools, installers, cleanup and negative cases. |
-| 9/10 | Offline Android unit tests, required live Host JNA integration, lint, fresh report counts and checkout status. |
+| 7/10 | Linux and Windows x64 workspace Clippy across all targets with warnings denied. Linux also checks `localdesk-cli --no-default-features` and `localdesk-ffi --features cli --bin uniffi-bindgen`. |
+| 8/10 | Run `toolbar_sdl_software_readback` with `SDL_VIDEODRIVER=dummy`, then [isolated-gates.sh](../scripts/tests/isolated-gates.sh) for mocked tools, installers, cleanup and negative cases. |
+| 9/10 | Offline Android build with an isolated `LOCALDESK_ANDROID_TARGET_DIR`. Run unit tests, live Host JNA streaming and `lintDebug`. Kotlin and lint warnings fail the build. Check fresh test reports, run `assembleDebug` and [verify-apk-16kb.sh](../android/verify-apk-16kb.sh) for signing and 16 KiB alignment, and check checkout status. |
 | 10/10 | Hardware verification at 1920 by 1080 by default, with CPU snapshots around verification. |
 
-`--no-hw` explicitly skips stage 10. `--hw-full` adds 2560 by 1440 verification
+`--no-hw` skips stage 10 and passes `-Dlocaldesk.e2e.requireHw=false` in stage 9
+to test live Android JNA streaming with `libx264`. The default and `--hw-full`
+require `native_h264_nvenc` for that stream.
+
+`--hw-full` adds 2560 by 1440 verification
 and six GPU test cases covering CUDA-GL scaling and asynchronous presentation,
 native hardware, variable-rate bursts, resize and fallback, and operation with
 CUDA hidden. `--no-android` explicitly skips stage 9 and its toolchain preflight.
@@ -106,7 +117,7 @@ when no wrapper is configured.
 Use JDK 17 (`JAVA_HOME`, fallback `~/.local/opt/jdk-17`) and Android SDK API 35
 with NDK `27.1.12297006`. The outer loop checks `ANDROID_HOME`, then
 `ANDROID_SDK_ROOT`, then `~/Android/Sdk`. Missing tools fail the selected gate.
-Stage 9 requires at least 94 tests with zero skipped, failed or errored tests.
+Stage 9 requires at least 112 tests with zero skipped, failed or errored tests.
 Missing or stale JUnit reports fail even if Gradle returned success. The required
 live JNA tests use the Linux release Host built by the same run.
 

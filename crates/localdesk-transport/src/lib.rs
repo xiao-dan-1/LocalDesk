@@ -268,7 +268,7 @@ impl Drop for HostIdentity {
 /// (preventing `known_hosts` field splitting or line injection).
 pub fn validate_pairing_token(token: &str) -> Result<()> {
     if token.is_empty() {
-        bail!("--token must not be empty");
+        bail!("pairing token must not be empty");
     }
     if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
         bail!("pairing token must not contain whitespace or control characters");

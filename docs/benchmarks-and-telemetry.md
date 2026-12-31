@@ -18,8 +18,11 @@ localdesk verify --require-hw --width 2560 --height 1440
 
 `localdesk verify` defaults to 1920 by 1080. Override `--width`, `--height` or
 `--encoder` (`auto`, `hevc-nvenc`, `nvenc`, `x264`). The ten QUIC loopback
-suites run 33 checks by default and 35 with `--require-hw`. The two additional
+suites run 35 checks by default and 37 with `--require-hw`. The two additional
 checks require sustained hardware encoding and decoding for both chroma modes.
+Suites 7 and 9 also report a `Switch codec trace` during resizes and monitor
+switches. With `--require-hw`, either switch fails if encoding or decoding
+falls back to software.
 
 | Suite | What to investigate on failure |
 | --- | --- |
@@ -32,7 +35,13 @@ checks require sustained hardware encoding and decoding for both chroma modes.
 | 7. Dynamic resolution | Resize handling, input cleanup and reconnect dimensions. |
 | 8. Congestion and ABR | PLI throttling and dynamic bitrate changes. |
 | 9. Monitor switch | Live switching, new geometry and recovery. |
-| 10. Idle and images | Capture suspension, resume and image clipboard delivery. |
+| 10. Idle and images | Capture suspension, resume, image clipboard delivery and echo suppression. |
+
+Suite 10 feeds the received image back through the Host clipboard notification
+path and checks the live stream for echoes. The final summary lists the scope
+of the run. It uses synthetic capture, injected input and an in-memory clipboard.
+Physical display switching, input devices, the OS clipboard and external networks
+remain untested.
 
 The idle observation starts when the synthetic desktop freezes. Each outstanding
 warmup frame may arrive once without counting as fresh video. Cursor-only updates
@@ -66,8 +75,8 @@ and `stats_truncated` before treating the summary as a whole-session distributio
   decoder from time spent decoding. Check presentation separately.
 - `active_jitter_ms` measures variation between successive frame intervals
   during motion using a 100 ms activity gap threshold. Long idle gaps break
-  the sequence. Compare five-second windows with the summary to find short
-  bursts hidden by session P95.
+  the sequence. By default, `check-telemetry` checks the worst active five-second
+  window to catch bursts that a session P95 can hide.
 - Trace consecutive capture, send, receive and presentation intervals to locate
   the first stage that stalls. Jitter alone cannot identify the cause. Clock
   offset uses minimum-RTT Ping/Pong samples across peers.
@@ -92,9 +101,14 @@ localdesk check-telemetry --file run.jsonl --session-id 42 --peer 192.168.1.5
 
 The checker uses the newest nonempty telemetry file unless given `--file`.
 Filter by `--role` (`host` or `viewer`), numeric `--session-id` or `--peer`
-substring. It selects the latest matching session. A completed session normally
-uses `session_end`, while active intervals are still inspected for hardware
-fallback and missing required samples. `--allow-sw` permits software codecs.
+substring. It selects the latest matching session. Malformed JSONL lines fail
+the check unless you pass `--allow-malformed`.
+
+For a completed session, the default latency and jitter checks include both
+`session_end` and the worst active five-second window. The checker also inspects
+active intervals for hardware fallback and missing samples. It rejects a window
+that reports zero active jitter samples when its frame count and duration imply
+at least one gap of 100 ms or less. `--allow-sw` permits software codecs.
 
 `--last-intervals N` limits evaluation to the last N five-second windows and
 reports worst active-window latency and jitter. If there are no interval records,
@@ -168,6 +182,9 @@ Use a paired alias such as `msi` or a Host IP and port. For color response and
 on the Windows interactive desktop. It covers the primary display. Capture that
 display and press Esc to exit the stimulus.
 
+Both `bench remote` and `bench-remote` accept `--token-stdin` to read a pairing
+token from standard input. This option is mutually exclusive with `--token`.
+
 ```bash
 localdesk bench remote msi --rounds 3 --duration-secs 10 --cursor-probes 60 --mtp-probes 30 --out remote.json
 # Alternative single-session measurement
@@ -222,13 +239,16 @@ so use current peers for this check.
 - Both unified suites store build metadata, round results, CPU, memory and available
   GPU metrics. Optional `bench remote --host-ssh <alias>` sampling uses a separate
   SSH alias with a non-interactive Linux or WSL shell. The LocalDesk alias is independent.
+  When sampling is enabled, a missing Host sample in any round fails `host_ssh.coverage`.
 - `--json` emits one JSON document on stdout. Console diagnostics go to stderr.
   `--out FILE` also saves a unified local or remote report. Used alone it keeps the
   text summary. Check exit status even when a report exists.
-- Compare unified reports from the same suite with the same display mode and probes.
-  Single-session `bench-remote` JSON is ineligible. Review environment warnings.
-  `bench compare` rechecks both reports, including schema 1 reports predating
-  probe coverage checks.
+- Compare unified reports from the same suite. Single-session `bench-remote` JSON
+  is ineligible. `bench compare` rechecks probe coverage in both reports, including
+  schema 1 reports. For `quality.ssim_luma`, a drop of at least 0.002 in absolute
+  value counts as a regression.
+- Incompatible display modes, resolutions, chroma formats, codecs or probe settings
+  set `comparison_complete` to `false` and cause `--fail-on-regression` to fail.
 - `candidate_gates_passed` describes the candidate's checks. `comparison_complete`
   can be false for missing rounds or absent candidate metrics needed to evaluate
   the baseline. Inspect both even with `regressed_count` equal to zero.
