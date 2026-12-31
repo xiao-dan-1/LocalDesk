@@ -1,5 +1,6 @@
 //! Shared desktop control plane. No UI or media dependencies.
 pub mod hosts;
+pub mod icon;
 pub mod identity;
 pub mod protocol;
 pub mod ipc;

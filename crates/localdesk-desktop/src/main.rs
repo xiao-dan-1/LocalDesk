@@ -210,9 +210,14 @@ fn load_hosts() -> Hosts {
 
 use launcher::{LaunchDecision, Viewer};
 
-fn focus_viewer(endpoint: ControlEndpoint) -> Task<Msg> {
-    Task::perform(launcher::focus(endpoint), |result| {
-        Msg::Finished(result, "该主机窗口已打开，已切回前台")
+fn focus_viewer(viewer: &mut Viewer) -> Task<Msg> {
+    if viewer.focus_when_ready {
+        return Task::none();
+    }
+    viewer.focus_when_ready = true;
+    let endpoint = viewer.control.clone();
+    Task::perform(launcher::focus(endpoint.clone()), move |result| {
+        Msg::FocusFinished(endpoint.clone(), result)
     })
 }
 
@@ -287,6 +292,7 @@ enum Msg {
     Report(DoctorReport),
     HostResult(state::Operation, u64, Result<Outcome>),
     Launched(String, Result<Box<tokio::process::Child>>),
+    FocusFinished(ControlEndpoint, Result<()>),
     Ended(u32, bool),
     Finished(Result<()>, &'static str),
     Capture(window::Id),
@@ -379,7 +385,7 @@ impl App {
             icon: window::icon::from_rgba(icon::render_app_icon(64), 64, 64).ok(),
             #[cfg(target_os = "linux")]
             platform_specific: window::settings::PlatformSpecific {
-                application_id: "localdesk-desktop".into(),
+                application_id: localdesk_control::icon::DESKTOP_APP_ID.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -712,8 +718,8 @@ impl App {
                         viewer.force_kill = Some(force);
                         let action = if self.exiting {
                             close_viewer(&mut viewer)
-                        } else if viewer.focus_when_ready {
-                            focus_viewer(viewer.control.clone())
+                        } else if std::mem::take(&mut viewer.focus_when_ready) {
+                            focus_viewer(&mut viewer)
                         } else {
                             Task::none()
                         };
@@ -733,6 +739,21 @@ impl App {
                 self.model.notice =
                     Some(NoticeKind::Error.notice("无法启动查看器，请检查同目录的 localdesk 程序"));
                 return self.open();
+            }
+            Msg::FocusFinished(endpoint, result) => {
+                // A process can exit (and its PID can be reused) before the reply.
+                let Some(viewer) = self.viewers.values_mut().find(|v| {
+                    v.control.as_str() == endpoint.as_str()
+                }) else {
+                    return Task::none();
+                };
+                viewer.focus_when_ready = false;
+                self.model.notice = Some(if result.is_ok() {
+                    NoticeKind::Success.notice("该主机窗口已打开，已切回前台")
+                } else {
+                    NoticeKind::Error.notice("无法唤醒查看器，请稍后重试")
+                });
+                return self.refresh();
             }
             Msg::Ended(pid, ok) => {
                 self.viewers.remove(&pid);
@@ -808,8 +829,8 @@ impl App {
                 Task::none()
             }
             Effect::Launch(req) => {
-                match launcher::plan_launch(req, self.viewers.values(), self.pending.values_mut()) {
-                    Ok(LaunchDecision::Focus(endpoint)) => focus_viewer(endpoint),
+                match launcher::plan_launch(req, self.viewers.values_mut(), self.pending.values_mut()) {
+                    Ok(LaunchDecision::Focus(viewer)) => focus_viewer(viewer),
                     Ok(LaunchDecision::Pending) => Task::none(),
                     Ok(LaunchDecision::Start(viewer, spec)) => {
                         let key = viewer.control.as_str().to_owned();
@@ -827,8 +848,8 @@ impl App {
             }
             Effect::FocusViewer(pid) => self
                 .viewers
-                .get(&pid)
-                .map_or_else(Task::none, |viewer| focus_viewer(viewer.control.clone())),
+                .get_mut(&pid)
+                .map_or_else(Task::none, focus_viewer),
             Effect::CloseViewer(pid) => self
                 .viewers
                 .get_mut(&pid)
@@ -984,6 +1005,39 @@ mod refresh_tests {
             shot: 0,
             checking: false,
         }
+    }
+
+    #[test]
+    fn rapid_connect_coalesces_until_matching_focus_completion() -> Result<()> {
+        let mut app = test_app();
+        let addr = "127.0.0.1:9443".parse()?;
+        let request = || launcher::ViewerLaunchRequest {
+            addr,
+            fingerprint: Some("ab".repeat(32)),
+            alias: None,
+            tofu: false,
+            token: None,
+            options: prefs::Prefs::default(),
+            view_only: true,
+        };
+        let _spawn = app.apply(Effect::Launch(request()));
+        let (_, viewer) = app.pending.pop_first().context("pending viewer")?;
+        let endpoint = viewer.control.clone();
+        app.viewers.insert(42, viewer);
+        for clicks in 2..=5 {
+            let tasks: usize = (0..clicks)
+                .map(|_| app.apply(Effect::Launch(request())).units())
+                .sum();
+            assert_eq!(tasks, 1, "{clicks} clicks must enqueue just one focus task");
+            let _stale = app.dispatch(Msg::FocusFinished(ControlEndpoint::custom("old"), Ok(())));
+            assert_eq!(app.apply(Effect::FocusViewer(42)).units(), 0);
+            let result = if clicks % 2 == 0 { Ok(()) } else { Err(anyhow::anyhow!("timeout")) };
+            let _done = app.dispatch(Msg::FocusFinished(endpoint.clone(), result));
+            assert_eq!(app.apply(Effect::FocusViewer(42)).units(), 1);
+            assert_eq!(app.apply(Effect::Launch(request())).units(), 0);
+            let _done = app.dispatch(Msg::FocusFinished(endpoint.clone(), Ok(())));
+        }
+        Ok(())
     }
 
     #[test]

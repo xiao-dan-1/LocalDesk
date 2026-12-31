@@ -652,6 +652,22 @@ fn command_wants_viewer_gpu(cmd: &Commands) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn should_set_linux_viewer_wmclass(cmd: &Commands, value: Option<&std::ffi::OsStr>) -> bool {
+    command_wants_viewer_gpu(cmd) && value.is_none_or(std::ffi::OsStr::is_empty)
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_set_linux_viewer_wmclass(cmd: &Commands) {
+    use localdesk_control::icon::{DESKTOP_APP_ID, VIEWER_WMCLASS_KEYS};
+    // SDL reads these with getenv during video initialization, before window creation.
+    for key in VIEWER_WMCLASS_KEYS {
+        if should_set_linux_viewer_wmclass(cmd, std::env::var_os(key).as_deref()) {
+            std::env::set_var(key, DESKTOP_APP_ID);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn should_enable_linux_optimus_prime(
     wants_viewer_gpu: bool,
     render_pref: Option<&str>,
@@ -739,7 +755,11 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
     #[cfg(target_os = "linux")]
-    maybe_enable_linux_optimus_prime(&cli.command);
+    {
+        // Finish process environment changes before Tokio starts any worker threads.
+        maybe_set_linux_viewer_wmclass(&cli.command);
+        maybe_enable_linux_optimus_prime(&cli.command);
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1381,6 +1401,33 @@ mod tests {
         assert!(!table.contains("SECRET_991122"), "hosts table leaked token");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_viewer_wmclass_respects_gui_and_overrides() -> Result<()> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        for (args, gui) in [
+            ("viewer localhost", true),
+            ("viewer localhost --headless-frames 10", false),
+            ("host", false),
+            ("bench-remote localhost", true),
+            ("bench-remote localhost --headless", false),
+            ("bench remote localhost", true),
+            ("bench remote localhost --headless", false),
+            ("loopback", true),
+            ("loopback --headless-frames 10", false),
+        ] {
+            let cmd = Cli::try_parse_from(["localdesk"].into_iter().chain(args.split_whitespace()))?
+                .command;
+            for value in [None, Some(OsStr::new(""))] {
+                assert_eq!(should_set_linux_viewer_wmclass(&cmd, value), gui, "{args}");
+            }
+            for value in [OsStr::new("custom"), OsStr::from_bytes(&[255])] {
+                assert!(!should_set_linux_viewer_wmclass(&cmd, Some(value)), "{args}");
+            }
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

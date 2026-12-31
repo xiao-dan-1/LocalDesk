@@ -809,6 +809,11 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         visit::visit_expr_binary(self, expr)
     }
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if self.inside("app::viewer::sdl_loop")
+            && call.method.to_string().trim_start_matches("r#") == "restore"
+        {
+            self.fail("direct restore bypasses focus_viewer_window");
+        }
         if self.inside("desktop") && call.method.to_string().trim_start_matches("r#") == "shadow" {
             self.fail("quad shadow builder");
         }
@@ -1193,6 +1198,38 @@ fn workspace_contract() {
             "missing {flag}"
         )
     }
+}
+
+fn desktop_class_matches(entry: &str) -> bool {
+    entry
+        .lines()
+        .skip_while(|line| *line != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.strip_prefix("StartupWMClass="))
+        .eq([localdesk_control::icon::DESKTOP_APP_ID])
+}
+
+#[test]
+fn desktop_startup_wm_class_matches_viewer() -> std::io::Result<()> {
+    let entry = fs::read_to_string(repo().join("scripts/localdesk-desktop.desktop"))?;
+    assert!(desktop_class_matches(&entry), "StartupWMClass mismatch");
+    assert!(!desktop_class_matches(&entry.replace("StartupWMClass=", "StartupWMClass=bad-")));
+    assert!(!desktop_class_matches("[Desktop Entry]\nName=LocalDesk\n"));
+    Ok(())
+}
+
+#[test]
+fn sdl_loop_restore_controls() {
+    let scope = "app::viewer::sdl_loop";
+    for call in ["window.restore()", "self.display.window_mut().r#restore()"] {
+        let src = format!("fn run_sdl_inner() {{ if ready {{ {call}; }} }}");
+        assert_eq!(
+            fixture(scope, &src),
+            ["app::viewer::sdl_loop: direct restore bypasses focus_viewer_window"]
+        );
+    }
+    assert!(fixture(scope, "fn run_sdl_inner() { desktop.focus_window(); }").is_empty());
 }
 
 #[test]

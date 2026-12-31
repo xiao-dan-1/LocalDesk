@@ -1,4 +1,4 @@
-#[path = "src/icon.rs"]
+#[path = "../localdesk-control/src/icon.rs"]
 pub mod icon;
 use std::{env, fs, io, path::PathBuf, process::Command};
 
@@ -60,7 +60,7 @@ fn ico() -> Vec<u8> {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/icon.rs");
+    println!("cargo:rerun-if-changed=../localdesk-control/src/icon.rs");
     println!("cargo:rerun-if-changed=../../assets/localdesk-desktop.manifest");
     if env::var("CARGO_CFG_TARGET_OS")? != "windows" {
         return Ok(());

@@ -17,7 +17,8 @@ use super::{
     ui_state::{OsdMode, SdlUiController, SessionChange},
     viewer_event_wait_ms, viewer_sdl_hints, viewer_shortcut,
     window::{
-        active_monitor_position, next_monitor_from_meta, refresh_viewer_title, ViewerKeyGrab,
+        active_monitor_position, degenerate_window_recovery_size, focus_viewer_window,
+        next_monitor_from_meta, refresh_viewer_title, set_viewer_minimum_size, ViewerKeyGrab,
         ViewerTitleState,
     },
     window_pos_to_normalized, MouseCoalescer, OverlayPosition, SdlCreator, SdlTexTarget,
@@ -44,7 +45,7 @@ use sdl2::pixels::PixelFormatEnum;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{info, warn};
 
 struct Desktop<'a> {
     shared: &'a ViewerUiShared,
@@ -81,6 +82,8 @@ struct Desktop<'a> {
     tex_h: u32,
     tex_format: PixelFormat,
     rname: String,
+    vdrv: String,
+    size_recovery_pending: bool,
     display: ViewerDisplay,
 }
 
@@ -128,7 +131,7 @@ pub(super) fn run_sdl_inner(
         monitor_badge: None,
         report: None,
     });
-    let (display, _vdrv, rname) = ViewerDisplay::open_with_pref(
+    let (display, vdrv, rname) = ViewerDisplay::open_with_pref(
         &video,
         &initial_title,
         win_w,
@@ -199,6 +202,8 @@ pub(super) fn run_sdl_inner(
         tex_h: stream_h,
         tex_format: PixelFormat::I420,
         rname,
+        vdrv,
+        size_recovery_pending: false,
         display,
     };
 
@@ -209,9 +214,7 @@ pub(super) fn run_sdl_inner(
             break;
         }
         if shared.take_focus_request() {
-            let window = desktop.display.window_mut();
-            window.restore();
-            window.raise();
+            desktop.focus_window();
         }
         desktop.sync_session(snapshot);
         for event in pending_first_event
@@ -277,6 +280,41 @@ enum PresentStatus {
 }
 
 impl Desktop<'_> {
+    fn focus_window(&mut self) {
+        focus_viewer_window(self.display.window_mut(), &self.vdrv);
+        // A fresh user request can retry a resize the compositor previously refused.
+        self.size_recovery_pending = false;
+        self.recover_window_size();
+    }
+
+    fn recover_window_size(&mut self) {
+        let window = self.display.window_mut();
+        // Both Resized and SizeChanged can be queued for a single resize. Read the
+        // live size so a stale notification cannot undo a later user resize.
+        let (w, h) = window.size();
+        let Some((width, height)) = degenerate_window_recovery_size(
+            w,
+            h,
+            self.stream_w,
+            self.stream_h,
+            window.is_minimized(),
+            window.fullscreen_state() != sdl2::video::FullscreenType::Off,
+        ) else {
+            self.size_recovery_pending = false;
+            return;
+        };
+        if self.size_recovery_pending {
+            return;
+        }
+        self.size_recovery_pending = true;
+        warn!(target: super::LOG_TARGET, w, h, width, height, "recovering undersized viewer");
+        set_viewer_minimum_size(window);
+        if let Err(err) = window.set_size(width, height) {
+            warn!(target: super::LOG_TARGET, error = %err, "failed to resize viewer");
+        }
+        self.redraw_state.request_redraw();
+    }
+
     fn sync_title(&mut self) {
         refresh_viewer_title(
             self.display.window_mut(),
@@ -387,6 +425,9 @@ impl Desktop<'_> {
                 self.redraw_state.request_redraw();
             }
             WindowEvent::Resized(..) | WindowEvent::SizeChanged(..) | WindowEvent::Exposed => {
+                if !matches!(event, WindowEvent::Exposed) {
+                    self.recover_window_size();
+                }
                 self.redraw_state.request_redraw();
                 self.ui.on_window_resized_or_exposed();
             }

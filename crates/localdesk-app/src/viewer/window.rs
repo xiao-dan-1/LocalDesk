@@ -1,4 +1,4 @@
-//! Window title, monitor selection, keyboard grabs and event scheduling.
+//! Window setup, activation, title, monitor selection, keyboard grabs and event scheduling.
 
 #[cfg(target_os = "windows")]
 use super::shared::wake_viewer_latest;
@@ -12,8 +12,163 @@ use sdl2::keyboard::{Keycode, Mod};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-#[cfg(target_os = "windows")]
 use tracing::warn;
+
+pub(crate) const VIEWER_MIN_WIDTH: u32 = 320;
+pub(crate) const VIEWER_MIN_HEIGHT: u32 = 240;
+
+pub(super) fn set_viewer_minimum_size(window: &mut sdl2::video::Window) {
+    if let Err(err) = window.set_minimum_size(VIEWER_MIN_WIDTH, VIEWER_MIN_HEIGHT) {
+        warn!(target: super::LOG_TARGET, error = %err, "failed to set viewer minimum size");
+    }
+}
+
+pub(crate) fn configure_viewer_window(window: &mut sdl2::video::Window) {
+    use sdl2::{pixels::PixelFormatEnum, surface::Surface};
+    set_viewer_minimum_size(window);
+    const SIZE: u32 = 64;
+    let mut rgba = localdesk_control::icon::render_app_icon(SIZE);
+    match Surface::from_data(&mut rgba, SIZE, SIZE, SIZE * 4, PixelFormatEnum::RGBA32) {
+        Ok(surface) => window.set_icon(&surface),
+        Err(err) => warn!(target: super::LOG_TARGET, error = %err, "failed to create viewer icon"),
+    };
+}
+
+pub(crate) fn degenerate_window_recovery_size(
+    win_w: u32,
+    win_h: u32,
+    stream_w: u32,
+    stream_h: u32,
+    minimized: bool,
+    fullscreen: bool,
+) -> Option<(u32, u32)> {
+    (!minimized && !fullscreen && (win_w < VIEWER_MIN_WIDTH || win_h < VIEWER_MIN_HEIGHT))
+        .then(|| super::fit_window_size(stream_w, stream_h, 1280, 720))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewerFocusPlan {
+    X11NetActiveWindow,
+    SdlRestoreThenRaise,
+    SdlRaiseOnly,
+}
+
+pub(crate) fn plan_viewer_focus(
+    is_linux: bool,
+    video_driver: &str,
+    window_flags: u32,
+) -> ViewerFocusPlan {
+    if is_linux && video_driver == "x11" {
+        ViewerFocusPlan::X11NetActiveWindow
+    } else if window_flags & sdl2::sys::SDL_WindowFlags::SDL_WINDOW_MINIMIZED as u32 != 0 {
+        ViewerFocusPlan::SdlRestoreThenRaise
+    } else {
+        ViewerFocusPlan::SdlRaiseOnly
+    }
+}
+
+pub(crate) fn focus_viewer_window(window: &mut sdl2::video::Window, video_driver: &str) {
+    let flags = window.window_flags();
+    let mut plan = plan_viewer_focus(cfg!(target_os = "linux"), video_driver, flags);
+    if plan == ViewerFocusPlan::X11NetActiveWindow {
+        #[cfg(target_os = "linux")]
+        if activate_x11_window(window) {
+            return;
+        }
+        // Only use SDL's minimized-window fallback if we couldn't submit the message.
+        plan = plan_viewer_focus(false, video_driver, flags);
+    }
+    if plan == ViewerFocusPlan::SdlRestoreThenRaise {
+        window.restore();
+    }
+    window.raise();
+}
+
+#[cfg(target_os = "linux")]
+fn activate_x11_window(window: &sdl2::video::Window) -> bool {
+    use sdl2::sys::{
+        self, Atom, Display, SDL_SysWMinfo__bindgen_ty_1 as X11WmInfoUnion, Window, XEvent,
+    };
+    use std::ffi::{c_char, c_int, c_long, c_void};
+
+    const _: () = assert!(std::mem::size_of::<X11WmInfoUnion>() == 64);
+    const _: () = assert!(std::mem::size_of::<XEvent>() == 24 * std::mem::size_of::<c_long>());
+    const RTLD_LAZY: c_int = 1;
+    extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+    struct Library(*mut c_void);
+    impl Drop for Library {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns one successful dlopen, never SDL's Display.
+            unsafe { dlclose(self.0) };
+        }
+    }
+
+    // SAFETY: use SDL's own ABI and only read the X11 member after checking its tag.
+    // The live window keeps its display valid on the SDL thread for the entire call.
+    let x11 = unsafe {
+        let mut info: sys::SDL_SysWMinfo = std::mem::zeroed();
+        sys::SDL_GetVersion(&mut info.version);
+        if sys::SDL_GetWindowWMInfo(window.raw(), &mut info) != sys::SDL_bool::SDL_TRUE
+            || info.subsystem != sys::SDL_SYSWM_TYPE::SDL_SYSWM_X11
+        {
+            return false;
+        }
+        info.info.x11
+    };
+    let display = x11.display;
+    if display.is_null() || x11.window == 0 {
+        return false;
+    }
+    // SAFETY: Xlib signatures below use the X11 types from SDL's bindings. The
+    // library guard outlives every call, including on a partial lookup failure.
+    unsafe {
+        let handle = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
+        if handle.is_null() {
+            return false;
+        }
+        let lib = Library(handle);
+        macro_rules! symbol {
+            ($name:literal, $ty:ty) => {{
+                let ptr = dlsym(lib.0, $name.as_ptr());
+                if ptr.is_null() {
+                    return false;
+                }
+                std::mem::transmute::<*mut c_void, $ty>(ptr)
+            }};
+        }
+        let root = symbol!(c"XDefaultRootWindow", unsafe extern "C" fn(*mut Display) -> Window);
+        let intern = symbol!(
+            c"XInternAtom", unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom
+        );
+        let send = symbol!(
+            c"XSendEvent",
+            unsafe extern "C" fn(*mut Display, Window, c_int, c_long, *mut XEvent) -> c_int
+        );
+        let flush = symbol!(c"XFlush", unsafe extern "C" fn(*mut Display) -> c_int);
+        let root = root(display);
+        let atom = intern(display, c"_NET_ACTIVE_WINDOW".as_ptr(), 0);
+        if root == 0 || atom == 0 {
+            return false;
+        }
+        let mut event: XEvent = std::mem::zeroed();
+        event.xclient.type_ = sys::ClientMessage as c_int;
+        event.xclient.display = display;
+        event.xclient.window = x11.window;
+        event.xclient.message_type = atom;
+        event.xclient.format = 32;
+        // User-initiated launcher activation (source 2), server time. Let the WM
+        // deiconify the window without SDL unmaximizing it or reusing stale input time.
+        event.xclient.data.l = [2, 0, 0, 0, 0];
+        let mask = (sys::SubstructureRedirectMask | sys::SubstructureNotifyMask) as c_long;
+        let sent = send(display, root, 0, mask, &mut event);
+        flush(display);
+        sent != 0
+    }
+}
 
 #[derive(Default, Debug)]
 pub(crate) struct ViewerRedrawState {
@@ -452,5 +607,98 @@ impl ViewerKeyGrab {
 
     pub(super) fn drain_events(&mut self, _out: &mut Vec<(u32, bool)>) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdl2::sys::SDL_WindowFlags::*;
+
+    #[test]
+    fn viewer_focus_matrix() {
+        use ViewerFocusPlan::*;
+        let maximized = SDL_WINDOW_MAXIMIZED as u32;
+        let minimized = SDL_WINDOW_MINIMIZED as u32;
+        for linux in [false, true] {
+            for driver in ["x11", "wayland", "windows", "dummy"] {
+                for (flags, sdl_plan) in [
+                    (0, SdlRaiseOnly),
+                    (maximized, SdlRaiseOnly),
+                    (minimized, SdlRestoreThenRaise),
+                    (maximized | minimized, SdlRestoreThenRaise),
+                    (SDL_WINDOW_FULLSCREEN as u32, SdlRaiseOnly),
+                    (SDL_WINDOW_FULLSCREEN_DESKTOP as u32, SdlRaiseOnly),
+                ] {
+                    let plan = plan_viewer_focus(linux, driver, flags);
+                    if linux && driver == "x11" {
+                        assert_eq!(plan, X11NetActiveWindow, "flags={flags}");
+                    } else {
+                        assert_eq!(plan, sdl_plan, "linux={linux} driver={driver} flags={flags}");
+                    }
+                    if flags & minimized == 0 {
+                        assert_ne!(plan, SdlRestoreThenRaise);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_size_boundaries() {
+        for (w, h) in [(1, 1), (1, 36), (319, 240), (320, 239), (320, 240), (1280, 720)] {
+            for minimized in [false, true] {
+                for fullscreen in [false, true] {
+                    let size = degenerate_window_recovery_size(w, h, 2560, 1440, minimized, fullscreen);
+                    let recover = !minimized && !fullscreen && (w < 320 || h < 240);
+                    assert_eq!(size, recover.then_some((1280, 720)), "{w}x{h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pbt_degenerate_size_recovers_once() {
+        crate::pbt::check(|case| {
+            let w = case.at(0) as u32 % 640;
+            let h = case.at(1) as u32 % 480;
+            let sw = case.at(2) as u32;
+            let sh = case.at(3) as u32;
+            let minimized = case.at(4) & 1 != 0;
+            let fullscreen = case.at(5) & 1 != 0;
+            let recover = |w, h| degenerate_window_recovery_size(w, h, sw, sh, minimized, fullscreen);
+            let size = recover(w, h);
+            assert_eq!(size.is_none(), minimized || fullscreen || (w >= 320 && h >= 240));
+            if let Some((rw, rh)) = size {
+                assert_eq!((rw, rh), super::super::fit_window_size(sw, sh, 1280, 720));
+                assert_eq!(recover(rw, rh), None);
+            }
+        });
+    }
+
+    #[test]
+    fn configure_dummy_window() -> anyhow::Result<()> {
+        // SDL's video subsystem is process-global. Keep it out of parallel tests.
+        const CHILD: &str = "LOCALDESK_TEST_WINDOW_DUMMY";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "viewer::window::tests::configure_dummy_window"])
+                .env(CHILD, "1")
+                .env("SDL_VIDEODRIVER", "dummy")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
+        let video = sdl.video().map_err(anyhow::Error::msg)?;
+        assert_eq!(video.current_video_driver(), "dummy");
+        let mut window = video.window("dummy", 640, 480).resizable().hidden().build()?;
+        configure_viewer_window(&mut window);
+        assert_eq!(window.minimum_size(), (320, 240));
+        #[cfg(target_os = "linux")]
+        assert!(!activate_x11_window(&window));
+        focus_viewer_window(&mut window, "dummy");
+        assert_eq!(window.size(), (640, 480));
+        Ok(())
     }
 }

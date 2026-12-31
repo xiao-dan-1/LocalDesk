@@ -96,8 +96,20 @@ pub async fn spawn_viewer(spec: LaunchSpec) -> Result<Child> {
     launch(sibling()?, spec).await
 }
 
+#[cfg(target_os = "linux")]
+fn viewer_wmclass_env(
+    mut parent: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    use localdesk_control::icon::{DESKTOP_APP_ID, VIEWER_WMCLASS_KEYS};
+    VIEWER_WMCLASS_KEYS.into_iter().filter_map(move |key| {
+        parent(key).is_none_or(|value| value.is_empty()).then_some((key, DESKTOP_APP_ID))
+    })
+}
+
 async fn launch(bin: PathBuf, spec: LaunchSpec) -> Result<Child> {
     let mut cmd = command(bin);
+    #[cfg(target_os = "linux")]
+    cmd.envs(viewer_wmclass_env(|key| std::env::var_os(key)));
     cmd.args(spec.args);
     if spec.stdin_secret.is_some() {
         cmd.stdin(Stdio::piped());
@@ -122,6 +134,7 @@ use std::{
 use tokio::sync::oneshot;
 
 const IPC_TIMEOUT: Duration = Duration::from_millis(1500);
+const FOCUS_READY_TIMEOUT: Duration = Duration::from_millis(4000);
 const EXIT_TIMEOUT: Duration = Duration::from_millis(2500);
 
 pub struct Viewer {
@@ -129,6 +142,7 @@ pub struct Viewer {
     pub fingerprint: Option<String>,
     pub control: ControlEndpoint,
     pub force_kill: Option<oneshot::Sender<()>>,
+    // One outstanding request per endpoint: queued during spawn, in flight once active.
     pub focus_when_ready: bool,
 }
 impl Viewer {
@@ -141,19 +155,19 @@ impl Viewer {
                 .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
     }
 }
-pub enum LaunchDecision {
-    Focus(ControlEndpoint),
+pub enum LaunchDecision<'a> {
+    Focus(&'a mut Viewer),
     Pending,
     Start(Viewer, LaunchSpec),
 }
 // Reserve the identity before scheduling spawn so rapid clicks cannot race.
-pub fn plan_launch<'a>(
+pub fn plan_launch<'a, 'b>(
     req: ViewerLaunchRequest,
-    mut active: impl Iterator<Item = &'a Viewer>,
-    mut pending: impl Iterator<Item = &'a mut Viewer>,
-) -> Result<LaunchDecision> {
+    mut active: impl Iterator<Item = &'a mut Viewer>,
+    mut pending: impl Iterator<Item = &'b mut Viewer>,
+) -> Result<LaunchDecision<'a>> {
     if let Some(v) = active.find(|v| v.matches(&req)) {
-        return Ok(LaunchDecision::Focus(v.control.clone()));
+        return Ok(LaunchDecision::Focus(v));
     }
     if let Some(v) = pending.find(|v| v.matches(&req)) {
         v.focus_when_ready = true;
@@ -176,7 +190,7 @@ pub fn plan_launch<'a>(
 
 pub async fn focus(control: ControlEndpoint) -> Result<()> {
     // The process may still be connecting to QUIC before its socket is bound.
-    tokio::time::timeout(IPC_TIMEOUT, async {
+    tokio::time::timeout(FOCUS_READY_TIMEOUT, async {
         loop {
             match ViewerControlClient::call(&control, Request::Focus, IPC_TIMEOUT).await {
                 Ok(Response::Ok(_)) => return Ok(()),
@@ -270,6 +284,22 @@ mod tests {
         Ok(())
     }
     #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_viewer_wmclass_defaults_and_overrides() {
+        let defaults = [
+            ("SDL_VIDEO_X11_WMCLASS", "localdesk-desktop"),
+            ("SDL_VIDEO_WAYLAND_WMCLASS", "localdesk-desktop"),
+        ];
+        assert!(viewer_wmclass_env(|_| None).eq(defaults));
+        assert!(viewer_wmclass_env(|_| Some("".into())).eq(defaults));
+        for index in 0..2 {
+            let vars = viewer_wmclass_env(|key| (key == defaults[index].0).then(|| "custom".into()));
+            assert!(vars.eq([defaults[1 - index]]));
+        }
+        assert!(viewer_wmclass_env(|_| Some("custom".into())).next().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn real_anonymous_pipe_closes_after_line() -> Result<()> {
         let mut spec = build_viewer_launch_spec(request()?)?;
@@ -321,7 +351,7 @@ mod controller_tests {
             if n == 2 {
                 req.fingerprint = None;
             }
-            match plan_launch(req, active.iter(), pending.iter_mut())? {
+            match plan_launch(req, active.iter_mut(), pending.iter_mut())? {
                 LaunchDecision::Start(v, spec) => {
                     spawns += 1;
                     assert_eq!(spawns, 1);
@@ -338,7 +368,8 @@ mod controller_tests {
                     assert!(v.focus_when_ready);
                     active.push(v);
                 }
-                LaunchDecision::Focus(ep) => {
+                LaunchDecision::Focus(viewer) => {
+                    let ep = viewer.control.clone();
                     let server = async {
                         let (client, request) = listener
                             .as_mut()
@@ -363,6 +394,21 @@ mod controller_tests {
         );
         Ok(())
     }
+    #[tokio::test]
+    async fn focus_waits_for_delayed_viewer_socket() -> Result<()> {
+        let ep = build_viewer_launch_spec(connection("127.0.0.1:9910")?)?.control;
+        let server = async {
+            tokio::time::sleep(IPC_TIMEOUT + Duration::from_millis(100)).await;
+            let mut listener = ViewerControlListener::bind_current(ep.clone())?;
+            let (client, request) = listener.accept_request().await?.context("request")?;
+            assert_eq!(request, Request::Focus);
+            client.respond(Response::Ok(Payload::Focused)).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(server, focus(ep.clone()))?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn close_before_kill_only_hung_child_is_killed() -> Result<()> {
         for hung in [false, true] {

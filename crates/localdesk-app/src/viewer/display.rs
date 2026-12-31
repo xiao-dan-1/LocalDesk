@@ -1,6 +1,7 @@
 //! SDL and CUDA-GL presentation, runtime fallback, cursor and OSD composition.
 
 use super::{
+    window::{configure_viewer_window, VIEWER_MIN_HEIGHT, VIEWER_MIN_WIDTH},
     compute_viewport_rect, format_monitor_badge, OverlayPosition, ViewerRedrawState,
     ViewerUiShared,
 };
@@ -101,9 +102,10 @@ impl ViewerDisplay {
         pref: ViewerRenderPref,
     ) -> Result<(Self, String, String)> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if let Some(gl) = try_cuda_gl(pref, || {
+        if let Some(mut gl) = try_cuda_gl(pref, || {
             CudaGlPresenter::new(video, title, win_w, win_h, fullscreen)
         }) {
+            configure_viewer_window(gl.window_mut());
             return Ok((Self::CudaGl(Box::new(gl)), video.current_video_driver().into(), "cuda-gl".into()));
         }
         Self::open_sdl(video, title, win_w, win_h, fullscreen)
@@ -127,6 +129,7 @@ impl ViewerDisplay {
             .accelerated()
             .build()
             .context("create SDL2 accelerated canvas")?;
+        configure_viewer_window(canvas.window_mut());
         if fullscreen {
             if let Err(err) = canvas
                 .window_mut()
@@ -173,7 +176,11 @@ impl ViewerDisplay {
             let (w, h) = window.size();
             let fullscreen = window.fullscreen_state() != sdl2::video::FullscreenType::Off;
             let (mut sdl, _, name) = Self::open_sdl(
-                window.subsystem(), window.title(), w.max(1), h.max(1), fullscreen,
+                window.subsystem(),
+                window.title(),
+                w.max(VIEWER_MIN_WIDTH),
+                h.max(VIEWER_MIN_HEIGHT),
+                fullscreen,
             )?;
             if !fullscreen {
                 let (x, y) = window.position();
@@ -869,14 +876,14 @@ pub(super) fn toggle_one_to_one(
 
 pub(crate) fn fit_window_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w <= max_w && src_h <= max_h {
-        return (src_w.max(320), src_h.max(240));
+        return (src_w.max(VIEWER_MIN_WIDTH), src_h.max(VIEWER_MIN_HEIGHT));
     }
     let scale_w = max_w as f64 / src_w.max(1) as f64;
     let scale_h = max_h as f64 / src_h.max(1) as f64;
     let scale = scale_w.min(scale_h);
     (
-        ((src_w as f64 * scale).round() as u32).max(320),
-        ((src_h as f64 * scale).round() as u32).max(240),
+        ((src_w as f64 * scale).round() as u32).max(VIEWER_MIN_WIDTH),
+        ((src_h as f64 * scale).round() as u32).max(VIEWER_MIN_HEIGHT),
     )
 }
 
