@@ -301,7 +301,7 @@ impl ScreenCapturer for WaylandPipeWireCapturer {
     }
 
     fn is_available(&self) -> bool {
-        self.runtime.available.load(Ordering::Acquire)
+        self.runtime.is_available()
     }
 
     fn availability_state(&self) -> CaptureAvailabilityState {

@@ -264,7 +264,6 @@ pub(super) struct WaylandRuntime {
     pub(super) max_fps: u32,
     pub(super) enable_input: bool,
     pub(super) unattended: bool,
-    pub(super) available: AtomicBool,
     availability_state: AtomicU8,
     pub(super) capture_active: AtomicBool,
     pub(super) sleeping: AtomicBool,
@@ -305,7 +304,6 @@ impl WaylandRuntime {
             max_fps: opts.max_fps.max(1),
             enable_input,
             unattended: opts.unattended,
-            available: AtomicBool::new(false),
             availability_state: AtomicU8::new(CaptureAvailabilityState::PortalNotReady as u8),
             capture_active: AtomicBool::new(true),
             sleeping: AtomicBool::new(false),
@@ -343,7 +341,6 @@ impl WaylandRuntime {
             max_fps: 60,
             enable_input: true,
             unattended: false,
-            available: AtomicBool::new(available),
             availability_state: AtomicU8::new(if available {
                 CaptureAvailabilityState::Ready as u8
             } else {
@@ -380,6 +377,10 @@ impl WaylandRuntime {
         CaptureAvailabilityState::from_u8(self.availability_state.load(Ordering::Acquire))
     }
 
+    pub(super) fn is_available(&self) -> bool {
+        self.availability_state() == CaptureAvailabilityState::Ready
+    }
+
     pub(super) fn invalidate_current(&self, reason: &str) -> bool {
         let gen = self.generation.load(Ordering::Acquire);
         self.invalidate(gen, reason)
@@ -392,11 +393,17 @@ impl WaylandRuntime {
         if self.generation.load(Ordering::Acquire) != gen {
             return false;
         }
-        if !self.available.swap(false, Ordering::AcqRel) {
+        if self
+            .availability_state
+            .compare_exchange(
+                CaptureAvailabilityState::Ready as u8,
+                CaptureAvailabilityState::PortalNotReady as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return false;
-        }
-        if self.availability_state() == CaptureAvailabilityState::Ready {
-            self.set_availability_state(CaptureAvailabilityState::PortalNotReady);
         }
 
         warn!(target: crate::LOG_TARGET,
@@ -456,7 +463,6 @@ impl WaylandRuntime {
             *clip_slot = bundle.clip_set_tx;
         }
         self.set_availability_state(CaptureAvailabilityState::Ready);
-        self.available.store(true, Ordering::Release);
         let (_, cvar) = &*self.latest;
         cvar.notify_all();
         debug!(target: crate::LOG_TARGET, generation = gen, active_node, "installed rebuilt Wayland session bundle");

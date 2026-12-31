@@ -107,6 +107,7 @@ export class Decoder {
         if (this.canvas.width !== displayWidth) this.canvas.width = displayWidth;
         if (this.canvas.height !== displayHeight) this.canvas.height = displayHeight;
         this.metrics.resizes++;
+        this.canvas.dispatchEvent(new Event("localdesk-canvas-resize"));
       }
       this.ctx.drawImage(frame, 0, 0, displayWidth, displayHeight);
       this.metrics.framesRendered++;

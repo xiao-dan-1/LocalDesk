@@ -50,10 +50,10 @@ pub struct DecodedCudaFrame {
     pub height: u32,
     pub sw_pix_fmt: CudaSwPixFmt,
     pub is_full_range: bool,
-    pub cuda_ctx: *mut c_void,
-    pub cuda_stream: *mut c_void,
-    pub plane_ptrs: [u64; 3],
-    pub plane_pitches: [usize; 3],
+    cuda_ctx: *mut c_void,
+    cuda_stream: *mut c_void,
+    plane_ptrs: [u64; 3],
+    plane_pitches: [usize; 3],
     pub capture_us: u64,
 }
 
@@ -73,6 +73,14 @@ impl std::fmt::Debug for DecodedCudaFrame {
             .field("is_full_range", &self.is_full_range)
             .finish()
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl DecodedCudaFrame {
+    pub fn cuda_ctx(&self) -> *mut c_void { self.cuda_ctx }
+    pub fn cuda_stream(&self) -> *mut c_void { self.cuda_stream }
+    pub fn plane_ptr(&self, index: usize) -> u64 { self.plane_ptrs[index] }
+    pub fn plane_pitch(&self, index: usize) -> usize { self.plane_pitches[index] }
 }
 
 /// Decoded video frame returned by [`FfmpegH264Decoder::decode_frame_with_timestamps`](crate::FfmpegH264Decoder::decode_frame_with_timestamps).
@@ -393,7 +401,6 @@ impl CpuFrameConverter {
         };
 
         let row_bytes = w.checked_mul(4).context("BGRA stride overflow")?;
-        i32::try_from(row_bytes)?;
         let out_len = plane_len(row_bytes, h, row_bytes)?;
         let mut out = take_frame_buffer(recycled_bufs, out_len);
 
@@ -417,37 +424,7 @@ impl CpuFrameConverter {
             "444->BGRA",
         )?;
 
-        if (w * 4).is_multiple_of(32) {
-            let dst_slices = [
-                out.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            ];
-            let dst_strides = [row_bytes as i32, 0, 0, 0];
-            // SAFETY: `src` is an FFmpeg-allocated `AVFrame` and `row_bytes` is 32-byte aligned,
-            // so `sws.scale` cannot overshoot `out` (length `h * row_bytes`).
-            unsafe {
-                sws.scale(
-                    src.data.as_ptr().cast(),
-                    src.linesize.as_ptr(),
-                    0,
-                    src.height,
-                    dst_slices.as_ptr(),
-                    dst_strides.as_ptr(),
-                )?;
-            }
-        } else {
-            // Unaligned width: scale into an FFmpeg-padded `AVFrame` first so SIMD `sws_scale`
-            // tail writes never overflow tight heap `Vec<u8>`.
-            let mut tmp_dst = AVFrame::new();
-            tmp_dst.set_width(src.width);
-            tmp_dst.set_height(src.height);
-            tmp_dst.set_format(ffi::AV_PIX_FMT_BGRA);
-            tmp_dst.get_buffer(32)?;
-            sws.scale_frame(src, 0, src.height, &mut tmp_dst)?;
-            copy_av_plane(&tmp_dst, 0, row_bytes, h, &mut out)?;
-        }
+        scale_frame_to_tight_bgra(sws, src, &mut out, row_bytes, h)?;
         Ok((out, "swscale_bgra"))
     }
 
@@ -533,6 +510,51 @@ fn av_plane(src: &AVFrame, plane: usize, width: usize, height: usize) -> Result<
     // SAFETY: FFmpeg owns the decoded frame, and the positive stride and row span
     // above cover exactly the active pixels up to and including the last row.
     Ok(YuvPlane { data: unsafe { slice::from_raw_parts(ptr, len) }, stride })
+}
+
+pub(super) fn scale_frame_to_tight_bgra(
+    sws: &mut SwsContext,
+    src: &AVFrame,
+    out: &mut [u8],
+    row_bytes: usize,
+    height: usize,
+) -> Result<()> {
+    let stride = i32::try_from(row_bytes).context("BGRA stride exceeds FFmpeg limit")?;
+    if row_bytes == 0 || height == 0 || usize::try_from(src.height)? != height
+        || usize::try_from(src.width)?.checked_mul(4) != Some(row_bytes)
+    {
+        bail!("BGRA output dimensions do not match source");
+    }
+    let needed = row_bytes.checked_mul(height).context("BGRA output overflow")?;
+    if out.len() < needed {
+        bail!("short BGRA output");
+    }
+    if row_bytes.is_multiple_of(32) {
+        let mut dst_slices = [std::ptr::null_mut(); 4];
+        dst_slices[0] = out.as_mut_ptr();
+        let dst_strides = [stride, 0, 0, 0];
+        // SAFETY: the destination is the checked slice for this same-size conversion.
+        // The aligned stride keeps SIMD tail stores within the last row.
+        unsafe {
+            sws.scale(
+                src.data.as_ptr().cast(),
+                src.linesize.as_ptr(),
+                0,
+                src.height,
+                dst_slices.as_ptr(),
+                dst_strides.as_ptr(),
+            )?;
+        }
+    } else {
+        let mut tmp_dst = AVFrame::new();
+        tmp_dst.set_width(src.width);
+        tmp_dst.set_height(src.height);
+        tmp_dst.set_format(ffi::AV_PIX_FMT_BGRA);
+        tmp_dst.get_buffer(32)?;
+        sws.scale_frame(src, 0, src.height, &mut tmp_dst)?;
+        copy_av_plane(&tmp_dst, 0, row_bytes, height, out)?;
+    }
+    Ok(())
 }
 
 pub(super) fn copy_av_plane(src: &AVFrame, i: usize, w: usize, h: usize, dst: &mut [u8]) -> Result<()> {

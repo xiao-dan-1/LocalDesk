@@ -215,6 +215,19 @@ struct CachedDmaBufMap {
     len: usize,
 }
 
+extern "C" {
+    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+}
+
+impl Drop for CachedDmaBufMap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.ptr != usize::MAX as *mut std::ffi::c_void {
+            // SAFETY: this entry owns exactly one successful mmap of `len` bytes.
+            unsafe { let _ = munmap(self.ptr, self.len); }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DmaBufMapCache {
     maps: HashMap<RawFd, CachedDmaBufMap>,
@@ -260,29 +273,11 @@ impl DmaBufMapCache {
     }
 
     pub(super) fn remove(&mut self, fd: RawFd) {
-        extern "C" {
-            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
-        }
-        if let Some(entry) = self.maps.remove(&fd) {
-            if !entry.ptr.is_null() && entry.ptr != usize::MAX as *mut std::ffi::c_void {
-                unsafe {
-                    let _ = munmap(entry.ptr, entry.len);
-                }
-            }
-        }
+        let _ = self.maps.remove(&fd);
     }
 
     pub(super) fn clear(&mut self) {
-        extern "C" {
-            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
-        }
-        for (_, entry) in self.maps.drain() {
-            if !entry.ptr.is_null() && entry.ptr != usize::MAX as *mut std::ffi::c_void {
-                unsafe {
-                    let _ = munmap(entry.ptr, entry.len);
-                }
-            }
-        }
+        self.maps.clear();
     }
 }
 

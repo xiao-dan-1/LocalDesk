@@ -736,7 +736,8 @@ mod tests {
 
         let identity = HostIdentity::generate()
             .unwrap()
-            .with_token("135790".to_string());
+            .with_token("135790".to_string())
+            .unwrap();
         let host_info = HostInfo {
             host_name: "dgram-cancel-host".to_string(),
             width: 1280,

@@ -283,7 +283,7 @@ async fn tofu_connect_pins_fingerprint_and_rejects_changed_cert() {
     sess1.close("done");
 
     // Reconnecting with a different host certificate against the pinned fingerprint fails.
-    let identity2 = HostIdentity::generate().expect("generate identity 2").with_token(token.clone());
+    let identity2 = HostIdentity::generate().expect("generate identity 2").with_token(token.clone()).expect("valid token");
     assert_ne!(identity2.fingerprint_sha256, pinned_fp);
     let host2 = QuicHost::bind(
         localhost_any(),

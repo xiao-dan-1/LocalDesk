@@ -140,13 +140,7 @@ pub async fn prepare_host(opts: HostOptions) -> Result<PreparedHost> {
     let identity = if opts.ephemeral {
         let base = HostIdentity::generate().context("generate ephemeral host TLS identity")?;
         match opts.token_override {
-            Some(tok) => {
-                let trimmed = tok.trim().to_string();
-                if trimmed.is_empty() {
-                    bail!("--token must not be empty");
-                }
-                base.with_token(trimmed)
-            }
+            Some(tok) => base.with_token(tok).context("invalid ephemeral pairing token")?,
             None => base,
         }
     } else if let Some(cfg_dir) = localdesk_transport::default_config_dir() {

@@ -473,13 +473,13 @@ impl Resources {
 
 struct MappedInput<'a, D: Operations> {
     ops: &'a D,
-    input: Handle,
+    input: Option<Handle>,
 }
 
 impl<'a, D: Operations> MappedInput<'a, D> {
     fn map(ops: &'a D, handle: Handle) -> Result<Self> {
         let (input, format) = ops.map(handle)?;
-        let guard = Self { ops, input };
+        let guard = Self { ops, input: Some(input) };
         ensure!(format == BGRA, "unexpected mapped NVENC format");
         Ok(guard)
     }
@@ -490,20 +490,27 @@ impl<'a, D: Operations> MappedInput<'a, D> {
             ops: self.ops,
             output,
             data,
+            armed: true,
         })
     }
 
     fn unmap(self) -> Result<()> {
-        let result = self.ops.unmap(self.input);
-        // A failed release retires the session. Never retry the same handle.
-        std::mem::forget(self);
-        result
+        let mut this = self;
+        let input = this.input.take().context("mapped input already released")?;
+        // Taking the handle disarms Drop exactly once, even when unmap reports an error.
+        this.ops.unmap(input)
+    }
+
+    fn handle(&self) -> Result<Handle> {
+        self.input.context("mapped input already released")
     }
 }
 
 impl<D: Operations> Drop for MappedInput<'_, D> {
     fn drop(&mut self) {
-        cleanup(self.ops.unmap(self.input));
+        if let Some(input) = self.input.take() {
+            cleanup(self.ops.unmap(input));
+        }
     }
 }
 
@@ -511,6 +518,7 @@ struct LockedBitstream<'a, D: Operations> {
     ops: &'a D,
     output: Handle,
     data: &'a Lock,
+    armed: bool,
 }
 
 impl<D: Operations> LockedBitstream<'_, D> {
@@ -528,15 +536,17 @@ impl<D: Operations> LockedBitstream<'_, D> {
     }
 
     fn unlock(self) -> Result<()> {
-        let result = self.ops.unlock(self.output);
-        std::mem::forget(self);
-        result
+        let mut this = self;
+        this.armed = false;
+        this.ops.unlock(this.output)
     }
 }
 
 impl<D: Operations> Drop for LockedBitstream<'_, D> {
     fn drop(&mut self) {
-        cleanup(self.ops.unlock(self.output));
+        if self.armed {
+            cleanup(self.ops.unlock(self.output));
+        }
     }
 }
 
@@ -544,7 +554,7 @@ impl<D: Operations, I, B> Ready<D, I, B> {
     fn submit(&mut self, handle: Handle, p: &mut Picture) -> Result<(Bytes, bool)> {
         let ops = &self.encoder.session.0;
         let mapped = MappedInput::map(ops, handle)?;
-        p.input = mapped.input.as_ptr();
+        p.input = mapped.handle()?.as_ptr();
         p.output = self.output.handle.as_ptr();
         p.format = BGRA;
         let pts = p.pts;

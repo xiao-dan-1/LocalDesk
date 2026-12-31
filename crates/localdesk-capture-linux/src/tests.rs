@@ -100,10 +100,10 @@ use tokio::sync::mpsc;
     fn invalidation_deduplicates_and_ignores_stale_generation() {
         let rt = WaylandRuntime::new_for_test(2, true);
         assert!(!rt.invalidate(1, "stale old gen"));
-        assert!(rt.available.load(Ordering::Acquire));
+        assert!(rt.is_available());
 
         assert!(rt.invalidate(2, "Session::Closed"));
-        assert!(!rt.available.load(Ordering::Acquire));
+        assert!(!rt.is_available());
         assert!(!rt.invalidate(2, "duplicate input failure"));
     }
 
@@ -170,7 +170,9 @@ use tokio::sync::mpsc;
         injector.runtime.generation.fetch_add(1, Ordering::AcqRel);
         let mut new = input_channel(&injector);
         assert!(injector.inject(&key(true)).is_err());
-        injector.runtime.available.store(true, Ordering::Release);
+        injector
+            .runtime
+            .set_availability_state(CaptureAvailabilityState::Ready);
 
         // Host retries individual releases before calling the injector's bulk cleanup.
         injector.inject(&key(false)).unwrap();
@@ -616,7 +618,7 @@ use tokio::sync::mpsc;
 
         apply_prepare_for_sleep(&rt, true);
         assert!(rt.sleeping.load(Ordering::Acquire));
-        assert!(!rt.available.load(Ordering::Acquire));
+        assert!(!rt.is_available());
         assert_eq!(
             rt.availability_state(),
             CaptureAvailabilityState::PortalNotReady

@@ -1,6 +1,6 @@
 use crate::{
     input::{run_control_writer, ControlTx, QueuedControl, VideoSignal},
-    is_non_retryable_connect_error,
+    classify_connect_error,
     reads::InFlightVideoReads,
     receive::VideoReceiver,
     state::{lock_unpoison, ConnectedSession, RemoteCursorState, SessionState},
@@ -67,7 +67,7 @@ pub fn parse_welcome_info(welcome: ControlMsg, fallback_label: &str) -> Result<W
             },
             encoder_name,
         ),
-        _ => bail!("unexpected welcome message"),
+        _ => bail!(localdesk_transport::ConnectFailure::Protocol),
     };
     // Legacy desktop labels are used only by video consumers.
     let (host_codec, stream_chroma) = match video {
@@ -583,11 +583,7 @@ impl ClientSessionEngine {
                             monitors,
                             active_index,
                         });
-                        {
-                            let mut guard = lock_unpoison(&cursor_ctrl_rx);
-                            guard.visible = false;
-                            guard.dirty = true;
-                        }
+                        lock_unpoison(&cursor_ctrl_rx).hide();
                         info!(target: super::LOG_TARGET, count, active_index, "updated remote host monitor list");
                         latest_ctrl_rx.on_event(SessionEvent::Wake);
                     }
@@ -900,7 +896,7 @@ impl ClientSessionEngine {
                     DisconnectKind::EvictedByTakeover => {
                         warn!(target: super::LOG_TARGET, "viewer session evicted by another viewer takeover; not reconnecting");
                     }
-                    DisconnectKind::AuthRejected | DisconnectKind::ProtocolError => {
+                    DisconnectKind::AuthRejected | DisconnectKind::KnownHostStore | DisconnectKind::ProtocolError => {
                         warn!(target: super::LOG_TARGET, ?kind, "viewer session terminated without reconnect");
                     }
                     DisconnectKind::LocalClose => {
@@ -1013,10 +1009,11 @@ impl ClientSessionEngine {
                         break;
                     }
                     Err(err) => {
-                        if is_non_retryable_connect_error(&err) {
+                        let kind = classify_connect_error(&err);
+                        if !kind.is_retryable() {
                             warn!(target: super::LOG_TARGET, error = %err, "non-retryable reconnect failure; stopping");
                             shared.mark_closed();
-                            publish(SupervisorEvent::Stopped(DisconnectKind::AuthRejected), &cur_info).await;
+                            publish(SupervisorEvent::Stopped(kind), &cur_info).await;
                             break 'supervisor;
                         }
                         warn!(target: super::LOG_TARGET, attempt, error = %err, "reconnect attempt failed; backing off");

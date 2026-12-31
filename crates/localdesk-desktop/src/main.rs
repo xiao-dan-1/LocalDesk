@@ -18,11 +18,12 @@ use localdesk_control::{
     ipc::{send_desktop_activate, ControlEndpoint, DesktopActivationListener, IpcError},
 };
 use state::{Action, Effect, Model, Page};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tray::{Event, Events, Tray};
 #[derive(Default, Clone)]
 struct Options {
+    help: bool,
     ipc: Option<String>,
     host: Option<String>,
     minimized: bool,
@@ -52,10 +53,8 @@ impl Options {
                     opts.probe = Some(args.next().context("缺少截图目录")?.into());
                 }
                 "--help" | "-h" => {
-                    println!(
-                        "localdesk-desktop [--start-minimized] [--ipc PATH] [--host-ipc PATH] [--smoke-probe-dir DIR] [--smoke-theme light|dark]"
-                    );
-                    std::process::exit(0)
+                    opts.help = true;
+                    break;
                 }
                 _ => bail!("未知参数，请查看 --help"),
             }
@@ -69,6 +68,12 @@ impl Options {
 
 fn main() -> Result<()> {
     let opts = Options::parse()?;
+    if opts.help {
+        println!(
+            "localdesk-desktop [--start-minimized] [--ipc PATH] [--host-ipc PATH] [--smoke-probe-dir DIR] [--smoke-theme light|dark]"
+        );
+        return Ok(());
+    }
     let endpoint = match opts.ipc.clone() {
         Some(p) => ControlEndpoint::custom(p),
         None => ControlEndpoint::default_desktop_endpoint()?,
@@ -133,11 +138,15 @@ fn main() -> Result<()> {
     });
     #[cfg(windows)]
     let available = true;
+    let smoke_failed = Arc::new(AtomicBool::new(false));
     if opts.probe.is_some() {
-        std::thread::spawn(|| {
+        let smoke_failed = smoke_failed.clone();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(12));
             eprintln!("smoke timeout");
-            std::process::exit(99)
+            smoke_failed.store(true, Ordering::Release);
+            let _ = tx.send(Event::Act(Action::Exit));
         });
     }
     // ksni owns a blocking service thread. Let zbus select its async-io
@@ -173,6 +182,9 @@ fn main() -> Result<()> {
     server.abort();
     let _ = rt.block_on(server);
     result?;
+    if smoke_failed.load(Ordering::Acquire) {
+        bail!("smoke probe timed out");
+    }
     Ok(())
 }
 
@@ -703,8 +715,9 @@ impl App {
                             tofu: false,
                             persist_known_host: true,
                         };
+                        let mut password = password;
                         localdesk_session::run_unlock_with_password(opts, move |_| {
-                            Ok(password.0.clone())
+                            Ok(std::mem::take(&mut password.0))
                         })
                         .await
                         .map(|_| ())

@@ -9,14 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-pub(crate) struct PasswordScrub<'a>(pub(crate) &'a mut str);
-
-impl Drop for PasswordScrub<'_> {
-    fn drop(&mut self) {
-        localdesk_proto::zeroize_volatile_str(self.0);
-    }
-}
-
 pub(super) enum UnlockPrecheck {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NotLocked,

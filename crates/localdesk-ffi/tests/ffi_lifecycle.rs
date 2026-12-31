@@ -151,7 +151,7 @@ async fn open(consumer: Consumer, rx: &mut Rx) -> (QuicHost, HostSession, Arc<Ff
     (h, session, c)
 }
 const KEY: &[u8] = &[
-    0, 0, 0, 1, 103, 100, 0, 42, 0, 0, 1, 104, 1, 0, 0, 1, 101, 8,
+    0, 0, 0, 1, 103, 100, 0, 42, 0xac, 0xd9, 0, 0, 1, 104, 1, 0, 0, 1, 101, 8,
 ];
 async fn send(s: &HostSession, seq: u64, key: bool) {
     let payload = if key { KEY } else { &[0, 0, 1, 65, 2] };

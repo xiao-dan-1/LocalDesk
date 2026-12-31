@@ -94,10 +94,11 @@ impl<R: AsyncRead + Unpin> Messages<R> {
             let mut mask = [0;4];
             self.reader.read_exact(&mut mask).await?;
             // Never reserve more than one bounded chunk ahead of the peer.
-            // Full chunks are multiples of four, so the mask phase resets.
+            const CHUNK: usize = 256 * 1024;
+            const _: () = assert!(CHUNK.is_multiple_of(4));
             let mut remaining = len;
             while remaining > 0 {
-                let chunk = remaining.min(256 * 1024);
+                let chunk = remaining.min(CHUNK);
                 let start = data.len();
                 data.try_reserve_exact(chunk)?;
                 data.resize(start + chunk, 0);

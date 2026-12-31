@@ -949,15 +949,15 @@ impl Desktop<'_> {
             cursor_snap.shape.as_deref(),
             overlay_pos,
         ) {
-            (true, Some(bmp), Some(position)) => Some(GlCursorOverlay {
-                shape_version: cursor_snap.shape_version,
-                width: bmp.width,
-                height: bmp.height,
-                rgba: &bmp.rgba,
-                hotspot_x: bmp.hotspot_x,
-                hotspot_y: bmp.hotspot_y,
+            (true, Some(bmp), Some(position)) => GlCursorOverlay::new(
+                cursor_snap.shape_version,
+                bmp.width,
+                bmp.height,
+                &bmp.rgba,
+                bmp.hotspot_x,
+                bmp.hotspot_y,
                 position,
-            }),
+            ),
             _ => None,
         };
 

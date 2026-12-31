@@ -17,10 +17,13 @@ extern "C" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetSystemDirectoryA(path: *mut u8, size: u32) -> u32;
-    fn LoadLibraryA(path: *const c_char) -> Handle;
+    fn LoadLibraryExA(path: *const c_char, file: *mut c_void, flags: u32) -> Handle;
     fn GetProcAddress(lib: Handle, name: *const c_char) -> Handle;
     fn FreeLibrary(lib: Handle) -> i32;
 }
+
+#[cfg(windows)]
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 // GetSystemDirectoryA returns the length without the terminator on success,
 // or the required buffer size including the terminator on truncation.
@@ -95,7 +98,13 @@ impl Library {
             let len = unsafe { GetSystemDirectoryA(path.as_mut_ptr(), path.len() as u32) };
             let path = system_dll_path(&mut path, len as usize, name)?;
             // Never search the executable directory or the current directory.
-            unsafe { LoadLibraryA(path.as_ptr().cast()) }
+            unsafe {
+                LoadLibraryExA(
+                    path.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            }
         };
         ensure!(!handle.is_null(), "cannot open {name:?}");
         Ok(Self(handle))

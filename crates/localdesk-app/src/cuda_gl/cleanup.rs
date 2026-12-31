@@ -80,7 +80,7 @@ impl Cleanup for Device<'_> {
                 (self.cuda.graphics_unmap_resources)(
                     handles.len() as u32,
                     handles.as_mut_ptr(),
-                    source.cuda_stream,
+                    source.cuda_stream(),
                 )
             },
             "cuGraphicsUnmapResources(drain)",
@@ -89,7 +89,7 @@ impl Cleanup for Device<'_> {
 
     fn sync(&self, source: &Self::Source) -> Result<()> {
         check_cu(
-            unsafe { (self.cuda.stream_synchronize)(source.cuda_stream) },
+            unsafe { (self.cuda.stream_synchronize)(source.cuda_stream()) },
             "cuStreamSynchronize(drain)",
         )
     }

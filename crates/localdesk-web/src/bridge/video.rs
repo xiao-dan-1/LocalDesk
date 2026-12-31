@@ -67,7 +67,7 @@ mod tests {
     fn packet(key: bool, inline: bool, width: u32) -> EncodedPacket {
         let mut data = Vec::new();
         if inline {
-            data.extend([0, 0, 1, 103, 100, 0, 42, 0, 0, 1, 104, 1]);
+            data.extend([0, 0, 1, 103, 100, 0, 42, 0xac, 0xd9, 0, 0, 1, 104, 1]);
         }
         data.extend([0, 0, 1, if key { 101 } else { 65 }, 3]);
         EncodedPacket {
@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(next(), None);
         let mut changed = packet(true, true, 1920);
         let mut data = changed.payload.to_vec();
-        data.insert(7, 1);
+        data[8] ^= 1;
         changed.payload = data.into();
         changed.header.payload_len = changed.payload.len() as u32;
         assert!(matches!(sink.on_packet(1, changed).await, Consumed));

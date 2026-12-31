@@ -461,7 +461,7 @@ mod tests {
     }
     #[test]
     fn mdns_packet_has_only_public_fields() -> Result<()> {
-        let id = crate::HostIdentity::generate()?.with_token("TOKEN_CANARY_7834".into());
+        let id = crate::HostIdentity::generate()?.with_token("TOKEN_CANARY_7834".into())?;
         let mut service = sample()?;
         service.short_fingerprint = ShortFingerprint::new(&id.fingerprint_sha256[..12])?;
         let bytes = service.packet(120)?;

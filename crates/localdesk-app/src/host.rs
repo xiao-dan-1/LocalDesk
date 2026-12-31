@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::info;
-pub(crate) use unlock::PasswordScrub;
+pub(crate) use crate::PasswordScrub;
 
 // Keep the original host target for tracing filters across submodules.
 const LOG_TARGET: &str = module_path!();

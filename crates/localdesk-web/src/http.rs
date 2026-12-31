@@ -74,8 +74,19 @@ impl Sessions {
 }
 
 struct Tab {
+    cookie: Hash,
     replace: oneshot::Sender<()>,
     done: JoinHandle<()>,
+}
+
+impl Tab {
+    async fn stop(mut self) {
+        let _ = self.replace.send(());
+        if timeout(DEADLINE, &mut self.done).await.is_err() {
+            self.done.abort();
+            let _ = self.done.await;
+        }
+    }
 }
 
 struct Site {
@@ -230,13 +241,20 @@ impl Server {
         }
         let key = request.header("sec-websocket-key");
         let handshake = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",ws::websocket_accept(key));
-        stream.write_all(handshake.as_bytes()).await?;
-        stream.flush().await?;
+        timeout(DEADLINE, async {
+            stream.write_all(handshake.as_bytes()).await?;
+            stream.flush().await
+        }).await??;
         let (read, write) = tokio::io::split(stream);
         let mut active = self.active.lock().await;
+        let cookie = request.cookie();
+        if matches!(self.policy.auth, WebAuthPolicy::LanAccessCookie { .. })
+            && !self.sessions.lock().await.contains(&cookie, Instant::now())
+        {
+            return Ok(());
+        }
         if let Some(old) = active.take() {
-            let _ = old.replace.send(());
-            let _ = old.done.await;
+            old.stop().await;
         }
         let (replace, signal) = oneshot::channel();
         let done = tokio::spawn(bridge::run(
@@ -246,7 +264,7 @@ impl Server {
             write,
             signal,
         ));
-        *active = Some(Tab { replace, done });
+        *active = Some(Tab { cookie, replace, done });
         Ok(())
     }
 
@@ -286,7 +304,11 @@ impl Server {
                     return Ok(forbidden());
                 }
                 if path == "/logout" {
+                    let mut active = self.active.lock().await;
                     self.sessions.lock().await.revoke(&cookie);
+                    if let Some(tab) = active.take_if(|tab| constant_time_eq(&tab.cookie, &cookie)) {
+                        tab.stop().await;
+                    }
                     Response::ok("text/plain", "").with_header(format!(
                         "Set-Cookie: {COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"
                     ))
@@ -464,15 +486,21 @@ impl Response {
 }
 
 fn index_html(token: &str, mode: &str) -> String {
-    let html = include_str!("../assets/index.html").replace("__WS_TOKEN__", token);
-    if html.contains("__AUTH_MODE__") {
-        html.replace("__AUTH_MODE__", mode)
-    } else {
-        html.replace(
-            "</head>",
-            &format!("<meta name=\"localdesk-auth-mode\" content=\"{mode}\">\n</head>"),
-        )
+    const INDEX: &str = include_str!("../assets/index.html");
+    const fn has_marker(html: &[u8], marker: &[u8]) -> bool {
+        let mut i = 0;
+        while i + marker.len() <= html.len() {
+            let mut j = 0;
+            while j < marker.len() && html[i + j] == marker[j] {
+                j += 1;
+            }
+            if j == marker.len() { return true; }
+            i += 1;
+        }
+        false
     }
+    const _: () = assert!(has_marker(INDEX.as_bytes(), b"__AUTH_MODE__"));
+    INDEX.replace("__AUTH_MODE__", mode).replace("__WS_TOKEN__", token)
 }
 
 fn static_asset(path: &str) -> Option<(&'static str, &'static str)> {

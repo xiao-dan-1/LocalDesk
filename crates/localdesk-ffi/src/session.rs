@@ -5,7 +5,7 @@ use crate::{
 };
 use localdesk_proto::{unix_now_us, ClientCapabilities, ControlMsg, PointerAction};
 use localdesk_session::{
-    connect_with_store, is_non_retryable_connect_error,
+    connect_with_store, classify_connect_error,
     mailbox::Transition,
     parse_welcome_info,
     state::{lock_unpoison, SessionState},
@@ -52,12 +52,28 @@ impl Workers {
 }
 
 #[derive(Default)]
+enum ConnectionPhase {
+    #[default]
+    Connecting,
+    Connected(ClientSessionHandle),
+    Reconnecting(String),
+    Closed,
+}
+#[derive(Default)]
 struct Control {
-    handle: Option<ClientSessionHandle>,
+    phase: ConnectionPhase,
     backgrounded: bool,
-    closed: bool,
-    banner: Option<String>,
-    store_failed: bool,
+}
+impl Control {
+    fn handle(&self) -> Option<&ClientSessionHandle> {
+        match &self.phase {
+            ConnectionPhase::Connected(handle) => Some(handle),
+            _ => None,
+        }
+    }
+    fn closed(&self) -> bool {
+        matches!(self.phase, ConnectionPhase::Closed)
+    }
 }
 struct Shared {
     lifecycle: SessionState,
@@ -107,7 +123,7 @@ impl SupervisedSession for Supervisor {
         self.shared.mailbox.pause(c.backgrounded);
         let (engine, ()) =
             ClientSessionEngine::connect_once(session, info, state.clone(), generation, |handle| {
-                if c.closed {
+                if c.closed() {
                     handle.close();
                 } else if c.backgrounded {
                     handle.set_streaming_paused(true);
@@ -123,9 +139,8 @@ impl SupervisedSession for Supervisor {
                     (),
                 )
             });
-        if !c.closed {
-            c.handle = Some(engine.handle.clone());
-            c.banner = None;
+        if !c.closed() {
+            c.phase = ConnectionPhase::Connected(engine.handle.clone());
         }
         engine
     }
@@ -141,12 +156,8 @@ impl SupervisedSession for Supervisor {
             ),
             SupervisorEvent::Stopped(kind) => {
                 let mut c = lock_unpoison(&self.shared.control);
-                c.closed = true;
-                let kind = if c.store_failed {
-                    FfiDisconnectKind::KnownHostStore
-                } else {
-                    kind.into()
-                };
+                c.phase = ConnectionPhase::Closed;
+                let kind = kind.into();
                 (Transition::Ended, FfiSessionEvent::Ended { kind })
             }
         };
@@ -166,17 +177,20 @@ impl SupervisedSession for Supervisor {
             .lifecycle
             .close_flag()
             .store(true, Ordering::Release);
-        lock_unpoison(&self.shared.control).handle.take();
+        lock_unpoison(&self.shared.control).phase = ConnectionPhase::Closed;
         self.shared.mailbox.pause(true);
     }
     fn enter_reconnecting(&self, banner: &str) {
         let mut c = lock_unpoison(&self.shared.control);
-        c.handle = None;
-        c.banner = Some(banner.into());
+        if !c.closed() {
+            c.phase = ConnectionPhase::Reconnecting(banner.into());
+        }
         self.shared.mailbox.pause(true);
     }
     fn update_reconnect_banner(&self, banner: String) {
-        lock_unpoison(&self.shared.control).banner = Some(banner);
+        if let ConnectionPhase::Reconnecting(current) = &mut lock_unpoison(&self.shared.control).phase {
+            *current = banner;
+        }
     }
     async fn reconnect(&self) -> anyhow::Result<(ClientSession, ControlMsg)> {
         // A resume also wakes the watch waiter. Consume any permit for this
@@ -193,16 +207,6 @@ impl SupervisedSession for Supervisor {
             &self.store,
         )
         .await
-        .map_err(|err| {
-            if err.is::<FfiError>() {
-                // Report persistence failure distinctly while signalling a non-retryable
-                // connection configuration error to the shared supervisor.
-                lock_unpoison(&self.shared.control).store_failed = true;
-                err.context(localdesk_session::SessionConfigError::InvalidTarget)
-            } else {
-                err
-            }
-        })
     }
     fn decoder(&self, _: &WelcomeInfo) -> anyhow::Result<()> {
         Ok(())
@@ -234,14 +238,8 @@ impl Supervisor {
             match result.and_then(|(s, w)| Ok((s, parse_welcome_info(w, "mobile")?))) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let kind = if e.is::<FfiError>() {
-                        FfiDisconnectKind::KnownHostStore
-                    } else if is_non_retryable_connect_error(&e) {
-                        FfiDisconnectKind::AuthRejected
-                    } else {
-                        FfiDisconnectKind::Recoverable
-                    };
-                    lock_unpoison(&shared.control).closed = true;
+                    let kind = classify_connect_error(&e).into();
+                    lock_unpoison(&shared.control).phase = ConnectionPhase::Closed;
                     shared
                         .mailbox
                         .transition(Transition::Ended, FfiSessionEvent::Ended { kind })
@@ -273,7 +271,7 @@ pub struct FfiSessionClient {
 impl FfiSessionClient {
     fn with_handle(&self, send: impl FnOnce(&ClientSessionHandle) -> bool) -> bool {
         let c = lock_unpoison(&self.shared.control);
-        !c.closed && !c.backgrounded && c.handle.as_ref().is_some_and(send)
+        !c.backgrounded && c.handle().is_some_and(send)
     }
 }
 
@@ -348,7 +346,7 @@ impl FfiSessionClient {
                     let _ = ready.send(Err(FfiError::Internal(e.to_string())));
                 }
             }
-            lock_unpoison(&shared.control).closed = true;
+            lock_unpoison(&shared.control).phase = ConnectionPhase::Closed;
             shared.mailbox.close(false);
         })?;
         started
@@ -404,7 +402,10 @@ impl FfiSessionClient {
     }
 
     pub fn set_streaming_paused(&self, paused: bool) -> bool {
-        self.with_handle(|h| h.set_streaming_paused(paused))
+        self.with_handle(|h| {
+            self.shared.mailbox.pause(paused);
+            h.set_streaming_paused(paused)
+        })
     }
 
     pub fn request_recovery(&self, after_seq: Option<u64>) -> bool {
@@ -430,14 +431,11 @@ impl FfiSessionClient {
     }
     pub fn phase(&self) -> FfiSessionPhase {
         let c = lock_unpoison(&self.shared.control);
-        if c.closed {
-            FfiSessionPhase::Closed
-        } else if let Some(h) = &c.handle {
-            map_phase(h.phase())
-        } else if let Some(b) = &c.banner {
-            FfiSessionPhase::Reconnecting { banner: b.clone() }
-        } else {
-            FfiSessionPhase::Connecting
+        match &c.phase {
+            ConnectionPhase::Closed => FfiSessionPhase::Closed,
+            ConnectionPhase::Connected(h) => map_phase(h.phase()),
+            ConnectionPhase::Reconnecting(banner) => FfiSessionPhase::Reconnecting { banner: banner.clone() },
+            ConnectionPhase::Connecting => FfiSessionPhase::Connecting,
         }
     }
     pub fn snapshot_stats(&self) -> FfiSessionStats {
@@ -446,7 +444,7 @@ impl FfiSessionClient {
             ffi_frames_dropped_slow_consumer: self.shared.mailbox.dropped(),
             ..Default::default()
         };
-        if let Some(h) = &c.handle {
+        if let Some(h) = c.handle() {
             let s = h.snapshot_stats();
             stats.frames_received = s.counters.frames_received;
             stats.idr_frames = s.counters.idr_frames;
@@ -463,22 +461,21 @@ impl FfiSessionClient {
     }
     pub fn enter_background(&self) -> bool {
         let mut c = lock_unpoison(&self.shared.control);
-        if c.closed {
+        if c.closed() {
             return false;
         }
         c.backgrounded = true;
         let _ = self.shared.foreground_tx.send(false);
         self.shared.mailbox.pause(true);
-        if c.banner.is_some() {
+        if matches!(c.phase, ConnectionPhase::Reconnecting(_)) {
             self.shared.reconnect_wake.notify_one();
         }
-        c.handle
-            .as_ref()
+        c.handle()
             .is_none_or(|h| h.release_all_inputs() && h.set_streaming_paused(true))
     }
     pub fn enter_foreground(&self) -> bool {
         let mut c = lock_unpoison(&self.shared.control);
-        if c.closed {
+        if c.closed() {
             return false;
         }
         // A background transition lets the native consumer discard its
@@ -489,10 +486,10 @@ impl FfiSessionClient {
         c.backgrounded = false;
         let _ = self.shared.foreground_tx.send(true);
         self.shared.mailbox.pause(false);
-        if c.banner.is_some() {
+        if matches!(c.phase, ConnectionPhase::Reconnecting(_)) {
             self.shared.reconnect_wake.notify_one();
         }
-        c.handle.as_ref().is_none_or(|h| {
+        c.handle().is_none_or(|h| {
             let resumed = h.set_streaming_paused(false);
             let _ = h.ping(unix_now_us());
             resumed
@@ -500,7 +497,7 @@ impl FfiSessionClient {
     }
     pub fn reconnect_now(&self) -> bool {
         let c = lock_unpoison(&self.shared.control);
-        if c.closed || c.backgrounded || c.handle.is_some() || c.banner.is_none() {
+        if c.backgrounded || !matches!(c.phase, ConnectionPhase::Reconnecting(_)) {
             return false;
         }
         self.shared.reconnect_wake.notify_one();
@@ -518,11 +515,13 @@ impl FfiSessionClient {
                 .close_flag()
                 .store(true, Ordering::Release);
             self.shared.mailbox.close(true);
-            if c.closed {
+            if c.closed() {
                 return;
             }
-            c.closed = true;
-            c.handle.take()
+            match std::mem::replace(&mut c.phase, ConnectionPhase::Closed) {
+                ConnectionPhase::Connected(handle) => Some(handle),
+                _ => None,
+            }
         };
         if let Some(h) = handle {
             if h.release_all_inputs() {

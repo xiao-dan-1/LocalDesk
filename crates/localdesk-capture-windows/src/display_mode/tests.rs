@@ -208,7 +208,13 @@ fn restore_guards_manual_change_and_cleanup() -> Result<()> {
     let mut c = controller("");
     c.match_resolution(1920, 1080)?;
     c.api.fail = "apply";
-    assert!(c.restore_resolution().is_err());
+    c.watchdog.fail = "disarm";
+    assert_eq!(c.restore_resolution().unwrap_err().to_string(), "apply");
+    assert!(c.is_active());
+    assert!(!c.api.events.borrow().contains(&"disarm"));
+    c.api.fail = "";
+    c.watchdog.fail = "";
+    assert!(c.restore_resolution()?);
     assert!(!c.is_active());
     assert_eq!(c.api.events.borrow().last(), Some(&"disarm"));
     Ok(())

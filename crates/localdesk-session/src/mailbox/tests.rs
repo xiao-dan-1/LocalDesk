@@ -108,7 +108,7 @@ async fn lifecycle_backpressure() {
 
 fn push(q: &mut State, seq: u64, key: bool, width: u32) {
     let payload = if key {
-        vec![0, 0, 1, 103, 100, 0, 42, 0, 0, 1, 104, 1, 0, 0, 1, 101, 8]
+        vec![0, 0, 1, 103, 100, 0, 42, 0xac, 0xd9, 0, 0, 1, 104, 1, 0, 0, 1, 101, 8]
     } else {
         vec![0, 0, 1, 65, 8]
     };

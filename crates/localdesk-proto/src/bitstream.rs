@@ -207,12 +207,10 @@ pub fn build_avcc_description(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
     // ISO/IEC 14496-15 §5.3.3.1.2: High profiles carry the optional chroma/bit-depth
     // extension. ffmpeg writes 4:2:0 + 8-bit + no SPS-ext bytes (fd f8 f8 00).
     if matches!(sps[1], 100 | 110 | 122 | 144 | 244) {
-        let extension = match avc_extension(&sps[4..]) {
-            Ok(fields) => fields,
-            // Minimal synthetic SPS fixtures only supply profile and level.
-            Err(_) if sps.len() <= 5 => [0xFD, 0xF8, 0xF8, 0],
-            Err(e) => return Err(e),
-        };
+        if sps.len() < 6 {
+            return Err(BitstreamError::Invalid("truncated high-profile SPS extension"));
+        }
+        let extension = avc_extension(&sps[4..])?;
         out.extend_from_slice(&extension);
     }
     Ok(out)
@@ -570,12 +568,13 @@ mod tests {
     #[test]
     fn avcc_profiles() -> Result<()> {
         for profile in [66, 77, 100, 110, 122, 144] {
-            let desc = build_avcc_description(&[103, profile, 0, 42], &[104, 1])?;
-            let mut expected = vec![
-                1, profile, 0, 42, 255, 225, 0, 4, 103, profile, 0, 42, 1, 0, 2, 104, 1,
-            ];
+            let sps = [103, profile, 0, 42, 0x90, 0xd8];
+            let desc = build_avcc_description(&sps, &[104, 1])?;
+            let mut expected = vec![1, profile, 0, 42, 255, 225, 0, 6];
+            expected.extend(sps);
+            expected.extend([1, 0, 2, 104, 1]);
             if profile >= 100 {
-                expected.extend([253, 248, 248, 0]);
+                expected.extend([255, 250, 250, 0]);
             }
             assert_eq!(desc, expected);
         }
@@ -585,6 +584,8 @@ mod tests {
                 .ends_with(&[255, 250, 250, 0])
         );
         assert!(build_avcc_description(&[103, 100], &[104]).is_err());
+        assert!(build_avcc_description(&[103, 100, 0, 42], &[104, 1]).is_err());
+        assert!(build_avcc_description(&[103, 100, 0, 42, 0xac], &[104, 1]).is_err());
         assert!(build_avcc_description(&[104, 100, 0, 42], &[104]).is_err());
         assert!(codec_string_from_h264_sps(&[103, 100]).is_err());
         assert_eq!(
@@ -596,7 +597,7 @@ mod tests {
     #[test]
     fn mixed_slices() -> Result<()> {
         let data = [
-            0, 0, 0, 1, 103, 100, 0, 42, 0, 0, 1, 104, 1, 0, 0, 0, 1, 101, 2, 3, 0, 0, 1, 101, 4,
+            0, 0, 0, 1, 103, 100, 0, 42, 0xac, 0xd9, 0, 0, 1, 104, 1, 0, 0, 0, 1, 101, 2, 3, 0, 0, 1, 101, 4,
         ];
         let f = AnnexBFrame::parse(&data, H264);
         assert!(f.is_keyframe() && f.has_inline_parameter_sets());

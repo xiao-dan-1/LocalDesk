@@ -109,6 +109,7 @@ struct CudaDriverApi {
 }
 
 unsafe fn load_cuda_sym<T: Copy>(lib: &Library, name: &CStr) -> Result<T> {
+    const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>()); }
     let ptr = lib.symbol(name)?;
     // SAFETY: callers supply the driver's exact function pointer ABI.
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
@@ -214,7 +215,8 @@ struct GlFns {
     uniform4f: unsafe extern "system" fn(i32, f32, f32, f32, f32),
 }
 
-unsafe fn load_gl_sym<T>(video: &sdl2::VideoSubsystem, name: &str) -> Result<T> {
+unsafe fn load_gl_sym<T: Copy>(video: &sdl2::VideoSubsystem, name: &str) -> Result<T> {
+    const { assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>()); }
     let ptr = video.gl_get_proc_address(name);
     // WGL can also return invalid non-null sentinel values.
     if matches!(ptr as usize, 0..=3 | usize::MAX) {
@@ -311,13 +313,71 @@ fn validate_upload_cpu_frame(frame: &RawFrame, mode: GlSurfaceMode) -> Result<(i
 }
 
 pub struct GlCursorOverlay<'a> {
-    pub shape_version: u64,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: &'a [u8],
-    pub hotspot_x: i32,
-    pub hotspot_y: i32,
-    pub position: OverlayPosition,
+    shape_version: u64,
+    width: u32,
+    height: u32,
+    rgba: &'a [u8],
+    hotspot_x: i32,
+    hotspot_y: i32,
+    position: OverlayPosition,
+}
+
+impl<'a> GlCursorOverlay<'a> {
+    pub fn new(
+        shape_version: u64,
+        width: u32,
+        height: u32,
+        rgba: &'a [u8],
+        hotspot_x: i32,
+        hotspot_y: i32,
+        position: OverlayPosition,
+    ) -> Option<Self> {
+        let need = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        (width > 0 && height > 0 && rgba.len() >= need).then_some(Self {
+            shape_version,
+            width,
+            height,
+            rgba,
+            hotspot_x,
+            hotspot_y,
+            position,
+        })
+    }
+}
+
+struct CudaCtxGuard<'a> {
+    cuda: &'a CudaDriverApi,
+    active: bool,
+}
+
+impl<'a> CudaCtxGuard<'a> {
+    fn push(cuda: &'a CudaDriverApi, ctx: *mut c_void) -> Result<Self> {
+        check_cu(unsafe { (cuda.ctx_push_current)(ctx) }, "cuCtxPushCurrent")?;
+        Ok(Self { cuda, active: true })
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.active = false;
+        let mut popped = ptr::null_mut();
+        check_cu(
+            unsafe { (self.cuda.ctx_pop_current)(&mut popped) },
+            "cuCtxPopCurrent",
+        )
+    }
+}
+
+impl Drop for CudaCtxGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut popped = ptr::null_mut();
+            if let Err(err) = check_cu(
+                unsafe { (self.cuda.ctx_pop_current)(&mut popped) },
+                "cuCtxPopCurrent",
+            ) {
+                warn!(error = %err, "failed to pop CUDA context during unwind");
+            }
+        }
+    }
 }
 
 pub struct GlHudOverlay<'a> {
@@ -960,11 +1020,8 @@ impl CudaGlPresenter {
 
         if let Some(cuda_ctx) = register_cuda_ctx {
             let t0 = Instant::now();
+            let ctx_guard = CudaCtxGuard::push(&self.cuda, cuda_ctx)?;
             self.cuda_ctx = cuda_ctx;
-            check_cu(
-                unsafe { (self.cuda.ctx_push_current)(cuda_ctx) },
-                "cuCtxPushCurrent",
-            )?;
             let reg_res = (|| -> Result<()> {
                 #[cfg(target_os = "windows")]
                 self.cuda.check_gl_device()?;
@@ -988,11 +1045,7 @@ impl CudaGlPresenter {
                 }
                 Ok(())
             })();
-            let mut popped = ptr::null_mut();
-            let pop = check_cu(
-                unsafe { (self.cuda.ctx_pop_current)(&mut popped) },
-                "cuCtxPopCurrent",
-            );
+            let pop = ctx_guard.finish();
             if let Err(err) = reg_res.and(pop) {
                 if let Err(cleanup) = self.release_surface() {
                     warn!(error = %cleanup, "partial CUDA registration cleanup failed");
@@ -1111,7 +1164,7 @@ impl CudaGlPresenter {
             CudaSwPixFmt::Nv12 => GlSurfaceMode::Nv12,
             CudaSwPixFmt::Yuv444p => GlSurfaceMode::Yuv444p,
         };
-        let (w, h, full, ctx) = (frame.width, frame.height, frame.is_full_range, Some(frame.cuda_ctx));
+        let (w, h, full, ctx) = (frame.width, frame.height, frame.is_full_range, Some(frame.cuda_ctx()));
         if self.needs_surface(w, h, mode, full, ctx) {
             measure(times.as_deref_mut().map(|t| &mut t.texture_recreate_us),
                 || self.recreate_surface(w, h, mode, full, ctx))?;
@@ -1173,11 +1226,8 @@ impl CudaGlPresenter {
         let Flight::Uploading(frame) = &slot.flight else {
             bail!("CUDA copy without a retained source");
         };
-        let stream = frame.cuda_stream;
-        check_cu(
-            unsafe { (self.cuda.ctx_push_current)(frame.cuda_ctx) },
-            "cuCtxPushCurrent",
-        )?;
+        let stream = frame.cuda_stream();
+        let ctx_guard = CudaCtxGuard::push(&self.cuda, frame.cuda_ctx())?;
         let copy_res = (|| -> Result<()> {
             measure(times.as_deref_mut().map(|t| &mut t.map_us), || check_cu(
                 unsafe {
@@ -1219,8 +1269,8 @@ impl CudaGlPresenter {
                     let (w_bytes, rows) = plane_dims[i];
                     let params = CudaMemcpy2d {
                         src_memory_type: CU_MEMORYTYPE_DEVICE,
-                        src_device: frame.plane_ptrs[i],
-                        src_pitch: frame.plane_pitches[i],
+                        src_device: frame.plane_ptr(i),
+                        src_pitch: frame.plane_pitch(i),
                         dst_memory_type: CU_MEMORYTYPE_ARRAY,
                         dst_array: dst_arr,
                         width_in_bytes: w_bytes,
@@ -1228,7 +1278,7 @@ impl CudaGlPresenter {
                         ..Default::default()
                     };
                     check_cu(
-                        unsafe { (self.cuda.memcpy_2d_async)(&params, frame.cuda_stream) },
+                        unsafe { (self.cuda.memcpy_2d_async)(&params, frame.cuda_stream()) },
                         "cuMemcpy2DAsync_v2",
                     )?;
                 }
@@ -1244,11 +1294,7 @@ impl CudaGlPresenter {
             check_cu(unmap_rc, "cuGraphicsUnmapResources")?;
             slot.flight.unmapped(inner)
         })();
-        let mut popped = ptr::null_mut();
-        let pop = check_cu(
-            unsafe { (self.cuda.ctx_pop_current)(&mut popped) },
-            "cuCtxPopCurrent",
-        );
+        let pop = ctx_guard.finish();
         copy_res.and(pop)
     }
 
@@ -1535,13 +1581,10 @@ impl CudaGlPresenter {
         }
         let cx = (frame.width / 2) as usize;
         let cy = (frame.height / 2) as usize;
-        check_cu(
-            unsafe { (self.cuda.ctx_push_current)(frame.cuda_ctx) },
-            "cuCtxPushCurrent",
-        )?;
+        let ctx_guard = CudaCtxGuard::push(&self.cuda, frame.cuda_ctx())?;
         let res = (|| -> Result<(u8, u8, u8)> {
             let mut y_byte = 0u8;
-            let y_ptr = frame.plane_ptrs[0] + (cy * frame.plane_pitches[0] + cx) as u64;
+            let y_ptr = frame.plane_ptr(0) + (cy * frame.plane_pitch(0) + cx) as u64;
             check_cu(
                 unsafe { (self.cuda.memcpy_dtoh)((&mut y_byte as *mut u8).cast(), y_ptr, 1) },
                 "cuMemcpyDtoH_v2(Y)",
@@ -1550,8 +1593,8 @@ impl CudaGlPresenter {
                 CudaSwPixFmt::Yuv444p => {
                     let mut u = 0u8;
                     let mut v = 0u8;
-                    let u_ptr = frame.plane_ptrs[1] + (cy * frame.plane_pitches[1] + cx) as u64;
-                    let v_ptr = frame.plane_ptrs[2] + (cy * frame.plane_pitches[2] + cx) as u64;
+                    let u_ptr = frame.plane_ptr(1) + (cy * frame.plane_pitch(1) + cx) as u64;
+                    let v_ptr = frame.plane_ptr(2) + (cy * frame.plane_pitch(2) + cx) as u64;
                     check_cu(
                         unsafe { (self.cuda.memcpy_dtoh)((&mut u as *mut u8).cast(), u_ptr, 1) },
                         "cuMemcpyDtoH_v2(U)",
@@ -1564,8 +1607,8 @@ impl CudaGlPresenter {
                 }
                 CudaSwPixFmt::Nv12 => {
                     let mut uv = [0u8; 2];
-                    let uv_ptr = frame.plane_ptrs[1]
-                        + ((cy / 2) * frame.plane_pitches[1] + (cx & !1)) as u64;
+                    let uv_ptr = frame.plane_ptr(1)
+                        + ((cy / 2) * frame.plane_pitch(1) + (cx & !1)) as u64;
                     check_cu(
                         unsafe { (self.cuda.memcpy_dtoh)(uv.as_mut_ptr().cast(), uv_ptr, 2) },
                         "cuMemcpyDtoH_v2(UV)",
@@ -1575,8 +1618,7 @@ impl CudaGlPresenter {
             };
             Ok(yuv_pixel_to_rgb(y_byte, u_byte, v_byte, frame.is_full_range))
         })();
-        let mut popped = ptr::null_mut();
-        check_cu(unsafe { (self.cuda.ctx_pop_current)(&mut popped) }, "cuCtxPopCurrent")?;
+        ctx_guard.finish()?;
         res
     }
 }
@@ -1607,6 +1649,7 @@ impl Drop for CudaGlPresenter {
         // Drop cannot report failure. If even the final retry could not
         // prove completion, do not let FFmpeg reuse in-flight storage.
         tracing::error!("驱动清理二次失败，为避免 GPU 在途显存 UAF 主动滞留 ring");
+        #[expect(clippy::mem_forget, reason = "retain in-flight GPU ring after failed driver teardown")]
         std::mem::forget(std::mem::replace(&mut self.ring, Ring::new()));
     }
 }
@@ -1891,10 +1934,9 @@ mod tests {
             unsafe { load_gl_sym(&video, "glReadPixels")? };
         let rgba = [255u8; 16 * 16 * 4];
         let hud = GlHudOverlay { version: 1, width: 16, height: 16, rgba: &rgba };
-        let cursor = GlCursorOverlay {
-            shape_version: 1, width: 16, height: 16, rgba: &rgba, hotspot_x: 0, hotspot_y: 0,
-            position: OverlayPosition::Reported(0.25, 0.25),
-        };
+        let cursor = GlCursorOverlay::new(
+            1, 16, 16, &rgba, 0, 0, OverlayPosition::Reported(0.25, 0.25),
+        ).unwrap();
         for (width, height, chroma) in [
             (1920, 1080, ChromaFormat::Yuv444),
             (1920, 1080, ChromaFormat::Yuv420),

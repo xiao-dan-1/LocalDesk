@@ -88,7 +88,7 @@ fn bind(addr:SocketAddr, id:HostIdentity) -> Result<QuicHost> {
 }
 
 fn fixture() -> Result<QuicHost> {
-    bind("127.0.0.1:0".parse()?,HostIdentity::generate()?.with_token(SECRET.into()))
+    bind("127.0.0.1:0".parse()?,HostIdentity::generate()?.with_token(SECRET.into())?)
 }
 
 async fn send(s:&mut TcpStream, op:u8, text:&str) -> Result<()> {
@@ -193,7 +193,7 @@ async fn n5_protocol_close_and_continuation() -> Result<()> {
 async fn video(s:&mut TcpStream, peer:&HostSession, generation:u64) -> Result<()> {
     let welcome = event(s,"welcome").await?;
     assert_eq!(welcome["intra_refresh"],false);
-    let data = vec![0,0,1,103,100,0,42,0,0,1,104,1,0,0,1,101,2];
+    let data = vec![0,0,1,103,100,0,42, 0xac, 0xd9,0,0,1,104,1,0,0,1,101,2];
     peer.video.send_video_frame(&EncodedPacket {header: VideoFrameHeader {
         seq:1,width:320,height:180,is_keyframe:true,codec:VideoCodec::H264,chroma:ChromaFormat::Yuv420,
         timestamps:Default::default(),payload_len:data.len() as u32},payload:data.clone().into()}).await?;
@@ -302,14 +302,14 @@ async fn n9_terminal_reasons() -> Result<()> {
         let ended = event(&mut s,"session_ended").await?;
         assert_eq!(ended["reason"],reason);
         assert_eq!(ended["retryable"],false);
-        assert!(timeout(Duration::from_millis(750),host.accept_incoming()).await.is_err());
+        assert!(timeout(Duration::from_millis(750),host.accept_admitted()).await.is_err());
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn n9_restart() -> Result<()> {
-    let id = HostIdentity::generate()?.with_token(SECRET.into());
+    let id = HostIdentity::generate()?.with_token(SECRET.into())?;
     let host = bind("127.0.0.1:0".parse()?,id.clone())?;
     let addr = host.local_addr()?;
     let g = Gateway::new(&host,&[]).await?;
@@ -429,7 +429,7 @@ async fn stalled_gateway() -> Result<(
     let mut s = gateway.tab().await?;
     let peer = timeout(WAIT, host.accept()).await??;
     event(&mut s, "welcome").await?;
-    let mut data = vec![0, 0, 1, 103, 100, 0, 42, 0, 0, 1, 104, 1, 0, 0, 1, 101];
+    let mut data = vec![0, 0, 1, 103, 100, 0, 42, 0xac, 0xd9, 0, 0, 1, 104, 1, 0, 0, 1, 101];
     data.resize(7_000_000, 2);
     let start = tokio::time::Instant::now();
     for seq in 1..=2 {
@@ -630,7 +630,7 @@ async fn mailbox_decoder_reset_requires_config() -> Result<()> {
             }
         })
         .await??;
-        let data = vec![0, 0, 1, 103, 100, 0, 42, 0, 0, 1, 104, 1, 0, 0, 1, 101, 2];
+        let data = vec![0, 0, 1, 103, 100, 0, 42, 0xac, 0xd9, 0, 0, 1, 104, 1, 0, 0, 1, 101, 2];
         peer.video
             .send_video_frame(&EncodedPacket {
                 header: VideoFrameHeader {

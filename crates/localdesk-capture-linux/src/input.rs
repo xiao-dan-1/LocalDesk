@@ -88,7 +88,7 @@ pub(super) fn spawn_input_worker(
             collect_input_batch(&mut held, &mut batch, events);
             for ev in batch.drain(..) {
                 if runtime.generation.load(Ordering::Acquire) != gen
-                    || !runtime.available.load(Ordering::Acquire)
+                    || !runtime.is_available()
                 {
                     break 'worker;
                 }
@@ -216,7 +216,7 @@ impl InputInjector for WaylandInputInjector {
             return Ok(());
         }
         if self.runtime.shutdown.load(Ordering::Acquire)
-            || !self.runtime.available.load(Ordering::Acquire)
+            || !self.runtime.is_available()
         {
             bail!("Wayland input session unavailable");
         }

@@ -41,6 +41,7 @@ fun CursorOverlay(cursor: StateFlow<CursorUiState>, mode: TouchMode, bounds: Int
         if (shape != null && image != null) {
             val placement = computeCursorPlacement(point, image.width, image.height, shape.hotspotX, shape.hotspotY,
                 bounds.width.toFloat() / videoW, bounds.height.toFloat() / videoH, minSize)
+            if (placement.width <= 0f || placement.height <= 0f) return@Canvas
             drawImage(image, dstOffset = IntOffset(placement.left.roundToInt(), placement.top.roundToInt()),
                 dstSize = IntSize(placement.width.roundToInt().coerceAtLeast(1),
                     placement.height.roundToInt().coerceAtLeast(1)))

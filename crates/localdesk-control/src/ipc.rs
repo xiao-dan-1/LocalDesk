@@ -187,6 +187,40 @@ impl Connection {
     }
 }
 
+mod peer {
+    use super::*;
+
+    pub(super) enum PeerAuth {
+        Authorized(AuthorizedStream),
+        Unauthorized(RejectedStream),
+    }
+    pub(super) struct AuthorizedStream(pub(super) platform::ServerStream);
+    pub(super) struct RejectedStream(platform::ServerStream);
+
+    pub(super) fn classify(stream: platform::ServerStream, authorized: bool) -> PeerAuth {
+        if authorized {
+            PeerAuth::Authorized(AuthorizedStream(stream))
+        } else {
+            tracing::warn!("rejected unauthorized local IPC peer");
+            PeerAuth::Unauthorized(RejectedStream(stream))
+        }
+    }
+    impl RejectedStream {
+        pub(super) async fn reject(self) -> Result<(), IpcError> {
+            Connection(self.0)
+                .respond(ControlResponse::error(ERR_UNAUTHORIZED, "unauthorized"))
+                .await
+        }
+        pub(super) async fn reject_viewer(self) -> Result<(), IpcError> {
+            ViewerConnection(self.0).respond(ViewerControlResponse::Err {
+                code: ERR_UNAUTHORIZED.into(),
+                message: "request rejected".into(),
+            }).await
+        }
+    }
+}
+use peer::{AuthorizedStream, PeerAuth};
+
 impl HostControlListener {
     pub fn bind_current(endpoint: ControlEndpoint) -> Result<Self, IpcError> {
         platform::bind_current(endpoint)
@@ -194,14 +228,13 @@ impl HostControlListener {
     pub async fn accept_request(
         &mut self,
     ) -> Result<Option<(Connection, ControlRequest)>, IpcError> {
-        let (mut stream, authorized) = self.accept_peer().await?;
-        if !authorized {
-            // Never dispatch or decode an unauthorized request.
-            Connection(stream)
-                .respond(ControlResponse::error(ERR_UNAUTHORIZED, "unauthorized"))
-                .await?;
-            return Ok(None);
-        }
+        let mut stream = match self.accept_peer().await? {
+            PeerAuth::Authorized(AuthorizedStream(stream)) => stream,
+            PeerAuth::Unauthorized(rejected) => {
+                rejected.reject().await?;
+                return Ok(None);
+            }
+        };
         let read = timeout(LIMIT, read_bounded_line(BufReader::new(&mut stream))).await;
         if let Ok(Ok(bytes)) = read {
             if let Ok(req) = decode_request_line(&bytes) {
@@ -331,11 +364,13 @@ impl DesktopActivationListener {
     }
 
     pub async fn accept(&mut self) -> Result<Option<String>, IpcError> {
-        let (mut stream, authorized) = self.0.accept_peer().await?;
-        if !authorized {
-            Connection(stream).respond(ControlResponse::error(ERR_UNAUTHORIZED, "unauthorized")).await?;
-            return Err(IpcError::Unauthorized);
-        }
+        let mut stream = match self.0.accept_peer().await? {
+            PeerAuth::Authorized(AuthorizedStream(stream)) => stream,
+            PeerAuth::Unauthorized(rejected) => {
+                rejected.reject().await?;
+                return Err(IpcError::Unauthorized);
+            }
+        };
         let line = timeout(LIMIT, read_bounded_line(BufReader::new(&mut stream))).await??;
         let activation = Activation::parse(&line)?;
         timeout(LIMIT, stream.write_all(ACTIVATED)).await??;
@@ -488,19 +523,19 @@ impl ViewerControlListener {
     pub async fn accept_request(
         &mut self,
     ) -> Result<Option<(ViewerConnection, ViewerControlRequest)>, IpcError> {
-        let (mut stream, authorized) = self.0.accept_peer().await?;
-        let code = if authorized {
-            if let Ok(Ok(line)) =
-                timeout(LIMIT, read_bounded_line(BufReader::new(&mut stream))).await
-            {
-                if let Ok(req) = decode_viewer_request_line(&line) {
-                    return Ok(Some((ViewerConnection(stream), req)));
-                }
+        let mut stream = match self.0.accept_peer().await? {
+            PeerAuth::Authorized(AuthorizedStream(stream)) => stream,
+            PeerAuth::Unauthorized(rejected) => {
+                rejected.reject_viewer().await?;
+                return Ok(None);
             }
-            ERR_BAD_REQUEST
-        } else {
-            ERR_UNAUTHORIZED
         };
+        if let Ok(Ok(line)) = timeout(LIMIT, read_bounded_line(BufReader::new(&mut stream))).await {
+            if let Ok(req) = decode_viewer_request_line(&line) {
+                return Ok(Some((ViewerConnection(stream), req)));
+            }
+        }
+        let code = ERR_BAD_REQUEST;
         ViewerConnection(stream)
             .respond(ViewerControlResponse::Err {
                 code: code.into(),

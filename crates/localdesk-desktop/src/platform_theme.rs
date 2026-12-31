@@ -20,7 +20,8 @@ mod native {
         core::{s, w, PCSTR, PCWSTR},
         Win32::{
             System::{
-                LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+                LibraryLoader::{ GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+                    LOAD_LIBRARY_SEARCH_SYSTEM32},
                 Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
             },
             UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON},
@@ -47,22 +48,51 @@ mod native {
         Some(light == 0)
     }
     fn enable_menus() -> Option<()> {
-        // SAFETY: RTL_OSVERSIONINFOW consists of five DWORDs and 128 WCHARs.
+        #[repr(C)]
+        struct RtlOsVersionInfoW {
+            size: u32,
+            major: u32,
+            minor: u32,
+            build: u32,
+            platform: u32,
+            csd: [u16; 128],
+        }
+        const _: () = assert!(std::mem::size_of::<RtlOsVersionInfoW>() == 276);
+
+        struct OwnedModule(windows::Win32::Foundation::HMODULE);
+        impl Drop for OwnedModule {
+            fn drop(&mut self) {
+                // SAFETY: this HMODULE is owned by this guard and is released once.
+                unsafe { let _ = windows::Win32::Foundation::FreeLibrary(self.0); }
+            }
+        }
+
+        // SAFETY: the ABI and layout match the documented RTL_OSVERSIONINFOW type.
         // Only use the ordinal with the new ABI on Windows 10 1903 or later.
         unsafe {
             let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
-            let version: unsafe extern "system" fn(*mut u32) -> i32 =
+            let version: unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32 =
                 std::mem::transmute(GetProcAddress(ntdll, s!("RtlGetVersion"))?);
-            let mut info = [0u32; 69];
-            info[0] = std::mem::size_of_val(&info) as u32;
-            if version(info.as_mut_ptr()) != 0 || info[3] < 18362 {
+            let mut info = RtlOsVersionInfoW {
+                size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+                major: 0,
+                minor: 0,
+                build: 0,
+                platform: 0,
+                csd: [0; 128],
+            };
+            if version(&mut info) != 0 || info.build < 18362 {
                 return None;
             }
-            let module = LoadLibraryW(w!("uxtheme.dll")).ok()?;
+            let module = OwnedModule(LoadLibraryExW(
+                w!("uxtheme.dll"),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            ).ok()?);
             let mode: unsafe extern "system" fn(i32) -> i32 =
-                std::mem::transmute(GetProcAddress(module, PCSTR(135usize as *const u8))?);
+                std::mem::transmute(GetProcAddress(module.0, PCSTR(135usize as *const u8))?);
             let flush: unsafe extern "system" fn() =
-                std::mem::transmute(GetProcAddress(module, PCSTR(136usize as *const u8))?);
+                std::mem::transmute(GetProcAddress(module.0, PCSTR(136usize as *const u8))?);
             mode(1);
             flush();
         }

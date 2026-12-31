@@ -9,6 +9,9 @@ fun computeCursorPlacement(
     point: Point, shapeW: Int, shapeH: Int, hotspotX: Int, hotspotY: Int,
     scaleX: Float, scaleY: Float, minCursorPx: Float,
 ): CursorPlacement {
+    if (shapeW <= 0 || shapeH <= 0 || !scaleX.isFinite() || !scaleY.isFinite() ||
+        scaleX <= 0f || scaleY <= 0f || !point.x.isFinite() || !point.y.isFinite() ||
+        !minCursorPx.isFinite()) return CursorPlacement(0f, 0f, 0f, 0f)
     val effectiveScale = max(max(scaleX, scaleY), minCursorPx / max(shapeW, shapeH).toFloat())
     return CursorPlacement(shapeW * effectiveScale, shapeH * effectiveScale,
         point.x - hotspotX * effectiveScale, point.y - hotspotY * effectiveScale)

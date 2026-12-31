@@ -13,9 +13,16 @@ sealed interface Clip {
 
 class ClipboardEchoFilter {
     private var last: Clip? = null
-    fun accept(clip: Clip): Boolean {
+    fun accept(clip: Clip, publish: () -> Boolean = { true }): Boolean {
         val prior = last
         if (clip == prior || (clip is Clip.Png && prior is Clip.Png && clip.bytes.contentEquals(prior.bytes))) return false
+        try {
+            if (!publish()) return false
+        } catch (_: SecurityException) {
+            return false
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
         last = clip
         return true
     }
@@ -77,7 +84,6 @@ class AndroidClipboardBridge(
     }
 
     suspend fun receive(clip: Clip) {
-        if (!echo.accept(clip)) return
         pending?.cancel()
         val data = when (clip) {
             is Clip.Text -> ClipData.newPlainText("LocalDesk", clip.value)
@@ -91,8 +97,14 @@ class AndroidClipboardBridge(
                     dir.listFiles()?.filter { it != file }?.forEach { it.delete() }
                     ClipData.newUri(context.contentResolver, "LocalDesk", FileProvider.getUriForFile(context, authority, file))
                 } catch (_: IOException) { null }
+                  catch (_: IllegalArgumentException) { null }
+                  catch (_: SecurityException) { null }
             }
         }
-        if (data != null) clipboard.setPrimaryClip(data)
+        echo.accept(clip) {
+            if (data == null) return@accept false
+            clipboard.setPrimaryClip(data)
+            true
+        }
     }
 }

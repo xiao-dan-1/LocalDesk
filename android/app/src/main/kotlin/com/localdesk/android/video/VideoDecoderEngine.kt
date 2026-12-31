@@ -75,6 +75,9 @@ class VideoDecoderEngine(
 
     // Serialize all input and Surface changes. Only publication and detachment
     // need lock. The output thread uses its own submission and metrics locks.
+    private val recovery = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "localdesk-media-recovery").apply { isDaemon = true }
+    }
     private val codecLifecycleLock = Any()
     private val lock = Any()
     private var state: Active? = null
@@ -131,7 +134,7 @@ class VideoDecoderEngine(
             }
         } catch (_: IllegalStateException) {
             if (active.compareAndSet(true, false)) {
-                thread(isDaemon = true, name = "localdesk-media-recovery") {
+                recovery.execute {
                     change {
                         if (state !== owner) return@change Action.NONE
                         decoderResets++
@@ -151,10 +154,13 @@ class VideoDecoderEngine(
     }
 
     private inline fun change(afterSeq: ULong? = null, block: () -> Action) {
-        when (synchronized(codecLifecycleLock) { if (closed) return else block() }) {
-            Action.REQUEST -> requestRecovery(afterSeq)
-            Action.FAILED -> onFailure()
-            Action.NONE -> Unit
+        synchronized(codecLifecycleLock) {
+            if (closed) return
+            when (block()) {
+                Action.REQUEST -> requestRecovery(afterSeq)
+                Action.FAILED -> onFailure()
+                Action.NONE -> Unit
+            }
         }
     }
 
@@ -211,12 +217,23 @@ class VideoDecoderEngine(
         Action.NONE
     }
 
-    fun close() = change {
-        closed = true
-        surface = null
-        config = null
-        release()
-        Action.NONE
+    fun close() {
+        synchronized(codecLifecycleLock) {
+            closed = true
+            surface = null
+            config = null
+            release()
+            recovery.shutdown()
+        }
+        var interrupted = false
+        while (!recovery.isTerminated) {
+            try {
+                recovery.awaitTermination(1, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
     fun reportIfAwaiting() = change {

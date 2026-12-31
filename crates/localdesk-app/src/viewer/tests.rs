@@ -1022,7 +1022,8 @@ async fn supervise_viewer_reconnects_on_host_restart_and_stops_on_takeover_or_au
     let tok_c = id_c1.pairing_token.clone();
     let id_c2 = HostIdentity::generate()
         .expect("identity C2")
-        .with_token(tok_c.clone());
+        .with_token(tok_c.clone())
+        .expect("valid token");
     let info_c = HostInfo {
         host_name: "cert-change-host".to_string(),
         width: 320,
@@ -1108,7 +1109,7 @@ async fn supervise_viewer_reconnects_on_host_restart_and_stops_on_takeover_or_au
         vec![
             SupervisorEvent::Connected(1),
             SupervisorEvent::Reconnecting(1),
-            SupervisorEvent::Stopped(DisconnectKind::AuthRejected),
+            SupervisorEvent::Stopped(DisconnectKind::ProtocolError),
         ]
     );
     let host_c2 = host_task_c.await.expect("host_task_c");
@@ -1849,15 +1850,9 @@ fn bench_honest_ab_1440p_444_interleaved_5x() {
                     DecodedFrame::Cuda(cu) => cu,
                     DecodedFrame::Cpu(_) => panic!("expected DecodedFrame::Cuda"),
                 };
-                let ov = crate::cuda_gl::GlCursorOverlay {
-                    shape_version: 1,
-                    width: 32,
-                    height: 32,
-                    rgba: &cursor_rgba,
-                    hotspot_x: 2,
-                    hotspot_y: 2,
-                    position: benchmark_cursor_position(i),
-                };
+                let ov = crate::cuda_gl::GlCursorOverlay::new(
+                    1, 32, 32, &cursor_rgba, 2, 2, benchmark_cursor_position(i),
+                ).unwrap();
                 gl.present_cuda(&cu, None, Some(&ov), None).unwrap();
                 let t2 = Instant::now();
                 if let Some(gf) = gl_finish {
@@ -2133,15 +2128,9 @@ fn osd_overlay_present_overhead_ab() {
                 let mut saw_cuda = false;
                 for (i, pkt) in packets.iter().enumerate() {
                     let (frame, _) = dec.decode_frame_with_timestamps(pkt, true).unwrap();
-                    let ov = crate::cuda_gl::GlCursorOverlay {
-                        shape_version: 1,
-                        width: 32,
-                        height: 32,
-                        rgba: &cursor_rgba,
-                        hotspot_x: 2,
-                        hotspot_y: 2,
-                        position: benchmark_cursor_position(i),
-                    };
+                    let ov = crate::cuda_gl::GlCursorOverlay::new(
+                        1, 32, 32, &cursor_rgba, 2, 2, benchmark_cursor_position(i),
+                    ).unwrap();
                     let t0 = Instant::now();
                     match frame {
                         DecodedFrame::Cuda(cu) => {
@@ -2163,15 +2152,9 @@ fn osd_overlay_present_overhead_ab() {
                 let mut on_prs = Vec::with_capacity(total_frames - warmup);
                 for (i, pkt) in packets.iter().enumerate() {
                     let (frame, _) = dec.decode_frame_with_timestamps(pkt, true).unwrap();
-                    let ov = crate::cuda_gl::GlCursorOverlay {
-                        shape_version: 1,
-                        width: 32,
-                        height: 32,
-                        rgba: &cursor_rgba,
-                        hotspot_x: 2,
-                        hotspot_y: 2,
-                        position: benchmark_cursor_position(i),
-                    };
+                    let ov = crate::cuda_gl::GlCursorOverlay::new(
+                        1, 32, 32, &cursor_rgba, 2, 2, benchmark_cursor_position(i),
+                    ).unwrap();
                     let t0 = Instant::now();
                     if i % 30 == 0 {
                         let (lw, lh) = gl.window().size();

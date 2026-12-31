@@ -99,12 +99,15 @@ class LocalDeskViewModel(
 
     private var sensitivity = TrackpadSensitivity.MEDIUM
 
+    private var refreshJob: Job? = null
+
     init { refresh() }
 
     private fun refresh(error: FfiDisconnectKind? = null, operation: () -> Unit = {}) {
+        refreshJob?.cancel()
         lobbyState.value = Lobby()
-        viewModelScope.launch {
-            lobbyState.value = try {
+        refreshJob = viewModelScope.launch {
+            val result = try {
                 val hosts = withContext(io) {
                     operation()
                     store.load().map { SavedHost(it.address, it.fingerprint, it.alias) }
@@ -113,6 +116,8 @@ class LocalDeskViewModel(
             } catch (_: FfiException.KnownHostStore) {
                 Lobby(busy = false, error = FfiDisconnectKind.KNOWN_HOST_STORE)
             }
+            ensureActive()
+            lobbyState.value = result
         }
     }
 
@@ -229,7 +234,7 @@ class Desktop(
     override fun onStreamReset(reset: FfiStreamReset) = video.onStreamReset()
     override fun onVideoConfig(config: FfiVideoConfig) {
         video.onVideoConfig(config)
-        screen.update { it.copy(width = config.width.toInt(), height = config.height.toInt()) }
+        screen.update { it.copy(width = config.width.toInt().coerceAtLeast(1), height = config.height.toInt().coerceAtLeast(1)) }
     }
     override fun onFrame(frame: FfiEncodedFrame) = video.onFrame(frame)
 
@@ -280,10 +285,11 @@ class Desktop(
     fun surfaceLost() { session.onSurfaceLost() }
 
     fun close(reason: FfiDisconnectKind): Job {
-        polling?.cancel()
-        val job = session.onEnded(reason)
         closed = true
-        return job
+        pendingMotion?.cancel()
+        pendingMotion = null
+        polling?.cancel()
+        return session.onEnded(reason)
     }
 
     fun clearInputs() {

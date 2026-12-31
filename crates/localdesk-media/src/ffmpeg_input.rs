@@ -1,14 +1,29 @@
 //! Shared and copied CPU input buffers for FFmpeg encoders.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use localdesk_core::{CapturedFrame, RawFrame};
 use localdesk_proto::PixelFormat;
 use rsmpeg::avutil::AVFrame;
+use rsmpeg::avcodec::AVPacket;
 use rsmpeg::ffi;
 use rsmpeg::UnsafeDerefMut;
 use std::ffi::c_void;
 use super::csc::{copy_rows, YuvPlane};
 use std::sync::Arc;
+
+/// Allocate an FFmpeg-padded packet and copy an untrusted wire payload into it.
+pub(super) fn packet_from_bytes(bytes: &[u8]) -> Result<AVPacket> {
+    let len = i32::try_from(bytes.len()).context("packet too large")?;
+    let mut packet = AVPacket::new();
+    // SAFETY: FFmpeg allocates a buffer with its required padding for `len` bytes.
+    let rc = unsafe { ffi::av_new_packet(packet.as_mut_ptr(), len) };
+    if rc < 0 {
+        bail!("av_new_packet failed with error {rc}");
+    }
+    // SAFETY: `av_new_packet` initialized `data` for exactly `bytes.len()` bytes.
+    unsafe { std::slice::from_raw_parts_mut(packet.data, bytes.len()).copy_from_slice(bytes) };
+    Ok(packet)
+}
 
 fn checked_bgra_row_bytes(width: u32, height: u32, stride: u32, len: usize) -> Result<usize> {
     let row_bytes = (width as usize)

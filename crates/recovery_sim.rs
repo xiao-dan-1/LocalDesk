@@ -99,7 +99,7 @@ impl Clock {
 
 fn packet(idx: u64, key: bool) -> EncodedPacket {
     let payload = if key {
-        vec![0, 0, 1, 103, 100, 0, 42, 0, 0, 1, 104, 1, 0, 0, 1, 101, 3]
+        vec![0, 0, 1, 103, 100, 0, 42, 0xac, 0xd9, 0, 0, 1, 104, 1, 0, 0, 1, 101, 3]
     } else {
         vec![0, 0, 1, 65, 3]
     };
@@ -433,7 +433,7 @@ pub async fn configs<S: Consumer>(delivered: bool, changed: bool, inline_idr: bo
     let mut key = packet(6, true);
     if changed {
         let mut bytes = key.payload.to_vec();
-        bytes[11] = 2;
+        bytes[13] = 2;
         key.payload = bytes.into();
     }
     assert!(

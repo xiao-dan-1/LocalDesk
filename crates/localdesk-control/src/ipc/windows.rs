@@ -271,13 +271,13 @@ fn create(
 impl HostControlListener {
     pub(super) async fn accept_peer(
         &mut self,
-    ) -> Result<(ServerStream, bool), IpcError> {
+    ) -> Result<super::PeerAuth, IpcError> {
         self.pipe.connect().await?;
         // Keep ownership of the pipe name continuously, including while replying.
         let next = create(&self.endpoint, &self.owner, false)?;
         let stream = std::mem::replace(&mut self.pipe, next);
         let authorized = authorize_client(&stream, &self.owner).is_ok();
-        Ok((stream, authorized))
+        Ok(super::peer::classify(stream, authorized))
     }
 }
 

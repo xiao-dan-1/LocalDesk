@@ -151,6 +151,7 @@ fn ended(kind:DisconnectKind) -> Frame {
     let reason = match kind {
         DisconnectKind::EvictedByTakeover => "evicted_by_takeover",
         DisconnectKind::AuthRejected => "auth_rejected",
+        DisconnectKind::KnownHostStore => "known_host_store",
         DisconnectKind::ProtocolError => "protocol_error",
         DisconnectKind::LocalClose => "local_close",
         DisconnectKind::Recoverable(_) => "recoverable",
@@ -198,7 +199,7 @@ pub(crate) async fn run(args:GatewayArgs,opts:UnlockOptions,mut reader:Reader,
     };
     let hello = match first {
         Ok(h)=>h,
-        Err(close)=>{let _ = ws::write_frame(&mut writer,&close).await; return}
+        Err(close)=>{let _ = timeout(IO_LIMIT, ws::write_frame(&mut writer,&close)).await; return}
     };
     let output=Arc::new(Output{mailbox:Arc::default(),barrier:Mutex::default(),
         stopped:Notify::new(),ended:Notify::new()});
@@ -207,17 +208,15 @@ pub(crate) async fn run(args:GatewayArgs,opts:UnlockOptions,mut reader:Reader,
         output:output.clone(),opts,caps:args.capabilities(hello.allow_intra_refresh),
         name:args.name,avcc:args.avcc_fallback || hello.encapsulation=="avcc"};
     let initial = tokio::select! {
-        _ = &mut replace => {let _ = ws::write_frame(&mut writer,&replaced()).await;return}
+        _ = &mut replace => {let _ = timeout(IO_LIMIT, ws::write_frame(&mut writer,&replaced())).await;return}
         result = supervisor.reconnect() => result.and_then(|(s,w)| Ok((s,parse_welcome_info(w,"web")?,()))),
     };
     let initial = match initial {
         Ok(t)=>t,
         Err(err)=>{
-            let kind = if err.is::<localdesk_transport::PairingRejectedError>() {DisconnectKind::AuthRejected}
-                else if localdesk_session::is_non_retryable_connect_error(&err) {DisconnectKind::ProtocolError}
-                else {DisconnectKind::Recoverable(String::new())};
-            let _ = ws::write_frame(&mut writer,&ended(kind)).await;
-            let _ = ws::write_frame(&mut writer,&ws::close(1000,"connection failed")).await;
+            let kind = localdesk_session::classify_connect_error(&err);
+            let _ = timeout(IO_LIMIT, ws::write_frame(&mut writer,&ended(kind))).await;
+            let _ = timeout(IO_LIMIT, ws::write_frame(&mut writer,&ws::close(1000,"connection failed"))).await;
             return;
         }
     };

@@ -74,7 +74,9 @@ unsafe impl Send for DxgiCapturer {}
 
 impl Drop for DxgiCapturer {
     fn drop(&mut self) {
-        let _ = self.restore_resolution();
+        if let Err(err) = self.restore_resolution() {
+            warn!(error = %err, "failed to restore display mode during capturer shutdown");
+        }
         unsafe {
             let _ = SetThreadExecutionState(ES_CONTINUOUS);
             if self.timer_period_1ms {

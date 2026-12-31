@@ -6,22 +6,23 @@ use rquickjs::{
 };
 
 // A fresh browser per test. Cargo runs the binary in the package directory.
-fn browser(test: &str) {
-    let rt = Runtime::new().unwrap_or_else(|e| panic!("QuickJS runtime: {e}"));
+fn browser(test: &str) -> Result<(), String> {
+    let rt = Runtime::new().map_err(|e| format!("QuickJS runtime: {e}"))?;
     rt.set_loader(FileResolver::default(), ScriptLoader::default());
     Context::full(&rt)
-        .unwrap_or_else(|e| panic!("QuickJS context: {e}"))
-        .with(|ctx| {
+        .map_err(|e| format!("QuickJS context: {e}"))?
+        .with(|ctx| -> Result<(), String> {
             ctx.eval::<(), _>(BROWSER)
                 .catch(&ctx)
-                .unwrap_or_else(|e| panic!("browser stubs: {e}"));
+                .map_err(|e| format!("browser stubs: {e}"))?;
             Module::evaluate(ctx.clone(), "assets/test.js", format!("{IMPORTS}\n{test}"))
                 .catch(&ctx)
-                .unwrap_or_else(|e| panic!("module load: {e}"))
+                .map_err(|e| format!("module load: {e}"))?
                 .finish::<()>()
                 .catch(&ctx)
-                .unwrap_or_else(|e| panic!("module execution: {e}"));
-        });
+                .map_err(|e| format!("module execution: {e}"))?;
+            Ok(())
+        })
 }
 
 const BROWSER: &str = r#"
@@ -59,12 +60,13 @@ globalThis.addEventListener = globalThis.setInterval = () => {};
 globalThis.location = {protocol:"http:", host:"localhost", hash:""};
 globalThis.ResizeObserver = class { observe() {} };
 globalThis.AbortController = class { abort() {} };
+globalThis.Event = class { constructor(type){ this.type=type; } };
 globalThis.nodes = {};
 globalThis.document = {
   addEventListener, querySelectorAll: () => [],
   querySelector: () => ({content:"loopback",remove(){}}),
   getElementById: id => nodes[id] ??= {
-    addEventListener, classList:{toggle(){}}, removeAttribute(){},
+    addEventListener, dispatchEvent(){}, classList:{toggle(){}}, removeAttribute(){},
     getContext: () => ({drawImage(){},clearRect(){}})
   }
 };
@@ -104,7 +106,7 @@ configure();
 
 #[test]
 fn js_protocol() {
-    browser(
+    assert!(browser(
         r#"
     const {header:h,payload}=parseWireFrame(packet(9007199254740993n,3));
     check(h.isKeyframe && h.isAvcc && h.seq===9007199254740993n && h.captureUs===123n &&
@@ -118,12 +120,12 @@ fn js_protocol() {
     check(detectClientProfile("Safari").encapsulation==="avcc","Safari");
     check(decodeBase64("AP8=").join()==="0,255","base64");
     "#,
-    );
+    ).is_ok());
 }
 
 #[test]
 fn js_configure_requires_key() {
-    browser(
+    assert!(browser(
         r#"
     deliver(packet(1n,0));
     check(current().decoded.length===0,"delta before IDR");
@@ -133,12 +135,12 @@ fn js_configure_requires_key() {
     check(current().decoded.length===0,"delta after configure");
     expect();
     "#,
-    );
+    ).is_ok());
 }
 
 #[test]
 fn js_decoder_errors_and_explicit_refresh() {
-    browser(
+    assert!(browser(
         r#"
     const old=current();
     globalThis.__throwDecode=true;
@@ -162,12 +164,12 @@ fn js_decoder_errors_and_explicit_refresh() {
     nodes.pause.onclick(); sent.length=0; nodes.keyframe.onclick();
     check(JSON.stringify(sent)==='[{"type":"request_keyframe"}]',"explicit refresh");
     "#,
-    );
+    ).is_ok());
 }
 
 #[test]
 fn js_flush_and_frame_ownership() {
-    browser(
+    assert!(browser(
         r#"
     globalThis.structuredClone=x=>x;
     deliver(packet(7n));
@@ -186,5 +188,5 @@ fn js_flush_and_frame_ownership() {
     check(frames.every(f=>f.closed) && m.outstandingFrames===0 && m.framesClosed===3 &&
           m.framesOverwritten===1 && m.framesRendered===1,"frame lifetime");
     "#,
-    );
+    ).is_ok());
 }

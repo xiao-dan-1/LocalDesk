@@ -6,7 +6,12 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::{Read, Write};
 use std::process::Stdio;
-use std::sync::atomic::{compiler_fence, Ordering};
+struct PasswordPayload(Vec<u8>);
+impl Drop for PasswordPayload {
+    fn drop(&mut self) {
+        localdesk_proto::zeroize_volatile_bytes(&mut self.0);
+    }
+}
 use std::thread;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -193,6 +198,7 @@ async fn unlock_via_gdm_via_systemd_run(password: &str) -> Result<()> {
     let mut payload = Vec::with_capacity(password.len() + 1);
     payload.extend_from_slice(password.as_bytes());
     payload.push(b'\n');
+    let payload = PasswordPayload(payload);
 
     tokio::task::spawn_blocking(move || {
         let mut child = std::process::Command::new("systemd-run")
@@ -206,14 +212,13 @@ async fn unlock_via_gdm_via_systemd_run(password: &str) -> Result<()> {
             .context("spawn systemd-run --user for GDM unlock helper")?;
 
         let write_res = if let Some(mut stdin) = child.stdin.take() {
-            let res = stdin.write_all(&payload).and_then(|_| stdin.flush());
+            let res = stdin.write_all(&payload.0).and_then(|_| stdin.flush());
             drop(stdin);
             res
         } else {
             Ok(())
         };
-        payload.fill(0);
-        compiler_fence(Ordering::SeqCst);
+        drop(payload);
 
         if let Err(err) = write_res {
             let _ = child.kill();

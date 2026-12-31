@@ -31,16 +31,17 @@ export function attachInput(canvas, send) {
   }, {signal});
   /** @param {PointerEvent} e */
   function action(e) {
-    const pos = position(e);
     const button = ["left", "middle", "right", "x1", "x2"][e.button];
-    if (!button || !pos) return;
+    if (!button) return;
+    const pos = position(e);
+    if (!pos && e.type !== "pointerup") return;
     e.preventDefault();
     const pressed = e.type === "pointerdown";
     if (pressed) {
       canvas.focus({preventScroll: true});
-      canvas.setPointerCapture(e.pointerId);
+      try { canvas.setPointerCapture(e.pointerId); } catch { /* pointer may have ended */ }
     }
-    send({type: "mouse_button", button, pressed, ...pos});
+    send({type: "mouse_button", button, pressed, ...(pos ?? {})});
   }
   canvas.addEventListener("pointerdown", action, {signal});
   canvas.addEventListener("pointerup", action, {signal});

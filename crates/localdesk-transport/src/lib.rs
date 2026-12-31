@@ -140,11 +140,14 @@ const BULK_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const BULK_MAGIC: [u8; 4] = *b"LDBK";
 const BULK_KIND_CLIPBOARD_IMAGE_PNG: u8 = 1;
 
-// rustls 0.23 marks `ring::default_provider()` deprecated (no post-quantum support);
-// retained until Cargo.lock switches to `aws-lc-rs`.
-#[allow(deprecated)]
+/// The single crypto provider used by every LocalDesk TLS endpoint.
+#[expect(deprecated, reason = "ring is the locked provider for LocalDesk v1.18.1")]
+pub fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_crypto_provider().install_default();
 }
 
 /// Self-signed TLS identity and one-time pairing token for a QUIC host.
@@ -186,9 +189,11 @@ impl HostIdentity {
     }
 
     /// Returns a copy of this identity with an explicit pairing token override.
-    pub fn with_token(mut self, token: String) -> Self {
+    pub fn with_token(mut self, token: String) -> Result<Self> {
+        validate_pairing_token(&token)?;
+        localdesk_proto::zeroize_volatile_str(&mut self.pairing_token);
         self.pairing_token = token;
-        self
+        Ok(self)
     }
 
     /// Loads persisted TLS identity and pairing token from `dir`, or generates and saves
@@ -215,7 +220,7 @@ impl HostIdentity {
             let fresh = Self::generate()?;
             write_private_file(&cert_path, fresh.cert_der.as_ref(), false)?;
             write_private_file(&key_path, &fresh.key_der, true)?;
-            (fresh.cert_der, fresh.key_der)
+            (fresh.cert_der.clone(), fresh.key_der.clone())
         };
 
         let fingerprint_sha256 = certificate_fingerprint(cert_der.as_ref());
@@ -247,6 +252,13 @@ impl HostIdentity {
             fingerprint_sha256,
             pairing_token,
         })
+    }
+}
+
+impl Drop for HostIdentity {
+    fn drop(&mut self) {
+        localdesk_proto::zeroize_volatile_bytes(&mut self.key_der);
+        localdesk_proto::zeroize_volatile_str(&mut self.pairing_token);
     }
 }
 
@@ -743,14 +755,11 @@ struct LocalDeskCertVerifier {
 }
 
 impl LocalDeskCertVerifier {
-    // rustls 0.23 marks `ring::default_provider()` deprecated (no post-quantum support).
-    #[allow(deprecated)]
     fn new(mode: CertVerifyMode) -> Self {
         Self {
             mode,
             certificate_failed: AtomicBool::new(false),
-            supported_algs: rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms,
+            supported_algs: ring_crypto_provider().signature_verification_algorithms,
         }
     }
 
@@ -1496,6 +1505,7 @@ pub enum DisconnectKind {
     EvictedByTakeover,
     AuthRejected,
     ProtocolError,
+    KnownHostStore,
     Recoverable(String),
 }
 
@@ -1764,15 +1774,24 @@ pub struct AdmittedIncoming {
     reject_only: Option<Duration>,
 }
 
+struct PairingAuthState {
+    token: String,
+    limiter: PairingAuthLimiter,
+}
+impl Drop for PairingAuthState {
+    fn drop(&mut self) {
+        localdesk_proto::zeroize_volatile_str(&mut self.token);
+    }
+}
+
 /// QUIC server listening for incoming viewer sessions.
 pub struct QuicHost {
     handshake_slots: Arc<Semaphore>,
-    auth_limiter: PairingAuthLimiter,
+    auth: Mutex<PairingAuthState>,
     capabilities: HostCapabilities,
     endpoint: quinn::Endpoint,
     settings: EndpointSettings,
     identity: HostIdentity,
-    pairing_token: RwLock<String>,
     host_info: RwLock<HostInfo>,
 }
 
@@ -1806,6 +1825,7 @@ impl QuicHost {
         addr: SocketAddr, identity: HostIdentity, host_info: HostInfo,
         settings: EndpointSettings, limits: AuthLimitConfig,
     ) -> Result<Self> {
+        validate_pairing_token(&identity.pairing_token)?;
         if !(1..=Semaphore::MAX_PERMITS).contains(&limits.max_concurrent_handshakes)
             || limits.max_tracked_sources == 0 || limits.source_admission_limit == 0
             || limits.source_failure_limit == 0 || limits.target_failure_limit == 0
@@ -1835,8 +1855,10 @@ impl QuicHost {
             endpoint,
             settings,
             handshake_slots: Arc::new(Semaphore::new(limits.max_concurrent_handshakes)),
-            auth_limiter: PairingAuthLimiter::new(limits),
-            pairing_token: RwLock::new(identity.pairing_token.clone()),
+            auth: Mutex::new(PairingAuthState {
+                token: identity.pairing_token.clone(),
+                limiter: PairingAuthLimiter::new(limits),
+            }),
             identity,
             capabilities: HostCapabilities {
                 supported_profiles: vec![StreamProfile { codec: host_info.codec, chroma: host_info.chroma }],
@@ -1851,16 +1873,16 @@ impl QuicHost {
     }
 
     pub fn current_pairing_token(&self) -> String {
-        self.pairing_token.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.auth.lock().unwrap_or_else(|e| e.into_inner()).token.clone()
     }
 
     pub fn set_pairing_token(&self, token: String) -> Result<()> {
         validate_pairing_token(&token)?;
-        // Always lock token before limiter, including on the read path below.
-        let mut current = self.pairing_token.write().unwrap_or_else(|e| e.into_inner());
-        if !constant_time_eq(current.as_bytes(), token.as_bytes()) {
-            *current = token;
-            self.auth_limiter.on_token_rotated();
+        let mut auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+        if !constant_time_eq(auth.token.as_bytes(), token.as_bytes()) {
+            localdesk_proto::zeroize_volatile_str(&mut auth.token);
+            auth.token = token;
+            auth.limiter.on_token_rotated();
         }
         Ok(())
     }
@@ -1902,11 +1924,6 @@ impl QuicHost {
         self.endpoint.close(CLOSE_CODE_NORMAL.into(), b"host closed");
     }
 
-    /// Compatibility entry point. Never exposes a raw Quinn handle.
-    pub async fn accept_incoming(&self) -> Option<AdmittedIncoming> {
-        self.accept_admitted().await
-    }
-
     pub async fn accept_admitted(&self) -> Option<AdmittedIncoming> {
         loop {
             let incoming = self.endpoint.accept().await?;
@@ -1917,9 +1934,10 @@ impl QuicHost {
             };
             let ip = incoming.remote_address().ip();
             let now = Instant::now();
-            let reject_only = match self.auth_limiter.admit_connection(ip, now) {
+            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+            let reject_only = match auth.limiter.admit_connection(ip, now) {
                 Ok(()) => None,
-                Err(retry_after) => match self.auth_limiter.reserve_rejection(ip, now) {
+                Err(retry_after) => match auth.limiter.reserve_rejection(ip, now) {
                     Some(delay) => Some(delay),
                     None => {
                         incoming.refuse();
@@ -1968,9 +1986,9 @@ impl QuicHost {
             let decision = if let Some(retry_after) = reject_only {
                 AuthDecision::RateLimited { retry_after }
             } else {
-                let current = self.pairing_token.read().unwrap_or_else(|e| e.into_inner());
-                self.auth_limiter.verify_token(conn.remote_address().ip(), Instant::now(), || {
-                    constant_time_eq(token.as_bytes(), current.as_bytes())
+                let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+                auth.limiter.verify_token(conn.remote_address().ip(), Instant::now(), || {
+                    constant_time_eq(token.as_bytes(), auth.token.as_bytes())
                 })
             };
             let result = match decision {
@@ -2732,7 +2750,8 @@ mod tests {
     fn debug_redacts_host_identity_and_known_host_token() {
         let id = HostIdentity::generate()
             .expect("generate identity")
-            .with_token("741852".to_string());
+            .with_token("741852".to_string())
+            .expect("valid token");
         let id_dbg = format!("{id:?}");
         assert!(!id_dbg.contains("741852"), "leaked pairing_token in {id_dbg}");
         assert!(id_dbg.contains("<redacted>"));
@@ -2865,7 +2884,8 @@ mod tests {
     async fn loopback_sessions() -> (ClientSession, HostSession) {
         let identity = HostIdentity::generate()
             .unwrap()
-            .with_token("654321".to_string());
+            .with_token("654321".to_string())
+            .unwrap();
         let host_info = HostInfo {
             host_name: "bulk-host".to_string(),
             width: 1920,
@@ -3072,7 +3092,7 @@ mod tests {
     fn pointer_test_host(
         settings: EndpointSettings,
     ) -> Result<(QuicHost, HostIdentity, SocketAddr)> {
-        let identity = HostIdentity::generate()?.with_token("246810".to_string());
+        let identity = HostIdentity::generate()?.with_token("246810".to_string())?;
         let host_info = HostInfo {
             host_name: "dgram-host".to_string(),
             width: 1920,

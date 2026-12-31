@@ -27,7 +27,7 @@ async fn observe_has_no_host_writes_or_token_output() -> Result<()> {
     let token = "dummy-private-778899";
     let host = QuicHost::bind(
         "127.0.0.1:0".parse()?,
-        HostIdentity::generate()?.with_token(token.into()),
+        HostIdentity::generate()?.with_token(token.into())?,
         HostInfo {
             host_name: "test-host".into(),
             width: 320,
@@ -131,7 +131,7 @@ async fn observe_has_no_host_writes_or_token_output() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n3_token_rotation_and_explicit_fail_closed() -> Result<()> {
-    let identity = HostIdentity::generate()?.with_token("222222".into());
+    let identity = HostIdentity::generate()?.with_token("222222".into())?;
     let host = QuicHost::bind("127.0.0.1:0".parse()?, identity.clone(), HostInfo {
         host_name:"rotate".into(), width:320, height:180, codec:VideoCodec::H264,
         encoder_name:"test".into(), chroma:ChromaFormat::Yuv420,

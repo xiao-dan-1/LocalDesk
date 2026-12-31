@@ -154,6 +154,7 @@ impl From<DisconnectKind> for FfiDisconnectKind {
             DisconnectKind::LocalClose => Self::LocalClose,
             DisconnectKind::EvictedByTakeover => Self::EvictedByTakeover,
             DisconnectKind::AuthRejected => Self::AuthRejected,
+            DisconnectKind::KnownHostStore => Self::KnownHostStore,
             DisconnectKind::ProtocolError => Self::ProtocolError,
             DisconnectKind::Recoverable(_) => Self::Recoverable,
         }

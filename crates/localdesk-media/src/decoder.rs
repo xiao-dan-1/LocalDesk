@@ -13,7 +13,6 @@ use rsmpeg::avutil::{AVFrame, AVHWDeviceContext, AVHWDeviceType};
 use rsmpeg::ffi;
 use rsmpeg::UnsafeDerefMut;
 use std::ffi::CStr;
-use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -470,19 +469,7 @@ impl FfmpegH264Decoder {
         }
 
         let prepare = profile.as_ref().map(|_| Instant::now());
-        let mut av_pkt = AVPacket::new();
-        let len_i32 = i32::try_from(packet.payload.len()).context("packet too large")?;
-        // SAFETY: `av_new_packet` allocates a refcounted buffer of `len_i32` bytes
-        // with FFmpeg's required padding.
-        let alloc_rc = unsafe { ffi::av_new_packet(av_pkt.as_mut_ptr(), len_i32) };
-        if alloc_rc < 0 {
-            bail!("av_new_packet failed with error {alloc_rc}");
-        }
-        // SAFETY: `av_pkt.data` is valid for `packet.payload.len()` bytes after `av_new_packet`.
-        unsafe {
-            slice::from_raw_parts_mut(av_pkt.data, packet.payload.len())
-                .copy_from_slice(&packet.payload);
-        }
+        let mut av_pkt = super::ffmpeg_input::packet_from_bytes(&packet.payload)?;
         // Keep decoder PTS strictly positive and independent of wire `seq` so
         // `seq == (1 << 63)` never turns into `AV_NOPTS_VALUE` (`i64::MIN`).
         let dec_pts = self.next_decode_pts;

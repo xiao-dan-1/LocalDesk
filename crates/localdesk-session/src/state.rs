@@ -27,6 +27,12 @@ pub struct CursorSnapshot {
 }
 
 impl RemoteCursorState {
+    pub fn hide(&mut self) {
+        self.visible = false;
+        self.dirty = true;
+        self.pos_version = self.pos_version.wrapping_add(1);
+    }
+
     pub fn snapshot_and_clear_dirty(&mut self) -> (CursorSnapshot, bool) {
         let was_dirty = self.dirty;
         self.dirty = false;

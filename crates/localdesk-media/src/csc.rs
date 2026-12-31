@@ -75,6 +75,29 @@ impl Drop for CscWorkerDoneGuard<'_> {
     }
 }
 
+/// Keeps the shared job alive until every worker has stopped touching its raw slices.
+/// This guard is deliberately installed before stripe zero runs, so an unwind in the
+/// caller thread cannot release the borrowed input or output buffers early.
+struct PoolWaitGuard<'a> {
+    shared: &'a (Mutex<CscState>, Condvar, Condvar),
+}
+
+impl Drop for PoolWaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = match self.shared.0.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        while guard.remaining > 0 {
+            guard = match self.shared.2.wait(guard) {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+        }
+        guard.job = None;
+    }
+}
+
 // Allocate worker IDs on success only. A failed attempt must never leave a hole.
 fn spawn_workers(requested: usize, mut spawn: impl FnMut(usize) -> bool) -> usize {
     let mut total = 1;
@@ -258,23 +281,16 @@ pub(super) fn yuv444p_to_bgra_bt601(
     }
     pool.shared.1.notify_all();
 
+    let _wait_guard = PoolWaitGuard {
+        shared: &pool.shared,
+    };
+
     // SAFETY: bounds validated above; stripe 0 writes disjoint rows `[0..height/total_workers)`
-    // while workers write remaining stripes and `call_lock` holds exclusive access until completion.
+    // while workers write remaining stripes and `call_lock` holds exclusive access until the
+    // stack guard has waited for every worker.
     unsafe {
         run_csc_stripe(job, 0, pool.total_workers);
     }
-
-    let mut guard = match pool.shared.0.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    while guard.remaining > 0 {
-        guard = match pool.shared.2.wait(guard) {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-    }
-    guard.job = None;
     Ok(branch)
 }
 

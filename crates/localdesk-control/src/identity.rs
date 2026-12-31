@@ -6,7 +6,7 @@ use localdesk_transport::{
 };
 use std::{fmt, fs, net::Ipv4Addr, path::{Path, PathBuf}};
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String")]
 pub struct SecretToken(String);
 impl SecretToken {
     pub fn new(value: String) -> Result<Self> {
@@ -16,6 +16,14 @@ impl SecretToken {
     }
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for SecretToken {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
     }
 }
 
@@ -176,7 +184,7 @@ mod tests {
             .as_str())
         );
         assert_eq!(
-            inspect_local_host_identity(&dir)?.fingerprint, Some(id.fingerprint_sha256)
+            inspect_local_host_identity(&dir)?.fingerprint, Some(id.fingerprint_sha256.clone())
         );
         #[cfg(unix)]
         {
@@ -187,5 +195,12 @@ mod tests {
         drop(before);
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn secret_token_rejects_invalid_json() {
+        assert!(serde_json::from_str::<SecretToken>("\"bad token\"").is_err());
+        assert!(serde_json::from_str::<SecretToken>("\"\"").is_err());
+        assert!(serde_json::from_str::<SecretToken>("\"123456\"").is_ok());
     }
 }

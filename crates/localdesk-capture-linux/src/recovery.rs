@@ -41,7 +41,7 @@ pub(super) fn apply_prepare_for_sleep(runtime: &WaylandRuntime, going_to_sleep: 
         runtime.invalidate_current("systemd-logind PrepareForSleep(true)");
     } else {
         runtime.sleeping.store(false, Ordering::Release);
-        if runtime.available.load(Ordering::Acquire) {
+        if runtime.is_available() {
             runtime.invalidate_current("systemd-logind PrepareForSleep(false) resume rebuild");
         } else {
             runtime.recovery_notify.notify_one();
@@ -183,7 +183,7 @@ pub(super) async fn run_recovery_loop(runtime: Arc<WaylandRuntime>) {
         sleep_interruptible(Duration::from_millis(300), &runtime.shutdown).await;
         let mut attempt = 0u32;
 
-        while !runtime.available.load(Ordering::Acquire)
+        while !runtime.is_available()
             && !runtime.shutdown.load(Ordering::Acquire)
         {
             let old_thread = runtime
@@ -321,7 +321,6 @@ pub(super) fn enter_standby(runtime: &WaylandRuntime, state: CaptureAvailability
     if runtime.height.load(Ordering::Acquire) == 0 {
         runtime.height.store(1080, Ordering::Release);
     }
-    runtime.available.store(false, Ordering::Release);
     runtime.set_availability_state(state);
     warn!(target: crate::LOG_TARGET, state = state.as_str(), reason, "starting Wayland Host in standby mode");
     runtime.recovery_notify.notify_one();

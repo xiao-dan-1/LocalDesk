@@ -172,7 +172,7 @@ impl HostControlListener {
         Self::bind_with_lock(endpoint, uid(), true)
     }
 
-    pub fn bind(endpoint: ControlEndpoint, expected_uid: u32) -> Result<Self, IpcError> {
+    pub(super) fn bind(endpoint: ControlEndpoint, expected_uid: u32) -> Result<Self, IpcError> {
         Self::bind_with_lock(endpoint, expected_uid, false)
     }
 
@@ -200,11 +200,11 @@ impl HostControlListener {
         fs::set_permissions(&server.path, Permissions::from_mode(0o600))?;
         Ok(server)
     }
-    pub(super) async fn accept_peer(&self) -> Result<(UnixStream, bool), IpcError> {
+    pub(super) async fn accept_peer(&self) -> Result<super::PeerAuth, IpcError> {
         let (stream, _) = self.listener.accept().await?;
         // Tokio peer_cred uses getsockopt(SOL_SOCKET, SO_PEERCRED) on Linux.
         let authorized = stream.peer_cred().is_ok_and(|c| c.uid() == self.expected_uid);
-        Ok((stream, authorized))
+        Ok(super::peer::classify(stream, authorized))
     }
 }
 

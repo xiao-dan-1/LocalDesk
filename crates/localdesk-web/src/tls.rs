@@ -70,14 +70,13 @@ impl WebTls {
         Self::from_pem(&read_web_file(cert)?, &read_web_file(key)?)
     }
 
-    #[allow(deprecated)]
     fn from_pem(cert: &[u8], key: &[u8]) -> Result<Self> {
         let chain = CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>()?;
         let leaf = chain.first().context("empty Web certificate chain")?;
         let fingerprint_sha256 = format!("{:x}", Sha256::digest(leaf.as_ref()));
         let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| anyhow::anyhow!("invalid Web TLS key"))?;
         let mut config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ServerConfig::builder_with_provider(Arc::new(localdesk_transport::ring_crypto_provider()))
                 .with_safe_default_protocol_versions()?
                 .with_no_client_auth()
                 .with_single_cert(chain, key)?;

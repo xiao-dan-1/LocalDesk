@@ -39,6 +39,7 @@ const lockWeb = /** @type {HTMLButtonElement} */ (element("lock-web"));
 /** @type {Extract<Control,{type:"stats"}>|null} */ let stats = null;
 /** @type {import("./protocol.js").VideoConfig|null} */ let videoConfig = null;
 /** @type {()=>void} */ let detach = () => {};
+let resumeRecovery = false;
 let paused = false, lastError = "", rtt = 0;
 let decoder = new Decoder(canvas, requestRecovery, report);
 
@@ -83,6 +84,7 @@ function control(msg) {
     case "welcome":
       welcome = msg;
       videoConfig = null;
+      resumeRecovery = false;
       paused = false;
       element("pause").textContent = "Pause";
       phase.textContent = msg.host_name;
@@ -131,6 +133,9 @@ function control(msg) {
 
 /** @param {boolean} locked */
 function setLocked(locked) {
+  resumeRecovery = false;
+  paused = false;
+  element("pause").textContent = "Pause";
   authOverlay.hidden = !locked;
   lockWeb.hidden = !cookieMode || locked;
   for (const node of document.querySelectorAll("header, main, footer")) {
@@ -179,11 +184,11 @@ async function unlock(token, fromFragment = false) {
   } catch {
     authError.textContent = "Gateway unavailable. Check your connection.";
   } finally {
+    authSubmit.disabled = false;
     if (fromFragment) {
       replaceFragment();
-    } else {
-      authSubmit.disabled = false;
-      if (!authOverlay.hidden) accessToken.focus();
+    } else if (!authOverlay.hidden) {
+      accessToken.focus();
     }
   }
 }
@@ -210,6 +215,9 @@ function connect() {
   socket?.close();
   decoder.reset();
   decoder = new Decoder(canvas, requestRecovery, report);
+  resumeRecovery = false;
+  paused = false;
+  element("pause").textContent = "Pause";
   ended = null;
   welcome = null;
   stats = null;
@@ -244,6 +252,7 @@ function connect() {
     } catch (error) {
       report(String(error));
       decoder.reset();
+      resumeRecovery = paused && !!videoConfig;
       requestRecovery(null);
     }
   };
@@ -263,6 +272,12 @@ function connect() {
 
 element("pause").onclick = () => {
   paused = !paused;
+  if (!paused && resumeRecovery && videoConfig) {
+    try {
+      decoder.configure(videoConfig);
+      resumeRecovery = false;
+    } catch (error) { report(String(error)); }
+  }
   send({type: "set_streaming", paused});
   element("pause").textContent = paused ? "Resume" : "Pause";
 };
@@ -289,6 +304,7 @@ element("read").onclick = async () => {
         file.onload = () => {
           if (owner === socket) send({type: "clipboard_png", png_b64: String(file.result).split(",")[1]});
         };
+        file.onerror = () => report("Could not read clipboard image.");
         file.readAsDataURL(await item.getType("image/png"));
         return;
       }

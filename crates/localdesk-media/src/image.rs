@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use localdesk_proto::{is_valid_png_header, MAX_CLIPBOARD_IMAGE_BYTES};
-use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVPacket};
+use rsmpeg::avcodec::{AVCodec, AVCodecContext};
 use rsmpeg::avutil::{AVFrame, AVRational};
 use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
@@ -111,17 +111,7 @@ fn decode_codec_image_to_bgra(codec_id: ffi::AVCodecID, bytes: &[u8]) -> Result<
     let mut ctx = AVCodecContext::new(&codec);
     ctx.open(None).context("open FFmpeg image decoder")?;
 
-    let mut av_pkt = AVPacket::new();
-    let len_i32 = i32::try_from(bytes.len()).context("image packet too large")?;
-    // SAFETY: `av_new_packet` allocates FFmpeg-padded packet buffer for `len_i32` bytes.
-    let alloc_rc = unsafe { ffi::av_new_packet(av_pkt.as_mut_ptr(), len_i32) };
-    if alloc_rc < 0 {
-        bail!("av_new_packet failed with error {alloc_rc}");
-    }
-    // SAFETY: `av_pkt.data` is valid for `bytes.len()` bytes after `av_new_packet`.
-    unsafe {
-        slice::from_raw_parts_mut(av_pkt.data, bytes.len()).copy_from_slice(bytes);
-    }
+    let av_pkt = super::ffmpeg_input::packet_from_bytes(bytes)?;
 
     ctx.send_packet(Some(&av_pkt))
         .context("send image packet to decoder")?;
@@ -154,25 +144,7 @@ fn decode_codec_image_to_bgra(codec_id: ffi::AVCodecID, bytes: &[u8]) -> Result<
         None,
     )
     .ok_or_else(|| anyhow!("failed to create image->BGRA SwsContext"))?;
-    let dst_slices = [
-        out.as_mut_ptr(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    ];
-    let dst_strides = [row_bytes as i32, 0, 0, 0];
-    // SAFETY: `frame.data`/`linesize` belong to valid decoded `AVFrame` and `out` holds `h * row_bytes`.
-    unsafe {
-        sws.scale(
-            frame.data.as_ptr().cast(),
-            frame.linesize.as_ptr(),
-            0,
-            frame.height,
-            dst_slices.as_ptr(),
-            dst_strides.as_ptr(),
-        )
-        .context("convert decoded image frame to BGRA")?;
-    }
+    super::decode_output::scale_frame_to_tight_bgra(&mut sws, &frame, &mut out, row_bytes, h)?;
 
     Ok((width, height, out))
 }
@@ -224,5 +196,14 @@ fn png_channel_swap_preserves_odd_rows_and_alpha() {
         let pixels: Vec<u8> = (0..width * 4 * 3).map(|i| (i * 71) as u8).collect();
         let png = encode_bgra_to_png(width, 3, &pixels).unwrap();
         assert_eq!(decode_png_to_bgra(&png).unwrap(), (width, 3, pixels));
+    }
+}
+
+#[test]
+fn png_round_trips_unaligned_widths() {
+    for (width, height) in [(17, 3), (33, 5), (1, 1), (8, 3)] {
+        let pixels: Vec<u8> = (0..width * height * 4).map(|i| (i * 19) as u8).collect();
+        let png = encode_bgra_to_png(width, height, &pixels).unwrap();
+        assert_eq!(decode_png_to_bgra(&png).unwrap(), (width, height, pixels));
     }
 }

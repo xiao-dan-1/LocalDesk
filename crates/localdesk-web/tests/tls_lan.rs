@@ -220,11 +220,10 @@ impl Gateway {
     }
 }
 
-#[allow(deprecated)]
 fn client(root: &Path) -> Result<TlsConnector> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from_pem_slice(&fs::read(root)?)?)?;
-    let mut config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = ClientConfig::builder_with_provider(Arc::new(localdesk_transport::ring_crypto_provider()))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -565,7 +564,7 @@ async fn n5_authenticated_wss_bridges_video_and_input() -> Result<()> {
     let f = Fixture::new()?;
     let host = QuicHost::bind_with_capabilities(
         "127.0.0.1:0".parse()?,
-        HostIdentity::generate()?.with_token(PAIR.into()),
+        HostIdentity::generate()?.with_token(PAIR.into())?,
         HostInfo {
             host_name: "test".into(),
             width: 320,
@@ -593,7 +592,7 @@ async fn n5_authenticated_wss_bridges_video_and_input() -> Result<()> {
             s.flush().await?;
         }
         let mut peer=host.accept().await?;
-        let data=vec![0,0,1,103,100,0,42,0,0,1,104,1,0,0,1,101,2];
+        let data=vec![0,0,1,103,100,0,42, 0xac, 0xd9,0,0,1,104,1,0,0,1,101,2];
         peer.video.send_video_frame(&EncodedPacket {header:VideoFrameHeader {
             seq:1,width:320,height:180,is_keyframe:true,codec:VideoCodec::H264,chroma:ChromaFormat::Yuv420,
             timestamps:Default::default(),payload_len:data.len() as u32},payload:data.clone().into()}).await?;

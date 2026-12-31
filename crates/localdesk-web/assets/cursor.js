@@ -15,6 +15,11 @@ export function createCursor(stage, canvas, icon) {
     icon.hidden = !(visible && shape && pos);
     canvas.classList.toggle("remote", !icon.hidden);
     if (!shape || !pos || icon.hidden) return;
+    if (!(canvas.width > 0 && canvas.height > 0)) {
+      icon.hidden = true;
+      canvas.classList.remove("remote");
+      return;
+    }
     const c = canvas.getBoundingClientRect(), s = stage.getBoundingClientRect();
     const sx = c.width / canvas.width, sy = c.height / canvas.height;
     const x = c.left - s.left + pos.x * c.width - shape.hotspot_x * sx;
@@ -24,6 +29,7 @@ export function createCursor(stage, canvas, icon) {
   const observer = new ResizeObserver(layout);
   observer.observe(canvas);
   observer.observe(stage);
+  canvas.addEventListener("localdesk-canvas-resize", layout);
   return {
     /** @param {import("./protocol.js").Shape | import("./protocol.js").Position} msg */
     update(msg) {

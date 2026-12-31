@@ -22,6 +22,7 @@ mod viewport;
 mod win_console;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::process::ExitCode;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -723,7 +724,7 @@ fn maybe_enable_linux_optimus_prime(cmd: &Commands) {
     }
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     #[cfg(target_os = "windows")]
     localdesk_capture_windows::enable_dpi_awareness();
 
@@ -731,11 +732,24 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     maybe_enable_linux_optimus_prime(&cli.command);
 
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("build Tokio runtime")?
-        .block_on(async_main(cli))
+        .context("build Tokio runtime")
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("{err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(async_main(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err:#}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 async fn async_main(cli: Cli) -> Result<()> {
@@ -806,34 +820,34 @@ async fn run_immediate(command: ImmediateCommand, log_dir: Option<PathBuf>) -> R
     }
 }
 
+pub(crate) struct PasswordScrub<'a>(pub(crate) &'a mut str);
+
+impl Drop for PasswordScrub<'_> {
+    fn drop(&mut self) {
+        localdesk_proto::zeroize_volatile_str(self.0);
+    }
+}
+
 async fn run_gdm_unlock_helper() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::io::BufRead;
         let mut buf = String::new();
         if let Err(err) = std::io::stdin().lock().read_line(&mut buf) {
-            drop(host::PasswordScrub(&mut buf));
-            eprintln!("failed to read password from stdin: {err}");
-            std::process::exit(1);
+            drop(PasswordScrub(&mut buf));
+            return Err(anyhow::anyhow!("failed to read password from stdin: {err}"));
         }
         while buf.ends_with(['\n', '\r']) {
             buf.pop();
         }
-        let secret = host::PasswordScrub(&mut buf);
+        let secret = PasswordScrub(&mut buf);
         let result = localdesk_capture_linux::unlock_via_gdm_direct(secret.0).await;
         drop(secret);
-        match result {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                eprintln!("{err}");
-                std::process::exit(1);
-            }
-        }
+        result.map_err(|err| anyhow::anyhow!("{err}"))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        eprintln!("GDM unlock helper is only supported on Linux");
-        std::process::exit(1);
+        anyhow::bail!("GDM unlock helper is only supported on Linux");
     }
 }
 
@@ -1032,7 +1046,7 @@ fn read_token(input: impl std::io::BufRead) -> Result<String> {
     const MAX: usize = 4096;
     let mut line = String::with_capacity(MAX + 2);
     let result = input.take((MAX + 2) as u64).read_line(&mut line);
-    let secret = host::PasswordScrub(&mut line);
+    let secret = PasswordScrub(&mut line);
     result.context("read pairing token")?;
     let token = match secret.0.strip_suffix('\n') {
         Some(s) => s.strip_suffix('\r').unwrap_or(s),

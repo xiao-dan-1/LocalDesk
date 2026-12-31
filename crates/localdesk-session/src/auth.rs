@@ -1,6 +1,6 @@
 //! Host identity, connection setup and the interactive unlock flow.
 
-use localdesk_transport::{ConnectFailure, PairingRejectedError};
+use localdesk_transport::{DisconnectKind, ConnectFailure, PairingRejectedError};
 #[derive(Debug)]
 pub enum SessionConfigError {
     MissingToken(SocketAddr),
@@ -8,6 +8,7 @@ pub enum SessionConfigError {
     FingerprintConflict(SocketAddr),
     InvalidAlias,
     InvalidTarget,
+    KnownHostStore,
 }
 
 impl std::fmt::Display for SessionConfigError {
@@ -17,6 +18,7 @@ impl std::fmt::Display for SessionConfigError {
             Self::UnknownHost(name) => write!(f, "unknown host {name}"),
             Self::FingerprintConflict(addr) => write!(f, "fingerprint mismatch for {addr}"),
             Self::InvalidAlias => f.write_str("invalid host alias"),
+            Self::KnownHostStore => f.write_str("known host store failed"),
             Self::InvalidTarget => f.write_str("invalid host target"),
         }
     }
@@ -24,12 +26,22 @@ impl std::fmt::Display for SessionConfigError {
 
 impl std::error::Error for SessionConfigError {}
 
+pub fn classify_connect_error(err: &anyhow::Error) -> DisconnectKind {
+    if err.is::<PairingRejectedError>() {
+        DisconnectKind::AuthRejected
+    } else if matches!(err.downcast_ref::<SessionConfigError>(), Some(SessionConfigError::KnownHostStore)) {
+        DisconnectKind::KnownHostStore
+    } else if err.is::<SessionConfigError>()
+        || err.downcast_ref::<ConnectFailure>().is_some_and(|kind| !kind.is_retryable())
+    {
+        DisconnectKind::ProtocolError
+    } else {
+        DisconnectKind::Recoverable(String::new())
+    }
+}
+
 pub fn is_non_retryable_connect_error(err: &anyhow::Error) -> bool {
-    err.is::<SessionConfigError>()
-        || err.is::<PairingRejectedError>()
-        || err
-            .downcast_ref::<ConnectFailure>()
-            .is_some_and(|kind| !kind.is_retryable())
+    !classify_connect_error(err).is_retryable()
 }
 
 use anyhow::{bail, Context, Result};
@@ -167,7 +179,7 @@ pub async fn connect_with_store(
         validate_host_alias(explicit.trim()).context(SessionConfigError::InvalidAlias)?;
     }
     let mut known_hosts = if opts.persist_known_host {
-        Some(store.load()?.unwrap_or_else(KnownHosts::empty_in_memory))
+        Some(store.load().context(SessionConfigError::KnownHostStore)?.unwrap_or_else(KnownHosts::empty_in_memory))
     } else {
         None
     };
@@ -254,7 +266,7 @@ pub async fn connect_with_store(
         )?;
         if let Err(err) = store.save(kh) {
             sess.close("known_hosts save failed");
-            return Err(err).with_context(|| format!("save known_hosts to {}", store_name(kh)));
+            return Err(err).context(SessionConfigError::KnownHostStore).with_context(|| format!("save known_hosts to {}", store_name(kh)));
         }
         info!(target: super::LOG_TARGET, %addr, path = %store_name(kh), "saved host to known_hosts");
     }

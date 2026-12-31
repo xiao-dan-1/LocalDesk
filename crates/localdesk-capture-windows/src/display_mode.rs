@@ -201,13 +201,22 @@ impl<A: DisplayModeApi, W: Watchdog> ResolutionMatchController<A, W> {
     }
 
     pub fn restore_resolution(&mut self) -> Result<bool> {
-        let Some((original, applied)) = self.active.take() else {
+        let Some((original, applied)) = self.active else {
             return Ok(false);
         };
         let result = restore(&mut self.api, original, applied);
-        self.watchdog.disarm()?;
-        tracing::debug!("display watchdog DISARMED");
-        result
+        match result {
+            Ok(restored) => {
+                self.active = None;
+                self.watchdog.disarm()?;
+                tracing::debug!("display watchdog DISARMED");
+                Ok(restored)
+            }
+            Err(err) => {
+                self.active = Some((original, applied));
+                Err(err)
+            }
+        }
     }
 }
 pub const TEMPORARY_FLAGS: u32 = 0;

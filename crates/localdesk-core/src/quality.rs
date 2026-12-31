@@ -49,7 +49,7 @@ pub fn evaluate_bgra_quality(
         let (done, rx) = std::sync::mpsc::channel();
         // Install the join guard before publishing any borrowed pointer. The
         // reply sender lives only in this job, so even unwinding waits for it.
-        pending.push(Completion(rx));
+        pending.push(Completion { rx, start, end });
         let job = Job {
             inputs: [reference.as_ptr() as usize, candidate.as_ptr() as usize],
             w,
@@ -64,11 +64,15 @@ pub fn evaluate_bgra_quality(
     }
     let mut total = stripe(reference, candidate, w, h, 0, h.min(span));
     for worker in &pending {
-        let result = worker
-            .0
-            .recv()
-            .unwrap_or_else(|_| panic!("quality worker exited"));
-        total.add(&result.unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        match worker.rx.recv() {
+            Ok(result) => total.add(&result.unwrap_or_else(|e| std::panic::resume_unwind(e))),
+            Err(_) => {
+                // A worker can disappear after a runtime shutdown. Compute its stripe on the
+                // caller thread so a transient worker failure cannot turn into a production
+                // panic or a silently incomplete quality report.
+                total.add(&stripe(reference, candidate, w, h, worker.start, worker.end));
+            }
+        }
     }
     finalize(total, px_count)
 }
@@ -76,11 +80,15 @@ pub fn evaluate_bgra_quality(
 type Outcome = std::thread::Result<StripeStats>;
 type Worker = std::sync::mpsc::Sender<Job>;
 
-struct Completion(std::sync::mpsc::Receiver<Outcome>);
+struct Completion {
+    rx: std::sync::mpsc::Receiver<Outcome>,
+    start: usize,
+    end: usize,
+}
 impl Drop for Completion {
     fn drop(&mut self) {
         // Drain through disconnection, including when a different stripe panics.
-        while self.0.recv().is_ok() {}
+        while self.rx.recv().is_ok() {}
     }
 }
 
@@ -982,7 +990,8 @@ impl ScreenCapturer for FineTextCapturer {
         }
 
         let mut data = self.base_bgra.clone();
-        let stride = self.width * 4;
+        anyhow::ensure!(!data.is_empty(), "invalid fine-text canvas");
+        let stride = self.width.checked_mul(4).ok_or_else(|| anyhow::anyhow!("invalid stride"))?;
 
         // Draw a small moving indicator bar along the bottom edge so sequential
         // frames trigger real inter-frame motion while leaving text panes stable.
@@ -1023,7 +1032,17 @@ impl ScreenCapturer for FineTextCapturer {
 }
 
 fn build_fine_text_canvas(width: u32, height: u32) -> Vec<u8> {
-    let mut buf = vec![0u8; (width * height * 4) as usize];
+    if width.checked_mul(4).is_none() || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let Some(len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|&len| len <= isize::MAX as usize)
+    else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; len];
 
     // Light document background on the left half
     fill_rect_bgra(&mut buf, (width, height), 0, 0, width / 2, height, [250, 248, 245, 255]);

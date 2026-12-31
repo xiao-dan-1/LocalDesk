@@ -7,17 +7,27 @@ pub async fn run_unlock(opts: UnlockOptions) -> Result<()> {
     Ok(())
 }
 
+fn password_line(line: &mut str, read: std::io::Result<usize>) -> Result<String> {
+    let line = crate::PasswordScrub(line);
+    read.context("read unlock password")?;
+    Ok(line.0.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+#[test]
+fn read_error_wipes_partial_password() {
+    let mut line = String::from("partial");
+    assert!(password_line(&mut line, Err(std::io::Error::other("read failed"))).is_err());
+    assert_eq!(line.as_bytes(), &[0; 7]);
+}
+
 fn read_password_masked(host_name: &str) -> Result<String> {
     use std::io::{BufRead, IsTerminal, Write};
 
     let mut line = String::new();
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
-        stdin
-            .lock()
-            .read_line(&mut line)
-            .context("read unlock password from stdin")?;
-        return Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string());
+        let read = stdin.lock().read_line(&mut line);
+        return password_line(&mut line, read);
     }
 
     eprint!("Password for remote host '{host_name}': ");
@@ -53,6 +63,5 @@ fn read_password_masked(host_name: &str) -> Result<String> {
 
     let read_res = stdin.lock().read_line(&mut line);
     eprintln!();
-    read_res.context("read unlock password")?;
-    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+    password_line(&mut line, read_res)
 }
